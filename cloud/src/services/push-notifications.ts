@@ -66,6 +66,37 @@ export function buildApnsJwt(keyId: string, teamId: string, privateKeyPem: strin
 // Pool persistent HTTP/2 sessions per APNs environment (Apple flags per-push connect/close as DoS).
 const apnsSessions = new Map<"sandbox" | "production", http2.ClientHttp2Session>();
 
+// Single session-level fault fan-out registry avoids per-request EventEmitter listener churn and
+// prevents Node MaxListenersExceededWarning when >10 pushes multiplex on one HTTP/2 session.
+type SessionFaultHandler = (err: Error) => void;
+const apnsSessionFaultHandlers = new WeakMap<object, Set<SessionFaultHandler>>();
+
+export function registerSessionFaultHandler(session: object, handler: SessionFaultHandler): () => void {
+  let set = apnsSessionFaultHandlers.get(session);
+  if (!set) {
+    set = new Set();
+    apnsSessionFaultHandlers.set(session, set);
+  }
+  set.add(handler);
+  return () => {
+    set?.delete(handler);
+  };
+}
+
+export function dispatchSessionFault(session: object, err: Error): void {
+  const set = apnsSessionFaultHandlers.get(session);
+  if (!set || set.size === 0) return;
+  const snapshot = [...set];
+  set.clear();
+  for (const fn of snapshot) {
+    try { fn(err); } catch {}
+  }
+}
+
+export function getSessionFaultHandlerCount(session: object): number {
+  return apnsSessionFaultHandlers.get(session)?.size ?? 0;
+}
+
 function getOrCreateApnsSession(environment: "sandbox" | "production"): http2.ClientHttp2Session {
   const existing = apnsSessions.get(environment);
   if (existing && !existing.closed && !existing.destroyed) {
@@ -80,13 +111,18 @@ function getOrCreateApnsSession(environment: "sandbox" | "production"): http2.Cl
       apnsSessions.delete(environment);
     }
   };
-  client.on("close", drop);
+  client.on("close", () => {
+    drop();
+    dispatchSessionFault(client, new Error("APNs HTTP/2 session closed"));
+  });
   client.on("goaway", () => {
     drop();
+    dispatchSessionFault(client, new Error("APNs HTTP/2 session received GOAWAY"));
     try { client.close(); } catch {}
   });
-  client.on("error", () => {
+  client.on("error", (err: Error) => {
     drop();
+    dispatchSessionFault(client, err instanceof Error ? err : new Error(String(err)));
     try { client.destroy(); } catch {}
   });
   // Never prevent Node from exiting cleanly during shutdown or self-checks.
@@ -106,7 +142,7 @@ async function sendApnsPush(
   }
   const cleanToken = apnsToken.replace(/[^a-fA-F0-9]/g, "");
   if (cleanToken.length < 32) {
-    return { delivered: false, provider: "apns", error: "Invalid APNs device token" };
+    return { delivered: false, provider: "apns", statusCode: 400, error: "Invalid APNs device token" };
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
@@ -137,24 +173,24 @@ async function sendApnsPush(
     const client = getOrCreateApnsSession(environment);
     let settled = false;
     let req: http2.ClientHttp2Stream | null = null;
+    let unregisterFault = () => {};
     const finish = (res: PushDeliveryResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      client.off("error", onSessionError);
+      unregisterFault();
       resolve(res);
-    };
-
-    const onSessionError = (err: Error) => {
-      finish({ delivered: false, provider: "apns", error: err.message });
     };
 
     const timer = setTimeout(() => {
       try { req?.close(http2.constants.NGHTTP2_CANCEL); } catch {}
       finish({ delivered: false, provider: "apns", error: "APNs request timed out" });
     }, 10_000);
+    timer.unref?.();
 
-    client.once("error", onSessionError);
+    unregisterFault = registerSessionFaultHandler(client, (err: Error) => {
+      finish({ delivered: false, provider: "apns", error: err.message });
+    });
 
     try {
       req = client.request({
@@ -248,6 +284,9 @@ export async function sendPushToDevice(
     if (retry.delivered) {
       return { ...retry, resolvedEnvironment: altEnv };
     }
+    if (!shouldMarkBriefingDispatched(retry)) {
+      return retry;
+    }
     return first;
   }
   return { delivered: false, provider: "none", error: "No APNs or FCM device token registered" };
@@ -331,6 +370,39 @@ export function isDeviceDueForMorningBriefing(
   };
 }
 
+/**
+ * Resolve the local calendar date (`YYYY-MM-DD`) of a stored date/timestamp string in `timeZone`.
+ * - Explicit offset / UTC timestamps (e.g. `2026-12-15T01:30:00Z`) are converted into `timeZone`
+ *   so evening or early-morning items are never misclassified across local midnight.
+ * - Floating local timestamps (`2026-12-14T10:00:00`) and plain calendar dates (`2026-12-14`)
+ *   preserve their literal calendar date.
+ */
+export function localYmdForDateValue(value: string | undefined, timeZone: string): string | null {
+  const trimmed = String(value || "").trim();
+  if (!trimmed) return null;
+  const dateOnlyMatch = trimmed.match(/^(\d{4}-\d{2}-\d{2})$/);
+  if (dateOnlyMatch) return dateOnlyMatch[1];
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
+    const parsed = new Date(trimmed);
+    if (Number.isNaN(parsed.getTime())) return null;
+    return getLocalClockParts(parsed, timeZone).ymd;
+  }
+  const floatingMatch = trimmed.match(/^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}/);
+  return floatingMatch ? floatingMatch[1] : null;
+}
+
+/**
+ * Mark a device's briefing as evaluated for today when delivered, when no push provider/token is
+ * configured, or when APNs/FCM returned a permanent 4xx rejection. Leave transient 5xx/network
+ * faults unmarked so Cloud Scheduler can retry cleanly within the 15-minute window.
+ */
+export function shouldMarkBriefingDispatched(res: PushDeliveryResult): boolean {
+  if (res.delivered) return true;
+  if (res.provider === "none") return true;
+  if (res.statusCode !== undefined && res.statusCode >= 400 && res.statusCode < 500 && res.statusCode !== 429) return true;
+  return false;
+}
+
 export function composeMorningBriefingPush(opts: {
   items: ActionItemRecord[];
   timeZone: string;
@@ -343,10 +415,16 @@ export function composeMorningBriefingPush(opts: {
 
   const active = opts.items.filter(i => i.status !== "dismissed" && i.status !== "undone");
   const openTasks = rankPriorityTasks(active.filter(i => i.kind === "task" && i.status !== "completed"));
-  const overdue = openTasks.filter(t => Boolean(t.dueDate && t.dueDate.slice(0, 10) < todayYmd));
-  const dueToday = openTasks.filter(t => Boolean(t.dueDate && t.dueDate.slice(0, 10) === todayYmd));
+  const overdue = openTasks.filter(t => {
+    const dueYmd = localYmdForDateValue(t.dueDate, opts.timeZone);
+    return Boolean(dueYmd && dueYmd < todayYmd);
+  });
+  const dueToday = openTasks.filter(t => {
+    const dueYmd = localYmdForDateValue(t.dueDate, opts.timeZone);
+    return dueYmd === todayYmd;
+  });
   const todayEvents = active
-    .filter(i => i.kind === "calendarEvent" && Boolean(i.start && i.start.slice(0, 10) === todayYmd))
+    .filter(i => i.kind === "calendarEvent" && localYmdForDateValue(i.start, opts.timeZone) === todayYmd)
     .sort((a, b) => (a.start || "").localeCompare(b.start || ""));
   const conflicts = todayEvents.filter(e => Boolean(e.conflictWarning));
 
@@ -385,6 +463,7 @@ export function composeMorningBriefingPush(opts: {
 export async function dispatchProactiveMorningBriefings(
   store: DataStore,
   now = new Date(),
+  sendPush: typeof sendPushToDevice = sendPushToDevice,
 ): Promise<{ checked: number; due: number; delivered: number; skippedNoToken: number }> {
   const devices = await store.listEnabledBriefingDevices();
   let dueCount = 0;
@@ -406,9 +485,18 @@ export async function dispatchProactiveMorningBriefings(
     const items = await store.listActionItems(userId).catch(() => []);
     for (const { device, localYmd } of entries) {
       const payload = composeMorningBriefingPush({ items, timeZone: device.timeZone, now });
-      const res = await sendPushToDevice(device, payload);
-      // Mark sent once evaluated for today so Cloud Scheduler never loops endlessly if APNs key isn't attached yet
-      await store.markDeviceBriefingSent(userId, device.deviceId, localYmd);
+      const res = await sendPush(device, payload);
+      if (res.delivered && res.resolvedEnvironment && res.resolvedEnvironment !== device.environment) {
+        await store.upsertDevicePushRegistration({
+          ...device,
+          environment: res.resolvedEnvironment,
+          updatedAt: new Date().toISOString(),
+        }).catch(() => {});
+      }
+      // Mark sent once delivered, unconfigured, or permanently rejected (4xx) so transient 5xx/timeouts can retry.
+      if (shouldMarkBriefingDispatched(res)) {
+        await store.markDeviceBriefingSent(userId, device.deviceId, localYmd);
+      }
       if (res.delivered) {
         deliveredCount++;
       } else if (res.provider === "none") {
@@ -516,5 +604,104 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     shouldRetryOppositeApnsEnv({ delivered: false, provider: "apns", statusCode: 410, error: "{\"reason\":\"Unregistered\"}" }),
     false,
   );
-  console.log("push-notifications self-check ✓");
+
+  // 4. Verify local-TZ day boundary classification (UTC/offset converted, floating/date-only preserved, invalid rejected)
+  assert.equal(localYmdForDateValue("2026-12-15T01:30:00Z", "America/Los_Angeles"), "2026-12-14");
+  assert.equal(localYmdForDateValue("2026-12-15T01:30:00Z", "UTC"), "2026-12-15");
+  assert.equal(localYmdForDateValue("2026-12-13T21:00:00Z", "Asia/Tokyo"), "2026-12-14");
+  assert.equal(localYmdForDateValue("2026-12-14T10:00:00", "America/Los_Angeles"), "2026-12-14");
+  assert.equal(localYmdForDateValue("2026-12-14", "America/Los_Angeles"), "2026-12-14");
+  assert.equal(localYmdForDateValue("not-a-date", "America/Los_Angeles"), null);
+  assert.equal(localYmdForDateValue(undefined, "America/Los_Angeles"), null);
+
+  const tzPayload = composeMorningBriefingPush({
+    timeZone: "America/Los_Angeles",
+    now: refDate, // 2026-12-14 07:35 PST
+    items: [
+      {
+        id: "e_utc_evening",
+        userId: "u1",
+        sessionId: "s1",
+        kind: "calendarEvent",
+        title: "Board Dinner",
+        notes: "",
+        status: "scheduled",
+        start: "2026-12-15T02:00:00Z", // 2026-12-14 18:00 PST — must count as today!
+        uncertain: false,
+        explicitCommand: true,
+        createdAt: refDate.toISOString(),
+        updatedAt: refDate.toISOString(),
+      },
+    ],
+  });
+  assert.ok(tzPayload.body.includes("1 event today"), "UTC evening event must match local PST today");
+  assert.ok(tzPayload.body.includes("Board Dinner"));
+
+  // 5. Verify briefing dispatch retry semantics (transient 429/5xx/timeout retries, delivered/none/permanent 4xx marks sent)
+  assert.equal(shouldMarkBriefingDispatched({ delivered: true, provider: "apns", statusCode: 200 }), true);
+  assert.equal(shouldMarkBriefingDispatched({ delivered: false, provider: "none", error: "No token" }), true);
+  assert.equal(shouldMarkBriefingDispatched({ delivered: false, provider: "apns", statusCode: 400, error: "Invalid APNs device token" }), true);
+  assert.equal(shouldMarkBriefingDispatched({ delivered: false, provider: "apns", statusCode: 410, error: "Unregistered" }), true);
+  assert.equal(shouldMarkBriefingDispatched({ delivered: false, provider: "apns", statusCode: 429, error: "TooManyRequests" }), false);
+  assert.equal(shouldMarkBriefingDispatched({ delivered: false, provider: "apns", statusCode: 503, error: "ServiceUnavailable" }), false);
+  assert.equal(shouldMarkBriefingDispatched({ delivered: false, provider: "apns", error: "APNs request timed out" }), false);
+
+  // 6. Verify pooled HTTP/2 session fault fan-out supports >10 concurrent pushes without listener leaks
+  const fakeSession = {};
+  const seenErrors: string[] = [];
+  const unsubs: Array<() => void> = [];
+  for (let i = 0; i < 25; i++) {
+    unsubs.push(registerSessionFaultHandler(fakeSession, err => seenErrors.push(`${i}:${err.message}`)));
+  }
+  assert.equal(getSessionFaultHandlerCount(fakeSession), 25);
+  unsubs[0]();
+  assert.equal(getSessionFaultHandlerCount(fakeSession), 24);
+  dispatchSessionFault(fakeSession, new Error("goaway"));
+  assert.equal(seenErrors.length, 24);
+  assert.equal(getSessionFaultHandlerCount(fakeSession), 0);
+
+  // 7. Verify dispatchProactiveMorningBriefings end-to-end: skips markSent on 503/429, marks on none/410, persists resolvedEnvironment
+  (async () => {
+    const marked: string[] = [];
+    const envUpdates: Array<{ deviceId: string; environment: string }> = [];
+    const dueDevices: DevicePushRegistration[] = [
+      { ...dev, deviceId: "d_transient_503" },
+      { ...dev, deviceId: "d_transient_429" },
+      { ...dev, deviceId: "d_no_token" },
+      { ...dev, deviceId: "d_perm_410" },
+      { ...dev, deviceId: "d_env_flip", environment: "production" },
+    ];
+    const mockStore = {
+      listEnabledBriefingDevices: async () => dueDevices,
+      listActionItems: async () => [],
+      markDeviceBriefingSent: async (_uid: string, deviceId: string, ymd: string) => {
+        marked.push(`${deviceId}:${ymd}`);
+      },
+      upsertDevicePushRegistration: async (reg: DevicePushRegistration) => {
+        envUpdates.push({ deviceId: reg.deviceId, environment: reg.environment });
+        return reg;
+      },
+    } as unknown as DataStore;
+    const summary = await dispatchProactiveMorningBriefings(mockStore, refDate, async device => {
+      if (device.deviceId === "d_transient_503") return { delivered: false, provider: "apns", statusCode: 503, error: "ServiceUnavailable" };
+      if (device.deviceId === "d_transient_429") return { delivered: false, provider: "apns", statusCode: 429, error: "TooManyRequests" };
+      if (device.deviceId === "d_no_token") return { delivered: false, provider: "none", error: "No token" };
+      if (device.deviceId === "d_perm_410") return { delivered: false, provider: "apns", statusCode: 410, error: "Unregistered" };
+      return { delivered: true, provider: "apns", statusCode: 200, resolvedEnvironment: "sandbox" };
+    });
+    assert.equal(summary.checked, 5);
+    assert.equal(summary.due, 5);
+    assert.equal(summary.delivered, 1);
+    assert.equal(summary.skippedNoToken, 1);
+    assert.deepEqual(marked, [
+      "d_no_token:2026-12-14",
+      "d_perm_410:2026-12-14",
+      "d_env_flip:2026-12-14",
+    ]);
+    assert.deepEqual(envUpdates, [{ deviceId: "d_env_flip", environment: "sandbox" }]);
+    console.log("push-notifications self-check ✓");
+  })().catch(err => {
+    console.error(err);
+    process.exit(1);
+  });
 }
