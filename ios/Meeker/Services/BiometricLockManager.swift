@@ -14,6 +14,7 @@ final class BiometricLockManager {
     private(set) var isAuthenticating = false
     private(set) var lastError: String?
     private(set) var biometryType: LABiometryType = .none
+    @ObservationIgnored private var biometryProbePolicy = BiometryProbePolicy()
     private var deepLinkDispatcher: (@MainActor (URL) -> Void)?
     private var lockStateObserver: (@MainActor (Bool) -> Void)?
 
@@ -51,7 +52,8 @@ final class BiometricLockManager {
         }
     }
 
-    private func refreshBiometryType() {
+    private func refreshBiometryType(force: Bool = false) {
+        guard biometryProbePolicy.shouldProbe(force: force) else { return }
         let context = LAContext()
         var error: NSError?
         _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
@@ -145,6 +147,7 @@ final class BiometricLockManager {
             : .deviceOwnerAuthenticationWithBiometrics
 
         let supportsAuth = context.canEvaluatePolicy(authPolicy, error: &evalError)
+        biometryType = context.biometryType
         guard supportsAuth else {
             if policy.canDisable(authenticated: false, deviceSupportsAuthentication: false) {
                 applyEnabled(false)
@@ -168,6 +171,7 @@ final class BiometricLockManager {
     }
 
     func noteDidEnterBackground() {
+        biometryProbePolicy.noteDidEnterBackground()
         policy.noteBackgrounded()
     }
 
@@ -203,7 +207,9 @@ final class BiometricLockManager {
             ? .deviceOwnerAuthentication
             : .deviceOwnerAuthenticationWithBiometrics
 
-        guard context.canEvaluatePolicy(authPolicy, error: &evalError) else {
+        let canAuth = context.canEvaluatePolicy(authPolicy, error: &evalError)
+        biometryType = context.biometryType
+        guard canAuth else {
             // Device has neither biometrics nor passcode configured — unlock safely so user is not trapped.
             let wasLocked = policy.isLocked
             policy.markUnlocked()

@@ -993,9 +993,20 @@ final class MeekerAppModel {
                         remote: diskState.actionItems,
                         pendingMutations: self.pendingMutations + diskState.pendingMutations
                     ) : diskState.actionItems
-                    self.applyState(diskState)
-                    self.actionItems = mergedFromDisk
-                    self.lastActionsETag = nil
+                    let scope = ExternalStoreChangeScope.classify(
+                        previousVersion: self.lastAppliedStoreVersion,
+                        diskVersion: diskState.stateVersion,
+                        sameAccount: sameAccount,
+                        previousActions: self.actionItems,
+                        diskActions: mergedFromDisk,
+                        previousSyncReminders: self.preferences.syncAppleReminders,
+                        diskSyncReminders: diskState.preferences.syncAppleReminders
+                    )
+                    self.applyState(
+                        diskState,
+                        actionItemsOverride: mergedFromDisk,
+                        shouldWarmReports: scope.affectsResearchReports
+                    )
                 }
                 self.finishAppBecameActive()
             }
@@ -1006,11 +1017,6 @@ final class MeekerAppModel {
     /// Widget, Control Center toggle, or Dynamic Island button wrote a newer `stateVersion`.
     func reloadExternalAppGroupUpdatesIfNeeded() {
         guard !storageUnavailable else { return }
-        if preferences.syncAppleReminders && EventKitBridge.hasRemindersAuthorization {
-            Task { [weak self] in
-                await self?.refreshAppleReminders(promptIfNeeded: false, force: true)
-            }
-        }
         let storeRef = store
         let bgAssertion = persistBackgroundAssertion
         bgAssertion.acquire()
@@ -1031,10 +1037,26 @@ final class MeekerAppModel {
                     remote: diskState.actionItems,
                     pendingMutations: self.pendingMutations + diskState.pendingMutations
                 ) : diskState.actionItems
-                self.applyState(diskState)
-                self.actionItems = mergedFromDisk
-                self.lastActionsETag = nil
+                let scope = ExternalStoreChangeScope.classify(
+                    previousVersion: self.lastAppliedStoreVersion,
+                    diskVersion: diskState.stateVersion,
+                    sameAccount: sameAccount,
+                    previousActions: self.actionItems,
+                    diskActions: mergedFromDisk,
+                    previousSyncReminders: self.preferences.syncAppleReminders,
+                    diskSyncReminders: diskState.preferences.syncAppleReminders
+                )
+                self.applyState(
+                    diskState,
+                    actionItemsOverride: mergedFromDisk,
+                    shouldWarmReports: scope.affectsResearchReports
+                )
                 self.syncLocalBriefingWithCurrentActions()
+                if scope.affectsReminders && EventKitBridge.hasRemindersAuthorization {
+                    Task { [weak self] in
+                        await self?.refreshAppleReminders(promptIfNeeded: false, force: true)
+                    }
+                }
             }
         }
     }
@@ -1469,19 +1491,32 @@ final class MeekerAppModel {
         }
     }
 
-    private func applyState(_ state: SharedStore.PersistedState) {
+    private func applyState(
+        _ state: SharedStore.PersistedState,
+        actionItemsOverride: [ActionItem]? = nil,
+        shouldWarmReports: Bool = true
+    ) {
+        let resolvedActions = actionItemsOverride ?? state.actionItems
         self.sessions = state.sessions
-        self.actionItems = state.actionItems
         self.preferences = state.preferences
         self.cloudSettings = state.cloudSettings
-        self.activeFocusSession = state.activeFocusSession
+        self.actionItems = resolvedActions
+        if let candidate = state.activeFocusSession {
+            let account = state.cloudSettings.userId
+            self.activeFocusSession = FocusCheckpoint(candidate, accountID: account)
+                .restore(accountID: account, actions: resolvedActions)
+        } else {
+            self.activeFocusSession = nil
+        }
         self.dailyBriefing = state.dailyBriefing
         self.pendingMutations = state.pendingMutations
         self.lastActionsETag = nil
         self.lastAppliedStoreVersion = max(self.lastAppliedStoreVersion, state.stateVersion)
         self.persistVersionTracker.advance(to: state.stateVersion)
         applyHapticsPreference(state.preferences.enableHaptics)
-        warmCachedReportsForResearchItems()
+        if shouldWarmReports {
+            warmCachedReportsForResearchItems()
+        }
     }
 
     private func applyHapticsPreference(_ enabled: Bool) {
@@ -2396,9 +2431,11 @@ final class MeekerAppModel {
         func value(_ name: String) -> String? { query?.first { $0.name == name }?.value }
         let bucket = value("bucket")?.lowercased()
         let id = value("id")
-        showSettings = false
-        deepLinkedResearchItem = nil
-        requestedProjectID = nil
+        if AppleCommandRoute.clearsPresentedContext(for: url) {
+            showSettings = false
+            deepLinkedResearchItem = nil
+            requestedProjectID = nil
+        }
         switch url.host {
         case "capture" where id == nil && bucket != "review":
             selectedTab = .capture
@@ -2419,8 +2456,10 @@ final class MeekerAppModel {
                 Task { await toggleRecording() }
             }
         case "focus":
-            if value("action")?.lowercased() == "toggle", activeFocusSession != nil {
-                Task { await toggleFocusPause() }
+            if value("action")?.lowercased() == "toggle" {
+                if activeFocusSession != nil {
+                    Task { await toggleFocusPause() }
+                }
             } else {
                 requestedTodayBucket = "today"
                 selectedTab = .today
