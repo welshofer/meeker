@@ -140,7 +140,8 @@ final class WhitePaperAssetCache {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let url = dir.appendingPathComponent("report.json")
             if let encoded = try? JSONEncoder().encode(report) {
-                try? encoded.write(to: url, options: [.atomic])
+                try? encoded.write(to: url, options: AppleDataProtection.cacheWriteOptions)
+                AppleDataProtection.applyProtection(to: url, excludeFromBackup: true)
             }
         }
     }
@@ -205,7 +206,8 @@ final class WhitePaperAssetCache {
                 return
             }
             try? FileManager.default.createDirectory(at: resolved.assetsDir, withIntermediateDirectories: true)
-            try? data.write(to: resolved.fileURL, options: [.atomic])
+            try? data.write(to: resolved.fileURL, options: AppleDataProtection.cacheWriteOptions)
+            AppleDataProtection.applyProtection(to: resolved.fileURL, excludeFromBackup: true)
             Task { @MainActor in
                 MeekerMediaCache.shared.scheduleDiskPrune(
                     directory: root,

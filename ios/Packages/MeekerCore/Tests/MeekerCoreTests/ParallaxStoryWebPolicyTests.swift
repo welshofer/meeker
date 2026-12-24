@@ -160,4 +160,27 @@ struct ParallaxStoryWebPolicyTests {
         #expect(typeRejected, "WebKit must reject unknown resource-type values")
     }
     #endif
+
+    @Test("ParallaxStoryCache marks written story index and layer files excluded from iCloud backup")
+    func parallaxStoryBundleAppliesBackupExclusion() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("meeker-parallax-prot-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let cache = ParallaxStoryCache(rootDirectory: root, maxDiskBytes: 10 * 1024 * 1024)
+        let indexURL = try cache.writeParallaxStoryBundle(
+            reportId: "rep-1",
+            variantId: "var-1",
+            htmlData: Data("<html><body>story</body></html>".utf8),
+            layers: [(fileName: "hero.png", data: Data([0x89, 0x50, 0x4E, 0x47]))]
+        )
+        let layerURL = indexURL.deletingLastPathComponent()
+            .appendingPathComponent("layers", isDirectory: true)
+            .appendingPathComponent("hero.png")
+
+        let indexValues = try indexURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        let layerValues = try layerURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        #expect(indexValues.isExcludedFromBackup == true)
+        #expect(layerValues.isExcludedFromBackup == true)
+    }
 }

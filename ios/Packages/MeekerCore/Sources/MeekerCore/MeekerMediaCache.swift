@@ -143,11 +143,13 @@ public final class ParallaxStoryCache: @unchecked Sendable {
 
         for layer in validatedLayers {
             let targetURL = layersDir.appendingPathComponent(layer.safeName, isDirectory: false)
-            try layer.data.write(to: targetURL, options: [.atomic])
+            try layer.data.write(to: targetURL, options: AppleDataProtection.cacheWriteOptions)
+            AppleDataProtection.applyProtection(to: targetURL, excludeFromBackup: true)
         }
 
         let indexURL = bundleDir.appendingPathComponent("index.html", isDirectory: false)
-        try htmlData.write(to: indexURL, options: [.atomic])
+        try htmlData.write(to: indexURL, options: AppleDataProtection.cacheWriteOptions)
+        AppleDataProtection.applyProtection(to: indexURL, excludeFromBackup: true)
 
         let now = Date()
         Self.touchAccessDate(at: indexURL, date: now)
