@@ -6416,6 +6416,148 @@ struct MeekerCoreTests {
         #expect(cleanSVG.contains("href=\"#safeGrad\""))
         #expect(cleanSVG.contains("href=\"data:image/png;base64,iVBORw0=\""))
 
+        // Hardened SVG sanitizer: envelope trimming, SMIL/meta/link/base removal, #fragment CSS url() allowlist, non-SVG fail-closed.
+        let smuggledSVG = """
+        <!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
+        <meta http-equiv="refresh" content="0;url=https://evil.example"/>
+        <svg xmlns="http://www.w3.org/2000/svg" xml:base="https://evil.example/">
+          <style>
+            @import"https://evil.example/a.css";
+            .a { fill: url(#safe-grad_1); stroke: url('#clip.2'); background: url(file:///etc/passwd); }
+            .b { filter: url(\\68ttps://evil.example/f.svg#x); mask: url(ftp://evil.example/m); }
+          </style>
+          <meta name="x" content="y"/>
+          <link rel="stylesheet" href="https://evil.example/x.css"/>
+          <base href="https://evil.example/"/>
+          <animate attributeName="href" to="javascript:alert(9)"/>
+          <set attributeName="onmouseover" to="alert(10)"/>
+          <animateTransform attributeName="transform" type="rotate"/>
+          <rect width="10" height="10" fill="url(#safe-grad_1)"/>
+        </svg>
+        <script>alert(11)</script>
+        """
+        let hardened = ResearchMarkdownHTMLConverter.sanitizeSVG(smuggledSVG)
+        #expect(hardened.hasPrefix("<svg"))
+        #expect(hardened.hasSuffix("</svg>"))
+        #expect(!hardened.lowercased().contains("doctype"))
+        #expect(!hardened.lowercased().contains("<meta"))
+        #expect(!hardened.lowercased().contains("<link"))
+        #expect(!hardened.lowercased().contains("<base"))
+        #expect(!hardened.lowercased().contains("<animate"))
+        #expect(!hardened.lowercased().contains("<set"))
+        #expect(!hardened.lowercased().contains("<script"))
+        #expect(!hardened.lowercased().contains("xml:base"))
+        #expect(!hardened.lowercased().contains("@import"))
+        #expect(!hardened.lowercased().contains("file:///etc/passwd"))
+        #expect(!hardened.lowercased().contains("evil.example"))
+        #expect(hardened.contains("url(#safe-grad_1)"))
+        #expect(hardened.contains("url('#clip.2')"))
+        #expect(hardened.contains("background: none"))
+
+        // Negative control: non-SVG HTML input fails closed to empty string.
+        #expect(ResearchMarkdownHTMLConverter.sanitizeSVG("<img src=\"x\" onerror=\"alert(1)\"/>").isEmpty)
+        #expect(ResearchMarkdownHTMLConverter.sanitizeSVG("<svg>unclosed").isEmpty)
+
+        // Red-team envelope breakouts: sibling HTML, self-closing <svg/>, commented <svg>, nested <svg>.
+        let sibling = ResearchMarkdownHTMLConverter.sanitizeSVG("<svg><rect width=\"5\"/></svg><h1>Smuggled</h1><svg></svg>")
+        #expect(!sibling.contains("Smuggled"))
+        #expect(sibling == "<svg><rect width=\"5\"/></svg>")
+
+        let selfClosing = ResearchMarkdownHTMLConverter.sanitizeSVG("<svg/><h1>Smuggled</h1></svg>")
+        #expect(selfClosing == "<svg/>")
+        #expect(!selfClosing.contains("Smuggled"))
+
+        #expect(ResearchMarkdownHTMLConverter.sanitizeSVG("<!-- <svg> --><img src=x onerror=alert(1)><!-- </svg> -->").isEmpty)
+
+        let nested = ResearchMarkdownHTMLConverter.sanitizeSVG("<svg><svg width=\"10\"><rect width=\"5\"/></svg></svg>")
+        #expect(nested == "<svg><svg width=\"10\"><rect width=\"5\"/></svg></svg>")
+
+        // Red-team cross-pass reassembly, deep nesting, zero-whitespace attributes, and quote-eating.
+        let reassembly = ResearchMarkdownHTMLConverter.sanitizeSVG("""
+        <svg>
+          <@import;script>alert(1)</@import;script>
+          <rect on@import;load="alert(1)" width="100"onload="alert(2)"/>
+          <a id="x"href="javascript:alert(3)"><text>x</text></a>
+          <a href="#ok"><se<se<se<se<se<set>t>t>t>t>t attributeName="href" to="javascript:alert(4)"/></a>
+          <animateColor attributeName="fill" to="red"/>
+          <discard begin="0s"/>
+          <img src="https://evil.example/p.png"/>
+          <rect data-a=' src=x' data-b='onload="alert(5)" x='/>
+        </svg>
+        """)
+        #expect(!reassembly.lowercased().contains("<script"))
+        #expect(!reassembly.lowercased().contains("<set"))
+        #expect(!reassembly.lowercased().contains("<animatecolor"))
+        #expect(!reassembly.lowercased().contains("<discard"))
+        #expect(!reassembly.lowercased().contains("<img"))
+        #expect(!reassembly.lowercased().contains(" onload="))
+        #expect(!reassembly.lowercased().contains("on@import"))
+        #expect(!reassembly.lowercased().contains("alert(2)"))
+        #expect(!reassembly.lowercased().contains("alert(3)"))
+        #expect(!reassembly.lowercased().contains("alert(4)"))
+        #expect(!reassembly.lowercased().contains("javascript:"))
+        #expect(!reassembly.lowercased().contains("evil.example"))
+        #expect(reassembly.contains("<rect width=\"100\"/>"))
+        #expect(reassembly.contains("<a id=\"x\"><text>x</text></a>"))
+        #expect(reassembly.contains("<a href=\"#ok\"></a>"))
+        #expect(reassembly.contains("data-a=\" src=x\""))
+        #expect(reassembly.contains("data-b=\"onload=&quot;alert(5)&quot; x=\""))
+
+        // Red-team CSS/entity/escape/unclosed url()/image-set()/@import/style-breakout bypasses.
+        let cssBypass = ResearchMarkdownHTMLConverter.sanitizeSVG("""
+        <svg>
+          <style>
+            &#64;import 'https://evil.example/e1.css';
+            @\\69mport "data:text/css;base64,YWJj";
+            @im\\port "https://evil.example/e2.css";
+            .c1 { background: \\75rl(https://evil.example/e3); fill: ur\\l(https://evil.example/e4); }
+            .c2 { background-image: image-set('https://evil.example/e5.png' 1x); mask: -webkit-image-set('data:image/svg+xml,<svg/>' 1x); }
+            &lt;/style&gt;&lt;script&gt;alert(6)&lt;/script&gt;
+          </style>
+          <rect style="background: &#117;rl(https://evil.example/e6)"/>
+          <rect fill="url&#40;file:///etc/passwd&#41;"/>
+          <rect style="background: url(data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+"/>
+        </svg>
+        """)
+        #expect(!cssBypass.lowercased().contains("evil.example"))
+        #expect(!cssBypass.lowercased().contains("@import"))
+        #expect(!cssBypass.lowercased().contains("image-set"))
+        #expect(!cssBypass.lowercased().contains("file:///etc/passwd"))
+        #expect(!cssBypass.lowercased().contains("data:image/svg+xml"))
+        #expect(!cssBypass.lowercased().contains("<script"))
+        #expect(!cssBypass.lowercased().contains("</style><script"))
+        #expect(cssBypass.contains("fill=\"none\""))
+
+        // Red-team r2 tokenizer differentials: dummy unmatched-quote attribute names, </svg foo> end-tag attrs,
+        // unquoted quote-containing values, and double-entity-encoded href bypass.
+        let dummyQuoteScript = ResearchMarkdownHTMLConverter.sanitizeSVG("<svg><script x'>alert(1)</script y\"></svg>")
+        #expect(dummyQuoteScript == "<svg></svg>")
+
+        let dummyQuoteSet = ResearchMarkdownHTMLConverter.sanitizeSVG(
+            "<svg><rect width=\"100\" height=\"100\"><set x' attributeName=\"onmouseover\" to=\"alert(1)\"/></rect></svg>"
+        )
+        #expect(!dummyQuoteSet.lowercased().contains("<set"))
+        #expect(!dummyQuoteSet.lowercased().contains("alert(1)"))
+
+        let dummyQuoteStyle = ResearchMarkdownHTMLConverter.sanitizeSVG(
+            "<svg><style x'>@import \"https://evil.example/a.css\"; .a { background: url(file:///etc/passwd); }</style y\"></svg>"
+        )
+        #expect(!dummyQuoteStyle.lowercased().contains("@import"))
+        #expect(!dummyQuoteStyle.lowercased().contains("evil.example"))
+        #expect(!dummyQuoteStyle.lowercased().contains("file:///etc/passwd"))
+        #expect(dummyQuoteStyle.contains("background: none"))
+
+        let endTagAttrBreakout = ResearchMarkdownHTMLConverter.sanitizeSVG(
+            "<svg><rect width=\"5\"/></svg foo><div style=\"position:fixed\">Smuggled</div></svg>"
+        )
+        #expect(endTagAttrBreakout == "<svg><rect width=\"5\"/></svg>")
+
+        let doubleEncodedHref = ResearchMarkdownHTMLConverter.sanitizeSVG(
+            "<svg><image href=\"&amp;#35;/../../etc/passwd\"/></svg>"
+        )
+        #expect(!doubleEncodedHref.lowercased().contains("href="))
+        #expect(!doubleEncodedHref.lowercased().contains("etc/passwd"))
+
         let report = WhitePaperReport(
             id: "wp_sec1",
             actionItemId: "act_sec1",
