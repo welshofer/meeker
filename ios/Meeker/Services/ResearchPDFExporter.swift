@@ -4,10 +4,8 @@ import UIKit
 import WebKit
 
 /// Multi-page vector PDF generator for Meeker Research Briefs & Publication White Papers.
-/// Uses modern WebKit (`WKWebView` + `viewPrintFormatter()`) for full CSS Grid/Flexbox,
-/// high-DPI Nano Banana images, and infinite-DPI inline `<svg>` charts across all 5 ReportStyles,
-/// with clean fallback to `UIMarkupTextPrintFormatter`.
-@MainActor
+/// Runs Markdown/SVG/base64 HTML assembly, weekly digest aggregation, and temporary file I/O
+/// off `@MainActor`, hopping to `@MainActor` only for WebKit/UIKit print pagination and AirPrint.
 enum ResearchPDFExporter {
     enum ExportError: LocalizedError {
         case emptyContent
@@ -21,21 +19,11 @@ enum ResearchPDFExporter {
         }
     }
 
-    static func exportPDF(for item: ActionItem, style: ReportStyle = .editorial) throws -> URL {
-        let condensed = item.condensedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let detailed = item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (condensed?.isEmpty == false) || (detailed?.isEmpty == false) else {
-            throw ExportError.emptyContent
+    static func exportPDF(for item: ActionItem, style: ReportStyle = .editorial) async throws -> URL {
+        let prepared = try await prepareOffMainActor {
+            try ResearchPDFDocumentBuilder.prepareBriefHTML(for: item, style: style)
         }
-
-        let html = ResearchMarkdownHTMLConverter.buildPrintableHTML(
-            title: item.title,
-            condensed: condensed,
-            detailed: detailed,
-            sources: item.sources,
-            style: style
-        )
-        return try writeRenderedPDF(html: html, documentTitle: item.title, headerLabel: "MEEKER RESEARCH BRIEF")
+        return try await renderAndWriteMarkupPDF(prepared)
     }
 
     /// Renders a full publication White Paper PDF using modern WebKit print pagination so
@@ -46,39 +34,36 @@ enum ResearchPDFExporter {
         assetsByFileName: [String: WhitePaperAssetPayload],
         style: ReportStyle
     ) async throws -> URL {
-        guard !report.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw ExportError.emptyContent
+        let prepared = try await prepareOffMainActor {
+            try ResearchPDFDocumentBuilder.prepareWhitePaperHTML(
+                report: report,
+                assetsByFileName: assetsByFileName,
+                style: style
+            )
         }
-        let html = ResearchMarkdownHTMLConverter.buildWhitePaperPrintableHTML(
-            report: report,
-            assetsByFileName: assetsByFileName,
-            style: style
-        )
-        let headerLabel = "MEEKER WHITE PAPER"
         let pdfData: Data
         do {
             pdfData = try await renderWebKitHTMLToPDFData(
-                html: html,
-                documentTitle: report.title,
-                headerLabel: headerLabel
+                html: prepared.html,
+                documentTitle: prepared.documentTitle,
+                headerLabel: prepared.headerLabel
             )
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            pdfData = try renderHTMLToPDFData(
-                html: html,
-                documentTitle: report.title,
-                headerLabel: headerLabel
+            pdfData = try await renderHTMLToPDFData(
+                html: prepared.html,
+                documentTitle: prepared.documentTitle,
+                headerLabel: prepared.headerLabel
             )
         }
-        return try writePDFData(pdfData, documentTitle: report.title)
+        return try await writeTemporaryExportOffMainActor(pdfData, filename: prepared.filename)
     }
 
-    static func writeBundleZip(data: Data, title: String) throws -> URL {
+    static func writeBundleZip(data: Data, title: String) async throws -> URL {
         guard !data.isEmpty else { throw ExportError.emptyContent }
-        let pdfName = ResearchMarkdownHTMLConverter.suggestedPDFFilename(for: title)
-        let stem = pdfName.hasSuffix(".pdf") ? String(pdfName.dropLast(4)) : pdfName
-        return try TemporaryExport.write(data, filename: "\(stem)-whitepaper.zip")
+        let filename = ResearchPDFDocumentBuilder.suggestedBundleZipFilename(for: title)
+        return try await writeTemporaryExportOffMainActor(data, filename: filename)
     }
 
     static func exportSessionPDF(
@@ -90,22 +75,20 @@ enum ResearchPDFExporter {
         capturedAt: Date,
         compaction: CompactionMetrics? = nil,
         style: ReportStyle = .editorial
-    ) throws -> URL {
-        let cleanedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanedTranscript.isEmpty || !liveSummary.isEmpty || !ideasSummary.isEmpty else {
-            throw ExportError.emptyContent
+    ) async throws -> URL {
+        let prepared = try await prepareOffMainActor {
+            try ResearchPDFDocumentBuilder.prepareSessionHTML(
+                title: title,
+                transcript: transcript,
+                liveSummary: liveSummary,
+                ideasSummary: ideasSummary,
+                actionItems: actionItems,
+                capturedAt: capturedAt,
+                compaction: compaction,
+                style: style
+            )
         }
-        let content = MarkdownExporter.sessionPDFContent(
-            title: title, transcript: cleanedTranscript, liveSummary: liveSummary, ideasSummary: ideasSummary,
-            actionItems: actionItems, compaction: compaction, capturedAt: capturedAt
-        )
-        return try exportMarkdownPDF(
-            kicker: "Meeker Voice Session",
-            title: title.isEmpty ? "Meeker Voice Session" : title,
-            subtitle: content.subtitle,
-            markdownBody: content.body,
-            style: style
-        )
+        return try await renderAndWriteMarkupPDF(prepared)
     }
 
     static func exportMarkdownPDF(
@@ -117,21 +100,20 @@ enum ResearchPDFExporter {
         markdownBody: String,
         sources: [GroundingSource]? = nil,
         style: ReportStyle = .editorial
-    ) throws -> URL {
-        guard !markdownBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw ExportError.emptyContent
+    ) async throws -> URL {
+        let prepared = try await prepareOffMainActor {
+            try ResearchPDFDocumentBuilder.prepareMarkdownHTML(
+                kicker: kicker,
+                title: title,
+                subtitle: subtitle,
+                summaryLabel: summaryLabel,
+                summaryText: summaryText,
+                markdownBody: markdownBody,
+                sources: sources,
+                style: style
+            )
         }
-        let html = ResearchMarkdownHTMLConverter.buildDocumentPrintableHTML(
-            kicker: kicker,
-            title: title,
-            subtitle: subtitle,
-            summaryCalloutLabel: summaryLabel,
-            summaryCalloutText: summaryText,
-            markdownBody: markdownBody,
-            sources: sources,
-            style: style
-        )
-        return try writeRenderedPDF(html: html, documentTitle: title, headerLabel: kicker.uppercased())
+        return try await renderAndWriteMarkupPDF(prepared)
     }
 
     static func exportWeeklyDigestPDF(
@@ -139,29 +121,44 @@ enum ResearchPDFExporter {
         actionItems: [ActionItem],
         referenceDate: Date = Date(),
         style: ReportStyle = .editorial
-    ) throws -> URL {
-        let digest = WeeklyDigestBuilder.build(
-            sessions: sessions,
-            actionItems: actionItems,
-            referenceDate: referenceDate
-        )
-        return try exportMarkdownPDF(
-            kicker: "Meeker Weekly Digest",
-            title: "\(digest.title) (\(DateFormatting.ymdString(referenceDate)))",
-            subtitle: digest.subtitle,
-            summaryLabel: "WEEKLY OVERVIEW",
-            summaryText: digest.executiveSummary,
-            markdownBody: digest.markdownBody,
-            sources: digest.sources.isEmpty ? nil : digest.sources,
-            style: style
-        )
+    ) async throws -> URL {
+        let prepared = try await prepareOffMainActor {
+            try ResearchPDFDocumentBuilder.prepareWeeklyDigestHTML(
+                sessions: sessions,
+                actionItems: actionItems,
+                referenceDate: referenceDate,
+                style: style
+            )
+        }
+        return try await renderAndWriteMarkupPDF(prepared)
     }
 
-    /// Removes temporary files and share directories from the app's export cache and returns the count removed.
+    /// Removes temporary files and share directories from the app's export cache off `@MainActor`
+    /// and returns the count removed.
+    @discardableResult
+    static func clearExportCacheAsync() async -> Int {
+        await Task.detached(priority: .utility) {
+            Self.clearExportCacheSync()
+        }.value
+    }
+
+    static func cachedExportFileCountAsync() async -> Int {
+        await Task.detached(priority: .utility) {
+            Self.cachedExportFileCountSync()
+        }.value
+    }
+
     @discardableResult
     static func clearExportCache() -> Int {
-        let exportDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("meeker-exports", isDirectory: true)
+        clearExportCacheSync()
+    }
+
+    static func cachedExportFileCount() -> Int {
+        cachedExportFileCountSync()
+    }
+
+    private static func clearExportCacheSync() -> Int {
+        let exportDir = TemporaryExport.exportsRootDirectory
         guard let urls = try? FileManager.default.contentsOfDirectory(at: exportDir, includingPropertiesForKeys: nil) else {
             return 0
         }
@@ -174,22 +171,54 @@ enum ResearchPDFExporter {
         return removed
     }
 
-    static func cachedExportFileCount() -> Int {
-        let exportDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("meeker-exports", isDirectory: true)
+    private static func cachedExportFileCountSync() -> Int {
+        let exportDir = TemporaryExport.exportsRootDirectory
         return (try? FileManager.default.contentsOfDirectory(at: exportDir, includingPropertiesForKeys: nil).count) ?? 0
     }
 
-    private static func writeRenderedPDF(html: String, documentTitle: String, headerLabel: String) throws -> URL {
-        let pdfData = try renderHTMLToPDFData(html: html, documentTitle: documentTitle, headerLabel: headerLabel)
-        return try writePDFData(pdfData, documentTitle: documentTitle)
+    private static func renderAndWriteMarkupPDF(_ prepared: PreparedPrintableHTML) async throws -> URL {
+        let pdfData = try await renderHTMLToPDFData(
+            html: prepared.html,
+            documentTitle: prepared.documentTitle,
+            headerLabel: prepared.headerLabel
+        )
+        return try await writeTemporaryExportOffMainActor(pdfData, filename: prepared.filename)
     }
 
-    private static func writePDFData(_ pdfData: Data, documentTitle: String) throws -> URL {
-        let filename = ResearchMarkdownHTMLConverter.suggestedPDFFilename(for: documentTitle)
-        return try TemporaryExport.write(pdfData, filename: filename)
+    private static func prepareOffMainActor(
+        _ work: @escaping @Sendable () throws -> PreparedPrintableHTML
+    ) async throws -> PreparedPrintableHTML {
+        do {
+            return try await runOffMainActor(work)
+        } catch ResearchPDFDocumentError.emptyContent {
+            throw ExportError.emptyContent
+        }
     }
 
+    private static func writeTemporaryExportOffMainActor(_ data: Data, filename: String) async throws -> URL {
+        try await runOffMainActor {
+            try TemporaryExport.write(data, filename: filename)
+        }
+    }
+
+    private static func runOffMainActor<T: Sendable>(
+        _ work: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let task = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let result = try work()
+            try Task.checkCancellation()
+            return result
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    @MainActor
     private static func renderWebKitHTMLToPDFData(
         html: String,
         documentTitle: String,
@@ -241,6 +270,7 @@ enum ResearchPDFExporter {
         return data
     }
 
+    @MainActor
     private static func renderHTMLToPDFData(html: String, documentTitle: String, headerLabel: String) throws -> Data {
         let formatter = UIMarkupTextPrintFormatter(markupText: html)
         let renderer = MeekerResearchPrintPageRenderer(documentTitle: documentTitle, headerLabel: headerLabel)

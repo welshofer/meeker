@@ -19,6 +19,7 @@ struct MeetingModeSheet: View {
     @State private var hasStarted = false
     @State private var showSummary = false
     @State private var pdfURL: URL?
+    @State private var isExportingPDF = false
     @FocusState private var editingTitle: Bool
 
     private var completed: Bool { engine.finalizedReport != nil }
@@ -466,17 +467,26 @@ struct MeetingModeSheet: View {
                     Label("Share Markdown", systemImage: "chevron.left.forwardslash.chevron.right")
                 }
                 Button {
-                    do {
-                        pdfURL = try ResearchPDFExporter.exportMarkdownPDF(
-                            kicker: "Meeting minutes", title: liveReport.title,
-                            subtitle: liveReport.subtitle ?? "", markdownBody: liveReport.markdown, style: liveReport.style
-                        )
-                    } catch {
-                        exportError = error.localizedDescription
+                    guard !isExportingPDF else { return }
+                    isExportingPDF = true
+                    let reportSnapshot = liveReport
+                    Task {
+                        defer { isExportingPDF = false }
+                        do {
+                            pdfURL = try await ResearchPDFExporter.exportMarkdownPDF(
+                                kicker: "Meeting minutes", title: reportSnapshot.title,
+                                subtitle: reportSnapshot.subtitle ?? "", markdownBody: reportSnapshot.markdown, style: reportSnapshot.style
+                            )
+                        } catch is CancellationError {
+                            return
+                        } catch {
+                            exportError = error.localizedDescription
+                        }
                     }
                 } label: {
                     Label("Export PDF", systemImage: "doc")
                 }
+                .disabled(isExportingPDF)
             } label: {
                 Image(systemName: "ellipsis").frame(width: 44, height: 44)
             }
