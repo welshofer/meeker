@@ -48,6 +48,7 @@ final class AudioBriefPlayer: NSObject {
     func controlReport(_ command: ReportPlayback.Command, from session: UUID) {
         guard let state = reportPlayback, let action = state.resolve(command, from: session),
               let player = avPlayer else { return }
+        pausedByInterruption = false
         switch action {
         case .play:
             guard isPaused else { return }
@@ -56,8 +57,10 @@ final class AudioBriefPlayer: NSObject {
                 stop()
                 return
             }
+            prepareForSessionActivation()
             do {
                 try audio.setActive(true)
+                ownsActiveAudioSession = true
                 player.rate = playbackRate
                 guard player.play() else {
                     lastError = "Unable to resume this recording."
@@ -99,9 +102,14 @@ final class AudioBriefPlayer: NSObject {
     @ObservationIgnored private var inflightFetches: [String: Task<(data: Data, fromDisk: Bool), Error>] = [:]
     @ObservationIgnored private var cacheEpoch: Int = 0
     @ObservationIgnored private var ownsActiveAudioSession = false
+    @ObservationIgnored private var pausedByInterruption = false
+    @ObservationIgnored private var activeWavRate: Float?
+    @ObservationIgnored private var sessionObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private let sessionFence = AudioSessionGenerationFence()
     @ObservationIgnored nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
     private let cacheDirectory: URL
     private let diskIOQueue = DispatchQueue(label: "com.meeker.audiocache", qos: .utility)
+    private let audioSessionQueue = DispatchQueue(label: "com.meeker.audiosession", qos: .userInitiated)
 
     private override init() {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -146,6 +154,220 @@ final class AudioBriefPlayer: NSObject {
         activeItemId == id && isPlaying && !isPaused
     }
 
+    private var currentPlaybackKind: AudioBriefSessionPolicy.PlaybackKind {
+        if reportControls != nil, avPlayer != nil {
+            return .reportFile
+        }
+        if avPlayer != nil {
+            return .wav
+        }
+        if speechSynthesizer != nil {
+            return .speechSynthesizer
+        }
+        return .none
+    }
+
+    private func installSessionObservers() {
+        removeSessionObservers()
+        let session = AVAudioSession.sharedInstance()
+        let center = NotificationCenter.default
+
+        let routeObserver = center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] note in
+            let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleRouteChange(reasonRawValue: raw)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.handleRouteChange(reasonRawValue: raw)
+                }
+            }
+        }
+
+        let interruptionObserver = center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] note in
+            guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else {
+                return
+            }
+            let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleAudioInterruption(type: type, shouldResume: shouldResume)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.handleAudioInterruption(type: type, shouldResume: shouldResume)
+                }
+            }
+        }
+
+        let resetObserver = center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.ownsActiveAudioSession = false
+                    self.stop(deactivateAudioSession: false)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.ownsActiveAudioSession = false
+                    self.stop(deactivateAudioSession: false)
+                }
+            }
+        }
+
+        sessionObservers = [routeObserver, interruptionObserver, resetObserver]
+    }
+
+    private func removeSessionObservers() {
+        guard !sessionObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        for observer in sessionObservers {
+            center.removeObserver(observer)
+        }
+        sessionObservers.removeAll()
+    }
+
+    private func handleRouteChange(reasonRawValue: UInt?) {
+        let action = AudioBriefSessionPolicy.actionForRouteChange(
+            reasonRawValue: reasonRawValue,
+            activeKind: currentPlaybackKind,
+            isPlaying: isPlaying
+        )
+        switch action {
+        case .none:
+            return
+        case .pause:
+            pausedByInterruption = false
+            if let controls = reportControls {
+                controlReport(.pause, from: controls.sessionID)
+            } else if let player = avPlayer {
+                player.pause()
+                currentTime = player.currentTime
+                isPlaying = false
+                isPaused = true
+                stopProgressTicker()
+            }
+        case .stop:
+            pausedByInterruption = false
+            stop()
+        }
+    }
+
+    private func handleAudioInterruption(type: AVAudioSession.InterruptionType, shouldResume: Bool) {
+        switch type {
+        case .began:
+            let decision = AudioBriefSessionPolicy.actionForInterruptionBegan(
+                activeKind: currentPlaybackKind,
+                isPlaying: isPlaying
+            )
+            switch decision.action {
+            case .none:
+                pausedByInterruption = false
+            case .pause:
+                if let controls = reportControls {
+                    controlReport(.pause, from: controls.sessionID)
+                } else if let player = avPlayer {
+                    player.pause()
+                    currentTime = player.currentTime
+                    isPlaying = false
+                    isPaused = true
+                    stopProgressTicker()
+                }
+                pausedByInterruption = decision.rememberForAutoResume
+            case .stop:
+                stop()
+            }
+        case .ended:
+            let wasInterrupted = pausedByInterruption
+            pausedByInterruption = false
+            guard AudioBriefSessionPolicy.shouldResumeAfterInterruptionEnded(
+                activeKind: currentPlaybackKind,
+                pausedByInterruption: wasInterrupted,
+                systemSuggestsResume: shouldResume
+            ) else {
+                return
+            }
+            if let controls = reportControls {
+                controlReport(.play, from: controls.sessionID)
+            } else if isPaused {
+                _ = resumePausedWavPlayer(rate: activeWavRate ?? playbackRate)
+            }
+        @unknown default:
+            break
+        }
+    }
+
+    private func prepareForSessionActivation() {
+        sessionFence.advance()
+        audioSessionQueue.sync {}
+    }
+
+    private func resumePausedWavPlayer(rate: Float) -> Bool {
+        guard isPaused, let player = avPlayer else { return false }
+        pausedByInterruption = false
+        prepareForSessionActivation()
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+            try session.setActive(true)
+            ownsActiveAudioSession = true
+            player.enableRate = true
+            player.rate = rate
+            guard player.play() else {
+                lastError = "Unable to resume audio playback."
+                stop()
+                return false
+            }
+            isPlaying = true
+            isPaused = false
+            startProgressTicker()
+            return true
+        } catch {
+            lastError = error.localizedDescription
+            stop()
+            return false
+        }
+    }
+
+    private func scheduleOffMainSessionDeactivation() {
+        guard ownsActiveAudioSession else { return }
+        ownsActiveAudioSession = false
+        let token = sessionFence.advance()
+        let fence = sessionFence
+        let queue = audioSessionQueue
+        // Yield one main-queue turn so synchronous cross-engine callers (SpeechCaptureEngine,
+        // MeetingCaptureEngine, LiveCompanionEngine) can switch AVAudioSession to .playAndRecord
+        // before we inspect category/mode and dispatch setActive(false) off @MainActor.
+        DispatchQueue.main.async {
+            guard fence.isCurrent(token) else { return }
+            let current = AVAudioSession.sharedInstance()
+            guard current.category == .playback, current.mode == .spokenAudio else { return }
+            queue.async {
+                guard fence.isCurrent(token) else { return }
+                let audio = AVAudioSession.sharedInstance()
+                if audio.category == .playback, audio.mode == .spokenAudio {
+                    try? audio.setActive(false, options: .notifyOthersOnDeactivation)
+                }
+            }
+        }
+    }
+
     private func toggleActivePlayback(id: String, rate: Float) -> Bool {
         if activeItemId == id {
             if let reportControls {
@@ -153,20 +375,18 @@ final class AudioBriefPlayer: NSObject {
                 return true
             }
             if isPlaying {
+                pausedByInterruption = false
                 avPlayer?.pause()
+                if let player = avPlayer {
+                    currentTime = player.currentTime
+                }
                 isPlaying = false
                 isPaused = true
                 stopProgressTicker()
                 return true
-            } else if isPaused, let player = avPlayer {
-                player.enableRate = true
-                player.rate = rate
-                if player.play() {
-                    isPlaying = true
-                    isPaused = false
-                    startProgressTicker()
-                    return true
-                }
+            } else if isPaused, avPlayer != nil {
+                _ = resumePausedWavPlayer(rate: rate)
+                return true
             } else if isLoading {
                 stop()
                 return true
@@ -178,10 +398,15 @@ final class AudioBriefPlayer: NSObject {
     /// Audition a mix at its rendered pace. The only copy lives in the creator sheet.
     func togglePreview(id: String, data: Data) throws {
         if toggleActivePlayback(id: id, rate: 1) { return }
-        stop()
+        stop(deactivateAudioSession: false)
         lastError = nil
-        try playWavData(data, rate: 1)
-        activeItemId = id
+        do {
+            try playWavData(data, rate: 1)
+            activeItemId = id
+        } catch {
+            stop()
+            throw error
+        }
     }
 
     /// Plays or toggles pause/resume on a downloaded local audio file (e.g., full white-paper M4A audiobook).
@@ -303,8 +528,11 @@ final class AudioBriefPlayer: NSObject {
     /// Briefs that include device calendar or reminder details must never enter cloud TTS or its cache.
     func toggleDeviceSpeech(id: String, script: String) {
         let wasActive = isActive(id: id)
-        stop()
-        guard !wasActive, !script.isEmpty else { return }
+        guard !wasActive, !script.isEmpty else {
+            stop()
+            return
+        }
+        stop(deactivateAudioSession: false)
         activeItemId = id
         lastError = nil
         playOfflineFallback(text: script)
@@ -322,14 +550,17 @@ final class AudioBriefPlayer: NSObject {
             return
         }
 
-        stop()
         let cleaned = script.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return }
+        guard !cleaned.isEmpty else {
+            stop()
+            return
+        }
 
         let key = cacheKey(script: cleaned, style: style, voiceName: voiceName)
 
         // 1. Instant 0 ms playback from in-memory cache
         if let cached = memoryCache[key] {
+            stop(deactivateAudioSession: false)
             ByteBoundedLRUPolicy.touch(key, in: &memoryCacheOrder)
             activeItemId = id
             lastError = nil
@@ -339,7 +570,10 @@ final class AudioBriefPlayer: NSObject {
             } catch {
                 // Corrupt cache entry — evict and re-synthesize cleanly
                 evictCache(for: key)
+                scheduleOffMainSessionDeactivation()
             }
+        } else {
+            stop()
         }
 
         activeItemId = id
@@ -395,10 +629,13 @@ final class AudioBriefPlayer: NSObject {
         }
     }
 
-    func stop() {
+    func stop(deactivateAudioSession: Bool = true) {
         activeTask?.cancel()
         activeTask = nil
         stopProgressTicker()
+        removeSessionObservers()
+        pausedByInterruption = false
+        activeWavRate = nil
         avPlayer?.delegate = nil
         avPlayer?.stop()
         avPlayer = nil
@@ -413,12 +650,10 @@ final class AudioBriefPlayer: NSObject {
             }
         }
         speechSynthesizer = nil
-        if ownsActiveAudioSession {
-            ownsActiveAudioSession = false
-            let audio = AVAudioSession.sharedInstance()
-            if audio.category == .playback, audio.mode == .spokenAudio {
-                try? audio.setActive(false, options: .notifyOthersOnDeactivation)
-            }
+        if deactivateAudioSession {
+            scheduleOffMainSessionDeactivation()
+        } else {
+            sessionFence.advance()
         }
         activeItemId = nil
         isLoading = false
@@ -572,33 +807,37 @@ final class AudioBriefPlayer: NSObject {
     }
 
     private func playWavData(_ wavData: Data, rate: Float? = nil) throws {
+        let player = try AVAudioPlayer(data: wavData)
+        prepareForSessionActivation()
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
         try session.setActive(true)
         ownsActiveAudioSession = true
 
-        let player = try AVAudioPlayer(data: wavData)
         player.delegate = self
         player.enableRate = true
         player.rate = rate ?? playbackRate
         player.prepareToPlay()
         guard player.play() else {
-            ownsActiveAudioSession = false
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            scheduleOffMainSessionDeactivation()
             throw NSError(domain: "MeekerTTS", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unable to start audio playback."])
         }
         self.avPlayer = player
+        self.activeWavRate = rate
+        self.pausedByInterruption = false
         self.duration = player.duration
         self.currentTime = 0
         self.isLoading = false
         self.isPlaying = true
         self.isPaused = false
         self.usingOfflineVoice = false
+        installSessionObservers()
         startProgressTicker()
     }
 
     private func playAudioFileURL(_ url: URL) throws {
         let player = try AVAudioPlayer(contentsOf: url)
+        prepareForSessionActivation()
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playback, mode: .spokenAudio)
         try session.setActive(true)
@@ -610,11 +849,12 @@ final class AudioBriefPlayer: NSObject {
         player.rate = playbackRate
         player.prepareToPlay()
         guard player.play() else {
-            ownsActiveAudioSession = false
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            scheduleOffMainSessionDeactivation()
             throw NSError(domain: "MeekerTTS", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unable to play audio file."])
         }
         self.avPlayer = player
+        self.activeWavRate = nil
+        self.pausedByInterruption = false
         self.duration = player.duration
         self.currentTime = 0
         self.isLoading = false
@@ -623,11 +863,13 @@ final class AudioBriefPlayer: NSObject {
         self.usingOfflineVoice = false
         reportControls = controls
         controls.install()
+        installSessionObservers()
         updateNowPlaying()
         startProgressTicker()
     }
 
     private func playOfflineFallback(text: String) {
+        prepareForSessionActivation()
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
         try? session.setActive(true)
@@ -642,9 +884,13 @@ final class AudioBriefPlayer: NSObject {
             ?? AVSpeechSynthesisVoice(language: Locale.current.identifier)
             ?? AVSpeechSynthesisVoice(language: "en-US")
         self.speechSynthesizer = synth
+        self.activeWavRate = nil
+        self.pausedByInterruption = false
         self.isLoading = false
         self.isPlaying = true
+        self.isPaused = false
         self.usingOfflineVoice = true
+        installSessionObservers()
         synth.speak(utterance)
     }
 
@@ -726,6 +972,14 @@ extension AudioBriefPlayer: AVSpeechSynthesizerDelegate {
             self.stop()
         }
     }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        let senderID = ObjectIdentifier(synthesizer)
+        Task { @MainActor [weak self] in
+            guard let self, let current = self.speechSynthesizer, ObjectIdentifier(current) == senderID, self.reportControls == nil else { return }
+            self.stop()
+        }
+    }
 }
 
 /// Owns the MediaPlayer targets and delegate for one local narration file.
@@ -734,7 +988,6 @@ extension AudioBriefPlayer: AVSpeechSynthesizerDelegate {
 private final class ReportControls: NSObject, AVAudioPlayerDelegate {
     nonisolated let sessionID = UUID()
     private var cleanup: [() -> Void] = []
-    private var pausedByInterruption = false
     private let artwork = MPMediaItemArtwork(
         boundsSize: CGSize(width: 640, height: 640), requestHandler: ReportControls.cover
     )
@@ -781,44 +1034,6 @@ private final class ReportControls: NSObject, AVAudioPlayerDelegate {
             rateCmd.supportedPlaybackRates = oldRates
             rateCmd.isEnabled = oldRateEnabled
         }
-
-        let id = sessionID
-        let session = AVAudioSession.sharedInstance()
-        let center = NotificationCenter.default
-        let interrupt = center.addObserver(forName: AVAudioSession.interruptionNotification,
-                                           object: session, queue: .main) { [weak self] note in
-            guard let value = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  let type = AVAudioSession.InterruptionType(rawValue: value) else { return }
-            let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-            let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                switch type {
-                case .began:
-                    self.pausedByInterruption = AudioBriefPlayer.shared.isPlaying
-                    Self.send(.pause, from: id)
-                case .ended:
-                    let resume = AppleNowPlayingPolicy.shouldAutoResumeAfterInterruption(
-                        pausedByInterruption: self.pausedByInterruption,
-                        systemSuggestsResume: shouldResume
-                    )
-                    self.pausedByInterruption = false
-                    if resume { Self.send(.play, from: id) }
-                @unknown default:
-                    break
-                }
-            }
-        }
-        let disconnect = center.addObserver(forName: AVAudioSession.routeChangeNotification,
-                                            object: session, queue: .main) { note in
-            guard let value = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
-                  AVAudioSession.RouteChangeReason(rawValue: value) == .oldDeviceUnavailable else { return }
-            Self.send(.pause, from: id)
-        }
-        cleanup.append {
-            center.removeObserver(interrupt)
-            center.removeObserver(disconnect)
-        }
     }
 
     private func register(
@@ -861,7 +1076,6 @@ private final class ReportControls: NSObject, AVAudioPlayerDelegate {
     }
 
     func remove() {
-        pausedByInterruption = false
         for action in cleanup.reversed() { action() }
         cleanup.removeAll()
         let center = MPNowPlayingInfoCenter.default()

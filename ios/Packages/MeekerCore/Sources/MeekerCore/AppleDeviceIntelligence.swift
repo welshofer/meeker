@@ -781,3 +781,95 @@ public enum AppleSurfaceStyle: String, Equatable, Sendable {
         return supportsLiquidGlass ? .liquidGlass : .translucentMaterial
     }
 }
+
+/// Pure, testable route-loss and interruption policy for `AudioBriefPlayer` across WAV briefs,
+/// local report audiobooks, and private on-device `AVSpeechSynthesizer` briefings.
+public enum AudioBriefSessionPolicy {
+    public enum PlaybackKind: Equatable, Sendable {
+        case none
+        case wav
+        case reportFile
+        case speechSynthesizer
+    }
+
+    public enum SessionAction: Equatable, Sendable {
+        case none
+        case pause
+        case stop
+    }
+
+    /// Raw value of `AVAudioSession.RouteChangeReason.oldDeviceUnavailable` (`2`).
+    public static let oldDeviceUnavailableReasonRawValue: UInt = 2
+
+    /// Prevents private audio from leaking out of device loudspeakers when headphones disconnect
+    /// (`.oldDeviceUnavailable`), while ignoring unrelated route changes such as new devices or
+    /// category transitions.
+    public static func actionForRouteChange(
+        reasonRawValue: UInt?,
+        activeKind: PlaybackKind,
+        isPlaying: Bool
+    ) -> SessionAction {
+        guard reasonRawValue == oldDeviceUnavailableReasonRawValue, isPlaying else { return .none }
+        switch activeKind {
+        case .none:
+            return .none
+        case .wav, .reportFile:
+            return .pause
+        case .speechSynthesizer:
+            return .stop
+        }
+    }
+
+    public static func actionForInterruptionBegan(
+        activeKind: PlaybackKind,
+        isPlaying: Bool
+    ) -> (action: SessionAction, rememberForAutoResume: Bool) {
+        switch activeKind {
+        case .none:
+            return (.none, false)
+        case .wav, .reportFile:
+            return isPlaying ? (.pause, true) : (.none, false)
+        case .speechSynthesizer:
+            return isPlaying ? (.stop, false) : (.none, false)
+        }
+    }
+
+    public static func shouldResumeAfterInterruptionEnded(
+        activeKind: PlaybackKind,
+        pausedByInterruption: Bool,
+        systemSuggestsResume: Bool
+    ) -> Bool {
+        switch activeKind {
+        case .wav, .reportFile:
+            return AppleNowPlayingPolicy.shouldAutoResumeAfterInterruption(
+                pausedByInterruption: pausedByInterruption,
+                systemSuggestsResume: systemSuggestsResume
+            )
+        case .none, .speechSynthesizer:
+            return false
+        }
+    }
+}
+
+/// Lock-protected monotonic generation counter fencing off-MainActor `AVAudioSession` deactivations
+/// against subsequent activations so a delayed background `setActive(false)` never silences new playback.
+public final class AudioSessionGenerationFence: @unchecked Sendable {
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+
+    public init() {}
+
+    @discardableResult
+    public func advance() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        generation &+= 1
+        return generation
+    }
+
+    public func isCurrent(_ token: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation == token
+    }
+}
