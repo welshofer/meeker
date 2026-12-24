@@ -91,7 +91,10 @@ final class AudioBriefPlayer: NSObject {
         updateNowPlaying()
     }
 
+    private static let maxMemoryCacheEntries = 6
+    private static let maxMemoryCacheBytes = 24 * 1024 * 1024
     @ObservationIgnored private var memoryCache: [String: Data] = [:]
+    @ObservationIgnored private var memoryCacheOrder: [String] = []
     @ObservationIgnored private var cachedDiskKeys: Set<String> = []
     @ObservationIgnored private var inflightFetches: [String: Task<(data: Data, fromDisk: Bool), Error>] = [:]
     @ObservationIgnored private var cacheEpoch: Int = 0
@@ -132,6 +135,7 @@ final class AudioBriefPlayer: NSObject {
     /// Evicts in-memory WAV buffers without interrupting playback or deleting disk cache.
     func clearMemoryCache() {
         memoryCache.removeAll()
+        memoryCacheOrder.removeAll()
     }
 
     func isActive(id: String) -> Bool {
@@ -326,6 +330,7 @@ final class AudioBriefPlayer: NSObject {
 
         // 1. Instant 0 ms playback from in-memory cache
         if let cached = memoryCache[key] {
+            ByteBoundedLRUPolicy.touch(key, in: &memoryCacheOrder)
             activeItemId = id
             lastError = nil
             do {
@@ -433,6 +438,7 @@ final class AudioBriefPlayer: NSObject {
         }
         inflightFetches.removeAll()
         memoryCache.removeAll()
+        memoryCacheOrder.removeAll()
         cachedDiskKeys.removeAll()
         cacheGeneration += 1
         let dir = cacheDirectory
@@ -504,12 +510,16 @@ final class AudioBriefPlayer: NSObject {
     }
 
     private func storeCache(_ data: Data, for key: String, writeToDisk: Bool = true) {
-        if memoryCache.count >= 8 {
-            if let first = memoryCache.keys.first {
-                memoryCache.removeValue(forKey: first)
-            }
-        }
         memoryCache[key] = data
+        ByteBoundedLRUPolicy.touch(key, in: &memoryCacheOrder)
+        ByteBoundedLRUPolicy.enforceBudget(
+            storage: &memoryCache,
+            order: &memoryCacheOrder,
+            protectedKeys: [key],
+            maxEntries: Self.maxMemoryCacheEntries,
+            maxBytes: Self.maxMemoryCacheBytes,
+            byteCount: \.count
+        )
         cachedDiskKeys.insert(key)
         guard writeToDisk else { return }
         let url = cacheFileURL(for: key)
@@ -531,6 +541,7 @@ final class AudioBriefPlayer: NSObject {
 
     private func evictCache(for key: String) {
         memoryCache.removeValue(forKey: key)
+        memoryCacheOrder.removeAll { $0 == key }
         cachedDiskKeys.remove(key)
         let url = cacheFileURL(for: key)
         diskIOQueue.async {

@@ -473,3 +473,60 @@ public enum ThumbnailDecodePolicy {
     }
     #endif
 }
+
+/// Pure LRU + byte-budget eviction helper shared across Meeker's in-memory media caches.
+///
+/// Tracks access recency (`order`, oldest at index 0) alongside exact byte counts and evicts
+/// oldest entries until both `maxEntries` and `maxBytes` are satisfied while never evicting
+/// any key in `protectedKeys` (so a freshly fetched asset or active poll stays resident).
+public enum ByteBoundedLRUPolicy {
+    /// Marks `key` as most-recently-used in `order` (oldest at index 0, newest at end).
+    public static func touch<Key: Hashable>(_ key: Key, in order: inout [Key]) {
+        if let idx = order.firstIndex(of: key) {
+            if idx == order.count - 1 { return }
+            order.remove(at: idx)
+        }
+        order.append(key)
+    }
+
+    /// Prunes stale keys from `order` and evicts oldest unprotected entries from `storage` until
+    /// `storage.count <= maxEntries` and total measured bytes `<= maxBytes`.
+    /// Returns the evicted keys in eviction order.
+    @discardableResult
+    public static func enforceBudget<Key: Hashable, Value>(
+        storage: inout [Key: Value],
+        order: inout [Key],
+        protectedKeys: Set<Key>,
+        maxEntries: Int,
+        maxBytes: Int,
+        byteCount: (Value) -> Int
+    ) -> [Key] {
+        let safeMaxEntries = max(0, maxEntries)
+        let safeMaxBytes = max(0, maxBytes)
+
+        order.removeAll { storage[$0] == nil }
+
+        var totalBytes = storage.values.reduce(into: 0) { sum, value in
+            sum += max(0, byteCount(value))
+        }
+        var evicted: [Key] = []
+
+        while storage.count > safeMaxEntries || totalBytes > safeMaxBytes {
+            if let victimIdx = order.firstIndex(where: { !protectedKeys.contains($0) }) {
+                let victim = order.remove(at: victimIdx)
+                if let removed = storage.removeValue(forKey: victim) {
+                    totalBytes = max(0, totalBytes - max(0, byteCount(removed)))
+                    evicted.append(victim)
+                }
+            } else if let orphan = storage.keys.first(where: { !protectedKeys.contains($0) }) {
+                if let removed = storage.removeValue(forKey: orphan) {
+                    totalBytes = max(0, totalBytes - max(0, byteCount(removed)))
+                    evicted.append(orphan)
+                }
+            } else {
+                break
+            }
+        }
+        return evicted
+    }
+}
