@@ -296,6 +296,20 @@ struct CaptureActionSurface: ViewModifier {
     }
 }
 
+extension WorkspaceSemanticColor {
+    func color(for traits: UITraitCollection) -> UIColor {
+        let rgb = components(
+            dark: traits.userInterfaceStyle == .dark,
+            increasedContrast: traits.accessibilityContrast == .high
+        )
+        return UIColor(red: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1)
+    }
+
+    var swatch: Color {
+        Color(uiColor: UIColor { traits in self.color(for: traits) })
+    }
+}
+
 enum MeekerTheme {
     static let amber = Color(uiColor: UIColor { traits in
         traits[AccentTrait.self].color(for: traits)
@@ -307,12 +321,12 @@ enum MeekerTheme {
         traits.userInterfaceStyle == .dark ? .systemBackground : UIColor(red: 1, green: 0.993, blue: 0.986, alpha: 1)
     })
     static let field = Color.primary.opacity(0.055)
-    static let slidesGold = Color(red: 0.85, green: 0.56, blue: 0.04)
-    static let sheetsGreen = Color(red: 0.09, green: 0.54, blue: 0.30)
+    static let slidesGold = WorkspaceSemanticColor.slidesGold.swatch
+    static let sheetsGreen = WorkspaceSemanticColor.sheetsGreen.swatch
     static let warmGold = Color(red: 0.96, green: 0.68, blue: 0.25)
-    static let sage = Color(red: 0.16, green: 0.56, blue: 0.42)
-    static let cobalt = Color(red: 0.18, green: 0.44, blue: 0.78)
-    static let coral = Color(red: 0.84, green: 0.27, blue: 0.24)
+    static let sage = WorkspaceSemanticColor.sage.swatch
+    static let cobalt = WorkspaceSemanticColor.cobalt.swatch
+    static let coral = WorkspaceSemanticColor.coral.swatch
     static let cardBackground = Color(uiColor: .secondarySystemGroupedBackground)
     static let groupedBackground = canvas
 
@@ -413,6 +427,7 @@ struct MarkdownOutlineView: View {
 }
 
 struct PillBadge: View {
+    @Environment(\.colorSchemeContrast) private var contrast
     let text: String
     let systemImage: String?
     let color: Color
@@ -435,6 +450,11 @@ struct PillBadge: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(color.opacity(0.14), in: Capsule())
+        .overlay {
+            if contrast == .increased {
+                Capsule().strokeBorder(color.opacity(0.45), lineWidth: 1)
+            }
+        }
         .foregroundStyle(color)
     }
 }
