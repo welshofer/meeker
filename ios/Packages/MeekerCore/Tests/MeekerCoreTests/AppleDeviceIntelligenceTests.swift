@@ -671,4 +671,52 @@ struct AppleDeviceIntelligenceTests {
         #expect(AppleVisionOrientation.cgOrientation(fromEXIFRawValue: .max) == .up)
     }
     #endif
+
+    @Test func audioBriefSessionPolicyPreventsLoudspeakerLeakAndGuardsAutoResume() {
+        let oldDeviceUnavailable = AudioBriefSessionPolicy.oldDeviceUnavailableReasonRawValue
+
+        // Route loss (headphones unplugged): pause AVAudioPlayer paths, stop private on-device speech immediately.
+        #expect(AudioBriefSessionPolicy.actionForRouteChange(reasonRawValue: oldDeviceUnavailable, activeKind: .wav, isPlaying: true) == .pause)
+        #expect(AudioBriefSessionPolicy.actionForRouteChange(reasonRawValue: oldDeviceUnavailable, activeKind: .reportFile, isPlaying: true) == .pause)
+        #expect(AudioBriefSessionPolicy.actionForRouteChange(reasonRawValue: oldDeviceUnavailable, activeKind: .speechSynthesizer, isPlaying: true) == .stop)
+
+        // Negative controls: non-.oldDeviceUnavailable route changes never pause/stop playback across all kinds.
+        let nonDisconnectReasons: [UInt?] = [nil, 0, 1, 3, 4, 8]
+        for reason in nonDisconnectReasons {
+            for kind: AudioBriefSessionPolicy.PlaybackKind in [.wav, .reportFile, .speechSynthesizer] {
+                #expect(AudioBriefSessionPolicy.actionForRouteChange(reasonRawValue: reason, activeKind: kind, isPlaying: true) == .none)
+            }
+        }
+        // Negative controls: paused or idle playback takes no action even on .oldDeviceUnavailable.
+        #expect(AudioBriefSessionPolicy.actionForRouteChange(reasonRawValue: oldDeviceUnavailable, activeKind: .wav, isPlaying: false) == .none)
+        #expect(AudioBriefSessionPolicy.actionForRouteChange(reasonRawValue: oldDeviceUnavailable, activeKind: .speechSynthesizer, isPlaying: false) == .none)
+        #expect(AudioBriefSessionPolicy.actionForRouteChange(reasonRawValue: oldDeviceUnavailable, activeKind: .none, isPlaying: true) == .none)
+
+        // Interruption began: remembers auto-resume ONLY when AVAudioPlayer was actively playing.
+        let wavBegan = AudioBriefSessionPolicy.actionForInterruptionBegan(activeKind: .wav, isPlaying: true)
+        #expect(wavBegan.action == .pause && wavBegan.rememberForAutoResume)
+        let reportPausedBegan = AudioBriefSessionPolicy.actionForInterruptionBegan(activeKind: .reportFile, isPlaying: false)
+        #expect(reportPausedBegan.action == .none && !reportPausedBegan.rememberForAutoResume)
+        let speechBegan = AudioBriefSessionPolicy.actionForInterruptionBegan(activeKind: .speechSynthesizer, isPlaying: true)
+        #expect(speechBegan.action == .stop && !speechBegan.rememberForAutoResume)
+
+        // Interruption ended: auto-resumes only wav/reportFile when pausedByInterruption && systemSuggestsResume.
+        #expect(AudioBriefSessionPolicy.shouldResumeAfterInterruptionEnded(activeKind: .wav, pausedByInterruption: true, systemSuggestsResume: true))
+        #expect(AudioBriefSessionPolicy.shouldResumeAfterInterruptionEnded(activeKind: .reportFile, pausedByInterruption: true, systemSuggestsResume: true))
+        #expect(!AudioBriefSessionPolicy.shouldResumeAfterInterruptionEnded(activeKind: .wav, pausedByInterruption: false, systemSuggestsResume: true))
+        #expect(!AudioBriefSessionPolicy.shouldResumeAfterInterruptionEnded(activeKind: .wav, pausedByInterruption: true, systemSuggestsResume: false))
+        #expect(!AudioBriefSessionPolicy.shouldResumeAfterInterruptionEnded(activeKind: .speechSynthesizer, pausedByInterruption: true, systemSuggestsResume: true))
+        #expect(!AudioBriefSessionPolicy.shouldResumeAfterInterruptionEnded(activeKind: .none, pausedByInterruption: true, systemSuggestsResume: true))
+    }
+
+    @Test func audioSessionGenerationFenceInvalidatesStaleDeactivationTokens() {
+        let fence = AudioSessionGenerationFence()
+        let first = fence.advance()
+        #expect(fence.isCurrent(first))
+
+        let second = fence.advance()
+        #expect(second != first)
+        #expect(!fence.isCurrent(first))
+        #expect(fence.isCurrent(second))
+    }
 }
