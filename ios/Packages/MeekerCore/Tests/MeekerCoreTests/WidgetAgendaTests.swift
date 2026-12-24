@@ -181,4 +181,61 @@ struct WidgetAgendaTests {
         #expect(taggedAgenda.activeFocusBadge == "#ops")
         #expect(taggedAgenda.visibleTasks(at: now).map(\.id) == ["urg1"])
     }
+
+    @Test func smartStackRelevanceOrdersEventsAndTasksAndHonorsCalendarMask() throws {
+        let day = Calendar.current.startOfDay(for: Date())
+        let now = day.addingTimeInterval(10 * 3600) // 10:00 AM local
+        let yesterday = try #require(Calendar.current.date(byAdding: .day, value: -1, to: day))
+        let tomorrow = try #require(Calendar.current.date(byAdding: .day, value: 1, to: day))
+
+        // Negative control 1: empty agenda -> .none
+        #expect(WidgetAgenda(.init()).smartStackRelevance(at: now) == .none)
+
+        // Negative control 2: far-future event (>60m away) and tomorrow's all-day event -> .none
+        let farAgenda = WidgetAgenda(.init(actionItems: [
+            ActionItem(id: "far", kind: .calendarEvent, title: "Afternoon Sync", status: .scheduled,
+                       start: DateFormatting.isoString(now.addingTimeInterval(7200)),
+                       end: DateFormatting.isoString(now.addingTimeInterval(9000))),
+            ActionItem(id: "tmrw_allday", kind: .calendarEvent, title: "Offsite", status: .scheduled,
+                       start: DateFormatting.ymdString(tomorrow), allDay: true),
+        ]))
+        #expect(farAgenda.smartStackRelevance(at: now) == .none)
+
+        // Today all-day (25) < open task (35) < urgent/pinned (55) < upcoming <=60m (65) < overdue (75) < imminent <=20m (90) < active (95)
+        let allDayToday = ActionItem(id: "ad", kind: .calendarEvent, title: "Launch Day", status: .scheduled,
+                                     start: DateFormatting.ymdString(now), allDay: true)
+        let openTask = ActionItem(id: "t1", kind: .task, title: "Review notes", status: .created)
+        let pinnedTask = ActionItem(id: "t2", kind: .task, title: "Ship release", status: .created, pinned: true)
+        let overdueTask = ActionItem(id: "t3", kind: .task, title: "Pay invoice", status: .created,
+                                     dueDate: DateFormatting.ymdString(yesterday))
+        let upcomingEvent = ActionItem(id: "e45", kind: .calendarEvent, title: "1:1", status: .scheduled,
+                                       start: DateFormatting.isoString(now.addingTimeInterval(2700)),
+                                       end: DateFormatting.isoString(now.addingTimeInterval(4500)))
+        let imminentEvent = ActionItem(id: "e10", kind: .calendarEvent, title: "Standup", status: .scheduled,
+                                       start: DateFormatting.isoString(now.addingTimeInterval(600)),
+                                       end: DateFormatting.isoString(now.addingTimeInterval(1800)))
+        let activeEvent = ActionItem(id: "eNow", kind: .calendarEvent, title: "Design Critique", status: .scheduled,
+                                     start: DateFormatting.isoString(now.addingTimeInterval(-300)),
+                                     end: DateFormatting.isoString(now.addingTimeInterval(1500)))
+
+        let rAllDay = WidgetAgenda(.init(actionItems: [allDayToday])).smartStackRelevance(at: now)
+        let rOpen = WidgetAgenda(.init(actionItems: [allDayToday, openTask])).smartStackRelevance(at: now)
+        let rPinned = WidgetAgenda(.init(actionItems: [openTask, pinnedTask])).smartStackRelevance(at: now)
+        let rUpcoming = WidgetAgenda(.init(actionItems: [pinnedTask, upcomingEvent])).smartStackRelevance(at: now)
+        let rOverdue = WidgetAgenda(.init(actionItems: [upcomingEvent, overdueTask])).smartStackRelevance(at: now)
+        let rImminent = WidgetAgenda(.init(actionItems: [overdueTask, imminentEvent])).smartStackRelevance(at: now)
+        let rActive = WidgetAgenda(.init(actionItems: [imminentEvent, activeEvent])).smartStackRelevance(at: now)
+
+        #expect(rAllDay.score == 25)
+        #expect(rOpen.score == 35)
+        #expect(rPinned.score == 55)
+        #expect(rUpcoming.score == 65)
+        #expect(rOverdue.score == 75)
+        #expect(rImminent.score == 90 && rImminent.duration == 1800)
+        #expect(rActive.score == 95 && rActive.duration == 1500)
+
+        // Negative control 3: includeCalendar: false masks active calendar event completely.
+        #expect(WidgetAgenda(.init(actionItems: [activeEvent])).smartStackRelevance(at: now, includeCalendar: false) == .none)
+        #expect(WidgetAgenda(.init(actionItems: [activeEvent, overdueTask])).smartStackRelevance(at: now, includeCalendar: false).score == 75)
+    }
 }

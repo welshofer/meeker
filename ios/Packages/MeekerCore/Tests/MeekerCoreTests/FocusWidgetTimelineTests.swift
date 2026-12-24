@@ -109,4 +109,37 @@ struct FocusWidgetTimelineTests {
         #expect(finished.completionFraction == 1.0)
         #expect(finished.inlineStatus == "Focus complete")
     }
+
+    @Test func smartStackRelevancePrioritizesActiveAndRecentlyFinishedSprintsAndDecaysIdleOrStale() {
+        // Negative controls: idle, stale (>10m after finish), and paused-at-zero produce zero relevance.
+        let idle = FocusWidgetTimeline(nil, now: now).moments[0]
+        #expect(idle.smartStackRelevance == .none)
+
+        let staleFinished = FocusWidgetTimeline(FocusActivityState(timer), now: now.addingTimeInterval(2100)).moments[0]
+        #expect(staleFinished.phase == .finished)
+        #expect(staleFinished.smartStackRelevance == .none)
+
+        let pausedAtZero = FocusActivityState(
+            FocusSessionState(itemId: "id", itemTitle: "t", durationSeconds: 1500, startedAt: now, pausedRemainingSeconds: 0)
+        )
+        #expect(FocusWidgetTimeline(pausedAtZero, now: now).moments[0].smartStackRelevance == .none)
+
+        // Running sprint takes top score (100) for its remaining duration, transitioning to 80 for 10m on finish.
+        let activeClock = FocusWidgetTimeline(FocusActivityState(timer), now: now.addingTimeInterval(300))
+        #expect(activeClock.moments.count == 2)
+        #expect(activeClock.moments[0].smartStackRelevance == WidgetRelevance(score: 100, duration: 1200))
+        #expect(activeClock.moments[1].smartStackRelevance == WidgetRelevance(score: 80, duration: 600))
+
+        // Mid-wrap-up (4 min after finish) leaves 6 min of wrap-up relevance.
+        let midWrapUp = FocusWidgetTimeline(FocusActivityState(timer), now: now.addingTimeInterval(1740)).moments[0]
+        #expect(midWrapUp.smartStackRelevance == WidgetRelevance(score: 80, duration: 360))
+
+        // Paused sprint maintains moderate relevance (55) for 30 minutes.
+        let paused = FocusWidgetTimeline(FocusActivityState(timer.paused(at: now.addingTimeInterval(300))), now: now.addingTimeInterval(400)).moments[0]
+        #expect(paused.smartStackRelevance == WidgetRelevance(score: 55, duration: 1800))
+
+        // Clamp guard on WidgetRelevance initializer.
+        #expect(WidgetRelevance(score: .nan, duration: 100) == .none)
+        #expect(WidgetRelevance(score: 150, duration: -10) == WidgetRelevance(score: 100, duration: 0))
+    }
 }

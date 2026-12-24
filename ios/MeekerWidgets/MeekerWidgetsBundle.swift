@@ -25,6 +25,12 @@ struct MeekerWidgetsBundle: WidgetBundle {
 private struct FocusEntry: TimelineEntry {
     let moment: FocusWidgetTimeline.Moment
     var date: Date { moment.date }
+    var relevance: TimelineEntryRelevance? {
+        let smartRelevance = moment.smartStackRelevance
+        return smartRelevance.score > 0
+            ? TimelineEntryRelevance(score: smartRelevance.score, duration: smartRelevance.duration)
+            : nil
+    }
 }
 
 private struct FocusProvider: TimelineProvider {
