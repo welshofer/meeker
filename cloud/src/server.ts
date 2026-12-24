@@ -31,8 +31,10 @@ import {
   deriveSessionTitle,
   formatQuickCaptureSpokenSummary,
   formatStructuredRequestLog,
+  isAllowedPatchOnAction,
   isAutoExecutable,
   isOriginAllowed,
+  isTerminalActionStatus,
   localGreetingForTimeZone,
   matchesIfNoneMatch,
   normalizeAudioMimeType,
@@ -41,6 +43,7 @@ import {
   parseByteRange,
   rankPriorityTasks,
   resolvePublicBaseUrl,
+  resolveWorkspaceAction,
   safeSeg,
   splitTiers,
   stripSpeakerLabels,
@@ -4043,11 +4046,19 @@ api.post("/actions", asyncHandler(async (req, res) => {
   const data = parseOr400(CreateActionSchema, req.body, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
+  const itemId = safeSeg(data.id, `act_${crypto.randomUUID().slice(0, 12)}`);
+  if (data.id) {
+    const existing = await store.getActionItem(userId, itemId);
+    if (existing && isTerminalActionStatus(existing.status)) {
+      res.status(409).json({ error: `Cannot overwrite a ${existing.status} action item.` });
+      return;
+    }
+  }
   const now = new Date().toISOString();
   const item: ActionItemRecord = {
-    id: safeSeg(data.id, `act_${crypto.randomUUID().slice(0, 12)}`),
+    id: itemId,
     userId,
-    sessionId: data.sessionId || "manual",
+    sessionId: data.sessionId ? safeSeg(data.sessionId, "manual") : "manual",
     kind: data.kind,
     title: data.title,
     notes: data.notes || "",
@@ -4094,6 +4105,10 @@ api.patch("/actions/:id", asyncHandler(async (req, res) => {
   const { userId, googleAccessToken } = getAuthContext(req);
   const existing = await store.getActionItem(userId, req.params.id);
   if (!existing) { res.status(404).json({ error: "Action item not found" }); return; }
+  if (!isAllowedPatchOnAction(existing.status, data)) {
+    res.status(409).json({ error: `Cannot modify a ${existing.status} action item.` });
+    return;
+  }
   if (data.requestedArtifact !== undefined && existing.kind !== "searchQuery") {
     res.status(400).json({ error: "Only research actions can request an output format." });
     return;
@@ -4192,6 +4207,10 @@ api.post("/actions/:id/approve", aiRateLimit, asyncHandler(async (req, res) => {
   const { userId, googleAccessToken } = getAuthContext(req);
   const item = await store.getActionItem(userId, req.params.id);
   if (!item) { res.status(404).json({ error: "Action item not found" }); return; }
+  if (isTerminalActionStatus(item.status)) {
+    res.status(409).json({ error: `Cannot approve a ${item.status} action item.` });
+    return;
+  }
   const token = data.accessToken || googleAccessToken;
   const publicBaseUrl = resolvePublicBaseUrl(req.headers, { protocol: req.protocol });
   const updated = await executeActionItemRecord(item, token, data.depth ?? "brief", publicBaseUrl);
@@ -4199,12 +4218,23 @@ api.post("/actions/:id/approve", aiRateLimit, asyncHandler(async (req, res) => {
   res.json({ ok: true, item: updated, snapshot: await store.buildWidgetSnapshot(userId) });
 }));
 
+const CompleteActionSchema = z.object({
+  completed: z.boolean().optional(),
+  accessToken: z.string().max(4096).optional(),
+}).strict();
+
 api.post("/actions/:id/complete", asyncHandler(async (req, res) => {
+  const data = parseOr400(CompleteActionSchema, req.body || {}, res);
+  if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
   const item = await store.getActionItem(userId, req.params.id);
   if (!item) { res.status(404).json({ error: "Action item not found" }); return; }
-  const completed = req.body?.completed !== false;
-  const token = (req.body?.accessToken as string | undefined) || googleAccessToken;
+  if (isTerminalActionStatus(item.status)) {
+    res.status(409).json({ error: `Cannot complete a ${item.status} action item.` });
+    return;
+  }
+  const completed = data.completed !== false;
+  const token = data.accessToken || googleAccessToken;
   if (token && token !== "sandbox" && item.kind === "task" && item.externalId && !item.externalId.startsWith("sandbox-")) {
     await gtasksSetCompleted(token, item.externalId, completed).catch(e => console.warn("[complete] Google sync failed:", e?.message));
   }
@@ -4219,6 +4249,10 @@ api.post("/actions/:id/undo", asyncHandler(async (req, res) => {
   const { userId, googleAccessToken } = getAuthContext(req);
   const item = await store.getActionItem(userId, req.params.id);
   if (!item) { res.status(404).json({ error: "Action item not found" }); return; }
+  if (item.status === "dismissed") {
+    res.status(409).json({ error: "Cannot undo a dismissed action item." });
+    return;
+  }
   const token = (req.body?.accessToken as string | undefined) || googleAccessToken;
   let workspaceWarning: string | undefined;
   if (token && token !== "sandbox" && item.externalId && !item.externalId.startsWith("sandbox-")) {
@@ -4278,7 +4312,7 @@ const ExecuteSchema = z.object({
   id: z.string().optional(),
 });
 
-api.post("/execute", asyncHandler(async (req, res) => {
+api.post("/execute", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(ExecuteSchema, req.body, res);
   if (!data) return;
   const { googleAccessToken } = getAuthContext(req);
@@ -4295,7 +4329,7 @@ api.post("/execute", asyncHandler(async (req, res) => {
       return;
     }
 
-    const action = WORKSPACE_ACTIONS[data.kind];
+    const action = resolveWorkspaceAction(WORKSPACE_ACTIONS, data.kind);
     if (!action) { res.status(400).json({ error: `Unknown workspace action "${data.kind}".` }); return; }
     const parsed = action.parameters.safeParse(data.item || {});
     if (!parsed.success) { res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid action item" }); return; }
