@@ -5,16 +5,19 @@ import UniformTypeIdentifiers
 
 private actor SpotlightIndexWorker {
     private var indexedRecords: [SpotlightIndexRecord] = []
+    private var sessionCache: [String: SpotlightSessionCacheEntry] = [:]
     private var hasSyncedBaseline = false
     private var minAllowedGeneration: UInt64 = 0
 
     func apply(sessions: [MeekerSession], actionItems: [ActionItem], generation: UInt64) async {
         guard !Task.isCancelled, generation >= minAllowedGeneration else { return }
-        let current = SpotlightIndexBuilder.buildRecords(
+        let built = SpotlightIndexBuilder.buildRecordsIncremental(
             sessions: sessions,
             actionItems: actionItems,
-            enabled: true
+            enabled: true,
+            sessionCache: sessionCache
         )
+        let current = built.records
         guard !Task.isCancelled, generation >= minAllowedGeneration else { return }
 
         let index = CSSearchableIndex.default()
@@ -31,12 +34,18 @@ private actor SpotlightIndexWorker {
             }
             guard generation >= minAllowedGeneration else { return }
             indexedRecords = current
+            sessionCache = built.updatedSessionCache
             hasSyncedBaseline = true
             return
         }
 
         let diff = SpotlightIndexDiff.compute(previous: indexedRecords, current: current)
-        guard !diff.isEmpty else { return }
+        guard !diff.isEmpty else {
+            if generation >= minAllowedGeneration {
+                sessionCache = built.updatedSessionCache
+            }
+            return
+        }
         if !diff.removedIDs.isEmpty {
             try? await index.deleteSearchableItems(withIdentifiers: diff.removedIDs)
         }
@@ -46,10 +55,14 @@ private actor SpotlightIndexWorker {
         }
         guard generation >= minAllowedGeneration else { return }
         indexedRecords = current
+        sessionCache = built.updatedSessionCache
     }
 
     func remove(uniqueIdentifier: String) async {
         indexedRecords.removeAll { $0.id == uniqueIdentifier }
+        if let rawSessionId = SpotlightIndexRecord.rawSessionId(fromUniqueIdentifier: uniqueIdentifier) {
+            sessionCache.removeValue(forKey: rawSessionId)
+        }
         try? await CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: [uniqueIdentifier])
     }
 
@@ -58,6 +71,7 @@ private actor SpotlightIndexWorker {
             minAllowedGeneration = generation
         }
         indexedRecords = []
+        sessionCache = [:]
         hasSyncedBaseline = false
         try? await CSSearchableIndex.default().deleteAllSearchableItems()
     }

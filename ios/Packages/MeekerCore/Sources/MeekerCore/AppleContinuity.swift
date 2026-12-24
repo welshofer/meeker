@@ -87,6 +87,13 @@ public struct SpotlightIndexRecord: Equatable, Sendable, Identifiable {
         }
     }
 
+    public static func rawSessionId(fromUniqueIdentifier identifier: String) -> String? {
+        let prefix = uniqueIdentifier(for: .session, rawId: "")
+        guard identifier.hasPrefix(prefix) else { return nil }
+        let raw = String(identifier.dropFirst(prefix.count))
+        return raw.isEmpty ? nil : raw
+    }
+
     public static func resolveURL(fromUniqueIdentifier identifier: String) -> URL? {
         let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("session:") {
@@ -115,9 +122,72 @@ public struct SpotlightIndexRecord: Equatable, Sendable, Identifiable {
     }
 }
 
+public struct SpotlightSessionFingerprint: Equatable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let memoryTranscript: String
+    public let shareableSummary: String
+    public let ideasSummary: String
+    public let updatedAt: String
+
+    public init(session: MeekerSession) {
+        self.id = session.id
+        self.title = session.title
+        self.memoryTranscript = session.memoryTranscript
+        self.shareableSummary = session.shareableSummary
+        self.ideasSummary = session.ideasSummary
+        self.updatedAt = session.updatedAt
+    }
+}
+
+public struct SpotlightSessionCacheEntry: Equatable, Sendable {
+    public let fingerprint: SpotlightSessionFingerprint
+    public let record: SpotlightIndexRecord?
+
+    public init(fingerprint: SpotlightSessionFingerprint, record: SpotlightIndexRecord?) {
+        self.fingerprint = fingerprint
+        self.record = record
+    }
+}
+
+public struct SpotlightIncrementalBuildResult: Equatable, Sendable {
+    public let records: [SpotlightIndexRecord]
+    public let updatedSessionCache: [String: SpotlightSessionCacheEntry]
+
+    public init(
+        records: [SpotlightIndexRecord],
+        updatedSessionCache: [String: SpotlightSessionCacheEntry]
+    ) {
+        self.records = records
+        self.updatedSessionCache = updatedSessionCache
+    }
+}
+
 public enum SpotlightIndexBuilder {
     public static let maxSessions = 150
     public static let maxActions = 150
+
+    /// Returns `true` only when fields visible in CoreSpotlight or WidgetKit changed between two
+    /// versions of an `ActionItem`, allowing studio polling progress ticks to skip redundant storms.
+    public static func actionNeedsSurfaceRefresh(from previous: ActionItem, to updated: ActionItem) -> Bool {
+        previous.id != updated.id
+            || previous.title != updated.title
+            || previous.kind != updated.kind
+            || previous.status != updated.status
+            || previous.isAnyBackgroundJobActive != updated.isAnyBackgroundJobActive
+            || previous.condensedAnswer != updated.condensedAnswer
+            || previous.notes != updated.notes
+            || previous.tags != updated.tags
+            || previous.dueDate != updated.dueDate
+            || previous.start != updated.start
+            || previous.end != updated.end
+            || previous.allDay != updated.allDay
+            || previous.recurrence != updated.recurrence
+            || previous.appleEventId != updated.appleEventId
+            || previous.suggestedReminderListName != updated.suggestedReminderListName
+            || previous.pinned != updated.pinned
+            || previous.priority != updated.priority
+    }
 
     public static func buildRecords(
         sessions: [MeekerSession],
@@ -125,27 +195,64 @@ public enum SpotlightIndexBuilder {
         enabled: Bool = true,
         isReadOnlySnapshot: Bool = false
     ) -> [SpotlightIndexRecord] {
-        guard enabled, !isReadOnlySnapshot else { return [] }
+        buildRecordsIncremental(
+            sessions: sessions,
+            actionItems: actionItems,
+            enabled: enabled,
+            isReadOnlySnapshot: isReadOnlySnapshot,
+            sessionCache: [:]
+        ).records
+    }
+
+    /// Reuses cached per-session `SpotlightIndexRecord` values whenever a session's fingerprint is
+    /// unchanged, avoiding repeated `MemoryTopicExtractor` and `NLTagger` passes across unchanged history.
+    public static func buildRecordsIncremental(
+        sessions: [MeekerSession],
+        actionItems: [ActionItem],
+        enabled: Bool = true,
+        isReadOnlySnapshot: Bool = false,
+        sessionCache: [String: SpotlightSessionCacheEntry],
+        entityExtractor: (String, Int) -> [String] = AppleNaturalLanguageEngine.extractNamedEntities
+    ) -> SpotlightIncrementalBuildResult {
+        guard enabled, !isReadOnlySnapshot else {
+            return SpotlightIncrementalBuildResult(records: [], updatedSessionCache: [:])
+        }
         var records: [SpotlightIndexRecord] = []
+        var nextSessionCache: [String: SpotlightSessionCacheEntry] = [:]
+        nextSessionCache.reserveCapacity(min(sessions.count, maxSessions))
 
         for session in sessions.prefix(maxSessions) {
+            let fingerprint = SpotlightSessionFingerprint(session: session)
+            if let cached = sessionCache[session.id], cached.fingerprint == fingerprint {
+                nextSessionCache[session.id] = cached
+                if let record = cached.record {
+                    records.append(record)
+                }
+                continue
+            }
+
             let title = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let body = session.memoryTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
             let summary = session.shareableSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !title.isEmpty || !body.isEmpty else { continue }
+            guard !title.isEmpty || !body.isEmpty else {
+                nextSessionCache[session.id] = SpotlightSessionCacheEntry(fingerprint: fingerprint, record: nil)
+                continue
+            }
             let snippetSource = !summary.isEmpty ? summary : body
             let snippet = String(snippetSource.prefix(220))
             let topicLabels = MemoryTopicExtractor.extractTopTopics(from: [session], limit: 4).map(\.label)
-            let nlEntities = AppleNaturalLanguageEngine.extractNamedEntities(from: "\(title) \(snippetSource)", limit: 4)
+            let nlEntities = entityExtractor("\(title) \(snippetSource)", 4)
             let keywords = Array(Set(["Meeker", "Memory"] + topicLabels + nlEntities)).sorted()
-            records.append(SpotlightIndexRecord(
+            let record = SpotlightIndexRecord(
                 id: SpotlightIndexRecord.uniqueIdentifier(for: .session, rawId: session.id),
                 domain: .session,
                 title: title.isEmpty ? "Meeker Conversation" : title,
                 snippet: snippet,
                 keywords: keywords,
                 contentModificationDate: DateFormatting.parseISO(session.updatedAt)
-            ))
+            )
+            nextSessionCache[session.id] = SpotlightSessionCacheEntry(fingerprint: fingerprint, record: record)
+            records.append(record)
         }
 
         let visibleActions = actionItems.filter { $0.status != .dismissed && $0.status != .undone }
@@ -168,7 +275,10 @@ public enum SpotlightIndexBuilder {
             ))
         }
 
-        return records
+        return SpotlightIncrementalBuildResult(
+            records: records,
+            updatedSessionCache: nextSessionCache
+        )
     }
 }
 
