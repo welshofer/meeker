@@ -918,6 +918,8 @@ struct MultiVariantInfographicLightbox: View {
     @State private var statusError: String?
     @State private var pendingDeleteVariant: InfographicVariant?
     @State private var isDeleting = false
+    @State private var shouldRenderAnotherStyleOnDisappear = false
+    @State private var savedToPhotosResetTask: Task<Void, Never>?
 
     init(
         reportId: String,
@@ -992,8 +994,29 @@ struct MultiVariantInfographicLightbox: View {
                     bottomActionBar(for: active)
                 }
             }
+
+            if variants.count > 1 {
+                ZStack {
+                    Button("Previous infographic style") { stepVariant(by: -1) }
+                        .keyboardShortcut(.leftArrow, modifiers: [])
+                    Button("Next infographic style") { stepVariant(by: 1) }
+                        .keyboardShortcut(.rightArrow, modifiers: [])
+                }
+                .frame(width: 0, height: 0)
+                .opacity(0.001)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
         }
         .preferredColorScheme(.dark)
+        .onDisappear {
+            savedToPhotosResetTask?.cancel()
+            savedToPhotosResetTask = nil
+            if shouldRenderAnotherStyleOnDisappear {
+                shouldRenderAnotherStyleOnDisappear = false
+                onRenderAnotherStyle()
+            }
+        }
         .onChange(of: selectedVariantId) { _, _ in
             currentZoomScale = 1.0
             zoomResetToken = UUID()
@@ -1058,19 +1081,20 @@ struct MultiVariantInfographicLightbox: View {
 
             if currentZoomScale > 1.05 {
                 Button {
-                    withAnimation(reduceMotion ? nil : .snappy) {
-                        currentZoomScale = 1.0
-                        zoomResetToken = UUID()
-                    }
+                    resetActiveZoom()
                 } label: {
                     Text("Reset \(Int((currentZoomScale * 100).rounded()))%")
-                        .font(.caption2.weight(.bold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
                         .background(.white.opacity(0.16), in: Capsule())
                         .foregroundStyle(.white)
+                        .higTouchTarget()
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
+                .keyboardShortcut("0", modifiers: [])
+                .accessibilityLabel("Reset zoom to 100 percent")
             }
 
             Button {
@@ -1078,17 +1102,42 @@ struct MultiVariantInfographicLightbox: View {
             } label: {
                 Text("Done")
                     .font(.caption.weight(.bold))
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
                     .background(.white.opacity(0.16), in: Capsule())
                     .foregroundStyle(.white)
+                    .higTouchTarget()
             }
             .buttonStyle(.plain)
+            .hoverEffect(.highlight)
+            .keyboardShortcut(.cancelAction)
             .accessibilityLabel("Close fullscreen gallery")
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.vertical, 8)
         .background(Color.black.opacity(0.75))
+    }
+
+    private func resetActiveZoom() {
+        withAnimation(reduceMotion ? nil : .snappy) {
+            currentZoomScale = 1.0
+            zoomResetToken = UUID()
+        }
+    }
+
+    private func stepVariant(by delta: Int) {
+        guard shareFileURL == nil, pendingDeleteVariant == nil,
+              let nextIndex = LightboxZoomGeometry.stepVariantIndex(
+                  current: activeIndex,
+                  delta: delta,
+                  count: variants.count
+              ) else {
+            return
+        }
+        MeekerHaptics.lightTap()
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+            selectedVariantId = variants[nextIndex].id
+        }
     }
 
     private func bottomActionBar(for variant: InfographicVariant) -> some View {
@@ -1131,8 +1180,10 @@ struct MultiVariantInfographicLightbox: View {
                         .padding(.vertical, 10)
                         .background(accent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                         .foregroundStyle(.white)
+                        .higTouchTarget(minWidth: nil)
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
 
                 Button {
                     saveToPhotos(variant)
@@ -1157,8 +1208,10 @@ struct MultiVariantInfographicLightbox: View {
                         in: RoundedRectangle(cornerRadius: 11, style: .continuous)
                     )
                     .foregroundStyle(isSaved ? Color(red: 0.48, green: 0.92, blue: 0.72) : .white)
+                    .higTouchTarget(minWidth: nil)
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
                 .disabled(isSavingToPhotos)
 
                 if let driveURL {
@@ -1169,7 +1222,9 @@ struct MultiVariantInfographicLightbox: View {
                             .padding(.vertical, 10)
                             .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                             .foregroundStyle(.white)
+                            .higTouchTarget(minWidth: nil)
                     }
+                    .hoverEffect(.highlight)
                     .accessibilityLabel("Open variant in Google Drive")
                 }
             }
@@ -1177,11 +1232,8 @@ struct MultiVariantInfographicLightbox: View {
             HStack(spacing: 8) {
                 Button {
                     MeekerHaptics.lightTap()
+                    shouldRenderAnotherStyleOnDisappear = true
                     dismiss()
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(260))
-                        onRenderAnotherStyle()
-                    }
                 } label: {
                     Label("Render Another Style", systemImage: "paintpalette.fill")
                         .font(.caption.weight(.semibold))
@@ -1189,8 +1241,10 @@ struct MultiVariantInfographicLightbox: View {
                         .padding(.vertical, 9.5)
                         .background(accent.opacity(0.28), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                         .foregroundStyle(.white)
+                        .higTouchTarget(minWidth: nil)
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
 
                 Button {
                     MeekerHaptics.lightTap()
@@ -1211,8 +1265,10 @@ struct MultiVariantInfographicLightbox: View {
                     .padding(.vertical, 9.5)
                     .background(MeekerTheme.coral.opacity(0.22), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                     .foregroundStyle(Color(red: 1.0, green: 0.56, blue: 0.54))
+                    .higTouchTarget(minWidth: nil)
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
                 .disabled(isDeleting)
 
                 Button {
@@ -1224,8 +1280,10 @@ struct MultiVariantInfographicLightbox: View {
                         .padding(.vertical, 9.5)
                         .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                         .foregroundStyle(.white)
+                        .higTouchTarget(minWidth: nil)
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
             }
         }
         .padding(.horizontal, 16)
@@ -1278,8 +1336,10 @@ struct MultiVariantInfographicLightbox: View {
                 try await InfographicPhotoSaver.saveToPhotos(data: data)
                 MeekerHaptics.actionApproved()
                 savedToPhotosVariantId = variant.id
-                Task {
+                savedToPhotosResetTask?.cancel()
+                savedToPhotosResetTask = Task {
                     try? await Task.sleep(for: .seconds(2.4))
+                    guard !Task.isCancelled else { return }
                     if savedToPhotosVariantId == variant.id {
                         savedToPhotosVariantId = nil
                     }
@@ -1321,6 +1381,7 @@ private struct LightboxVariantZoomPage: View {
     @State private var lastScale: CGFloat = 1.0
     @State private var offset: CGSize = .zero
     @State private var lastOffset: CGSize = .zero
+    @State private var viewportSize: CGSize = .zero
 
     private var activeData: Data? {
         appModel?.cachedInfographicImageData(reportId: reportId, assetId: variant.assetId) ?? localImageData
@@ -1328,6 +1389,38 @@ private struct LightboxVariantZoomPage: View {
 
     private var fullCacheKey: String {
         "infofull::\(reportId)::\(variant.assetId)::\(activeData?.count ?? 0)"
+    }
+
+    private func clampedOffset(_ proposed: CGSize, for targetScale: CGFloat, image: UIImage) -> CGSize {
+        let aspect: Double? = (image.size.width > 0 && image.size.height > 0)
+            ? Double(image.size.width / image.size.height)
+            : nil
+        let bounded = LightboxZoomGeometry.clampedOffset(
+            width: Double(proposed.width),
+            height: Double(proposed.height),
+            scale: Double(targetScale),
+            containerWidth: Double(viewportSize.width),
+            containerHeight: Double(viewportSize.height),
+            imageAspectRatio: aspect
+        )
+        return CGSize(width: bounded.width, height: bounded.height)
+    }
+
+    private func applyZoomScale(_ targetScale: CGFloat, image: UIImage, animated: Bool) {
+        let clamped = CGFloat(LightboxZoomGeometry.clampedScale(Double(targetScale)))
+        let boundedOffset = clampedOffset(offset, for: clamped, image: image)
+        let apply = {
+            scale = clamped
+            lastScale = clamped
+            offset = boundedOffset
+            lastOffset = boundedOffset
+            if isActive { activeZoomScale = clamped }
+        }
+        if animated {
+            withAnimation(reduceMotion ? nil : .snappy) { apply() }
+        } else {
+            apply()
+        }
     }
 
     var body: some View {
@@ -1339,18 +1432,47 @@ private struct LightboxVariantZoomPage: View {
                     .scaledToFit()
                     .scaleEffect(scale)
                     .offset(offset)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityAddTraits(.isImage)
+                    .accessibilityLabel("\(variant.title), \(variant.visualTheme.name), \(variant.orientation.badgeText)")
+                    .accessibilityValue("Zoom \(Int((scale * 100).rounded())) percent")
+                    .accessibilityAction(named: "Zoom In") {
+                        applyZoomScale(
+                            CGFloat(LightboxZoomGeometry.nextZoomInScale(from: Double(scale))),
+                            image: uiImage,
+                            animated: true
+                        )
+                    }
+                    .accessibilityAction(named: "Zoom Out") {
+                        let next = CGFloat(LightboxZoomGeometry.nextZoomOutScale(from: Double(scale)))
+                        if next <= 1.04 {
+                            resetZoom(animated: true)
+                        } else {
+                            applyZoomScale(next, image: uiImage, animated: true)
+                        }
+                    }
+                    .accessibilityAction(named: "Reset Zoom") {
+                        resetZoom(animated: true)
+                    }
                     .gesture(
                         MagnificationGesture()
                             .onChanged { value in
-                                scale = max(1.0, min(4.0, lastScale * value))
+                                let nextScale = CGFloat(LightboxZoomGeometry.clampedScale(Double(lastScale * value)))
+                                scale = nextScale
+                                offset = clampedOffset(offset, for: nextScale, image: uiImage)
                                 if isActive { activeZoomScale = scale }
                             }
                             .onEnded { _ in
                                 lastScale = scale
                                 if scale <= 1.04 {
                                     resetZoom(animated: true)
-                                } else if isActive {
-                                    activeZoomScale = scale
+                                } else {
+                                    let bounded = clampedOffset(offset, for: scale, image: uiImage)
+                                    withAnimation(reduceMotion ? nil : .snappy) {
+                                        offset = bounded
+                                    }
+                                    lastOffset = bounded
+                                    if isActive { activeZoomScale = scale }
                                 }
                             }
                     )
@@ -1359,8 +1481,11 @@ private struct LightboxVariantZoomPage: View {
                             if scale > 1.1 {
                                 resetZoom(animated: false)
                             } else {
-                                scale = 2.25
-                                lastScale = 2.25
+                                let target = CGFloat(LightboxZoomGeometry.doubleTapScale)
+                                scale = target
+                                lastScale = target
+                                offset = .zero
+                                lastOffset = .zero
                                 if isActive { activeZoomScale = scale }
                             }
                         }
@@ -1371,13 +1496,16 @@ private struct LightboxVariantZoomPage: View {
                     baseImage.simultaneousGesture(
                         DragGesture()
                             .onChanged { value in
-                                offset = CGSize(
+                                let proposed = CGSize(
                                     width: lastOffset.width + value.translation.width,
                                     height: lastOffset.height + value.translation.height
                                 )
+                                offset = clampedOffset(proposed, for: scale, image: uiImage)
                             }
                             .onEnded { _ in
-                                lastOffset = offset
+                                let bounded = clampedOffset(offset, for: scale, image: uiImage)
+                                offset = bounded
+                                lastOffset = bounded
                             }
                     )
                 } else {
@@ -1411,6 +1539,16 @@ private struct LightboxVariantZoomPage: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
+        .onGeometryChange(for: CGSize.self) { proxy in
+            proxy.size
+        } action: { _, newSize in
+            viewportSize = newSize
+            if let uiImage = resolvedImage, scale > 1.01 {
+                let bounded = clampedOffset(offset, for: scale, image: uiImage)
+                offset = bounded
+                lastOffset = bounded
+            }
+        }
         .task(id: "\(reportId)|\(variant.assetId)") {
             if activeData == nil {
                 await loadImage(forceRefresh: false)

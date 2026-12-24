@@ -371,6 +371,83 @@ public enum AppleMotionPolicy {
         }
         return defaultDuration
     }
+
+    /// Initial gyroscope tilt state when opening a 2.5D Parallax Story: defaults off when
+    /// Reduce Motion is enabled so 60 Hz CoreMotion tilt never starts unexpectedly.
+    public static func initialParallaxGyroEnabled(reduceMotion: Bool) -> Bool {
+        !reduceMotion
+    }
+
+    /// Effective gyroscope tilt state after applying Reduce Motion accessibility preference.
+    public static func effectiveParallaxGyroEnabled(userEnabled: Bool, reduceMotion: Bool) -> Bool {
+        userEnabled && !reduceMotion
+    }
+}
+
+/// Pure, aspect-ratio-aware zoom, pan-clamping, and variant-stepping geometry for the fullscreen
+/// Infographic Lightbox (matches SwiftUI `.scaledToFit().scaleEffect(scale).offset(offset)`).
+public enum LightboxZoomGeometry: Sendable {
+    public static let minScale: Double = 1.0
+    public static let maxScale: Double = 4.0
+    public static let doubleTapScale: Double = 2.25
+    public static let zoomStep: Double = 0.75
+
+    public static func clampedScale(_ proposed: Double) -> Double {
+        guard proposed.isFinite else { return minScale }
+        return min(maxScale, max(minScale, proposed))
+    }
+
+    public static func nextZoomInScale(from current: Double) -> Double {
+        clampedScale(clampedScale(current) + zoomStep)
+    }
+
+    public static func nextZoomOutScale(from current: Double) -> Double {
+        let next = clampedScale(current) - zoomStep
+        return next <= 1.05 ? minScale : clampedScale(next)
+    }
+
+    public static func clampedOffset(
+        width: Double,
+        height: Double,
+        scale: Double,
+        containerWidth: Double,
+        containerHeight: Double,
+        imageAspectRatio: Double? = nil
+    ) -> (width: Double, height: Double) {
+        let safeScale = clampedScale(scale)
+        guard safeScale > minScale,
+              containerWidth.isFinite, containerWidth > 0,
+              containerHeight.isFinite, containerHeight > 0 else {
+            return (0, 0)
+        }
+        let fittedWidth: Double
+        let fittedHeight: Double
+        if let aspect = imageAspectRatio, aspect.isFinite, aspect > 0 {
+            let containerAspect = containerWidth / containerHeight
+            if aspect >= containerAspect {
+                fittedWidth = containerWidth
+                fittedHeight = containerWidth / aspect
+            } else {
+                fittedHeight = containerHeight
+                fittedWidth = containerHeight * aspect
+            }
+        } else {
+            fittedWidth = containerWidth
+            fittedHeight = containerHeight
+        }
+        let maxX = max(0, (fittedWidth * safeScale - containerWidth) / 2.0)
+        let maxY = max(0, (fittedHeight * safeScale - containerHeight) / 2.0)
+        let safeW = width.isFinite ? min(maxX, max(-maxX, width)) : 0
+        let safeH = height.isFinite ? min(maxY, max(-maxY, height)) : 0
+        return (safeW, safeH)
+    }
+
+    public static func stepVariantIndex(current: Int, delta: Int, count: Int) -> Int? {
+        guard count > 1, delta != 0 else { return nil }
+        let clampedCurrent = min(count - 1, max(0, current))
+        let target = min(count - 1, max(0, clampedCurrent + delta))
+        return target == clampedCurrent ? nil : target
+    }
 }
 
 /// Apple Human Interface Guidelines layout metrics shared across iOS, iPadOS, and Mac Catalyst.
