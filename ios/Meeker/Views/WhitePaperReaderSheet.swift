@@ -488,8 +488,10 @@ struct WhitePaperReaderSheet: View {
                             .padding(.vertical, 5)
                             .background(MeekerTheme.amber.opacity(0.15), in: Capsule())
                             .foregroundStyle(MeekerTheme.amber)
+                            .higTouchTarget()
                     }
                     .buttonStyle(.plain)
+                    .hoverEffect(.highlight)
                     .accessibilityLabel("Create a new White Paper style")
 
                     Menu {
@@ -592,6 +594,7 @@ struct WhitePaperReaderSheet: View {
                 WhitePaperFigureLightboxSheet(
                     asset: asset,
                     payload: model?.whitePaperAssetPayload(reportId: snapshot.reportId, asset: asset),
+                    isLoading: model?.whitePaperLoadingAssetKeys.contains("\(snapshot.reportId)::\(asset.id)") == true,
                     onRegenerate: { direction in
                         await model?.regenerateWhitePaperAsset(
                             reportId: snapshot.reportId,
@@ -906,9 +909,10 @@ private struct WhitePaperVariantPill: View {
                         lineWidth: 1
                     )
             )
-            .contentShape(Capsule())
+            .higTouchTarget()
         }
         .buttonStyle(.plain)
+        .hoverEffect(.highlight)
         .accessibilityLabel("\(primaryLabel) White Paper edition")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
@@ -1224,9 +1228,12 @@ private struct WhitePaperReaderTOCSection: View {
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.secondary)
                 }
-                .contentShape(Rectangle())
+                .higTouchTarget(minWidth: nil, alignment: .leading)
             }
             .buttonStyle(.plain)
+            .hoverEffect(.highlight)
+            .accessibilityLabel("Table of Contents, \(jumpSections.count) sections")
+            .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
 
             if isExpanded {
                 VStack(spacing: 6) {
@@ -1253,10 +1260,12 @@ private struct WhitePaperReaderTOCSection: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 7.5)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                 .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .hoverEffect(.highlight)
                         }
                     }
 
@@ -1278,10 +1287,12 @@ private struct WhitePaperReaderTOCSection: View {
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7.5)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             .background(MeekerTheme.amber.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .hoverEffect(.highlight)
                     }
                 }
             } else {
@@ -1301,8 +1312,10 @@ private struct WhitePaperReaderTOCSection: View {
                                         .overlay(
                                             Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.8)
                                         )
+                                        .higTouchTarget()
                                 }
                                 .buttonStyle(.plain)
+                                .hoverEffect(.highlight)
                             }
                         }
 
@@ -1314,8 +1327,10 @@ private struct WhitePaperReaderTOCSection: View {
                                     .padding(.vertical, 6)
                                     .background(MeekerTheme.amber.opacity(0.14), in: Capsule())
                                     .foregroundStyle(MeekerTheme.amber)
+                                    .higTouchTarget()
                             }
                             .buttonStyle(.plain)
+                            .hoverEffect(.highlight)
                         }
                     }
                 }
@@ -1426,6 +1441,7 @@ private struct WhitePaperReaderSourcesCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let sources: [GroundingSource]
     @State private var copiedSources = false
+    @State private var copyResetTask: Task<Void, Never>?
     @State private var showAllSources = false
 
     private static let collapsedLimit = 12
@@ -1452,16 +1468,21 @@ private struct WhitePaperReaderSourcesCard: View {
                         .joined(separator: "\n")
                     UIPasteboard.general.string = citations
                     copiedSources = true
-                    Task {
+                    copyResetTask?.cancel()
+                    copyResetTask = Task {
                         try? await Task.sleep(for: .seconds(2))
+                        guard !Task.isCancelled else { return }
                         copiedSources = false
                     }
                 } label: {
                     Label(copiedSources ? "Copied" : "Copy All", systemImage: copiedSources ? "checkmark" : "doc.on.doc")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(copiedSources ? MeekerTheme.sage : MeekerTheme.amber)
+                        .higTouchTarget()
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
+                .accessibilityLabel(copiedSources ? "All sources copied" : "Copy all \(sources.count) source citations")
             }
 
             ForEach(visibleSources, id: \.element.id) { idx, src in
@@ -1528,6 +1549,11 @@ private struct WhitePaperReaderSourcesCard: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+            copiedSources = false
+        }
     }
 }
 
@@ -1599,8 +1625,11 @@ private struct WhitePaperReaderErrorBanner: View {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(MeekerTheme.coral)
+                    .higTouchTarget()
             }
             .buttonStyle(.plain)
+            .hoverEffect(.highlight)
+            .accessibilityLabel("Dismiss error")
         }
         .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)

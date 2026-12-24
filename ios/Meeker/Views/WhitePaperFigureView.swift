@@ -9,7 +9,7 @@ private struct WhitePaperFigureDataFingerprint: Equatable {
     let suffix: Data
 
     init?(_ data: Data?) {
-        guard let data, !data.isEmpty else { return nil }
+        guard let data else { return nil }
         self.count = data.count
         self.prefix = data.prefix(64)
         self.suffix = data.suffix(64)
@@ -131,69 +131,30 @@ struct WhitePaperFigureView: View {
     }
 
     var body: some View {
-        Button {
-            onTap?()
-        } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 6) {
-                    Label(figureTag, systemImage: asset.kind.iconName)
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(MeekerTheme.amber)
-                    Spacer()
-                    if let badge = modelBadge {
-                        Text(badge)
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2.5)
-                            .background(Color.primary.opacity(0.06), in: Capsule())
-                            .foregroundStyle(.secondary)
-                    }
-                    if onTap != nil {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
+        Group {
+            if let onTap {
+                Button(action: onTap) {
+                    cardContent
                 }
-
-                visualContent
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-                    )
-
-                VStack(alignment: .leading, spacing: 3) {
-                    let cleanCaption = ResearchMarkdownHTMLConverter.sanitizeFigureCaption(
-                        captionOverride ?? asset.caption,
-                        sourceNote: asset.sourceNote
-                    )
-                    Text(cleanCaption.isEmpty ? asset.title : cleanCaption)
-                        .font(.caption)
-                        .foregroundStyle(.primary.opacity(0.85))
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if let src = asset.sourceNote, !src.isEmpty {
-                        Text(src)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                .buttonStyle(.plain)
+                .hoverEffect(.highlight)
+                .accessibilityHint("Double-tap to inspect full screen")
+            } else {
+                cardContent
+                    .accessibilityElement(children: .combine)
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-            )
         }
-        .buttonStyle(.plain)
         .task(id: WhitePaperFigureDataFingerprint(payload?.data)) {
-            guard let data = payload?.data, !data.isEmpty else {
+            guard let data = payload?.data else {
                 decodedImage = nil
                 decodedSVG = nil
                 decodeFailed = false
+                return
+            }
+            guard !data.isEmpty else {
+                decodedImage = nil
+                decodedSVG = nil
+                decodeFailed = true
                 return
             }
             decodeFailed = false
@@ -218,6 +179,63 @@ struct WhitePaperFigureView: View {
                 decodeFailed = (image == nil)
             }
         }
+    }
+
+    private var cardContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Label(figureTag, systemImage: asset.kind.iconName)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(MeekerTheme.amber)
+                Spacer()
+                if let badge = modelBadge {
+                    Text(badge)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                        .foregroundStyle(.secondary)
+                }
+                if onTap != nil {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+            }
+
+            visualContent
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                )
+
+            VStack(alignment: .leading, spacing: 3) {
+                let cleanCaption = ResearchMarkdownHTMLConverter.sanitizeFigureCaption(
+                    captionOverride ?? asset.caption,
+                    sourceNote: asset.sourceNote
+                )
+                Text(cleanCaption.isEmpty ? asset.title : cleanCaption)
+                    .font(.caption)
+                    .foregroundStyle(.primary.opacity(0.85))
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let src = asset.sourceNote, !src.isEmpty {
+                    Text(src)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
     }
 
     @ViewBuilder
@@ -250,7 +268,7 @@ struct WhitePaperFigureView: View {
             .frame(maxWidth: .infinity, minHeight: 160)
             .background(Color.primary.opacity(0.04))
         } else {
-            placeholderBox(label: "Tap to load \(asset.title)")
+            placeholderBox(label: onTap != nil ? "Tap to load \(asset.title)" : "Visual unavailable for \(asset.title)")
         }
     }
 
@@ -271,8 +289,10 @@ struct WhitePaperFigureView: View {
 /// Full-screen interactive figure lightbox with pinch-to-zoom, share, and 1-tap Nano Banana regeneration.
 struct WhitePaperFigureLightboxSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let asset: WhitePaperAsset
     let payload: WhitePaperAssetPayload?
+    var isLoading: Bool = false
     var onRegenerate: ((String?) async -> Void)? = nil
 
     @State private var scale: CGFloat = 1.0
@@ -283,6 +303,24 @@ struct WhitePaperFigureLightboxSheet: View {
     @State private var shareFileURL: URL?
     @State private var decodedImage: UIImage?
     @State private var decodedSVG: String?
+    @State private var decodeFailed = false
+
+    private var hasRenderedVisual: Bool {
+        !decodeFailed && ((asset.isSVG && decodedSVG != nil) || (!asset.isSVG && decodedImage != nil))
+    }
+
+    private var showsUnavailableState: Bool {
+        decodeFailed || (payload == nil && !isLoading && !isRegenerating)
+    }
+
+    private func applyScale(_ target: Double) {
+        guard hasRenderedVisual else { return }
+        let clamped = CGFloat(FigureZoomPolicy.clampedScale(target))
+        withAnimation(reduceMotion ? nil : .snappy) {
+            scale = clamped
+            lastScale = clamped
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -302,13 +340,23 @@ struct WhitePaperFigureLightboxSheet: View {
                                     .resizable()
                                     .scaledToFit()
                                     .scaleEffect(scale)
+                            } else if decodeFailed {
+                                unavailableVisualView(
+                                    title: "Could not display visual",
+                                    message: "Try regenerating this artwork or sharing the raw asset."
+                                )
                             } else {
                                 ProgressView()
                                     .frame(height: 220)
                             }
-                        } else {
+                        } else if isLoading || isRegenerating {
                             ProgressView()
                                 .frame(height: 220)
+                        } else {
+                            unavailableVisualView(
+                                title: "Visual not loaded",
+                                message: "This figure is currently unavailable. Try regenerating or returning to the report."
+                            )
                         }
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -319,17 +367,35 @@ struct WhitePaperFigureLightboxSheet: View {
                     .gesture(
                         MagnificationGesture()
                             .onChanged { value in
-                                scale = max(1.0, min(3.5, lastScale * value))
+                                guard hasRenderedVisual else { return }
+                                scale = CGFloat(FigureZoomPolicy.clampedScale(Double(lastScale * value)))
                             }
                             .onEnded { _ in
+                                guard hasRenderedVisual else { return }
                                 lastScale = scale
                             }
                     )
                     .onTapGesture(count: 2) {
-                        withAnimation(.snappy) {
-                            scale = scale > 1.1 ? 1.0 : 2.0
-                            lastScale = scale
-                        }
+                        applyScale(FigureZoomPolicy.toggledDoubleTapScale(from: Double(scale)))
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityAddTraits(.isImage)
+                    .accessibilityLabel(
+                        showsUnavailableState
+                            ? "\(asset.title). \(decodeFailed ? "Could not display visual." : "Visual not loaded.")"
+                            : asset.title
+                    )
+                    .accessibilityValue(
+                        hasRenderedVisual ? FigureZoomPolicy.accessibilityZoomLabel(for: Double(scale)) : ""
+                    )
+                    .accessibilityAction(named: "Zoom In") {
+                        applyScale(FigureZoomPolicy.steppedScale(from: Double(scale), delta: FigureZoomPolicy.stepDelta))
+                    }
+                    .accessibilityAction(named: "Zoom Out") {
+                        applyScale(FigureZoomPolicy.steppedScale(from: Double(scale), delta: -FigureZoomPolicy.stepDelta))
+                    }
+                    .accessibilityAction(named: "Reset Zoom") {
+                        applyScale(FigureZoomPolicy.minScale)
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
@@ -363,7 +429,7 @@ struct WhitePaperFigureLightboxSheet: View {
 
                         if onRegenerate != nil && !asset.isSVG {
                             Button {
-                                withAnimation(.snappy) { showRegenerateBox.toggle() }
+                                withAnimation(reduceMotion ? nil : .snappy) { showRegenerateBox.toggle() }
                             } label: {
                                 Label(isRegenerating ? "Regenerating..." : "Regenerate Visual", systemImage: "wand.and.stars")
                                     .font(.caption.weight(.bold))
@@ -419,8 +485,17 @@ struct WhitePaperFigureLightboxSheet: View {
             .navigationTitle(asset.figureNumber.map { "Figure \($0)" } ?? asset.kind.displayName)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                if hasRenderedVisual && FigureZoomPolicy.canReset(scale: Double(scale)) {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("Reset Zoom") {
+                            applyScale(FigureZoomPolicy.minScale)
+                        }
+                        .keyboardShortcut("0", modifiers: .command)
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
                 }
             }
             .sheet(isPresented: Binding(
@@ -432,14 +507,29 @@ struct WhitePaperFigureLightboxSheet: View {
                 }
             }
             .task(id: WhitePaperFigureDataFingerprint(payload?.data)) {
-                guard let data = payload?.data, !data.isEmpty else {
+                scale = CGFloat(FigureZoomPolicy.minScale)
+                lastScale = CGFloat(FigureZoomPolicy.minScale)
+                guard let data = payload?.data else {
                     decodedImage = nil
                     decodedSVG = nil
+                    decodeFailed = false
                     return
                 }
+                guard !data.isEmpty else {
+                    decodedImage = nil
+                    decodedSVG = nil
+                    decodeFailed = true
+                    return
+                }
+                decodeFailed = false
                 if asset.isSVG {
                     decodedImage = nil
-                    decodedSVG = String(data: data, encoding: .utf8)
+                    if let svg = String(data: data, encoding: .utf8), svg.contains("<svg") {
+                        decodedSVG = svg
+                    } else {
+                        decodedSVG = nil
+                        decodeFailed = true
+                    }
                 } else {
                     decodedSVG = nil
                     let image = await DecodedImageCache.shared.image(
@@ -449,9 +539,27 @@ struct WhitePaperFigureLightboxSheet: View {
                     )
                     guard !Task.isCancelled else { return }
                     decodedImage = image
+                    decodeFailed = (image == nil)
                 }
             }
         }
+    }
+
+    private func unavailableVisualView(title: String, message: String) -> some View {
+        VStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.title2)
+                .foregroundStyle(MeekerTheme.coral)
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, minHeight: 220)
     }
 
     private func writeTempShareAsset(payload: WhitePaperAssetPayload, fileName: String) -> URL? {

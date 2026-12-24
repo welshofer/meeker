@@ -828,4 +828,28 @@ struct AppleDeviceIntelligenceTests {
         #expect(AppleHIGMetrics.resolvedTargetDimension(20.0, minimum: .nan) == 44.0)
         #expect(AppleHIGMetrics.resolvedTargetDimension(20.0, minimum: -10.0) == 44.0)
     }
+
+    @Test func figureZoomPolicyClampsTogglesStepsAndFormatsAccessibilityLabels() {
+        #expect(FigureZoomPolicy.clampedScale(1.0) == 1.0)
+        #expect(FigureZoomPolicy.clampedScale(2.25) == 2.25)
+        #expect(FigureZoomPolicy.toggledDoubleTapScale(from: 1.0) == 2.0)
+        #expect(FigureZoomPolicy.toggledDoubleTapScale(from: 2.0) == 1.0)
+        #expect(FigureZoomPolicy.steppedScale(from: 1.0, delta: FigureZoomPolicy.stepDelta) == 1.5)
+        #expect(FigureZoomPolicy.steppedScale(from: 1.5, delta: -FigureZoomPolicy.stepDelta) == 1.0)
+        #expect(FigureZoomPolicy.canReset(scale: 1.1))
+        #expect(FigureZoomPolicy.accessibilityZoomLabel(for: 1.0) == "100% zoom")
+        #expect(FigureZoomPolicy.accessibilityZoomLabel(for: 2.0) == "200% zoom")
+
+        // Negative controls: NaN, infinity, <= 0, and > maxScale clamp cleanly; <= 1.05 cannot reset.
+        #expect(FigureZoomPolicy.clampedScale(.nan) == 1.0)
+        #expect(FigureZoomPolicy.clampedScale(.infinity) == 1.0)
+        #expect(FigureZoomPolicy.clampedScale(-3.0) == 1.0)
+        #expect(FigureZoomPolicy.clampedScale(0.25) == 1.0)
+        #expect(FigureZoomPolicy.clampedScale(9.0) == 3.5)
+        #expect(!FigureZoomPolicy.canReset(scale: 1.0))
+        #expect(!FigureZoomPolicy.canReset(scale: 1.04))
+        #expect(FigureZoomPolicy.steppedScale(from: 3.5, delta: 1.0) == 3.5)
+        #expect(FigureZoomPolicy.steppedScale(from: 1.0, delta: -1.0) == 1.0)
+        #expect(FigureZoomPolicy.steppedScale(from: 2.0, delta: .nan) == 2.0)
+    }
 }

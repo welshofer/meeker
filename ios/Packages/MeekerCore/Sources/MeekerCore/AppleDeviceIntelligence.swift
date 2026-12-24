@@ -392,6 +392,38 @@ public enum AppleHIGMetrics: Sendable {
     }
 }
 
+/// Pure zoom math and VoiceOver formatting for interactive figure lightboxes.
+public enum FigureZoomPolicy: Sendable {
+    public static let minScale: Double = 1.0
+    public static let maxScale: Double = 3.5
+    public static let doubleTapZoomScale: Double = 2.0
+    public static let stepDelta: Double = 0.5
+    public static let resetThreshold: Double = 1.05
+
+    public static func clampedScale(_ raw: Double) -> Double {
+        guard raw.isFinite else { return minScale }
+        return min(maxScale, max(minScale, raw))
+    }
+
+    public static func toggledDoubleTapScale(from current: Double) -> Double {
+        clampedScale(current) > 1.1 ? minScale : doubleTapZoomScale
+    }
+
+    public static func steppedScale(from current: Double, delta: Double) -> Double {
+        guard delta.isFinite else { return clampedScale(current) }
+        return clampedScale(clampedScale(current) + delta)
+    }
+
+    public static func canReset(scale: Double) -> Bool {
+        clampedScale(scale) > resetThreshold
+    }
+
+    public static func accessibilityZoomLabel(for scale: Double) -> String {
+        let pct = Int((clampedScale(scale) * 100.0).rounded())
+        return "\(pct)% zoom"
+    }
+}
+
 /// Platform-aware guide entries describing shipped WidgetKit, Control Center, Focus Filter,
 /// and Siri App Shortcuts integrations in Settings.
 public struct AppleSurfaceGuideEntry: Identifiable, Equatable, Sendable {
