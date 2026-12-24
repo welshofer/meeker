@@ -391,6 +391,72 @@ export const PRIVATE_CACHE_CONTROL = "no-store, no-cache, must-revalidate, priva
 export const SHARE_READER_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: https:; media-src 'self' https://storage.googleapis.com; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
+export const REPORT_HTML_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+export const COMPRESSIBLE_CONTENT_TYPE_RE =
+  /application\/json|text\/html|text\/plain|image\/svg\+xml|application\/xml/i;
+
+function acceptsGzipEncoding(header: string | string[] | undefined): boolean {
+  const raw = Array.isArray(header) ? header.join(",") : String(header || "");
+  if (!raw.trim()) return false;
+  for (const part of raw.split(",")) {
+    const [codingRaw, ...params] = part.split(";").map(s => s.trim().toLowerCase());
+    if (codingRaw !== "gzip") continue;
+    let q = 1;
+    for (const param of params) {
+      const m = param.match(/^q\s*=\s*([0-9.]+)$/);
+      if (m) {
+        const parsed = Number(m[1]);
+        if (Number.isFinite(parsed)) q = parsed;
+      }
+    }
+    if (q > 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Determines whether a response should emit `Vary: Accept-Encoding` and be gzip-compressed.
+ * Skips compression on HTTP 206 Partial Content, 304 Not Modified, and any `Content-Range`
+ * response to comply with RFC 9110 §14.4, while emitting `Vary: Accept-Encoding` for all
+ * non-partial compressible responses regardless of whether the request asked for gzip.
+ */
+export function evaluateGzipCompression(opts: {
+  acceptEncoding: string | string[] | undefined;
+  contentType: string | undefined;
+  contentEncoding: string | undefined;
+  contentRange: string | undefined;
+  statusCode: number;
+  byteLength: number;
+}): { varyAcceptEncoding: boolean; shouldCompress: boolean } {
+  const compressible = COMPRESSIBLE_CONTENT_TYPE_RE.test(String(opts.contentType || ""));
+  const isPartialOrNotModified =
+    opts.statusCode === 206 ||
+    opts.statusCode === 304 ||
+    Boolean(opts.contentRange);
+  if (!compressible || isPartialOrNotModified) {
+    return { varyAcceptEncoding: false, shouldCompress: false };
+  }
+  const alreadyEncoded = Boolean(opts.contentEncoding);
+  const shouldCompress =
+    !alreadyEncoded &&
+    opts.byteLength >= 1024 &&
+    acceptsGzipEncoding(opts.acceptEncoding);
+  return { varyAcceptEncoding: true, shouldCompress };
+}
+
+export function isValidIanaTimeZone(tz: string): boolean {
+  if (typeof tz !== "string" || tz.length === 0 || tz.length > 64) return false;
+  if (!/^[A-Za-z0-9_+\-/]+$/.test(tz)) return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export const SHARE_READER_TEMPLATE_VERSION = "v1";
 
 /**
@@ -537,6 +603,14 @@ export function applyShareReaderSecurityHeaders(
   setHeader("Content-Security-Policy", SHARE_READER_CSP);
   setHeader("X-Robots-Tag", "noindex, nofollow, noarchive");
   setHeader("Cache-Control", "private, max-age=120");
+}
+
+export function applyReportHtmlSecurityHeaders(
+  setHeader: (name: string, value: string) => void,
+): void {
+  applySecurityHeaders(setHeader, true);
+  setHeader("Content-Security-Policy", REPORT_HTML_CSP);
+  setHeader("X-Robots-Tag", "noindex, nofollow, noarchive");
 }
 
 /**
@@ -1346,6 +1420,115 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.equal(resolveWorkspaceAction(sampleActions, "valueOf"), undefined);
   assert.equal(resolveWorkspaceAction(sampleActions, "hasOwnProperty"), undefined);
   assert.deepEqual(resolveWorkspaceAction(sampleActions, "create_task"), { id: "task" });
+
+  // REL-1: HTTP 206/304/Content-Range gzip skip, unconditional Vary, Report HTML CSP, and IANA timeZone validation
+  assert.deepEqual(
+    evaluateGzipCompression({
+      acceptEncoding: "gzip, br",
+      contentType: "image/svg+xml",
+      contentEncoding: undefined,
+      contentRange: "bytes 0-2047/4096",
+      statusCode: 206,
+      byteLength: 2048,
+    }),
+    { varyAcceptEncoding: false, shouldCompress: false },
+  );
+  assert.deepEqual(
+    evaluateGzipCompression({
+      acceptEncoding: "gzip",
+      contentType: "application/json",
+      contentEncoding: undefined,
+      contentRange: undefined,
+      statusCode: 304,
+      byteLength: 2048,
+    }),
+    { varyAcceptEncoding: false, shouldCompress: false },
+  );
+  assert.deepEqual(
+    evaluateGzipCompression({
+      acceptEncoding: "gzip",
+      contentType: "text/plain",
+      contentEncoding: undefined,
+      contentRange: "bytes 0-1023/2048",
+      statusCode: 200,
+      byteLength: 1024,
+    }),
+    { varyAcceptEncoding: false, shouldCompress: false },
+  );
+  assert.deepEqual(
+    evaluateGzipCompression({
+      acceptEncoding: "gzip;q=0",
+      contentType: "application/json",
+      contentEncoding: undefined,
+      contentRange: undefined,
+      statusCode: 200,
+      byteLength: 4096,
+    }),
+    { varyAcceptEncoding: true, shouldCompress: false },
+  );
+  assert.deepEqual(
+    evaluateGzipCompression({
+      acceptEncoding: undefined,
+      contentType: "application/json; charset=utf-8",
+      contentEncoding: undefined,
+      contentRange: undefined,
+      statusCode: 200,
+      byteLength: 4096,
+    }),
+    { varyAcceptEncoding: true, shouldCompress: false },
+  );
+  assert.deepEqual(
+    evaluateGzipCompression({
+      acceptEncoding: "gzip",
+      contentType: "text/html; charset=utf-8",
+      contentEncoding: undefined,
+      contentRange: undefined,
+      statusCode: 200,
+      byteLength: 512,
+    }),
+    { varyAcceptEncoding: true, shouldCompress: false },
+  );
+  // Negative controls for gzip evaluation
+  assert.deepEqual(
+    evaluateGzipCompression({
+      acceptEncoding: "deflate, gzip;q=0.8",
+      contentType: "application/json; charset=utf-8",
+      contentEncoding: undefined,
+      contentRange: undefined,
+      statusCode: 200,
+      byteLength: 2048,
+    }),
+    { varyAcceptEncoding: true, shouldCompress: true },
+  );
+  assert.deepEqual(
+    evaluateGzipCompression({
+      acceptEncoding: "gzip",
+      contentType: "video/mp4",
+      contentEncoding: undefined,
+      contentRange: undefined,
+      statusCode: 200,
+      byteLength: 4096,
+    }),
+    { varyAcceptEncoding: false, shouldCompress: false },
+  );
+
+  const reportHtmlHeaders: Record<string, string> = {};
+  applyReportHtmlSecurityHeaders((k, v) => { reportHtmlHeaders[k] = v; });
+  assert.equal(reportHtmlHeaders["Content-Security-Policy"], REPORT_HTML_CSP);
+  assert.ok(reportHtmlHeaders["Content-Security-Policy"].includes("default-src 'none'"));
+  assert.ok(!reportHtmlHeaders["Content-Security-Policy"].includes("script-src"));
+  assert.equal(reportHtmlHeaders["X-Robots-Tag"], "noindex, nofollow, noarchive");
+  assert.equal(reportHtmlHeaders["Cache-Control"], PRIVATE_CACHE_CONTROL);
+
+  assert.equal(isValidIanaTimeZone("America/Los_Angeles"), true);
+  assert.equal(isValidIanaTimeZone("UTC"), true);
+  assert.equal(isValidIanaTimeZone("Etc/GMT+5"), true);
+  assert.equal(isValidIanaTimeZone("Asia/Tokyo"), true);
+  assert.equal(isValidIanaTimeZone("Mars/Olympus"), false);
+  assert.equal(isValidIanaTimeZone(""), false);
+  assert.equal(isValidIanaTimeZone(" UTC "), false);
+  assert.equal(isValidIanaTimeZone("America/Los_Angeles\nX-Bad: 1"), false);
+  assert.equal(isValidIanaTimeZone("A".repeat(65)), false);
 
   console.log("server-utils self-check ✓");
   })().catch(err => {
