@@ -90,4 +90,56 @@ struct FocusActivityTests {
         let extendedPlan = FocusActivityPlan(existing: existing, current: extended, allowStart: false, now: start.addingTimeInterval(600))
         #expect(extendedPlan.changes == [.update("old-1", FocusActivityState(extended)), .end("old-2")])
     }
+
+    @Test func hourFormattingClampedExtensionsAndPausedProgressPreserveCompactPayload() throws {
+        // Negative control: < 3600s preserves exact MM:SS with no "0:" prefix and usesHours == false.
+        let underHour = FocusSessionState(itemId: "t1", itemTitle: "Sprint", durationSeconds: 3599, startedAt: start)
+        #expect(underHour.formattedRemaining(at: start) == "59:59")
+        #expect(!underHour.formattedRemaining(at: start).hasPrefix("0:"))
+        let underHourState = FocusActivityState(underHour)
+        #expect(underHourState.usesHours == false)
+
+        // Positive control: >= 3600s formats as H:MM:SS and sets usesHours == true.
+        let exactHour = FocusSessionState(itemId: "t1", itemTitle: "Deep Work", durationSeconds: 3600, startedAt: start)
+        #expect(exactHour.formattedRemaining(at: start) == "1:00:00")
+        let seventyFive = FocusSessionState(itemId: "t1", itemTitle: "Deep Work", durationSeconds: 4505, startedAt: start)
+        #expect(seventyFive.formattedRemaining(at: start) == "1:15:05")
+        let seventyFiveState = FocusActivityState(seventyFive)
+        #expect(seventyFiveState.usesHours == true)
+
+        // Pausing a 75m sprint after 30m leaves 45m (< 1h): usesHours flips false so paused label shows 45:00.
+        let pausedUnderHour = seventyFive.paused(at: start.addingTimeInterval(30 * 60 + 5))
+        #expect(pausedUnderHour.formattedRemaining(at: start) == "45:00")
+        let pausedState = FocusActivityState(pausedUnderHour)
+        #expect(pausedState.usesHours == false)
+        #expect(abs(pausedState.clampedPausedProgress - (1805.0 / 4505.0)) < 0.0001)
+
+        // Payload still encodes strictly 3 keys (< 256 bytes) with no computed-property leakage.
+        let encoded = try JSONEncoder().encode(seventyFiveState)
+        let json = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(Set(json.keys).isSubset(of: ["start", "duration", "pausedSeconds"]))
+        #expect(encoded.count < 256)
+
+        // Overflow / upper-bound guard: huge extension clamps safely to maxDurationSeconds (<= Int32.max),
+        // and extending an active running timer already at cap is a strict identity no-op (preserving sub-second startedAt).
+        let huge = seventyFive.extended(bySeconds: Int.max, at: start)
+        #expect(huge.totalDurationSeconds == FocusSessionState.maxDurationSeconds)
+        #expect(huge.totalDurationSeconds <= Int(Int32.max))
+        let atCap = huge.extended(bySeconds: 300, at: start.addingTimeInterval(12.6))
+        #expect(atCap == huge)
+        #expect(atCap.startedAt == huge.startedAt)
+
+        // Clamped paused progress negative controls for corrupt JSON payloads (duration <= 0 or pausedSeconds > duration / < 0).
+        let overPausedJSON = #"{"start":0,"duration":1500,"pausedSeconds":2500}"#.data(using: .utf8)!
+        let overPaused = try JSONDecoder().decode(FocusActivityState.self, from: overPausedJSON)
+        #expect(overPaused.clampedPausedProgress == 0.0)
+
+        let negativePausedJSON = #"{"start":0,"duration":1500,"pausedSeconds":-50}"#.data(using: .utf8)!
+        let negativePaused = try JSONDecoder().decode(FocusActivityState.self, from: negativePausedJSON)
+        #expect(negativePaused.clampedPausedProgress == 1.0)
+
+        let zeroDurationJSON = #"{"start":0,"duration":0,"pausedSeconds":10}"#.data(using: .utf8)!
+        let zeroDuration = try JSONDecoder().decode(FocusActivityState.self, from: zeroDurationJSON)
+        #expect(zeroDuration.clampedPausedProgress == 1.0)
+    }
 }

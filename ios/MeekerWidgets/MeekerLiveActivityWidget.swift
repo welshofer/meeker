@@ -271,10 +271,13 @@ private struct FocusRibbon: View {
 
     @ViewBuilder private var time: some View {
         if phase == .running {
-            Text(timerInterval: state.interval, countsDown: true, showsHours: false)
+            Text(timerInterval: state.interval, countsDown: true, showsHours: state.usesHours)
                 .multilineTextAlignment(.trailing)
         } else {
-            Text(Duration.seconds(state.pausedSeconds ?? 0), format: .time(pattern: .minuteSecond))
+            Text(
+                Duration.seconds(max(0, state.pausedSeconds ?? 0)),
+                format: .time(pattern: state.usesHours ? .hourMinuteSecond : .minuteSecond)
+            )
         }
     }
 
@@ -289,7 +292,7 @@ private struct FocusRibbon: View {
         time.font(.system(.caption, design: .rounded, weight: .semibold).monospacedDigit())
             .lineLimit(1).minimumScaleFactor(0.62)
             .foregroundStyle(accent)
-            .frame(width: 44, alignment: .trailing)
+            .frame(width: state.usesHours ? 56 : 44, alignment: .trailing)
     }
 
     @ViewBuilder private var progress: some View {
@@ -297,7 +300,7 @@ private struct FocusRibbon: View {
             if phase == .running {
                 ProgressView(timerInterval: state.interval, countsDown: false)
             } else {
-                ProgressView(value: Double(state.duration - (state.pausedSeconds ?? 0)), total: Double(state.duration))
+                ProgressView(value: state.clampedPausedProgress)
             }
         }
         .progressViewStyle(.linear).labelsHidden()

@@ -90,4 +90,14 @@ public enum OfflineMutationQueue {
             return updated.retryCount > maxRetries ? nil : updated
         }
     }
+
+    /// Returns `true` when an HTTP status code represents a permanent client rejection
+    /// (4xx other than `401 Unauthorized`, `408 Request Timeout`, and `429 Too Many Requests`)
+    /// so queued offline mutations are dropped instead of stuck in an endless retry loop.
+    public static func shouldDrop(httpStatusCode: Int) -> Bool {
+        (400..<500).contains(httpStatusCode)
+            && httpStatusCode != 401
+            && httpStatusCode != 408
+            && httpStatusCode != 429
+    }
 }

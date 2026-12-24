@@ -117,6 +117,22 @@ public struct FocusActivityState: Codable, Hashable, Sendable {
     public var staleDate: Date? { pausedSeconds == nil ? interval.upperBound : nil }
     public static let destination = URL(string: "meeker://today?bucket=focus")!
 
+    /// Whether Live Activity / WidgetKit timers need an hours column (`H:MM:SS`) instead of `MM:SS`.
+    public var usesHours: Bool {
+        if let pausedSeconds {
+            return pausedSeconds >= 3600
+        }
+        return duration >= 3600
+    }
+
+    /// Bounded `0...1` completion ratio for paused or finished linear `ProgressView` rendering.
+    public var clampedPausedProgress: Double {
+        guard duration > 0 else { return 1.0 }
+        let remaining = min(duration, max(0, pausedSeconds ?? 0))
+        let ratio = Double(duration - remaining) / Double(duration)
+        return min(1.0, max(0.0, ratio))
+    }
+
     public enum Phase: Equatable, Sendable { case running, paused, finished }
 
     public func phase(stale: Bool, at now: Date = .now) -> Phase {
