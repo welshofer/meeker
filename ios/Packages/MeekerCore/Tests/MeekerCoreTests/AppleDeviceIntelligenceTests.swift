@@ -173,6 +173,14 @@ struct AppleDeviceIntelligenceTests {
         #expect(BiometricLockPreferenceStore.isEnabledInAppGroup(suiteName: sharedSuite) == false)
     }
 
+    @Test func biometricLockAlwaysEnforcesAppSwitcherRedactionWhenEnabled() {
+        #expect(BiometricLockPolicy.shouldHideInAppSwitcher(biometricLockEnabled: true, hideInAppSwitcherPreference: true))
+        #expect(BiometricLockPolicy.shouldHideInAppSwitcher(biometricLockEnabled: true, hideInAppSwitcherPreference: false))
+        #expect(BiometricLockPolicy.shouldHideInAppSwitcher(biometricLockEnabled: false, hideInAppSwitcherPreference: true))
+        // Negative control: disabling both allows user to opt out of switcher redaction.
+        #expect(!BiometricLockPolicy.shouldHideInAppSwitcher(biometricLockEnabled: false, hideInAppSwitcherPreference: false))
+    }
+
     @Test func visionOCRFormatterDropsLowConfidenceNoiseAndPreservesReadingOrder() {
         let observations: [AppleVisionOCRFormatter.Observation] = [
             .init(text: "  Whiteboard Notes  ", confidence: 0.94),

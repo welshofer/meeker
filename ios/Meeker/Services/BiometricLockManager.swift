@@ -13,6 +13,7 @@ final class BiometricLockManager {
     private(set) var policy: BiometricLockPolicy
     private(set) var isAuthenticating = false
     private(set) var lastError: String?
+    private(set) var biometryType: LABiometryType = .none
     private var deepLinkDispatcher: (@MainActor (URL) -> Void)?
     private var lockStateObserver: (@MainActor (Bool) -> Void)?
 
@@ -33,10 +34,7 @@ final class BiometricLockManager {
     }
 
     var biometryLabel: String {
-        let context = LAContext()
-        var error: NSError?
-        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
-        switch context.biometryType {
+        switch biometryType {
         case .faceID: return "Face ID"
         case .touchID: return "Touch ID"
         case .opticID: return "Optic ID"
@@ -45,14 +43,20 @@ final class BiometricLockManager {
     }
 
     var biometrySymbol: String {
-        let context = LAContext()
-        var error: NSError?
-        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
-        switch context.biometryType {
+        switch biometryType {
         case .faceID: return "faceid"
         case .touchID: return "touchid"
         case .opticID: return "opticid"
         default: return "lock.fill"
+        }
+    }
+
+    private func refreshBiometryType() {
+        let context = LAContext()
+        var error: NSError?
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+        if biometryType != context.biometryType {
+            biometryType = context.biometryType
         }
     }
 
@@ -64,6 +68,7 @@ final class BiometricLockManager {
         let shared = UserDefaults(suiteName: SharedStore.resolvedAppGroupIdentifier())
         let enabled = BiometricLockPreferenceStore.load(standard: .standard, shared: shared)
         self.policy = BiometricLockPolicy(isEnabled: enabled, graceIntervalSeconds: 5)
+        refreshBiometryType()
     }
 
     func setLockStateObserver(_ observer: @escaping @MainActor (Bool) -> Void) {
@@ -167,12 +172,14 @@ final class BiometricLockManager {
     }
 
     func noteWillEnterForeground() {
+        refreshBiometryType()
         let wasLocked = policy.isLocked
         policy.noteWillEnterForeground()
         notifyLockStateIfChanged(from: wasLocked)
     }
 
     func noteBecameActive() {
+        refreshBiometryType()
         let wasLocked = policy.isLocked
         policy.noteBecameActive()
         notifyLockStateIfChanged(from: wasLocked)
