@@ -190,13 +190,17 @@ export async function gdriveCreateFolder(token: string, folderName: string): Pro
   return (await gdriveEnsureFolder(token, folderName)).id;
 }
 
+export function escapeDriveQueryLiteral(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+}
+
 export async function gdriveEnsureFolder(
   token: string,
   folderName: string,
   parentId?: string,
 ): Promise<{ id: string; webViewLink: string }> {
-  const escapedName = folderName.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-  const parentClause = parentId ? ` and '${parentId.replace(/'/g, "\\'")}' in parents` : "";
+  const escapedName = escapeDriveQueryLiteral(folderName);
+  const parentClause = parentId ? ` and '${escapeDriveQueryLiteral(parentId)}' in parents` : "";
   const q = `name='${escapedName}' and mimeType='application/vnd.google-apps.folder' and trashed=false${parentClause}`;
   const found = await googleGet(
     `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,webViewLink)`,
@@ -785,5 +789,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.equal(taskBody({ title: "Maya" }, "update").due, undefined);
   assert.equal(taskBody({ title: "Maya", dueDate: "invalid" }, "update").due, undefined);
   assert.equal(toGcalDates({ title: "Fallback", start: "garbage", allDay: true }).start.date.length, 10);
+  assert.equal(escapeDriveQueryLiteral("folder\\'s\\path"), "folder\\\\\\'s\\\\path");
+  assert.equal(escapeDriveQueryLiteral("id' or '1'='1"), "id\\' or \\'1\\'=\\'1");
   console.log("workspace-tools self-check ✓");
 }

@@ -582,7 +582,13 @@ export function renderWorkbookFallbackHtml(spec: WorkbookSpec, style: ReportStyl
   if (spec.sources.length > 0) {
     const srcRows = spec.sources
       .slice(0, 25)
-      .map((s, idx) => `<tr><td>${idx + 1}</td><td>${escapeHtml(s.title || s.uri)}</td><td><a href="${escapeHtml(s.uri)}">${escapeHtml(s.uri)}</a></td></tr>`)
+      .map((s, idx) => {
+        const trimmedUri = String(s.uri || "").trim();
+        const safeUriCell = /^https?:\/\//i.test(trimmedUri)
+          ? `<a href="${escapeHtml(trimmedUri)}">${escapeHtml(trimmedUri)}</a>`
+          : escapeHtml(trimmedUri);
+        return `<tr><td>${idx + 1}</td><td>${escapeHtml(s.title || trimmedUri)}</td><td>${safeUriCell}</td></tr>`;
+      })
       .join("");
     sections.push(
       `<table><tr><th style="background:${palette.headerBgHex};color:${palette.headerFgHex};">#</th><th style="background:${palette.headerBgHex};color:${palette.headerFgHex};">Verified Source</th><th style="background:${palette.headerBgHex};color:${palette.headerFgHex};">URL</th></tr>${srcRows}</table>`,
@@ -1380,7 +1386,22 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   const fallbackHtml = renderWorkbookFallbackHtml(sampleSpec, "editorial");
   assert.ok(fallbackHtml.includes("2026 Electric SUV Comparison"));
   assert.ok(fallbackHtml.includes("Rivian R1S"));
-  assert.ok(fallbackHtml.includes("https://fueleconomy.gov/ev"));
+  assert.ok(fallbackHtml.includes('<a href="https://fueleconomy.gov/ev">https://fueleconomy.gov/ev</a>'));
+
+  // Negative control: javascript: and data: source URIs must never render as clickable <a href> links
+  const xssFallbackHtml = renderWorkbookFallbackHtml(
+    {
+      ...sampleSpec,
+      sources: [
+        { title: "Bad JS", uri: "javascript:alert(1)" },
+        { title: "Bad Data", uri: "data:text/html,<script>alert(1)</script>" },
+      ],
+    },
+    "editorial",
+  );
+  assert.ok(!xssFallbackHtml.includes('href="javascript:'), "javascript: URI must never emit href");
+  assert.ok(!xssFallbackHtml.includes('href="data:'), "data: URI must never emit href");
+  assert.ok(xssFallbackHtml.includes("javascript:alert(1)"), "Unsafe URI should still render as escaped plain text");
 
   const extracted = extractMarkdownTablesFallback(
     "## Pricing\n| Plan | Price |\n|---|---|\n| Starter | $19 |\n| Pro | $49 |",

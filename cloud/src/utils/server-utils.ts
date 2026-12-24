@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as chrono from "chrono-node";
 import type { RequestHandler } from "express";
-import type { AutonomyMode, BrandKit, Correction, WhitePaperReport, Word } from "../types";
+import type { ActionItemRecord, AutonomyMode, BrandKit, Correction, WhitePaperReport, Word } from "../types";
 
 export const CONFIDENCE_THRESHOLD = 0.7;
 
@@ -910,6 +910,31 @@ export interface RateLimitResult {
   resetEpochSeconds: number;
 }
 
+export function createKeyedSingleflight<T>(): (key: string, fn: () => Promise<T>) => Promise<T> {
+  const inFlight = new Map<string, Promise<T>>();
+  return (key: string, fn: () => Promise<T>): Promise<T> => {
+    const existing = inFlight.get(key);
+    if (existing) return existing;
+    const run = Promise.resolve().then(fn);
+    inFlight.set(key, run);
+    return run.finally(() => {
+      if (inFlight.get(key) === run) {
+        inFlight.delete(key);
+      }
+    });
+  };
+}
+
+export function shouldSkipDuplicateActionExecution(
+  latest: Pick<ActionItemRecord, "kind" | "status" | "externalId"> | null | undefined,
+): boolean {
+  if (!latest) return true;
+  if (isTerminalActionStatus(latest.status)) return true;
+  if (latest.kind === "calendarEvent" && latest.status === "scheduled" && Boolean(latest.externalId)) return true;
+  if (latest.kind === "task" && (latest.status === "created" || latest.status === "completed") && Boolean(latest.externalId)) return true;
+  return false;
+}
+
 /** Bounded sliding-window per-user rate limiter for expensive LLM / STT routes. */
 export class SlidingWindowRateLimiter {
   private readonly buckets = new Map<string, number[]>();
@@ -1529,6 +1554,38 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.equal(isValidIanaTimeZone(" UTC "), false);
   assert.equal(isValidIanaTimeZone("America/Los_Angeles\nX-Bad: 1"), false);
   assert.equal(isValidIanaTimeZone("A".repeat(65)), false);
+
+  // SEC-13: keyed singleflight coalescing, error recovery, and duplicate action-execution guard
+  const sf = createKeyedSingleflight<number>();
+  let sfRuns = 0;
+  const [sfA, sfB] = await Promise.all([
+    sf("u1:act_1", async () => {
+      sfRuns++;
+      await new Promise(r => setTimeout(r, 15));
+      return 42;
+    }),
+    sf("u1:act_1", async () => {
+      sfRuns++;
+      return 99;
+    }),
+  ]);
+  assert.equal(sfRuns, 1, "concurrent calls on same key must coalesce");
+  assert.equal(sfA, 42);
+  assert.equal(sfB, 42);
+  await assert.rejects(() => sf("u1:act_err", async () => { throw new Error("boom"); }), /boom/);
+  assert.equal(await sf("u1:act_err", async () => 7), 7, "rejected singleflight must clean up key for retry");
+
+  assert.equal(shouldSkipDuplicateActionExecution(null), true);
+  assert.equal(shouldSkipDuplicateActionExecution({ kind: "task", status: "dismissed", externalId: undefined }), true);
+  assert.equal(shouldSkipDuplicateActionExecution({ kind: "calendarEvent", status: "undone", externalId: undefined }), true);
+  assert.equal(shouldSkipDuplicateActionExecution({ kind: "calendarEvent", status: "scheduled", externalId: "gcal_1" }), true);
+  assert.equal(shouldSkipDuplicateActionExecution({ kind: "task", status: "created", externalId: "gtask_1" }), true);
+  assert.equal(shouldSkipDuplicateActionExecution({ kind: "task", status: "completed", externalId: "gtask_1" }), true);
+  // Negative controls: pending, failed, searchQuery, and unlinked items remain executable/retryable
+  assert.equal(shouldSkipDuplicateActionExecution({ kind: "task", status: "pending", externalId: undefined }), false);
+  assert.equal(shouldSkipDuplicateActionExecution({ kind: "task", status: "failed", externalId: undefined }), false);
+  assert.equal(shouldSkipDuplicateActionExecution({ kind: "calendarEvent", status: "failed", externalId: undefined }), false);
+  assert.equal(shouldSkipDuplicateActionExecution({ kind: "searchQuery", status: "completed", externalId: undefined }), false);
 
   console.log("server-utils self-check ✓");
   })().catch(err => {

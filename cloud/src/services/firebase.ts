@@ -22,6 +22,8 @@ import { emitUserSyncEvent } from "./sync-events";
 import { indexedMemory, memoryTerms, rankMemory, sessionMemory } from "./memory-search";
 import { deriveSessionTitle, isSameItem, safeSeg } from "../utils/server-utils";
 
+export const MAX_DEVICES_PER_USER = 10;
+
 export function briefingScheduleDocId(userId: string, deviceId: string): string {
   const devId = safeSeg(deviceId, "dev");
   const digest = crypto
@@ -991,8 +993,19 @@ export class InMemoryStore implements DataStore {
   }
 
   async upsertDevicePushRegistration(reg: DevicePushRegistration): Promise<DevicePushRegistration> {
-    const clean: DevicePushRegistration = { ...reg, updatedAt: new Date().toISOString() };
-    this.devices.set(this.sk(reg.userId, reg.deviceId), clean);
+    const devId = safeSeg(reg.deviceId, "dev");
+    const clean: DevicePushRegistration = { ...reg, deviceId: devId, updatedAt: new Date().toISOString() };
+    this.devices.set(this.sk(reg.userId, devId), clean);
+    const userDevices = [...this.devices.values()].filter(d => d.userId === reg.userId);
+    if (userDevices.length > MAX_DEVICES_PER_USER) {
+      const evictCandidates = userDevices
+        .filter(d => d.deviceId !== devId)
+        .sort((a, b) => (a.updatedAt || "").localeCompare(b.updatedAt || "") || a.deviceId.localeCompare(b.deviceId));
+      const excess = userDevices.length - MAX_DEVICES_PER_USER;
+      for (const old of evictCandidates.slice(0, excess)) {
+        this.devices.delete(this.sk(reg.userId, old.deviceId));
+      }
+    }
     return clean;
   }
 
@@ -1006,13 +1019,15 @@ export class InMemoryStore implements DataStore {
   }
 
   async markDeviceBriefingSent(userId: string, deviceId: string, ymd: string): Promise<void> {
-    const key = this.sk(userId, deviceId);
+    const devId = safeSeg(deviceId, "dev");
+    const key = this.sk(userId, devId);
     const cur = this.devices.get(key);
     if (cur) this.devices.set(key, { ...cur, lastBriefingDateYmd: ymd, updatedAt: new Date().toISOString() });
   }
 
   async deleteDevicePushRegistration(userId: string, deviceId: string): Promise<void> {
-    this.devices.delete(this.sk(userId, deviceId));
+    const devId = safeSeg(deviceId, "dev");
+    this.devices.delete(this.sk(userId, devId));
   }
 
   async upsertMeetingSession(meeting: MeetingSessionRecord): Promise<MeetingSessionRecord> {
@@ -2206,6 +2221,18 @@ export class FirestoreStore implements DataStore {
         this.deleteOwnedScheduleDoc(schedRef, reg.userId),
         this.deleteOwnedScheduleDoc(legacyRef, reg.userId),
       ]);
+    }
+    // Enforce per-user device registration cap so a single account cannot flood briefing_schedules.
+    const existingSnap = await this.userRef(reg.userId).collection("devices").limit(50).get().catch(() => null);
+    if (existingSnap && existingSnap.docs.length > MAX_DEVICES_PER_USER) {
+      const evictCandidates = existingSnap.docs
+        .map(d => ({ id: d.id, data: d.data() as Partial<DevicePushRegistration> }))
+        .filter(d => d.id !== devId)
+        .sort((a, b) => (a.data.updatedAt || "").localeCompare(b.data.updatedAt || "") || a.id.localeCompare(b.id));
+      const excess = existingSnap.docs.length - MAX_DEVICES_PER_USER;
+      await Promise.all(
+        evictCandidates.slice(0, excess).map(old => this.deleteDevicePushRegistration(reg.userId, old.id)),
+      );
     }
     return clean;
   }
@@ -4220,6 +4247,38 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
           tzNow,
         );
         assert.equal(tzSnapshot.completedTodayCount, 1, "completedTodayCount must evaluate updatedAt in prefs.timeZone");
+
+        // SEC-13: Per-user device cap (MAX_DEVICES_PER_USER = 10) evicts oldest devices & their briefing_schedules in BOTH stores
+        for (let i = 0; i < MAX_DEVICES_PER_USER + 2; i++) {
+          const id = `dev_cap_${String(i).padStart(2, "0")}`;
+          const reg: DevicePushRegistration = {
+            deviceId: id,
+            userId: "u_devcap",
+            platform: "ios",
+            apnsToken: `tok_${i}`,
+            environment: "production",
+            timeZone: "UTC",
+            morningBriefingEnabled: true,
+            morningBriefingHour: 7,
+            morningBriefingMinute: 30,
+            updatedAt: new Date(Date.UTC(2026, 11, 1, 0, i, 0)).toISOString(),
+          };
+          await store.upsertDevicePushRegistration(reg);
+          await fsStore.upsertDevicePushRegistration(reg);
+          // Backdate the oldest two docs so deterministic eviction picks dev_cap_00 and dev_cap_01 cleanly.
+          if (i < 2) {
+            const oldTs = `2026-01-0${i + 1}T00:00:00.000Z`;
+            const fsKey = `users/u_devcap/devices/${id}`;
+            if (docs.has(fsKey)) docs.set(fsKey, { ...docs.get(fsKey), updatedAt: oldTs });
+          }
+        }
+        const memCappedDevices = await store.listDevicePushRegistrations("u_devcap");
+        assert.equal(memCappedDevices.length, MAX_DEVICES_PER_USER, "InMemoryStore must enforce MAX_DEVICES_PER_USER");
+        const fsCappedDevices = await fsStore.listDevicePushRegistrations("u_devcap");
+        assert.equal(fsCappedDevices.length, MAX_DEVICES_PER_USER, "FirestoreStore must enforce MAX_DEVICES_PER_USER");
+        assert.equal(docs.has(`briefing_schedules/${briefingScheduleDocId("u_devcap", "dev_cap_00")}`), false, "Evicted oldest device must be removed from briefing_schedules");
+        assert.equal(docs.has(`briefing_schedules/${briefingScheduleDocId("u_devcap", "dev_cap_01")}`), false, "Evicted second-oldest device must be removed from briefing_schedules");
+        assert.equal(docs.has(`briefing_schedules/${briefingScheduleDocId("u_devcap", "dev_cap_11")}`), true, "Newest device must remain in briefing_schedules");
       }
     }
 
