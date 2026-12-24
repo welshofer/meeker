@@ -187,6 +187,8 @@ final class MeekerMediaCache {
     static let maxVideoThumbDiskBytes: Int64 = 40 * 1024 * 1024
     static let maxAudioDiskBytes: Int64 = 120 * 1024 * 1024
     static let maxWhitePaperDiskBytes: Int64 = 80 * 1024 * 1024
+    static let maxTemporaryExportsDiskBytes: Int64 = 60 * 1024 * 1024
+    static let maxTemporaryBackupsDiskBytes: Int64 = 25 * 1024 * 1024
 
     private static let minPruneInterval: TimeInterval = 30
     private nonisolated static let targetHeadroomRatio: Double = 0.80
@@ -227,24 +229,30 @@ final class MeekerMediaCache {
     }
 
     /// Schedules background LRU pruning across all known Meeker media cache directories
-    /// inside `Caches`.
+    /// inside `Caches` and temporary share/backup directories inside `tmp`.
     func pruneAllKnownCachesInBackground() {
-        guard let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
-            return
+        if let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let knownCaches: [(folder: String, maxBytes: Int64)] = [
+                ("MeekerVideos", Self.maxVideoDiskBytes),
+                ("MeekerInfographics", Self.maxInfographicDiskBytes),
+                ("MeekerVideoThumbs", Self.maxVideoThumbDiskBytes),
+                ("MeekerFullAudio", Self.maxAudioDiskBytes),
+                ("MeekerAudioCache", 40 * 1024 * 1024),
+                ("meeker-whitepapers", Self.maxWhitePaperDiskBytes),
+            ]
+            for entry in knownCaches {
+                let dir = cachesDir.appendingPathComponent(entry.folder, isDirectory: true)
+                scheduleDiskPrune(directory: dir, maxBytes: entry.maxBytes)
+            }
         }
-        let knownCaches: [(folder: String, maxBytes: Int64)] = [
-            ("MeekerVideos", Self.maxVideoDiskBytes),
-            ("MeekerInfographics", Self.maxInfographicDiskBytes),
-            ("MeekerVideoThumbs", Self.maxVideoThumbDiskBytes),
-            ("MeekerFullAudio", Self.maxAudioDiskBytes),
-            ("MeekerAudioCache", 40 * 1024 * 1024),
-            ("meeker-whitepapers", Self.maxWhitePaperDiskBytes),
-            ("meeker-exports", 60 * 1024 * 1024),
-        ]
-        for entry in knownCaches {
-            let dir = cachesDir.appendingPathComponent(entry.folder, isDirectory: true)
-            scheduleDiskPrune(directory: dir, maxBytes: entry.maxBytes)
-        }
+        scheduleDiskPrune(
+            directory: TemporaryExport.exportsRootDirectory,
+            maxBytes: Self.maxTemporaryExportsDiskBytes
+        )
+        scheduleDiskPrune(
+            directory: MeekerBackupCodec.backupsRootDirectory,
+            maxBytes: Self.maxTemporaryBackupsDiskBytes
+        )
     }
 
     private func enqueueDiskPruneNow(directory: URL, key: String, maxBytes: Int64) {

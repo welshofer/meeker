@@ -91,6 +91,11 @@ public enum MeekerBackupCodec {
         }
     }
 
+    public static var backupsRootDirectory: URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("MeekerBackups", isDirectory: true)
+    }
+
     public static func writeTemporaryBackupFile(
         sessions: [MeekerSession],
         actionItems: [ActionItem],
@@ -104,12 +109,20 @@ public enum MeekerBackupCodec {
             preferences: preferences,
             exportedAt: exportedAt
         )
-        let baseDir = directory ?? FileManager.default.temporaryDirectory
-            .appendingPathComponent("MeekerBackups", isDirectory: true)
+        let usingDefaultDir = (directory == nil)
+        let baseDir = directory ?? backupsRootDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
         let fileURL = baseDir.appendingPathComponent("Meeker-Backup-\(DateFormatting.ymdString(exportedAt)).json")
-        try data.write(to: fileURL, options: [.atomic])
-        return fileURL
+        do {
+            try data.write(to: fileURL, options: AppleDataProtection.cacheWriteOptions)
+            AppleDataProtection.applyProtection(to: fileURL, excludeFromBackup: true)
+            return fileURL
+        } catch {
+            if usingDefaultDir {
+                try? FileManager.default.removeItem(at: baseDir)
+            }
+            throw error
+        }
     }
 }
 

@@ -556,8 +556,10 @@ struct WhitePaperFigureLightboxSheet: View {
     }
 
     private func writeTempShareAsset(payload: WhitePaperAssetPayload, fileName: String) -> URL? {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("meeker-exports", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let mime = payload.mimeType.lowercased()
+        let fallbackExt = mime.contains("svg") ? "svg"
+            : (mime.contains("jpeg") || mime.contains("jpg")) ? "jpg"
+            : "png"
 
         let rawBase = (fileName as NSString).lastPathComponent
         let cleaned = rawBase
@@ -565,26 +567,15 @@ struct WhitePaperFigureLightboxSheet: View {
             .trimmingCharacters(in: CharacterSet(charactersIn: "."))
         let safeName: String
         if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
-            let mime = payload.mimeType.lowercased()
-            let ext = mime.contains("svg") ? "svg"
-                : (mime.contains("jpeg") || mime.contains("jpg")) ? "jpg"
-                : "png"
-            safeName = "figure.\(ext)"
+            safeName = "figure.\(fallbackExt)"
         } else {
-            safeName = cleaned
+            let ext = (cleaned as NSString).pathExtension
+            if ext.isEmpty || ext.utf8.count >= 32 {
+                safeName = "\(cleaned).\(fallbackExt)"
+            } else {
+                safeName = cleaned
+            }
         }
-
-        let url = dir.appendingPathComponent(safeName, isDirectory: false)
-        let dirPath = dir.standardizedFileURL.path
-        let dirPrefix = dirPath.hasSuffix("/") ? dirPath : dirPath + "/"
-        guard url.standardizedFileURL.path.hasPrefix(dirPrefix) else {
-            return nil
-        }
-        do {
-            try payload.data.write(to: url, options: [.atomic])
-            return url
-        } catch {
-            return nil
-        }
+        return try? TemporaryExport.write(payload.data, filename: safeName)
     }
 }
