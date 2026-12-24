@@ -127,6 +127,15 @@ public struct BiometricLockPolicy: Equatable, Sendable {
         return !isLocked
     }
 
+    /// App-switcher snapshots must always be redacted when biometric lock is enabled so notes
+    /// cannot leak during the short background grace window, even if the separate switcher toggle is off.
+    public static func shouldHideInAppSwitcher(
+        biometricLockEnabled: Bool,
+        hideInAppSwitcherPreference: Bool
+    ) -> Bool {
+        biometricLockEnabled || hideInAppSwitcherPreference
+    }
+
     public mutating func setEnabled(_ enabled: Bool) {
         isEnabled = enabled
         if !enabled {

@@ -213,7 +213,11 @@ final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
         }
         let leaving = notification.name == UIScene.willDeactivateNotification
             || notification.name == UIScene.didEnterBackgroundNotification
-        let hide = leaving && (UserDefaults.standard.object(forKey: Self.switcherKey) as? Bool ?? true)
+        let hidePreference = UserDefaults.standard.object(forKey: Self.switcherKey) as? Bool ?? true
+        let hide = leaving && BiometricLockPolicy.shouldHideInAppSwitcher(
+            biometricLockEnabled: BiometricLockManager.shared.isEnabled,
+            hideInAppSwitcherPreference: hidePreference
+        )
         UIView.performWithoutAnimation {
             for window in scene.windows {
                 let existing = window.subviews.first { $0 is SwitcherCover }
@@ -481,6 +485,7 @@ struct MeekerApp: App {
     @State private var model = MeekerAppModel()
     @State private var darwinNotifier = AppleDarwinNotifier()
     @State private var biometricLock = BiometricLockManager.shared
+    @State private var hasStartedUnlockedSession = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -536,7 +541,10 @@ struct MeekerApp: App {
 
         WindowGroup("Conversation", id: AppleWindowSceneID.memoryConversation, for: String.self) { $sessionId in
             Group {
-                if let validId = AppleWindowSceneID.validatedSessionID(sessionId) {
+                if biometricLock.isLocked {
+                    BiometricLockShieldView(biometricLock: biometricLock)
+                        .transition(.opacity)
+                } else if let validId = AppleWindowSceneID.validatedSessionID(sessionId) {
                     MemoryConversationWindowView(model: model, sessionId: validId)
                 } else {
                     ContentUnavailableView(
@@ -547,12 +555,6 @@ struct MeekerApp: App {
             }
             .environment(model)
             .modifier(WorkspaceStyle())
-            .overlay {
-                if biometricLock.isLocked {
-                    BiometricLockShieldView(biometricLock: biometricLock)
-                        .transition(.opacity)
-                }
-            }
         }
     }
 
@@ -691,8 +693,6 @@ struct MeekerApp: App {
                 }
                 LiveActivityManager.shared.reconcileOrphanedActivities()
                 darwinNotifier.startObserving()
-                await MeekerNotificationManager.shared.registerForRemoteNotificationsIfAuthorized()
-                model.syncMorningBriefingLocally()
                 #if DEBUG
                 let args = ProcessInfo.processInfo.arguments
                 if let idx = args.firstIndex(of: "--open-url"), idx + 1 < args.count,
@@ -700,9 +700,19 @@ struct MeekerApp: App {
                     routeDeepLink(launchURL)
                 }
                 #endif
-                await model.checkCloudHealthAndSync()
-                model.resolveProjectLink()
-                model.startLiveSyncStream()
+            }
+            .task(id: biometricLock.isLocked) {
+                guard !biometricLock.isLocked else { return }
+                if !hasStartedUnlockedSession {
+                    hasStartedUnlockedSession = true
+                    await MeekerNotificationManager.shared.registerForRemoteNotificationsIfAuthorized()
+                    model.syncMorningBriefingLocally()
+                    await model.checkCloudHealthAndSync()
+                    model.resolveProjectLink()
+                    model.startLiveSyncStream()
+                } else {
+                    model.handleAppBecameActive()
+                }
             }
             .onOpenURL { url in
                 routeDeepLink(url)
@@ -744,13 +754,20 @@ struct MeekerApp: App {
                 case .active:
                     biometricLock.noteBecameActive()
                     BiometricLockWindowCoordinator.shared.sync(isLocked: biometricLock.isLocked)
-                    model.handleAppBecameActive()
+                    if !biometricLock.isLocked && hasStartedUnlockedSession {
+                        model.handleAppBecameActive()
+                    }
                 case .inactive:
                     break
                 case .background:
-                    biometricLock.noteDidEnterBackground()
-                    model.stopLiveSyncStream()
                     model.checkpointActiveDraft()
+                    let anyForeground = UIApplication.shared.connectedScenes.contains {
+                        $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive
+                    }
+                    if !anyForeground {
+                        biometricLock.noteDidEnterBackground()
+                        model.stopLiveSyncStream()
+                    }
                 @unknown default:
                     break
                 }
