@@ -83,7 +83,8 @@ struct CalendarNotice: View {
                   systemImage: "calendar.badge.exclamationmark").font(.subheadline.weight(.medium))
             if status == .denied || status == .restricted {
                 if let url = URL(string: UIApplication.openSettingsURLString) {
-                    Link("Open iOS Settings", destination: url)
+                    Link(MeekerPlatform.openSettingsTitle, destination: url)
+                        .frame(minHeight: 44)
                 }
             } else {
                 Button(model.preferences.syncAppleCalendar ? "Connect Apple Calendar" : "Turn on Calendar sync") {

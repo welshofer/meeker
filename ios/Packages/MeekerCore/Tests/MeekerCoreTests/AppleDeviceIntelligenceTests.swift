@@ -888,4 +888,19 @@ struct AppleDeviceIntelligenceTests {
         let sanitized = CadenceBarMetrics.barHeight(count: 1, maxCount: 2, minHeight: .nan, maxHeight: -10)
         #expect(sanitized.isFinite && sanitized >= 6.0 && sanitized <= 40.0)
     }
+
+    @Test func applePlatformCopyAdaptsSettingsTerminologyForMacAndIOS() {
+        #expect(ApplePlatformCopy.settingsAppName(isMac: false) == "iOS Settings")
+        #expect(ApplePlatformCopy.openSettingsTitle(isMac: false) == "Open iOS Settings")
+        #expect(ApplePlatformCopy.openSettingsHint(isMac: false) == "Opens iOS Settings")
+
+        #expect(ApplePlatformCopy.settingsAppName(isMac: true) == "System Settings")
+        #expect(ApplePlatformCopy.openSettingsTitle(isMac: true) == "Open System Settings")
+        #expect(ApplePlatformCopy.openSettingsHint(isMac: true) == "Opens System Settings")
+
+        // Negative control: Mac copy must never leak "iOS".
+        #expect(!ApplePlatformCopy.settingsAppName(isMac: true).contains("iOS"))
+        #expect(!ApplePlatformCopy.openSettingsTitle(isMac: true).contains("iOS"))
+        #expect(!ApplePlatformCopy.openSettingsHint(isMac: true).contains("iOS"))
+    }
 }
