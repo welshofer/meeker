@@ -1821,7 +1821,7 @@ final class MeekerAppModel {
         guard let session = activeFocusSession, await saveFocus(nil),
               let item = actionItems.first(where: { $0.id == session.itemId }),
               item.kind == .task, item.status == .created else { return }
-        await toggleTaskCompleted(item)
+        await toggleTaskCompleted(item, playFocusCompletionHaptic: true)
     }
 
     private static func isLegacyOfflineStubAnswer(_ text: String?) -> Bool {
@@ -3539,6 +3539,7 @@ final class MeekerAppModel {
                 if let index = actionItems.firstIndex(where: { $0.id == item.id }) {
                     actionItems[index].conflictWarning = overlap.warning
                 }
+                MeekerHaptics.scheduleConflict()
                 showToast("This time overlaps \(overlap.conflictingTitle). Choose another time.")
                 return
             }
@@ -3804,10 +3805,18 @@ final class MeekerAppModel {
         showToast(updated.error ?? approvalToast(for: updated))
     }
 
-    func toggleTaskCompleted(_ item: ActionItem, syncToEventKit: Bool = true) async {
+    func toggleTaskCompleted(
+        _ item: ActionItem,
+        syncToEventKit: Bool = true,
+        playFocusCompletionHaptic: Bool = false
+    ) async {
         let nextCompleted = item.status != .completed
         if nextCompleted {
-            MeekerHaptics.actionApproved()
+            if playFocusCompletionHaptic {
+                MeekerHaptics.focusCompleted()
+            } else {
+                MeekerHaptics.actionApproved()
+            }
         } else {
             MeekerHaptics.taskCompleted()
         }

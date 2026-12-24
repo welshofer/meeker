@@ -8,24 +8,58 @@ enum MeekerHaptics {
     static var isEnabled: Bool = true
 
     static func recordingStarted() {
-        guard isEnabled else { return }
+        guard isEnabled else {
+            AppleHapticsEngine.shared.stopEngine()
+            return
+        }
+        guard !AppleHapticsEngine.shared.play(.voiceStart) else { return }
         let gen = UIImpactFeedbackGenerator(style: .medium)
         gen.prepare()
         gen.impactOccurred()
     }
 
     static func recordingStopped() {
-        guard isEnabled else { return }
+        guard isEnabled else {
+            AppleHapticsEngine.shared.stopEngine()
+            return
+        }
+        guard !AppleHapticsEngine.shared.play(.voiceStop) else { return }
         let gen = UIImpactFeedbackGenerator(style: .soft)
         gen.prepare()
         gen.impactOccurred()
     }
 
     static func actionApproved() {
-        guard isEnabled else { return }
+        guard isEnabled else {
+            AppleHapticsEngine.shared.stopEngine()
+            return
+        }
+        guard !AppleHapticsEngine.shared.play(.actionApproved) else { return }
         let gen = UINotificationFeedbackGenerator()
         gen.prepare()
         gen.notificationOccurred(.success)
+    }
+
+    static func focusCompleted() {
+        guard isEnabled else {
+            AppleHapticsEngine.shared.stopEngine()
+            return
+        }
+        guard !AppleHapticsEngine.shared.play(.focusComplete) else { return }
+        let gen = UINotificationFeedbackGenerator()
+        gen.prepare()
+        gen.notificationOccurred(.success)
+    }
+
+    static func scheduleConflict() {
+        guard isEnabled else {
+            AppleHapticsEngine.shared.stopEngine()
+            return
+        }
+        guard !AppleHapticsEngine.shared.play(.scheduleConflict) else { return }
+        let gen = UINotificationFeedbackGenerator()
+        gen.prepare()
+        gen.notificationOccurred(.warning)
     }
 
     static func taskCompleted() {

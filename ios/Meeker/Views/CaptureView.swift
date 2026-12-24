@@ -1397,7 +1397,15 @@ private struct ScheduleProposal: View {
             .frame(maxWidth: .infinity, alignment: .leading).padding(20)
             .navigationTitle("Schedule \(item.title)").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Cancel") { dismiss() } }
-            .task { assessment = await model.scheduleConflict(for: item); checked = true }
+            .task {
+                let found = await model.scheduleConflict(for: item)
+                guard !Task.isCancelled else { return }
+                assessment = found
+                checked = true
+                if found != nil {
+                    MeekerHaptics.scheduleConflict()
+                }
+            }
             .sheet(isPresented: $editing) {
                 EditActionSheet(item: item, onSave: { model.saveEditedAction($0); dismiss() })
             }

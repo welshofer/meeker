@@ -316,6 +316,49 @@ public enum AppleHapticSignature: String, CaseIterable, Sendable, Equatable {
     }
 }
 
+/// Deterministic one-shot latch so a Focus timer plays `.focusComplete` exactly once
+/// when a live countdown crosses `00:00`, never buzzing on initial open of an already-finished
+/// timer or repeated SwiftUI redraws, while re-arming if the user extends or restarts the timer.
+public struct FocusCompletionHapticLatch: Equatable, Sendable {
+    public struct Key: Equatable, Hashable, Sendable {
+        public let sessionId: String
+        public let totalDurationSeconds: Int
+
+        public init(sessionId: String, totalDurationSeconds: Int) {
+            self.sessionId = sessionId
+            self.totalDurationSeconds = totalDurationSeconds
+        }
+    }
+
+    private var lastKey: Key?
+    private var lastWasFinished = false
+
+    public init() {}
+
+    /// Records the finished state for `(sessionId, totalDurationSeconds)`.
+    /// Returns `true` strictly on a `false -> true` transition for the same key.
+    public mutating func observe(
+        sessionId: String,
+        totalDurationSeconds: Int,
+        isFinished: Bool
+    ) -> Bool {
+        let key = Key(sessionId: sessionId, totalDurationSeconds: totalDurationSeconds)
+        if lastKey != key {
+            lastKey = key
+            lastWasFinished = isFinished
+            return false
+        }
+        let transitionedToFinished = !lastWasFinished && isFinished
+        lastWasFinished = isFinished
+        return transitionedToFinished
+    }
+
+    public mutating func reset() {
+        lastKey = nil
+        lastWasFinished = false
+    }
+}
+
 /// Centralized policy for honoring Apple's system-wide Reduce Motion accessibility preference.
 public enum AppleMotionPolicy {
     public static func shouldAnimate(reduceMotion: Bool) -> Bool {

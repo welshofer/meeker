@@ -1545,10 +1545,17 @@ private struct FocusDial: View {
 }
 
 private struct FocusSessionView: View {
+    private struct CompletionObservation: Equatable {
+        let id: String
+        let totalDurationSeconds: Int
+        let isFinished: Bool
+    }
+
     let model: MeekerAppModel
     @Environment(\.dismiss) private var dismiss
     @State private var choosingDuration = false
     @State private var needsPermission = false
+    @State private var completionHapticLatch = FocusCompletionHapticLatch()
     @Environment(\.openURL) private var openURL
 
     private func bell(_ session: FocusSessionState) -> some View {
@@ -1627,6 +1634,11 @@ private struct FocusSessionView: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 620)
             FocusClock(session: session) { date in
+                let sample = CompletionObservation(
+                    id: session.id.uuidString,
+                    totalDurationSeconds: session.totalDurationSeconds,
+                    isFinished: session.isFinished(at: date)
+                )
                 VStack(spacing: wide ? 28 : 18) {
                     FocusDial(session: session, date: date)
                         .frame(maxWidth: wide ? 430 : 290)
@@ -1636,6 +1648,15 @@ private struct FocusSessionView: View {
                         VStack { controls(session, date: date) }
                     }
                     .buttonStyle(.bordered).controlSize(.large)
+                }
+                .onChange(of: sample, initial: true) { _, next in
+                    if completionHapticLatch.observe(
+                        sessionId: next.id,
+                        totalDurationSeconds: next.totalDurationSeconds,
+                        isFinished: next.isFinished
+                    ) {
+                        MeekerHaptics.focusCompleted()
+                    }
                 }
             }
             VStack(spacing: 12) {
@@ -1915,6 +1936,7 @@ private struct PlanComposer: View {
             if let check = await model.scheduleConflict(for: item) {
                 saving = false
                 conflict = check
+                MeekerHaptics.scheduleConflict()
             } else { save(approve: true) }
         }
     }
