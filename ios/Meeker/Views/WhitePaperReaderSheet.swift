@@ -1196,6 +1196,7 @@ private struct WhitePaperReaderMetricsGrid: View {
 // MARK: - Collapsible & Scrollable Table of Contents
 
 private struct WhitePaperReaderTOCSection: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let jumpSections: [MarkdownSectionSlice]
     let sourcesCount: Int
     let onJumpToSection: (String) -> Void
@@ -1207,7 +1208,7 @@ private struct WhitePaperReaderTOCSection: View {
         VStack(alignment: .leading, spacing: 9) {
             Button {
                 MeekerHaptics.lightTap()
-                withAnimation(.snappy(duration: 0.22)) {
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                     isExpanded.toggle()
                 }
             } label: {
@@ -1422,6 +1423,7 @@ private struct WhitePaperReaderSectionSliceView: View {
 // MARK: - Grounded Sources Card
 
 private struct WhitePaperReaderSourcesCard: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let sources: [GroundingSource]
     @State private var copiedSources = false
     @State private var showAllSources = false
@@ -1505,7 +1507,7 @@ private struct WhitePaperReaderSourcesCard: View {
             if sources.count > Self.collapsedLimit {
                 Button {
                     MeekerHaptics.lightTap()
-                    withAnimation(.snappy(duration: 0.22)) {
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                         showAllSources.toggle()
                     }
                 } label: {

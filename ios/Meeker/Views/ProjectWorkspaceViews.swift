@@ -258,6 +258,7 @@ private enum WorkspaceFormatters {
 // MARK: - 1. Today Jump-Back Shelf (Exported)
 
 struct RecentArtifactsShelfView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let artifacts: [UnifiedArtifactDescriptor]
     let onTapArtifact: (UnifiedArtifactDescriptor) -> Void
     let loadThumbnail: (_ reportId: String, _ assetId: String) async -> UIImage?
@@ -281,7 +282,7 @@ struct RecentArtifactsShelfView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Button {
                     MeekerHaptics.lightTap()
-                    withAnimation(.snappy(duration: 0.22)) {
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                         isCollapsed.toggle()
                     }
                 } label: {
@@ -1432,6 +1433,7 @@ struct ProjectWorkspaceSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let item: ActionItem
     let initialLaunch: ProjectWorkspaceInitialLaunch
@@ -1567,7 +1569,7 @@ struct ProjectWorkspaceSheet: View {
                         onCloseSidePane: {
                             startWithVoice = false
                             focusSidePaneOnOpen = false
-                            withAnimation(.snappy(duration: 0.22)) {
+                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                                 showChatInspector = false
                             }
                         },
@@ -1626,7 +1628,7 @@ struct ProjectWorkspaceSheet: View {
                             MeekerHaptics.lightTap()
                             startWithVoice = false
                             focusSidePaneOnOpen = false
-                            withAnimation(.snappy(duration: 0.22)) {
+                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                                 showChatInspector.toggle()
                             }
                         } label: {
@@ -1818,7 +1820,7 @@ struct ProjectWorkspaceSheet: View {
                             if showInlineStudioCTA {
                                 Button {
                                     MeekerHaptics.lightTap()
-                                    withAnimation(.snappy(duration: 0.22)) {
+                                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                                         selectedTab = .studio
                                     }
                                 } label: {
@@ -1864,7 +1866,7 @@ struct ProjectWorkspaceSheet: View {
                     if canSplitChat {
                         startWithVoice = false
                         focusSidePaneOnOpen = true
-                        withAnimation(.snappy(duration: 0.22)) {
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                             showChatInspector = true
                         }
                         chatFocusTrigger += 1
@@ -1881,7 +1883,7 @@ struct ProjectWorkspaceSheet: View {
                     if canSplitChat {
                         startWithVoice = true
                         focusSidePaneOnOpen = false
-                        withAnimation(.snappy(duration: 0.22)) {
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                             showChatInspector = true
                         }
                         chatVoiceTrigger += 1
@@ -1899,7 +1901,7 @@ struct ProjectWorkspaceSheet: View {
             if selectedTab != .studio {
                 Button {
                     MeekerHaptics.lightTap()
-                    withAnimation(.snappy(duration: 0.22)) {
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                         selectedTab = .studio
                     }
                 } label: {
@@ -1964,7 +1966,7 @@ struct ProjectWorkspaceSheet: View {
                 },
                 onOpenStudio: {
                     MeekerHaptics.lightTap()
-                    withAnimation(.snappy(duration: 0.22)) {
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                         selectedTab = .studio
                     }
                 },
@@ -1988,7 +1990,7 @@ struct ProjectWorkspaceSheet: View {
                 },
                 onOpenArtifacts: {
                     MeekerHaptics.lightTap()
-                    withAnimation(.snappy(duration: 0.22)) {
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                         selectedStudioFilter = nil
                         selectedTab = .artifacts
                     }
@@ -3901,6 +3903,7 @@ private struct WorkspaceStudioTabView: View {
 }
 
 private struct StudioLiveProgressStrip: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let jobs: [WorkspaceRunningJob]
 
     var body: some View {
@@ -3940,7 +3943,7 @@ private struct StudioLiveProgressStrip: View {
 
                     ProgressView(value: Double(job.progress), total: 100)
                         .tint(job.accent)
-                        .animation(.easeInOut(duration: 0.3), value: job.progress)
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: job.progress)
 
                     Text(job.stage)
                         .font(.caption2)
@@ -4320,6 +4323,7 @@ private struct WorkspaceSourcesTabView: View {
 }
 
 private struct WorkspaceUserSourcesSection: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let sources: [UserSourceAttachment]
     let onTapImportSource: () -> Void
     let onDeleteSource: (String) -> Void
@@ -4397,7 +4401,7 @@ private struct WorkspaceUserSourcesSection: View {
                             isExpanded: expandedIds.contains(source.id),
                             onToggleExpand: {
                                 MeekerHaptics.lightTap()
-                                withAnimation(.snappy(duration: 0.22)) {
+                                withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                                     if expandedIds.contains(source.id) {
                                         expandedIds.remove(source.id)
                                     } else {

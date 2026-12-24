@@ -575,4 +575,17 @@ struct AppleDeviceIntelligenceTests {
         )
         #expect((macWidgetsPlist["com.apple.security.app-sandbox"] as? Bool) == true)
     }
+
+    @Test func motionPolicyHonorsReduceMotionAndClampsInvalidDurations() {
+        #expect(AppleMotionPolicy.shouldAnimate(reduceMotion: false))
+        #expect(!AppleMotionPolicy.shouldAnimate(reduceMotion: true))
+        #expect(AppleMotionPolicy.effectiveDuration(0.22, reduceMotion: false) == 0.22)
+
+        // Negative controls: Reduce Motion forces 0.0, and negative/zero/non-finite durations clamp to 0.0.
+        #expect(AppleMotionPolicy.effectiveDuration(0.35, reduceMotion: true) == 0)
+        #expect(AppleMotionPolicy.effectiveDuration(0, reduceMotion: false) == 0)
+        #expect(AppleMotionPolicy.effectiveDuration(-0.2, reduceMotion: false) == 0)
+        #expect(AppleMotionPolicy.effectiveDuration(.nan, reduceMotion: false) == 0)
+        #expect(AppleMotionPolicy.effectiveDuration(.infinity, reduceMotion: false) == 0)
+    }
 }

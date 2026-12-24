@@ -166,6 +166,7 @@ private struct ThemeTriSwatch: View {
 // MARK: - 1. Multi-Variant Infographic Gallery View
 
 struct InfographicVariantGalleryView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let reportId: String
     let variants: [InfographicVariant]
     @Binding var activeVariantId: String?
@@ -411,7 +412,7 @@ struct InfographicVariantGalleryView: View {
                         let isSelected = variant.id == activeVariant?.id
                         Button {
                             MeekerHaptics.lightTap()
-                            withAnimation(.snappy(duration: 0.22)) {
+                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                                 activeVariantId = variant.id
                             }
                         } label: {
@@ -896,6 +897,7 @@ private struct InfographicVariantThumb: View {
 // MARK: - 2. Fullscreen Multi-Variant Infographic Lightbox
 
 struct MultiVariantInfographicLightbox: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let reportId: String
     let variants: [InfographicVariant]
     let initialVariantId: String?
@@ -1056,7 +1058,7 @@ struct MultiVariantInfographicLightbox: View {
 
             if currentZoomScale > 1.05 {
                 Button {
-                    withAnimation(.snappy) {
+                    withAnimation(reduceMotion ? nil : .snappy) {
                         currentZoomScale = 1.0
                         zoomResetToken = UUID()
                     }
@@ -1301,6 +1303,7 @@ struct MultiVariantInfographicLightbox: View {
 }
 
 private struct LightboxVariantZoomPage: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let reportId: String
     let variant: InfographicVariant
     let isActive: Bool
@@ -1352,7 +1355,7 @@ private struct LightboxVariantZoomPage: View {
                             }
                     )
                     .onTapGesture(count: 2) {
-                        withAnimation(.snappy) {
+                        withAnimation(reduceMotion ? nil : .snappy) {
                             if scale > 1.1 {
                                 resetZoom(animated: false)
                             } else {
@@ -1441,7 +1444,7 @@ private struct LightboxVariantZoomPage: View {
             if isActive { activeZoomScale = 1.0 }
         }
         if animated {
-            withAnimation(.snappy) { apply() }
+            withAnimation(reduceMotion ? nil : .snappy) { apply() }
         } else {
             apply()
         }

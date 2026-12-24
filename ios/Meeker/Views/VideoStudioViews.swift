@@ -299,6 +299,7 @@ private struct VideoThemeTriSwatch: View {
 // MARK: - 1. Main Video Studio Card View
 
 struct VideoStudioCardView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     nonisolated static let videoAccent = Color(red: 0.82, green: 0.22, blue: 0.36)
     nonisolated static let parallaxAccent = Color(red: 0.44, green: 0.30, blue: 0.86)
 
@@ -429,7 +430,7 @@ struct VideoStudioCardView: View {
                     accent: accent,
                     onSelectVariant: { variantId in
                         MeekerHaptics.lightTap()
-                        withAnimation(.snappy(duration: 0.22)) {
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                             onSelectVariant(variantId)
                         }
                     },
@@ -778,6 +779,7 @@ private struct VideoStudioHeaderView: View {
 // MARK: - 3. Live Generation Progress Banner
 
 private struct VideoStudioProgressBanner: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let status: WhitePaperVideoStatus
     let progress: Int
     let stageText: String
@@ -824,7 +826,7 @@ private struct VideoStudioProgressBanner: View {
 
             ProgressView(value: Double(clampedProgress), total: 100)
                 .tint(accent)
-                .animation(.easeInOut(duration: 0.35), value: clampedProgress)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: clampedProgress)
 
             Text(stageText)
                 .font(.caption2.weight(.semibold))
@@ -2081,6 +2083,7 @@ struct MeekerVideoPlayerSheet: View {
 }
 
 private struct VideoPlayerChapterStrip: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let chapters: [VideoChapter]
     let currentTime: Double
     let onSelectChapter: (VideoChapter) -> Void
@@ -2168,7 +2171,7 @@ private struct VideoPlayerChapterStrip: View {
                 }
                 .onChange(of: activeChapter?.id) { _, newId in
                     guard let newId else { return }
-                    withAnimation(.easeInOut(duration: 0.25)) {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
                         proxy.scrollTo(newId, anchor: .center)
                     }
                 }
