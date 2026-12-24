@@ -35,3 +35,47 @@ extension CloudSettings {
         googleRefreshToken = nil
     }
 }
+
+/// Deterministic privacy cleanup helpers executed at account sign-out and direct account-switch boundaries.
+public enum AccountBoundaryCleanup {
+    public static let transientAudioPrefixes: [String] = [
+        "meeker_capture_",
+        "meeker_mtg_chunk_",
+    ]
+
+    /// Sign-out must only wipe local Spotlight, Notification Center, and cache surfaces once the
+    /// persisted state mutation actually committed (not when storage is a read-only snapshot).
+    public static func shouldPurgeAccountSurfaces(isReadOnlySnapshot: Bool) -> Bool {
+        !isReadOnlySnapshot
+    }
+
+    /// Removes orphaned capture and meeting audio WAV files created by Meeker inside `directory`
+    /// while leaving unrelated files and directories untouched.
+    @discardableResult
+    public static func purgeTransientAudioFiles(
+        in directory: URL = FileManager.default.temporaryDirectory,
+        fileManager: FileManager = .default
+    ) -> Int {
+        guard let entries = try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsSubdirectoryDescendants]
+        ) else {
+            return 0
+        }
+        var removed = 0
+        for url in entries {
+            let name = url.lastPathComponent
+            guard name.lowercased().hasSuffix(".wav"),
+                  transientAudioPrefixes.contains(where: { name.hasPrefix($0) }) else {
+                continue
+            }
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values?.isRegularFile == true, values?.isSymbolicLink != true else { continue }
+            if (try? fileManager.removeItem(at: url)) != nil {
+                removed += 1
+            }
+        }
+        return removed
+    }
+}

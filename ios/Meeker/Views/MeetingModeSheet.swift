@@ -90,6 +90,10 @@ struct MeetingModeSheet: View {
         .onDisappear {
             if engine.isRecording { engine.cancelAndCleanup() }
         }
+        .onChange(of: model.accountBoundaryToken) { _, _ in
+            engine.cancelAndCleanup()
+            dismiss()
+        }
     }
 
     private var setup: some View {

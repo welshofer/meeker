@@ -94,4 +94,39 @@ struct AccountSessionTests {
         let scrubbed = try String(contentsOf: url, encoding: .utf8)
         #expect(!scrubbed.contains("legacy-secret"))
     }
+
+    @Test func accountBoundaryCleanupPurgesOnlyMeekerTransientAudioAndGuardsReadOnlySignOut() throws {
+        #expect(!AccountBoundaryCleanup.shouldPurgeAccountSurfaces(isReadOnlySnapshot: true))
+        #expect(AccountBoundaryCleanup.shouldPurgeAccountSurfaces(isReadOnlySnapshot: false))
+
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("meeker-audio-cleanup-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        let captureWav = dir.appendingPathComponent("meeker_capture_abc123.wav")
+        let meetingWav = dir.appendingPathComponent("meeker_mtg_chunk_01.WAV")
+        let unrelatedWav = dir.appendingPathComponent("user_recording.wav")
+        let unrelatedJson = dir.appendingPathComponent("meeker_capture_notes.json")
+        let nestedDir = dir.appendingPathComponent("meeker_capture_subdir.wav", isDirectory: true)
+        let symlinkWav = dir.appendingPathComponent("meeker_capture_symlink.wav")
+
+        try Data("pcm".utf8).write(to: captureWav)
+        try Data("pcm".utf8).write(to: meetingWav)
+        try Data("keep".utf8).write(to: unrelatedWav)
+        try Data("{}".utf8).write(to: unrelatedJson)
+        try fm.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: symlinkWav, withDestinationURL: unrelatedWav)
+
+        let removed = AccountBoundaryCleanup.purgeTransientAudioFiles(in: dir, fileManager: fm)
+        #expect(removed == 2)
+        #expect(!fm.fileExists(atPath: captureWav.path))
+        #expect(!fm.fileExists(atPath: meetingWav.path))
+
+        // Negative controls: unrelated WAVs, non-WAV files, symlinks, and directories remain untouched
+        #expect(fm.fileExists(atPath: unrelatedWav.path))
+        #expect(fm.fileExists(atPath: unrelatedJson.path))
+        #expect(fm.fileExists(atPath: nestedDir.path))
+        #expect(fm.fileExists(atPath: symlinkWav.path))
+    }
 }

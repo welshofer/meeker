@@ -23,11 +23,37 @@ final class MeekerNotificationManager: NSObject {
     private let navigation = NotificationNavigation()
     private var onDeviceTokenUpdated: (@MainActor (String) -> Void)?
     private var isConfigured = false
+    private var accountNotificationEpoch: UInt64 = 0
     private let briefingSchedule = BriefingSchedule()
     private let focusSchedule = BriefingSchedule()
 
     private override init() {
         super.init()
+    }
+
+    /// Cancels in-flight notification posts/schedules, clears visible-sheet suppression state,
+    /// and removes all pending and delivered notifications at sign-out or account-switch boundaries.
+    ///
+    /// Uses `BriefingSchedule.replace(committed: true)` with explicit post-drain removals so any
+    /// in-flight `center.add(...)` XPC call cannot survive after `removeAllPendingNotificationRequests()`.
+    func clearAllAccountNotifications() {
+        accountNotificationEpoch &+= 1
+        activeVisibleResearchItemId = nil
+        let center = UNUserNotificationCenter.current()
+        center.removeAllPendingNotificationRequests()
+        center.removeAllDeliveredNotifications()
+        _ = briefingSchedule.replace(committed: true) {
+            let currentCenter = UNUserNotificationCenter.current()
+            currentCenter.removePendingNotificationRequests(withIdentifiers: ["meeker-morning-briefing-daily"])
+            currentCenter.removeDeliveredNotifications(withIdentifiers: ["meeker-morning-briefing-daily"])
+            return true
+        }
+        _ = focusSchedule.replace(committed: true) {
+            let currentCenter = UNUserNotificationCenter.current()
+            currentCenter.removePendingNotificationRequests(withIdentifiers: [FocusFinishAlert.identifier])
+            currentCenter.removeDeliveredNotifications(withIdentifiers: [FocusFinishAlert.identifier])
+            return true
+        }
     }
 
     func configure(
@@ -195,9 +221,11 @@ final class MeekerNotificationManager: NSObject {
     }
 
     func postLocalMorningBriefingNow(title: String, body: String) {
+        let epoch = accountNotificationEpoch
         Task {
             let granted = await requestAuthorizationIfNeeded()
-            guard granted else { return }
+            guard granted, self.accountNotificationEpoch == epoch else { return }
+            let identifier = "meeker-briefing-test-\(Int(Date().timeIntervalSince1970))"
             let content = UNMutableNotificationContent()
             content.title = title
             content.body = body
@@ -207,11 +235,17 @@ final class MeekerNotificationManager: NSObject {
             content.interruptionLevel = .active
             content.userInfo = ["deepLink": "meeker://today"]
             let req = UNNotificationRequest(
-                identifier: "meeker-briefing-test-\(Int(Date().timeIntervalSince1970))",
+                identifier: identifier,
                 content: content,
                 trigger: nil
             )
-            try? await UNUserNotificationCenter.current().add(req)
+            guard self.accountNotificationEpoch == epoch else { return }
+            let center = UNUserNotificationCenter.current()
+            try? await center.add(req)
+            if self.accountNotificationEpoch != epoch {
+                center.removePendingNotificationRequests(withIdentifiers: [identifier])
+                center.removeDeliveredNotifications(withIdentifiers: [identifier])
+            }
         }
     }
 
@@ -389,8 +423,10 @@ final class MeekerNotificationManager: NSObject {
             return
         }
 
+        let epoch = accountNotificationEpoch
         Task {
             let status = await authorizationStatus()
+            guard self.accountNotificationEpoch == epoch else { return }
             guard status == .authorized || status == .provisional || status == .ephemeral else { return }
 
             let content = UNMutableNotificationContent()
@@ -414,7 +450,13 @@ final class MeekerNotificationManager: NSObject {
                 content: content,
                 trigger: nil // Deliver immediately
             )
-            try? await UNUserNotificationCenter.current().add(request)
+            guard self.accountNotificationEpoch == epoch else { return }
+            let center = UNUserNotificationCenter.current()
+            try? await center.add(request)
+            if self.accountNotificationEpoch != epoch {
+                center.removePendingNotificationRequests(withIdentifiers: [identifier])
+                center.removeDeliveredNotifications(withIdentifiers: [identifier])
+            }
         }
     }
 }

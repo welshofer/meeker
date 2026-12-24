@@ -6,15 +6,16 @@ import UniformTypeIdentifiers
 private actor SpotlightIndexWorker {
     private var indexedRecords: [SpotlightIndexRecord] = []
     private var hasSyncedBaseline = false
+    private var minAllowedGeneration: UInt64 = 0
 
-    func apply(sessions: [MeekerSession], actionItems: [ActionItem]) async {
-        guard !Task.isCancelled else { return }
+    func apply(sessions: [MeekerSession], actionItems: [ActionItem], generation: UInt64) async {
+        guard !Task.isCancelled, generation >= minAllowedGeneration else { return }
         let current = SpotlightIndexBuilder.buildRecords(
             sessions: sessions,
             actionItems: actionItems,
             enabled: true
         )
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, generation >= minAllowedGeneration else { return }
 
         let index = CSSearchableIndex.default()
         if !hasSyncedBaseline {
@@ -24,10 +25,11 @@ private actor SpotlightIndexWorker {
                 SpotlightIndexRecord.Domain.action.rawValue
             ]
             try? await index.deleteSearchableItems(withDomainIdentifiers: domains)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, generation >= minAllowedGeneration else { return }
             if !current.isEmpty {
                 try? await index.indexSearchableItems(current.map(Self.searchableItem(for:)))
             }
+            guard generation >= minAllowedGeneration else { return }
             indexedRecords = current
             hasSyncedBaseline = true
             return
@@ -38,10 +40,11 @@ private actor SpotlightIndexWorker {
         if !diff.removedIDs.isEmpty {
             try? await index.deleteSearchableItems(withIdentifiers: diff.removedIDs)
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, generation >= minAllowedGeneration else { return }
         if !diff.upserted.isEmpty {
             try? await index.indexSearchableItems(diff.upserted.map(Self.searchableItem(for:)))
         }
+        guard generation >= minAllowedGeneration else { return }
         indexedRecords = current
     }
 
@@ -50,7 +53,10 @@ private actor SpotlightIndexWorker {
         try? await CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: [uniqueIdentifier])
     }
 
-    func purgeAll() async {
+    func purgeAll(upToGeneration generation: UInt64) async {
+        if generation > minAllowedGeneration {
+            minAllowedGeneration = generation
+        }
         indexedRecords = []
         hasSyncedBaseline = false
         try? await CSSearchableIndex.default().deleteAllSearchableItems()
@@ -78,6 +84,8 @@ final class SpotlightIndexer {
     static let preferenceKey = "meeker.apple.spotlightIndexingEnabled"
 
     private var syncTask: Task<Void, Never>?
+    private var workerChain: Task<Void, Never>?
+    private var generation: UInt64 = 0
     private let worker = SpotlightIndexWorker()
 
     var isEnabled: Bool {
@@ -103,30 +111,42 @@ final class SpotlightIndexer {
         }
 
         let worker = self.worker
+        let syncGeneration = self.generation
+        let previousChain = self.workerChain
         syncTask?.cancel()
-        syncTask = Task.detached(priority: .utility) {
+        let nextTask = Task.detached(priority: .utility) {
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
-            await worker.apply(sessions: sessions, actionItems: actionItems)
+            await previousChain?.value
+            guard !Task.isCancelled else { return }
+            await worker.apply(sessions: sessions, actionItems: actionItems, generation: syncGeneration)
         }
+        syncTask = nextTask
+        workerChain = nextTask
     }
 
     func removeItem(domain: SpotlightIndexRecord.Domain, rawId: String) {
         guard CSSearchableIndex.isIndexingAvailable() else { return }
         let uniqueId = SpotlightIndexRecord.uniqueIdentifier(for: domain, rawId: rawId)
         let worker = self.worker
-        Task.detached(priority: .utility) {
+        let previousChain = self.workerChain
+        workerChain = Task.detached(priority: .utility) {
+            await previousChain?.value
             await worker.remove(uniqueIdentifier: uniqueId)
         }
     }
 
     func purgeAll() {
+        generation &+= 1
+        let purgeGeneration = generation
         syncTask?.cancel()
         syncTask = nil
         guard CSSearchableIndex.isIndexingAvailable() else { return }
         let worker = self.worker
-        Task.detached(priority: .utility) {
-            await worker.purgeAll()
+        let previousChain = self.workerChain
+        workerChain = Task.detached(priority: .utility) {
+            await previousChain?.value
+            await worker.purgeAll(upToGeneration: purgeGeneration)
         }
     }
 }

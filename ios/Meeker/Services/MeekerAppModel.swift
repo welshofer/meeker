@@ -377,6 +377,9 @@ final class MeekerAppModel {
     @ObservationIgnored private var activeReminderRefresh: UUID?
     @ObservationIgnored private var lastAppleRemindersRefreshAt: Date?
     @ObservationIgnored private var accountSession = AccountSession()
+    /// Observable token rotated whenever `clearAccountScopedCachesAndTasks()` runs so active sheets
+    /// (such as MeetingModeSheet) can cancel ongoing capture and dismiss across account boundaries.
+    private(set) var accountBoundaryToken = UUID()
     @ObservationIgnored private var identityMirrorTask: Task<Void, Never>?
     @ObservationIgnored private var pipelineGeneration: Int = 0
     @ObservationIgnored private var pendingSince: Date?
@@ -2761,14 +2764,20 @@ final class MeekerAppModel {
     private func finishStoppedRecording(recordedWavURL: URL?) async {
         // Cancel any in-flight mid-speech preview pipeline so stale fragments cannot race
         // with final audio transcription, proofreading, or post-stop auto-execution.
+        let sessionGen = accountSession.generation
         isFinalizingRecording = true
         debounceTask?.cancel()
         activePipelineTask?.cancel()
         pendingSince = nil
         pipelineGeneration += 1
+        let pipeGen = pipelineGeneration
         defer { isFinalizingRecording = false }
 
         try? await Task.sleep(for: .milliseconds(250))
+        guard accountSession.generation == sessionGen, pipelineGeneration == pipeGen, !Task.isCancelled else {
+            if let wavURL = recordedWavURL { try? FileManager.default.removeItem(at: wavURL) }
+            return
+        }
         speech.finishDrainingFinalTranscript()
 
         let afterStop = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2776,6 +2785,10 @@ final class MeekerAppModel {
             await transcribeCapturedAudioInCloud(fileURL: wavURL)
         } else if let wavURL = recordedWavURL {
             try? FileManager.default.removeItem(at: wavURL)
+        }
+
+        guard accountSession.generation == sessionGen, pipelineGeneration == pipeGen, !Task.isCancelled else {
+            return
         }
 
         if transcript != transcriptAtRecordingStart {
@@ -2787,7 +2800,9 @@ final class MeekerAppModel {
 
     func retryPendingAudioTranscription() async {
         guard let url = pendingRetryAudioURL else { return }
+        let sessionGen = accountSession.generation
         await transcribeCapturedAudioInCloud(fileURL: url)
+        guard accountSession.generation == sessionGen, !Task.isCancelled else { return }
         if transcript != transcriptAtRecordingStart { await finishVoiceTurn() }
     }
 
@@ -2813,6 +2828,7 @@ final class MeekerAppModel {
     }
 
     private func transcribeCapturedAudioInCloud(fileURL: URL) async {
+        let sessionGen = accountSession.generation
         let priorStatus = speech.statusMessage
         busyTranscribingAudio = true
         speech.statusMessage = "Transcribing audio with Gemini..."
@@ -2825,6 +2841,11 @@ final class MeekerAppModel {
             return AudioChunker.splitWAV(data)
         }.value
 
+        guard accountSession.generation == sessionGen, !Task.isCancelled else {
+            try? FileManager.default.removeItem(at: fileURL)
+            return
+        }
+
         guard let chunks, !chunks.isEmpty else {
             speech.statusMessage = priorStatus
             try? FileManager.default.removeItem(at: fileURL)
@@ -2833,9 +2854,17 @@ final class MeekerAppModel {
         }
 
         await ensureFirebaseAuthSession()
+        guard accountSession.generation == sessionGen, !Task.isCancelled else {
+            try? FileManager.default.removeItem(at: fileURL)
+            return
+        }
         do {
             var parts: [String] = []
             for (idx, chunk) in chunks.enumerated() {
+                guard accountSession.generation == sessionGen, !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: fileURL)
+                    return
+                }
                 if chunks.count > 1 {
                     speech.statusMessage = "Transcribing chunk \(idx + 1) of \(chunks.count)..."
                 }
@@ -2845,6 +2874,10 @@ final class MeekerAppModel {
                     enableDiarization: preferences.enableDiarization,
                     maxSpeakers: preferences.maxSpeakers
                 ).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard accountSession.generation == sessionGen, !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: fileURL)
+                    return
+                }
                 if !text.isEmpty { parts.append(text) }
             }
 
@@ -2861,6 +2894,10 @@ final class MeekerAppModel {
                 speech.statusMessage = "No speech found in recording."
             }
         } catch {
+            guard accountSession.generation == sessionGen, !Task.isCancelled else {
+                try? FileManager.default.removeItem(at: fileURL)
+                return
+            }
             // Preserve the captured WAV so the user can retry without losing their thoughts!
             pendingRetryAudioURL = fileURL
             speech.statusMessage = "Cloud transcription failed — tap Retry below to try again."
@@ -11117,6 +11154,7 @@ final class MeekerAppModel {
     /// confidential cache so sign-out and direct Google-to-Google account switches leave zero residual data.
     private func clearAccountScopedCachesAndTasks() {
         // 1. Cancel all 10 poll task dictionaries, tokens, and managed UIKit background tasks.
+        accountBoundaryToken = UUID()
         whitePaperPollTasks.values.forEach { $0.cancel() }
         whitePaperPollTasks.removeAll()
         liveResearchPollTasks.values.forEach { $0.cancel() }
@@ -11197,6 +11235,9 @@ final class MeekerAppModel {
         try? fm.removeItem(at: fullAudioRootDirectoryURL())
         try? fm.removeItem(at: infographicImageDirectoryURL())
         try? fm.removeItem(at: fm.temporaryDirectory.appendingPathComponent("meeker-exports", isDirectory: true))
+        _ = AccountBoundaryCleanup.purgeTransientAudioFiles(in: fm.temporaryDirectory, fileManager: fm)
+        SpotlightIndexer.shared.purgeAll()
+        MeekerNotificationManager.shared.clearAllAccountNotifications()
         WKWebsiteDataStore.default().removeData(
             ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
             modifiedSince: .distantPast
@@ -11204,7 +11245,6 @@ final class MeekerAppModel {
     }
 
     func signOutGoogle(clearICloudSync: Bool = false) -> Bool {
-        SpotlightIndexer.shared.purgeAll()
         let outgoingSettings = cloudSettings
         credentialSettingsSaveTask?.cancel()
         credentialSettingsSaveTask = nil
@@ -11235,7 +11275,9 @@ final class MeekerAppModel {
             state.pendingMutations = []
             state.lastLocalMutationAtISO = DateFormatting.isoString()
         }
-        guard !result.isReadOnlySnapshot else { return false }
+        guard AccountBoundaryCleanup.shouldPurgeAccountSurfaces(isReadOnlySnapshot: result.isReadOnlySnapshot) else {
+            return false
+        }
         Self.unregisterPushDeviceBestEffort(settings: outgoingSettings, deviceId: Self.stablePushDeviceId)
         localWriteRevision += 1
         lastAppliedStoreVersion = max(lastAppliedStoreVersion, result.stateVersion)
