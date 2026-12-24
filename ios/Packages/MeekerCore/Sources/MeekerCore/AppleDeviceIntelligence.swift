@@ -465,6 +465,21 @@ public enum CadenceBarMetrics: Sendable {
     }
 }
 
+/// Platform-aware Apple system terminology so Mac Catalyst never leaks "iOS Settings" copy.
+public enum ApplePlatformCopy: Sendable {
+    public static func settingsAppName(isMac: Bool) -> String {
+        isMac ? "System Settings" : "iOS Settings"
+    }
+
+    public static func openSettingsTitle(isMac: Bool) -> String {
+        "Open \(settingsAppName(isMac: isMac))"
+    }
+
+    public static func openSettingsHint(isMac: Bool) -> String {
+        "Opens \(settingsAppName(isMac: isMac))"
+    }
+}
+
 /// Platform-aware guide entries describing shipped WidgetKit, Control Center, Focus Filter,
 /// and Siri App Shortcuts integrations in Settings.
 public struct AppleSurfaceGuideEntry: Identifiable, Equatable, Sendable {

@@ -347,7 +347,7 @@ struct LiveCompanionSheet: View {
         if (needsReconnectCTA && AVAudioApplication.shared.recordPermission == .denied)
             || (camera.statusError != nil && AVCaptureDevice.authorizationStatus(for: .video) == .denied) {
             if let url = URL(string: UIApplication.openSettingsURLString) {
-                Link("Open iOS Settings", destination: url).frame(minHeight: 44)
+                Link(MeekerPlatform.openSettingsTitle, destination: url).frame(minHeight: 44)
             }
         }
     }

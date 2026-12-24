@@ -243,7 +243,8 @@ struct MeetingModeSheet: View {
             Text(error).font(.subheadline).foregroundStyle(.red).lineLimit(5).textSelection(.enabled)
             if AVAudioApplication.shared.recordPermission == .denied,
                let url = URL(string: UIApplication.openSettingsURLString) {
-                Link("Open iOS Settings", destination: url)
+                Link(MeekerPlatform.openSettingsTitle, destination: url)
+                    .frame(minHeight: 44)
             }
         }
     }

@@ -240,6 +240,7 @@ private struct AppearanceSettings: View {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: count)) {
                 ForEach(WorkspaceAccent.allCases, id: \.self) { choice in
                     Button {
+                        MeekerHaptics.lightTap()
                         accent = choice
                     } label: {
                         VStack(spacing: 6) {
@@ -259,6 +260,7 @@ private struct AppearanceSettings: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .hoverEffect(.highlight)
                     .accessibilityIdentifier("accent." + choice.rawValue)
                     .accessibilityAddTraits(accent == choice ? .isSelected : [])
                 }
@@ -268,6 +270,7 @@ private struct AppearanceSettings: View {
         Section("Typeface") {
             ForEach(WorkspaceType.allCases, id: \.self) { choice in
                 Button {
+                    MeekerHaptics.lightTap()
                     type = choice
                 } label: {
                     HStack(spacing: 14) {
@@ -288,10 +291,11 @@ private struct AppearanceSettings: View {
                     }
                     // Override the inherited workspace design for each specimen.
                     .fontDesign(choice.design ?? .default)
-                    .frame(minHeight: 36)
+                    .frame(minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
                 .accessibilityIdentifier("type." + choice.rawValue)
                 .accessibilityAddTraits(type == choice ? .isSelected : [])
             }
@@ -299,6 +303,7 @@ private struct AppearanceSettings: View {
 
         Section {
             Button("Reset appearance") {
+                MeekerHaptics.lightTap()
                 appearance = .system
                 accent = .amber
                 type = .system
@@ -359,6 +364,7 @@ private struct SettingsDetail: View {
     @State private var notificationStatus: PermissionBadgeState = .notAsked
     @State private var sendingTestBriefing = false
     @State private var selectedLogoItem: PhotosPickerItem?
+    @State private var decodedBrandLogo: UIImage?
     @State private var brandPrimaryColor: Color = MeekerTheme.amber
     @State private var brandSecondaryColor: Color = MeekerTheme.sage
     @State private var activeThemeSettingTarget: DefaultThemeTarget?
@@ -416,6 +422,17 @@ private struct SettingsDetail: View {
                 .padding()
                 .background(.bar)
             }
+        }
+        .task(id: brandDraft.logoDataUrl) {
+            guard page == .brand, let raw = brandDraft.logoDataUrl, !raw.isEmpty else {
+                decodedBrandLogo = nil
+                return
+            }
+            let image = await Task.detached(priority: .userInitiated) {
+                Self.uiImageFromDataUrl(raw)
+            }.value
+            guard !Task.isCancelled else { return }
+            decodedBrandLogo = image
         }
         .task {
             switch page {
@@ -584,7 +601,7 @@ private struct SettingsDetail: View {
                 else { requestCalendarAccess() }
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(calendarStatus == .denied ? (MeekerPlatform.isMac ? "Open System Settings" : "Open iOS Settings") : "Allow full calendar access")
+                    Text(calendarStatus == .denied ? MeekerPlatform.openSettingsTitle : "Allow full calendar access")
                     Text("Full access lets Meeker show your events in Today and Schedule.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -665,7 +682,7 @@ private struct SettingsDetail: View {
                         }
                     }
                 } label: {
-                    Label(remindersStatus == .denied ? "Open iOS Settings" : "Allow Reminders access", systemImage: "checklist")
+                    Label(remindersStatus == .denied ? MeekerPlatform.openSettingsTitle : "Allow Reminders access", systemImage: "checklist")
                         .foregroundStyle(MeekerTheme.amber)
                 }
             }
@@ -798,7 +815,7 @@ private struct SettingsDetail: View {
                         let granted = await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
                         await refreshNotificationStatus()
                         if !granted {
-                            model.showToast("Enable Notifications for Meeker in iOS Settings to receive alerts.")
+                            model.showToast("Enable Notifications for Meeker in \(MeekerPlatform.settingsAppName) to receive alerts.")
                         }
                     }
                 }
@@ -822,7 +839,7 @@ private struct SettingsDetail: View {
                         await MeekerNotificationManager.shared.registerForRemoteNotificationsIfAuthorized()
                         await refreshNotificationStatus()
                         if !granted {
-                            model.showToast("Enable Notifications in iOS Settings for Morning Briefings.")
+                            model.showToast("Enable Notifications in \(MeekerPlatform.settingsAppName) for Morning Briefings.")
                         }
                     }
                     await model.syncPushDeviceRegistration()
@@ -950,7 +967,7 @@ private struct SettingsDetail: View {
         permissionRow(title: "Notifications", icon: "bell.badge.fill", status: notificationStatus)
 
         Button(action: openSettings) {
-            Text(MeekerPlatform.isMac ? "Open System Settings" : "Open iOS Settings").font(.headline).frame(maxWidth: .infinity, minHeight: 34)
+            Text(MeekerPlatform.openSettingsTitle).font(.headline).frame(maxWidth: .infinity, minHeight: 34)
                 .foregroundStyle(MeekerTheme.onAccent)
         }
         .buttonStyle(.borderedProminent)
@@ -1192,29 +1209,31 @@ private struct SettingsDetail: View {
 
     private func defaultThemeRow(for target: DefaultThemeTarget) -> some View {
         let theme = resolvedDefaultTheme(for: target)
-        return HStack(spacing: 10) {
-            Label {
-                Text(target.rowTitle)
-                    .lineLimit(1)
-            } icon: {
-                Image(systemName: target.iconName)
-                    .foregroundStyle(target.iconColor)
-            }
-            Spacer(minLength: 8)
-            VisualThemeSwatchChip(theme: theme, compact: true) {
-                activeThemeSettingTarget = target
-            }
-            .fixedSize(horizontal: true, vertical: false)
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
+        return Button {
             MeekerHaptics.lightTap()
             activeThemeSettingTarget = target
+        } label: {
+            HStack(spacing: 10) {
+                Label {
+                    Text(target.rowTitle)
+                        .lineLimit(1)
+                } icon: {
+                    Image(systemName: target.iconName)
+                        .foregroundStyle(target.iconColor)
+                }
+                Spacer(minLength: 8)
+                VisualThemeSwatchChip(theme: theme, compact: true) {}
+                    .fixedSize(horizontal: true, vertical: false)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
         }
-        .accessibilityElement(children: .combine)
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
         .accessibilityLabel("\(target.rowTitle): \(theme.name)")
         .accessibilityHint("Opens the visual theme gallery")
-        .accessibilityAddTraits(.isButton)
     }
 
     private enum PermissionBadgeState {
@@ -1357,7 +1376,7 @@ private struct SettingsDetail: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(title) permission, \(status.label)")
-        .accessibilityHint("Opens iOS Settings")
+        .accessibilityHint(MeekerPlatform.openSettingsHint)
     }
 
     private func refreshDiagnostics() {
@@ -1379,7 +1398,7 @@ private struct SettingsDetail: View {
                     }
             }
             HStack {
-                if let logo = Self.uiImageFromDataUrl(brandDraft.logoDataUrl) {
+                if let logo = decodedBrandLogo {
                     Image(uiImage: logo).resizable().scaledToFit().frame(width: 52, height: 52)
                 }
                 let logoTitle = brandDraft.logoDataUrl == nil ? "Choose logo" : "Change logo"
@@ -1455,7 +1474,7 @@ private struct SettingsDetail: View {
                 RoundedRectangle(cornerRadius: 2).fill(primary).frame(width: 28, height: 3)
                 RoundedRectangle(cornerRadius: 2).fill(secondary).frame(width: 14, height: 3)
             }
-            if let logoImg = Self.uiImageFromDataUrl(brandDraft.logoDataUrl) {
+            if let logoImg = decodedBrandLogo {
                 Image(uiImage: logoImg)
                     .resizable()
                     .scaledToFit()
@@ -1531,7 +1550,7 @@ private struct SettingsDetail: View {
         return String(format: "#%02X%02X%02X", Int(round(r * 255)), Int(round(g * 255)), Int(round(b * 255)))
     }
 
-    private static func uiImageFromDataUrl(_ dataUrl: String?) -> UIImage? {
+    nonisolated private static func uiImageFromDataUrl(_ dataUrl: String?) -> UIImage? {
         guard let dataUrl, let comma = dataUrl.firstIndex(of: ",") else { return nil }
         let b64 = String(dataUrl[dataUrl.index(after: comma)...])
         guard let data = Data(base64Encoded: b64) else { return nil }

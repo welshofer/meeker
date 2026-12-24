@@ -170,6 +170,10 @@ enum MeekerPlatform {
         #endif
         return ProcessInfo.processInfo.isiOSAppOnMac || ProcessInfo.processInfo.isMacCatalystApp
     }()
+
+    static var settingsAppName: String { ApplePlatformCopy.settingsAppName(isMac: isMac) }
+    static var openSettingsTitle: String { ApplePlatformCopy.openSettingsTitle(isMac: isMac) }
+    static var openSettingsHint: String { ApplePlatformCopy.openSettingsHint(isMac: isMac) }
 }
 
 extension View {

@@ -284,7 +284,7 @@ final class MeetingCaptureEngine {
 
         let micGranted = await AVAudioApplication.requestRecordPermission()
         guard micGranted else {
-            lastError = "Microphone access is required for Live Meeting Mode. Enable it in iOS Settings → Meeker."
+            lastError = "Microphone access is required for Live Meeting Mode. Enable it in \(MeekerPlatform.settingsAppName) → Meeker."
             statusMessage = "Microphone permission needed."
             return
         }
