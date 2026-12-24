@@ -44,4 +44,22 @@ struct ProjectsLibraryLayoutTests {
         #expect(!wide.usesWideHeader)
         #expect(!wide.usesHorizontalHero)
     }
+
+    @Test func shelfCardSizeScalesWithinBoundsAndClampsInvalidInputs() {
+        // Default Dynamic Type (.large) preserves compact 132x80 footprint.
+        let base = ProjectsLibraryLayout.shelfCardSize(scaledWidth: 132, scaledHeight: 80)
+        #expect(base == ProjectsLibraryLayout.ShelfCardSize(width: 132, height: 80))
+
+        // Larger Dynamic Type grows smoothly within bounds.
+        let mediumAX = ProjectsLibraryLayout.shelfCardSize(scaledWidth: 168.4, scaledHeight: 102.6)
+        #expect(mediumAX == ProjectsLibraryLayout.ShelfCardSize(width: 168, height: 103))
+
+        // Negative controls: NaN, +/-infinity, zero, negative, and oversized dimensions clamp safely.
+        #expect(ProjectsLibraryLayout.shelfCardSize(scaledWidth: .nan, scaledHeight: .infinity)
+                == ProjectsLibraryLayout.ShelfCardSize(width: 132, height: 80))
+        #expect(ProjectsLibraryLayout.shelfCardSize(scaledWidth: -40, scaledHeight: 0)
+                == ProjectsLibraryLayout.ShelfCardSize(width: 132, height: 80))
+        #expect(ProjectsLibraryLayout.shelfCardSize(scaledWidth: 999, scaledHeight: 500)
+                == ProjectsLibraryLayout.ShelfCardSize(width: 210, height: 128))
+    }
 }

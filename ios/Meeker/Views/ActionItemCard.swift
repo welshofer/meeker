@@ -781,9 +781,9 @@ private struct ResearchOriginKickerRow: View {
         HStack(spacing: 6) {
             HStack(spacing: 4) {
                 Image(systemName: kickerIcon)
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.caption2.weight(.bold))
                 Text(originLabel)
-                    .font(.system(size: 9.5, weight: .bold))
+                    .font(.caption2.weight(.bold))
                     .tracking(0.75)
                     .lineLimit(1)
             }
@@ -802,7 +802,7 @@ private struct ResearchOriginKickerRow: View {
                             .tint(badge.color)
                     } else if let icon = badge.icon {
                         Image(systemName: icon)
-                            .font(.system(size: 9.5, weight: .bold))
+                            .font(.caption2.weight(.bold))
                     }
                     Text(badge.text)
                 }
@@ -818,7 +818,7 @@ private struct ResearchOriginKickerRow: View {
                     Text("Open")
                         .font(.caption2.weight(.semibold))
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.caption2.weight(.bold))
                 }
                 .foregroundStyle(MeekerTheme.amber)
             }
@@ -915,7 +915,7 @@ private struct DeliverableQuickLaunchStrip: View {
                 Button(action: onTapCreate) {
                     HStack(spacing: 4) {
                         Image(systemName: "plus")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.caption2.weight(.bold))
                         Text("Create")
                     }
                     .font(.caption2.weight(.bold))
@@ -984,7 +984,7 @@ private struct DeliverableQuickLaunchPill: View {
         Button(action: onTap) {
             HStack(spacing: 4) {
                 Image(systemName: artifact.kind.iconName)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.caption2.weight(.semibold))
                 Text(artifact.kind.shortLabel)
                     .lineLimit(1)
                 if let badge = conciseBadge {
