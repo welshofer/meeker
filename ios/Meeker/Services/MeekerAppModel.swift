@@ -2120,8 +2120,8 @@ final class MeekerAppModel {
     }
 
     @discardableResult
-    func clearExportedPDFCache() -> Int {
-        let removed = ResearchPDFExporter.clearExportCache()
+    func clearExportedPDFCache() async -> Int {
+        let removed = await ResearchPDFExporter.clearExportCacheAsync()
         MeekerHaptics.lightTap()
         if removed > 0 {
             showToast("Cleared \(removed) cached PDF export\(removed == 1 ? "" : "s").")
@@ -5616,7 +5616,7 @@ final class MeekerAppModel {
         let zipData = try await performAuthedCloudCall {
             try await self.api.downloadWhitePaperBundleZip(reportId: report.id, style: style)
         }
-        return try ResearchPDFExporter.writeBundleZip(data: zipData, title: report.title)
+        return try await ResearchPDFExporter.writeBundleZip(data: zipData, title: report.title)
     }
 
     /// Exports a completed White Paper (including cover, rasterized SVG charts, and visuals)
@@ -9518,7 +9518,7 @@ final class MeekerAppModel {
                 style: style
             )
         }
-        return try? ResearchPDFExporter.exportPDF(for: item, style: style)
+        return try? await ResearchPDFExporter.exportPDF(for: item, style: style)
     }
 
     /// Pure read-only lookup for SwiftUI views (never mutates `@Observable` state or hits disk in `View.body`).

@@ -31,6 +31,7 @@ struct MemoryView: View {
     @State private var dialog: ConversationDialog?
     @State private var editing: MeekerSession?
     @State private var previewURL: URL?
+    @State private var isExportingDigest = false
     @FocusState private var focused: Field?
     private enum Field { case question, search }
 
@@ -109,12 +110,18 @@ struct MemoryView: View {
                         rows(for: groups[day] ?? [], waiting: waiting)
                     }
                     Button {
-                        previewURL = weeklyDigest(model)
+                        guard !isExportingDigest else { return }
+                        isExportingDigest = true
+                        Task {
+                            defer { isExportingDigest = false }
+                            previewURL = await weeklyDigest(model)
+                        }
                     } label: {
                         Label("Weekly digest", systemImage: "calendar")
                             .font(.headline)
                             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     }
+                    .disabled(isExportingDigest)
                     .foregroundStyle(.primary)
                     .hoverEffect(.highlight)
                     .listRowBackground(Color.clear)
@@ -652,6 +659,7 @@ private struct ConversationDetail: View {
     @State private var dialog: ConversationDialog?
     @State private var editing: MeekerSession?
     @State private var previewURL: URL?
+    @State private var isExportingPDF = false
 
     private var items: [ActionItem] { model.itemsLinked(to: session) }
 
@@ -816,30 +824,58 @@ private struct ConversationDetail: View {
     }
 
     private func exportPDF() {
-        do {
-            previewURL = try ResearchPDFExporter.exportSessionPDF(
-                title: session.title, transcript: session.memoryTranscript, liveSummary: session.shareableSummary,
-                ideasSummary: session.ideasSummary, actionItems: items,
-                capturedAt: session.captureDate ?? Date(), style: model.preferences.reportStyle
-            )
-            MeekerHaptics.actionApproved()
-        } catch {
-            model.showToast("Couldn’t create a PDF for this conversation.")
+        guard !isExportingPDF else { return }
+        isExportingPDF = true
+        let title = session.title
+        let transcript = session.memoryTranscript
+        let liveSummary = session.shareableSummary
+        let ideasSummary = session.ideasSummary
+        let actionItems = items
+        let capturedAt = session.captureDate ?? Date()
+        let style = model.preferences.reportStyle
+        Task {
+            defer { isExportingPDF = false }
+            do {
+                previewURL = try await ResearchPDFExporter.exportSessionPDF(
+                    title: title, transcript: transcript, liveSummary: liveSummary,
+                    ideasSummary: ideasSummary, actionItems: actionItems,
+                    capturedAt: capturedAt, style: style
+                )
+                MeekerHaptics.actionApproved()
+            } catch is CancellationError {
+                return
+            } catch {
+                model.showToast("Couldn’t create a PDF for this conversation.")
+            }
         }
     }
 
     private func printConversation() {
-        do {
-            let url = try ResearchPDFExporter.exportSessionPDF(
-                title: session.title, transcript: session.memoryTranscript, liveSummary: session.shareableSummary,
-                ideasSummary: session.ideasSummary, actionItems: items,
-                capturedAt: session.captureDate ?? Date(), style: model.preferences.reportStyle
-            )
-            if !ResearchPDFExporter.presentNativePrint(pdfURL: url, title: session.title) {
-                model.showToast("Printing isn’t available for this document.")
+        guard !isExportingPDF else { return }
+        isExportingPDF = true
+        let title = session.title
+        let transcript = session.memoryTranscript
+        let liveSummary = session.shareableSummary
+        let ideasSummary = session.ideasSummary
+        let actionItems = items
+        let capturedAt = session.captureDate ?? Date()
+        let style = model.preferences.reportStyle
+        Task {
+            defer { isExportingPDF = false }
+            do {
+                let url = try await ResearchPDFExporter.exportSessionPDF(
+                    title: title, transcript: transcript, liveSummary: liveSummary,
+                    ideasSummary: ideasSummary, actionItems: actionItems,
+                    capturedAt: capturedAt, style: style
+                )
+                if !ResearchPDFExporter.presentNativePrint(pdfURL: url, title: title) {
+                    model.showToast("Printing isn’t available for this document.")
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                model.showToast("Couldn’t prepare this conversation for printing.")
             }
-        } catch {
-            model.showToast("Couldn’t prepare this conversation for printing.")
         }
     }
 }
@@ -1184,13 +1220,18 @@ private extension ConversationDialog {
 }
 
 @MainActor
-private func weeklyDigest(_ model: MeekerAppModel) -> URL? {
+private func weeklyDigest(_ model: MeekerAppModel) async -> URL? {
+    let sessions = model.sessions
+    let actionItems = model.actionItems
+    let style = model.preferences.reportStyle
     do {
-        let url = try ResearchPDFExporter.exportWeeklyDigestPDF(
-            sessions: model.sessions, actionItems: model.actionItems, style: model.preferences.reportStyle
+        let url = try await ResearchPDFExporter.exportWeeklyDigestPDF(
+            sessions: sessions, actionItems: actionItems, style: style
         )
         MeekerHaptics.actionApproved()
         return url
+    } catch is CancellationError {
+        return nil
     } catch {
         MeekerHaptics.warning()
         model.showToast("Couldn’t create a weekly digest.")
@@ -1209,6 +1250,7 @@ private struct ArchiveTransfer: Transferable {
 private struct MemoryExports: View {
     let model: MeekerAppModel
     @State private var previewURL: URL?
+    @State private var isExportingDigest = false
 
     var body: some View {
         let stats = model.effectiveMemoryStats
@@ -1237,10 +1279,16 @@ private struct MemoryExports: View {
             .padding(.vertical, 12)
             Text("Export").font(.title2.bold()).padding(.top, 14).listRowSeparator(.hidden)
             Button {
-                previewURL = weeklyDigest(model)
+                guard !isExportingDigest else { return }
+                isExportingDigest = true
+                Task {
+                    defer { isExportingDigest = false }
+                    previewURL = await weeklyDigest(model)
+                }
             } label: {
                 Label("Weekly digest · PDF", systemImage: "doc")
             }
+            .disabled(isExportingDigest)
             ShareLink(
                 item: ArchiveTransfer(snapshot: ArchiveMarkdownExport(sessions: model.sessions, actionItems: model.actionItems)),
                 preview: SharePreview("All conversations · Markdown")

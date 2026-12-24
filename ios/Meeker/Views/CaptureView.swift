@@ -11,6 +11,7 @@ struct CaptureView: View {
     @State private var scheduling: ActionItem?
     @State private var showProofreadDiffs = false
     @State private var exportedPDFURL: URL?
+    @State private var isExportingPDF = false
     @State private var showingLiveCompanion = false
     @State private var showingMeetingMode = false
     private enum CaptureTool { case live, meeting, options, compose, source(ImportSourceSheet.Start) }
@@ -854,16 +855,32 @@ struct CaptureView: View {
                     } label: { Label("Copy Markdown", systemImage: "doc.on.doc") }
                     ShareLink(item: model.activeSessionMarkdown) { Label("Share Markdown", systemImage: "square.and.arrow.up") }
                     Button {
+                        guard !isExportingPDF else { return }
                         showingOptions = false
-                        do {
-                            let saved = model.sessions.first { $0.id == model.activeSessionId }
-                            exportedPDFURL = try ResearchPDFExporter.exportSessionPDF(
-                                title: saved?.title ?? "Conversation",
-                                transcript: model.transcript, liveSummary: model.liveSummary, ideasSummary: model.ideasSummary,
-                                actionItems: model.activeSessionItems, capturedAt: saved?.captureDate ?? Date(),
-                                compaction: model.compaction, style: model.preferences.reportStyle)
-                        } catch { model.showToast(error.localizedDescription) }
+                        isExportingPDF = true
+                        let saved = model.sessions.first { $0.id == model.activeSessionId }
+                        let title = saved?.title ?? "Conversation"
+                        let transcript = model.transcript
+                        let liveSummary = model.liveSummary
+                        let ideasSummary = model.ideasSummary
+                        let items = model.activeSessionItems
+                        let capturedAt = saved?.captureDate ?? Date()
+                        let compaction = model.compaction
+                        let style = model.preferences.reportStyle
+                        Task {
+                            defer { isExportingPDF = false }
+                            do {
+                                exportedPDFURL = try await ResearchPDFExporter.exportSessionPDF(
+                                    title: title,
+                                    transcript: transcript, liveSummary: liveSummary, ideasSummary: ideasSummary,
+                                    actionItems: items, capturedAt: capturedAt,
+                                    compaction: compaction, style: style)
+                            } catch is CancellationError {
+                                return
+                            } catch { model.showToast(error.localizedDescription) }
+                        }
                     } label: { Label("Export PDF", systemImage: "doc.richtext") }
+                    .disabled(isExportingPDF)
                     Button {
                         showingOptions = false
                         Task { await model.saveNotesToDrive() }

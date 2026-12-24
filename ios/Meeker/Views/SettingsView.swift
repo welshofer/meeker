@@ -353,6 +353,7 @@ private struct SettingsDetail: View {
     @State private var flushingQueue = false
     @State private var diagnosticsRefreshTick = 0
     @State private var cachedPDFCount = 0
+    @State private var clearingPDFCache = false
     @State private var showSignOutConfirm = false
     @State private var signOutFailed = false
     @State private var notificationStatus: PermissionBadgeState = .notAsked
@@ -434,6 +435,12 @@ private struct SettingsDetail: View {
             default:
                 break
             }
+        }
+        .task(id: diagnosticsRefreshTick) {
+            guard page == .storage else { return }
+            let count = await ResearchPDFExporter.cachedExportFileCountAsync()
+            guard !Task.isCancelled else { return }
+            cachedPDFCount = count
         }
         .onChange(of: selectedLogoItem) { _, newItem in
             guard let newItem else { return }
@@ -991,8 +998,13 @@ private struct SettingsDetail: View {
             .disabled(flushingQueue)
         }
         Button {
-            model.clearExportedPDFCache()
-            cachedPDFCount = ResearchPDFExporter.cachedExportFileCount()
+            guard !clearingPDFCache else { return }
+            clearingPDFCache = true
+            Task {
+                defer { clearingPDFCache = false }
+                _ = await model.clearExportedPDFCache()
+                cachedPDFCount = await ResearchPDFExporter.cachedExportFileCountAsync()
+            }
         } label: {
             HStack {
                 Label("Clear PDF cache", systemImage: "trash")
@@ -1000,7 +1012,7 @@ private struct SettingsDetail: View {
                 Text("\(cachedPDFCount) file\(cachedPDFCount == 1 ? "" : "s")").foregroundStyle(.secondary)
             }
         }
-        .disabled(cachedPDFCount == 0)
+        .disabled(cachedPDFCount == 0 || clearingPDFCache)
         let backup = SettingsBackup(sessions: model.sessions, actionItems: model.actionItems, preferences: model.preferences)
         ShareLink(item: backup, preview: SharePreview("Meeker backup")) {
             Label("Export backup · JSON", systemImage: "square.and.arrow.up")
@@ -1352,7 +1364,6 @@ private struct SettingsDetail: View {
 
     private func refreshDiagnostics() {
         diagnosticsRefreshTick += 1
-        cachedPDFCount = ResearchPDFExporter.cachedExportFileCount()
     }
 
     // MARK: - Custom Brand Kit & Deck Templates Section

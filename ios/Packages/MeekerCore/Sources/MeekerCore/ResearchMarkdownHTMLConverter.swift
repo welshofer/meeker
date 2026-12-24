@@ -2174,3 +2174,172 @@ public enum ResearchMarkdownHTMLConverter {
         return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
     }
 }
+
+public enum ResearchPDFDocumentError: Error, LocalizedError, Equatable, Sendable {
+    case emptyContent
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyContent:
+            return "There is no research content to export yet."
+        }
+    }
+}
+
+/// Immutable, `Sendable` printable HTML payload assembled off `@MainActor` before handing off
+/// to WebKit/UIKit print formatters.
+public struct PreparedPrintableHTML: Equatable, Sendable {
+    public let html: String
+    public let documentTitle: String
+    public let headerLabel: String
+    public let filename: String
+
+    public init(html: String, documentTitle: String, headerLabel: String, filename: String) {
+        self.html = html
+        self.documentTitle = documentTitle
+        self.headerLabel = headerLabel
+        self.filename = filename
+    }
+}
+
+/// Pure, nonisolated document preparation pipeline for PDF and ZIP exports so HTML conversion,
+/// SVG sanitization, base64 image encoding, and weekly digest aggregation can run off `@MainActor`.
+public enum ResearchPDFDocumentBuilder {
+    public static func prepareBriefHTML(
+        for item: ActionItem,
+        style: ReportStyle = .editorial
+    ) throws -> PreparedPrintableHTML {
+        let condensed = item.condensedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detailed = item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (condensed?.isEmpty == false) || (detailed?.isEmpty == false) else {
+            throw ResearchPDFDocumentError.emptyContent
+        }
+        let html = ResearchMarkdownHTMLConverter.buildPrintableHTML(
+            title: item.title,
+            condensed: condensed,
+            detailed: detailed,
+            sources: item.sources,
+            style: style
+        )
+        return PreparedPrintableHTML(
+            html: html,
+            documentTitle: item.title,
+            headerLabel: "MEEKER RESEARCH BRIEF",
+            filename: ResearchMarkdownHTMLConverter.suggestedPDFFilename(for: item.title)
+        )
+    }
+
+    public static func prepareWhitePaperHTML(
+        report: WhitePaperReport,
+        assetsByFileName: [String: WhitePaperAssetPayload],
+        style: ReportStyle
+    ) throws -> PreparedPrintableHTML {
+        guard !report.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ResearchPDFDocumentError.emptyContent
+        }
+        let html = ResearchMarkdownHTMLConverter.buildWhitePaperPrintableHTML(
+            report: report,
+            assetsByFileName: assetsByFileName,
+            style: style
+        )
+        return PreparedPrintableHTML(
+            html: html,
+            documentTitle: report.title,
+            headerLabel: "MEEKER WHITE PAPER",
+            filename: ResearchMarkdownHTMLConverter.suggestedPDFFilename(for: report.title)
+        )
+    }
+
+    public static func prepareSessionHTML(
+        title: String,
+        transcript: String,
+        liveSummary: String,
+        ideasSummary: String,
+        actionItems: [ActionItem],
+        capturedAt: Date,
+        compaction: CompactionMetrics? = nil,
+        style: ReportStyle = .editorial
+    ) throws -> PreparedPrintableHTML {
+        let cleanedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedTranscript.isEmpty || !liveSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !ideasSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ResearchPDFDocumentError.emptyContent
+        }
+        let content = MarkdownExporter.sessionPDFContent(
+            title: title,
+            transcript: cleanedTranscript,
+            liveSummary: liveSummary,
+            ideasSummary: ideasSummary,
+            actionItems: actionItems,
+            compaction: compaction,
+            capturedAt: capturedAt
+        )
+        return try prepareMarkdownHTML(
+            kicker: "Meeker Voice Session",
+            title: title.isEmpty ? "Meeker Voice Session" : title,
+            subtitle: content.subtitle,
+            markdownBody: content.body,
+            style: style
+        )
+    }
+
+    public static func prepareMarkdownHTML(
+        kicker: String,
+        title: String,
+        subtitle: String,
+        summaryLabel: String? = nil,
+        summaryText: String? = nil,
+        markdownBody: String,
+        sources: [GroundingSource]? = nil,
+        style: ReportStyle = .editorial
+    ) throws -> PreparedPrintableHTML {
+        guard !markdownBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ResearchPDFDocumentError.emptyContent
+        }
+        let html = ResearchMarkdownHTMLConverter.buildDocumentPrintableHTML(
+            kicker: kicker,
+            title: title,
+            subtitle: subtitle,
+            summaryCalloutLabel: summaryLabel,
+            summaryCalloutText: summaryText,
+            markdownBody: markdownBody,
+            sources: sources,
+            style: style
+        )
+        return PreparedPrintableHTML(
+            html: html,
+            documentTitle: title,
+            headerLabel: kicker.uppercased(),
+            filename: ResearchMarkdownHTMLConverter.suggestedPDFFilename(for: title)
+        )
+    }
+
+    public static func prepareWeeklyDigestHTML(
+        sessions: [MeekerSession],
+        actionItems: [ActionItem],
+        referenceDate: Date = Date(),
+        style: ReportStyle = .editorial
+    ) throws -> PreparedPrintableHTML {
+        let digest = WeeklyDigestBuilder.build(
+            sessions: sessions,
+            actionItems: actionItems,
+            referenceDate: referenceDate
+        )
+        return try prepareMarkdownHTML(
+            kicker: "Meeker Weekly Digest",
+            title: "\(digest.title) (\(DateFormatting.ymdString(referenceDate)))",
+            subtitle: digest.subtitle,
+            summaryLabel: "WEEKLY OVERVIEW",
+            summaryText: digest.executiveSummary,
+            markdownBody: digest.markdownBody,
+            sources: digest.sources.isEmpty ? nil : digest.sources,
+            style: style
+        )
+    }
+
+    public static func suggestedBundleZipFilename(for title: String) -> String {
+        let pdfName = ResearchMarkdownHTMLConverter.suggestedPDFFilename(for: title)
+        let stem = pdfName.hasSuffix(".pdf") ? String(pdfName.dropLast(4)) : pdfName
+        return "\(stem)-whitepaper.zip"
+    }
+}

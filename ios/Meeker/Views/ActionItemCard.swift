@@ -594,7 +594,7 @@ struct ActionItemCard: View {
                         if let appModel {
                             url = await appModel.exportQuickPDFForActionItem(item)
                         } else {
-                            url = try? ResearchPDFExporter.exportPDF(for: item, style: .editorial)
+                            url = try? await ResearchPDFExporter.exportPDF(for: item, style: .editorial)
                         }
                         if let url {
                             MeekerHaptics.actionApproved()
