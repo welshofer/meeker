@@ -77,23 +77,54 @@ public enum ResearchMarkdownHTMLConverter {
     private static let trailingSourceRegex = try! NSRegularExpression(pattern: #"(?i)\s*\(source:\s*[^)]+\)\s*$"#)
     private static let tableSeparatorCellRegex = try! NSRegularExpression(pattern: #"^:?-{3,}:?$"#)
 
+    private static let svgHTMLCommentRegex = try! NSRegularExpression(pattern: #"<!--[\s\S]*?(?:-->|$)"#)
+    private static let svgEnvelopeTokenRegex = try! NSRegularExpression(
+        pattern: #"(?is)<svg(?:(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*)?>|</svg(?=[\s/>])[^>]*>"#
+    )
     private static let svgDangerousPairedTagRegex = try! NSRegularExpression(
-        pattern: #"(?is)<(script|foreignObject|iframe|object|embed)\b[^>]*>[\s\S]*?</\1\s*>"#
+        pattern: #"(?is)<(script|foreignObject|iframe|object|embed|applet|animate|animateColor|animateMotion|animateTransform|set|discard|meta|link|base|audio|video|handler|math|img|picture|source|form|input|button|textarea|select|marquee)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?</\1\s*>"#
     )
     private static let svgDangerousSingleTagRegex = try! NSRegularExpression(
-        pattern: #"(?is)</?(script|foreignObject|iframe|object|embed)\b[^>]*\/?>"#
+        pattern: #"(?is)</?(script|foreignObject|iframe|object|embed|applet|animate|animateColor|animateMotion|animateTransform|set|discard|meta|link|base|audio|video|handler|math|img|picture|source|form|input|button|textarea|select|marquee)\b(?:[^>"']|"[^"]*"|'[^']*')*/?>"#
     )
-    private static let svgEventHandlerAttrRegex = try! NSRegularExpression(
-        pattern: #"(?i)(?:[\s/]+)on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#
+    private static let svgValidTagNameRegex = try! NSRegularExpression(pattern: #"^[A-Za-z_][A-Za-z0-9_.:-]*$"#)
+    private static let svgValidAttrNameRegex = try! NSRegularExpression(pattern: #"^[A-Za-z_:][A-Za-z0-9_.:-]*$"#)
+    private static let svgStyleEndBoundaryRegex = try! NSRegularExpression(
+        pattern: #"(?i)</(style|svg)(?=[\s/>])"#
     )
-    private static let svgHrefOrSrcAttrRegex = try! NSRegularExpression(
-        pattern: #"(?i)(?:[\s/]+)(?:xlink:)?(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#
+    private static let svgCSSCommentRegex = try! NSRegularExpression(pattern: #"(?s)/\*[\s\S]*?(?:\*/|$)"#)
+    private static let svgCSSBackslashEscapeRegex = try! NSRegularExpression(
+        pattern: #"\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|([^\r\n\f0-9a-fA-F]))"#
     )
-    private static let svgUnsafeCSSUrlRegex = try! NSRegularExpression(
-        pattern: #"(?i)url\(\s*['"]?\s*(?:https?:|//|javascript:|vbscript:|data:text/html|data:image/svg)[^)]*\)"#
+    private static let svgCSSUrlRegex = try! NSRegularExpression(
+        pattern: #"(?i)url\s*\(([^)]*)(\)|$)"#
     )
-    private static let svgCSSImportRegex = try! NSRegularExpression(pattern: #"(?i)@import\s+[^;]+;?"#)
-    private static let svgNumericCharRefRegex = try! NSRegularExpression(pattern: #"&#(?:x([0-9a-fA-F]+)|(\d+));?"#)
+    private static let svgSafeFragmentRefRegex = try! NSRegularExpression(
+        pattern: #"^#[A-Za-z0-9._-]+$"#
+    )
+    private static let svgCSSImportRegex = try! NSRegularExpression(
+        pattern: #"(?i)@import\b(?:[^;{}'"]|"[^"]*"|'[^']*')*(?:;|$)"#
+    )
+    private static let svgCSSImageSetPrefixRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?:-[a-z0-9-]+-)?image-set\s*\("#
+    )
+    private static let svgUnsafeSchemeRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?:javascript|vbscript)\s*:"#
+    )
+    private static let svgEntitySinglePassRegex = try! NSRegularExpression(
+        pattern: #"(?i)&(?:(amp|lt|gt|quot);?|(apos|lpar|rpar|bsol|commat|colon|semi|tab|newline);|#(x([0-9a-f]+)|(\d+));?)"#
+    )
+    private static let svgBlockedAttributeNames: Set<String> = [
+        "xml:base",
+        "srcdoc",
+        "formaction",
+        "srcset",
+        "imagesrcset",
+        "ping",
+        "action",
+        "poster",
+        "background",
+    ]
 
     private static let allowedRasterDataURIMimeTypes: Set<String> = [
         "image/png",
@@ -1350,74 +1381,439 @@ public enum ResearchMarkdownHTMLConverter {
         return out
     }
 
-    /// Strips active elements (`<script>`, `<foreignObject>`, `<iframe>`, `<object>`, `<embed>`),
-    /// inline `on*` event handlers, and unsafe `href`/`xlink:href`/`src` or CSS URLs from SVG markup
-    /// while preserving clean vector graphics and local `#id` fragment references.
+    /// Extracts a single depth-balanced `<svg>...</svg>` root envelope (stripping HTML comments and
+    /// failing closed to `""` if absent or unbalanced), then runs an outer fixpoint loop (failing closed
+    /// to `""` on non-convergence) that strips active/SMIL/document/foreign-content breakout elements,
+    /// parses every tag's attributes with a quote-aware character scanner (blocking all `on*` handlers,
+    /// unsafe load attributes, and non-allowlisted `href`/`xlink:href`/`src`), and sanitizes `<style>`
+    /// bodies and attribute values after single-pass HTML entity decoding and CSS escape/comment decoding
+    /// (`@import`, `image-set()`, and strict `#fragment`-only `url(...)` including unclosed EOF `url(`).
     public static func sanitizeSVG(_ raw: String) -> String {
-        var out = raw
-        // Iterate tag removal to defeat nested tag obfuscation like `<scr<script></script>ipt>`.
-        for _ in 0..<5 {
-            let before = out
-            out = replaceRegex(out, regex: svgDangerousPairedTagRegex, template: "")
-            out = replaceRegex(out, regex: svgDangerousSingleTagRegex, template: "")
-            if out == before { break }
+        guard var out = extractSVGEnvelope(from: raw) else {
+            return ""
         }
 
-        // Remove inline `on*` event handler attributes.
-        do {
-            let ns = out as NSString
-            let matches = svgEventHandlerAttrRegex.matches(in: out, range: NSRange(location: 0, length: ns.length))
-            if !matches.isEmpty {
-                var rebuilt = ""
-                var cursor = 0
-                for m in matches {
-                    rebuilt += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
-                    let afterLoc = m.range.location + m.range.length
-                    if afterLoc < ns.length {
-                        let nextChar = ns.character(at: afterLoc)
-                        let needsSpace = nextChar != 0x20 && nextChar != 0x09 && nextChar != 0x0A
-                            && nextChar != 0x0D && nextChar != 0x2F && nextChar != 0x3E
-                        if needsSpace {
-                            rebuilt += " "
-                        }
-                    }
-                    cursor = afterLoc
-                }
-                rebuilt += ns.substring(from: cursor)
-                out = rebuilt
+        var converged = false
+        for _ in 0..<32 {
+            let before = out
+            out = replaceRegex(out, regex: svgHTMLCommentRegex, template: " ")
+            for _ in 0..<16 {
+                let tagBefore = out
+                out = replaceRegex(out, regex: svgDangerousPairedTagRegex, template: "")
+                out = replaceRegex(out, regex: svgDangerousSingleTagRegex, template: "")
+                if out == tagBefore { break }
+            }
+            out = sanitizeSVGTagsAndAttributes(in: out)
+            guard let rebalanced = extractSVGEnvelope(from: out) else {
+                return ""
+            }
+            out = rebalanced
+            if out == before {
+                converged = true
+                break
             }
         }
+        return converged ? out : ""
+    }
 
-        // Strip unsafe `href`, `xlink:href`, and `src` attribute values (keep only `#fragment` and safe raster data URIs).
+    private static func extractSVGEnvelope(from raw: String) -> String? {
+        let stripped = replaceRegex(raw, regex: svgHTMLCommentRegex, template: " ")
+        let ns = stripped as NSString
+        let matches = svgEnvelopeTokenRegex.matches(
+            in: stripped,
+            options: [],
+            range: NSRange(location: 0, length: ns.length)
+        )
+        guard !matches.isEmpty else { return nil }
+
+        var startLocation: Int?
+        var depth = 0
+        for match in matches {
+            let token = ns.substring(with: match.range)
+            let isClose = token.hasPrefix("</")
+            if startLocation == nil {
+                if isClose { continue }
+                startLocation = match.range.location
+                let inner = token.dropLast().trimmingCharacters(in: .whitespacesAndNewlines)
+                if inner.hasSuffix("/") {
+                    // Self-closing root `<svg .../>`: return just this tag and discard trailing markup.
+                    return token
+                }
+                depth = 1
+            } else if isClose {
+                depth -= 1
+                if depth == 0, let start = startLocation {
+                    let end = match.range.location + match.range.length
+                    return ns.substring(with: NSRange(location: start, length: end - start))
+                }
+            } else {
+                let inner = token.dropLast().trimmingCharacters(in: .whitespacesAndNewlines)
+                if !inner.hasSuffix("/") {
+                    depth += 1
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Quote-aware, zero-backtracking character scanner over opening/closing tags and `<style>` bodies.
+    /// Validates XML tag/attribute names (eliminating dummy unmatched-quote names like `<script x'>`),
+    /// canonicalizes closing tags (`</svg foo>` -> `</svg>`, `</script y">` -> `</script>`), parses
+    /// zero-whitespace adjacent attributes cleanly, and prevents attribute-like text inside quoted
+    /// values (`data-a=' src=x'`) from breaking quote boundaries.
+    private static func sanitizeSVGTagsAndAttributes(in markup: String) -> String {
+        var result = ""
+        result.reserveCapacity(markup.count)
+        var i = markup.startIndex
+        let end = markup.endIndex
+
+        func isSpace(_ ch: Character) -> Bool {
+            ch == " " || ch == "\t" || ch == "\n" || ch == "\r" || ch == "\u{000C}"
+        }
+
+        /// Advances past a tag's trailing attributes to its matching `>` (quote-aware on `= "..."` / `= '...'`).
+        func skipTagRemainder(from start: String.Index) -> (afterClose: String.Index, closed: Bool) {
+            var cursor = start
+            while cursor < end {
+                while cursor < end, isSpace(markup[cursor]) {
+                    cursor = markup.index(after: cursor)
+                }
+                guard cursor < end else { return (cursor, false) }
+                if markup[cursor] == ">" {
+                    return (markup.index(after: cursor), true)
+                }
+                if markup[cursor] == "/" {
+                    let afterSlash = markup.index(after: cursor)
+                    if afterSlash < end, markup[afterSlash] == ">" {
+                        return (markup.index(after: afterSlash), true)
+                    }
+                    cursor = afterSlash
+                    continue
+                }
+                // Attribute name (unquoted; quotes inside names do not enter quoted value mode per HTML5 §13.2.5.33).
+                while cursor < end,
+                      !isSpace(markup[cursor]),
+                      markup[cursor] != "=",
+                      markup[cursor] != "/",
+                      markup[cursor] != ">" {
+                    cursor = markup.index(after: cursor)
+                }
+                while cursor < end, isSpace(markup[cursor]) {
+                    cursor = markup.index(after: cursor)
+                }
+                if cursor < end, markup[cursor] == "=" {
+                    cursor = markup.index(after: cursor)
+                    while cursor < end, isSpace(markup[cursor]) {
+                        cursor = markup.index(after: cursor)
+                    }
+                    if cursor < end, markup[cursor] == "\"" || markup[cursor] == "'" {
+                        let quote = markup[cursor]
+                        cursor = markup.index(after: cursor)
+                        while cursor < end, markup[cursor] != quote {
+                            cursor = markup.index(after: cursor)
+                        }
+                        if cursor < end, markup[cursor] == quote {
+                            cursor = markup.index(after: cursor)
+                        }
+                    } else {
+                        while cursor < end, !isSpace(markup[cursor]), markup[cursor] != ">" {
+                            if markup[cursor] == "/" {
+                                let afterSlash = markup.index(after: cursor)
+                                if afterSlash < end, markup[afterSlash] == ">" { break }
+                            }
+                            cursor = markup.index(after: cursor)
+                        }
+                    }
+                }
+            }
+            return (cursor, false)
+        }
+
+        while i < end {
+            guard markup[i] == "<" else {
+                result.append(markup[i])
+                i = markup.index(after: i)
+                continue
+            }
+
+            let next = markup.index(after: i)
+            guard next < end else {
+                result.append("<")
+                break
+            }
+
+            let second = markup[next]
+            if second == "/" {
+                // Canonicalize closing tag (strip end-tag attributes like `</svg foo>` or `</script y">`).
+                let nameStart = markup.index(after: next)
+                var cursor = nameStart
+                while cursor < end, !isSpace(markup[cursor]), markup[cursor] != "/", markup[cursor] != ">" {
+                    cursor = markup.index(after: cursor)
+                }
+                let closeTagName = String(markup[nameStart..<cursor])
+                let skipped = skipTagRemainder(from: cursor)
+                guard skipped.closed else { break }
+                if matchesRegex(closeTagName, regex: svgValidTagNameRegex) {
+                    result.append("</")
+                    result.append(closeTagName)
+                    result.append(">")
+                } else {
+                    result.append(" ")
+                }
+                i = skipped.afterClose
+                continue
+            }
+
+            if second == "!" || second == "?" {
+                // Strip declarations / processing instructions (e.g. `<!DOCTYPE>`, `<?xml-stylesheet?>`).
+                if let closeIdx = markup[next...].firstIndex(of: ">") {
+                    result.append(" ")
+                    i = markup.index(after: closeIdx)
+                } else {
+                    break
+                }
+                continue
+            }
+
+            // Read tag name.
+            var cursor = next
+            while cursor < end, !isSpace(markup[cursor]), markup[cursor] != "/", markup[cursor] != ">" {
+                cursor = markup.index(after: cursor)
+            }
+            let tagName = String(markup[next..<cursor])
+            guard !tagName.isEmpty else {
+                result.append("<")
+                i = next
+                continue
+            }
+
+            // Parse attributes up to the matching unquoted `>`.
+            var sanitizedAttrs: [String] = []
+            var selfClosing = false
+            var closedTag = false
+
+            while cursor < end {
+                while cursor < end, isSpace(markup[cursor]) {
+                    cursor = markup.index(after: cursor)
+                }
+                guard cursor < end else { break }
+
+                if markup[cursor] == ">" {
+                    closedTag = true
+                    cursor = markup.index(after: cursor)
+                    break
+                }
+                if markup[cursor] == "/" {
+                    let afterSlash = markup.index(after: cursor)
+                    if afterSlash < end, markup[afterSlash] == ">" {
+                        selfClosing = true
+                        closedTag = true
+                        cursor = markup.index(after: afterSlash)
+                        break
+                    }
+                    cursor = afterSlash
+                    continue
+                }
+
+                // Read attribute name.
+                let nameStart = cursor
+                while cursor < end,
+                      !isSpace(markup[cursor]),
+                      markup[cursor] != "=",
+                      markup[cursor] != "/",
+                      markup[cursor] != ">" {
+                    cursor = markup.index(after: cursor)
+                }
+                let attrName = String(markup[nameStart..<cursor])
+                guard !attrName.isEmpty else {
+                    cursor = markup.index(after: cursor)
+                    continue
+                }
+
+                while cursor < end, isSpace(markup[cursor]) {
+                    cursor = markup.index(after: cursor)
+                }
+
+                var hasValue = false
+                var attrValue = ""
+                if cursor < end, markup[cursor] == "=" {
+                    hasValue = true
+                    cursor = markup.index(after: cursor)
+                    while cursor < end, isSpace(markup[cursor]) {
+                        cursor = markup.index(after: cursor)
+                    }
+                    if cursor < end, markup[cursor] == "\"" || markup[cursor] == "'" {
+                        let quote = markup[cursor]
+                        cursor = markup.index(after: cursor)
+                        let valStart = cursor
+                        while cursor < end, markup[cursor] != quote {
+                            cursor = markup.index(after: cursor)
+                        }
+                        attrValue = String(markup[valStart..<cursor])
+                        if cursor < end, markup[cursor] == quote {
+                            cursor = markup.index(after: cursor)
+                        }
+                    } else {
+                        let valStart = cursor
+                        while cursor < end,
+                              !isSpace(markup[cursor]),
+                              markup[cursor] != ">" {
+                            // Do not swallow trailing `/>` into an unquoted attribute value.
+                            if markup[cursor] == "/" {
+                                let afterSlash = markup.index(after: cursor)
+                                if afterSlash < end, markup[afterSlash] == ">" {
+                                    break
+                                }
+                            }
+                            cursor = markup.index(after: cursor)
+                        }
+                        attrValue = String(markup[valStart..<cursor])
+                    }
+                }
+
+                guard matchesRegex(attrName, regex: svgValidAttrNameRegex) else {
+                    continue
+                }
+
+                let lowerName = attrName.lowercased()
+                if lowerName.hasPrefix("on") || svgBlockedAttributeNames.contains(lowerName) {
+                    continue
+                }
+
+                if lowerName == "href" || lowerName == "xlink:href" || lowerName == "src" {
+                    guard hasValue, isSafeSVGHrefValue(attrValue) else { continue }
+                    let decoded = decodeSVGEntitiesSinglePass(attrValue)
+                    sanitizedAttrs.append("\(attrName)=\"\(escapeSVGAttrValue(decoded))\"")
+                } else if hasValue {
+                    let safeVal = sanitizeSVGAttributeValue(attrValue, isStyleAttribute: lowerName == "style")
+                    sanitizedAttrs.append("\(attrName)=\"\(escapeSVGAttrValue(safeVal))\"")
+                } else {
+                    sanitizedAttrs.append(attrName)
+                }
+            }
+
+            guard closedTag else { break }
+
+            guard matchesRegex(tagName, regex: svgValidTagNameRegex) else {
+                result.append(" ")
+                i = cursor
+                continue
+            }
+
+            result.append("<")
+            result.append(tagName)
+            for attr in sanitizedAttrs {
+                result.append(" ")
+                result.append(attr)
+            }
+            if selfClosing {
+                result.append("/")
+            }
+            result.append(">")
+
+            if tagName.lowercased() == "style", !selfClosing {
+                // Sanitize the entire `<style>` body directly inside the scanner so dummy-quote attributes
+                // (`<style x'>`) and CSS comments (`/* <foo a=" */`) can never skip CSS sanitization.
+                let tail = String(markup[cursor..<end])
+                let tailNS = tail as NSString
+                if let boundary = svgStyleEndBoundaryRegex.firstMatch(
+                    in: tail,
+                    options: [],
+                    range: NSRange(location: 0, length: tailNS.length)
+                ) {
+                    let bodySlice = tailNS.substring(to: boundary.range.location)
+                    result.append(sanitizeSVGCSS(bodySlice, isStyleElement: true))
+                    let closeKind = tailNS.substring(with: boundary.range(at: 1)).lowercased()
+                    let boundaryIdx = markup.index(cursor, offsetBy: bodySlice.count)
+                    if closeKind == "style" {
+                        let afterTagName = markup.index(boundaryIdx, offsetBy: "</style".count)
+                        let skipped = skipTagRemainder(from: afterTagName)
+                        if skipped.closed {
+                            result.append("</style>")
+                            i = skipped.afterClose
+                        } else {
+                            i = end
+                        }
+                    } else {
+                        // Stopped right before `</svg` for an unclosed `<style>` block.
+                        i = boundaryIdx
+                    }
+                } else {
+                    result.append(sanitizeSVGCSS(tail, isStyleElement: true))
+                    i = end
+                }
+            } else {
+                i = cursor
+            }
+        }
+        return result
+    }
+
+    private static func sanitizeSVGAttributeValue(_ raw: String, isStyleAttribute: Bool) -> String {
+        var value = sanitizeSVGCSS(raw, isStyleElement: false)
+        if !isStyleAttribute {
+            value = replaceRegex(value, regex: svgUnsafeSchemeRegex, template: "")
+        }
+        return value
+    }
+
+    private static func escapeSVGAttrValue(_ value: String) -> String {
+        var out = ""
+        out.reserveCapacity(value.count)
+        for ch in value {
+            switch ch {
+            case "&": out.append("&amp;")
+            case "\"": out.append("&quot;")
+            case "<": out.append("&lt;")
+            case ">": out.append("&gt;")
+            default: out.append(ch)
+            }
+        }
+        return out
+    }
+
+    private static func sanitizeSVGCSS(_ raw: String, isStyleElement: Bool) -> String {
+        var out = decodeSVGEntitiesSinglePass(raw)
+        out = replaceRegex(out, regex: svgCSSCommentRegex, template: " ")
+        out = decodeCSSBackslashEscapes(out)
+        out = replaceRegex(out, regex: svgCSSCommentRegex, template: " ")
+        out = replaceRegex(out, regex: svgCSSImportRegex, template: " ")
+        out = replaceSVGImageSetCalls(in: out)
+        out = replaceRegex(out, regex: svgUnsafeSchemeRegex, template: "")
+
+        // Enforce strict `#fragment`-only allowlist on CSS `url(...)` (catching unclosed EOF `url(` too).
         do {
             let ns = out as NSString
-            let matches = svgHrefOrSrcAttrRegex.matches(in: out, range: NSRange(location: 0, length: ns.length))
+            let matches = svgCSSUrlRegex.matches(in: out, range: NSRange(location: 0, length: ns.length))
             if !matches.isEmpty {
                 var rebuilt = ""
                 var cursor = 0
                 for m in matches {
                     rebuilt += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
-                    let valRange: NSRange
-                    if m.range(at: 1).location != NSNotFound {
-                        valRange = m.range(at: 1)
-                    } else if m.range(at: 2).location != NSNotFound {
-                        valRange = m.range(at: 2)
+                    let closing = m.range(at: 2).location != NSNotFound ? ns.substring(with: m.range(at: 2)) : ""
+                    let rawArg = m.range(at: 1).location != NSNotFound
+                        ? ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        : ""
+                    let quote: String?
+                    let unquoted: String
+                    if rawArg.hasPrefix("\"") && rawArg.hasSuffix("\"") && rawArg.count >= 2 {
+                        quote = "\""
+                        unquoted = String(rawArg.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else if rawArg.hasPrefix("'") && rawArg.hasSuffix("'") && rawArg.count >= 2 {
+                        quote = "'"
+                        unquoted = String(rawArg.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
                     } else {
-                        valRange = m.range(at: 3)
+                        quote = nil
+                        unquoted = rawArg
                     }
-                    let attrVal = valRange.location != NSNotFound ? ns.substring(with: valRange) : ""
-                    if isSafeSVGHrefValue(attrVal) {
-                        rebuilt += ns.substring(with: m.range)
-                    } else {
-                        let afterLoc = m.range.location + m.range.length
-                        if afterLoc < ns.length {
-                            let nextChar = ns.character(at: afterLoc)
-                            let needsSpace = nextChar != 0x20 && nextChar != 0x09 && nextChar != 0x0A
-                                && nextChar != 0x0D && nextChar != 0x2F && nextChar != 0x3E
-                            if needsSpace {
-                                rebuilt += " "
-                            }
+                    if closing == ")", matchesRegex(unquoted, regex: svgSafeFragmentRefRegex) {
+                        if let quote {
+                            rebuilt += "url(\(quote)\(unquoted)\(quote))"
+                        } else {
+                            rebuilt += "url(\(unquoted))"
                         }
+                    } else {
+                        rebuilt += "none"
                     }
                     cursor = m.range.location + m.range.length
                 }
@@ -1426,10 +1822,123 @@ public enum ResearchMarkdownHTMLConverter {
             }
         }
 
-        // Neutralize external or script CSS url(...) and @import rules inside SVG style blocks/attributes.
-        out = replaceRegex(out, regex: svgUnsafeCSSUrlRegex, template: "none")
-        out = replaceRegex(out, regex: svgCSSImportRegex, template: "")
+        if isStyleElement {
+            // Prevent decoded entities (`&lt;/style&gt;`) from breaking out of `<style>` into SVG/HTML.
+            out = out.replacingOccurrences(of: "<", with: " ")
+        }
         return out
+    }
+
+    private static func replaceSVGImageSetCalls(in css: String) -> String {
+        let ns = css as NSString
+        let matches = svgCSSImageSetPrefixRegex.matches(in: css, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return css }
+
+        var rebuilt = ""
+        var cursor = 0
+        for m in matches {
+            guard m.range.location >= cursor else { continue }
+            rebuilt += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+            var scan = m.range.location + m.range.length
+            var depth = 1
+            var quote: unichar? = nil
+            while scan < ns.length && depth > 0 {
+                let ch = ns.character(at: scan)
+                if let q = quote {
+                    if ch == q { quote = nil }
+                } else if ch == 0x22 || ch == 0x27 {
+                    quote = ch
+                } else if ch == 0x28 { // (
+                    depth += 1
+                } else if ch == 0x29 { // )
+                    depth -= 1
+                }
+                scan += 1
+            }
+            rebuilt += "none"
+            cursor = scan
+        }
+        rebuilt += ns.substring(from: cursor)
+        return rebuilt
+    }
+
+    private static func decodeCSSBackslashEscapes(_ raw: String) -> String {
+        let ns = raw as NSString
+        let matches = svgCSSBackslashEscapeRegex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return raw }
+
+        var rebuilt = ""
+        var cursor = 0
+        for m in matches {
+            rebuilt += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+            if m.range(at: 1).location != NSNotFound {
+                let hex = ns.substring(with: m.range(at: 1))
+                if let val = UInt32(hex, radix: 16),
+                   val != 0,
+                   val <= 0x10FFFF,
+                   let scalar = UnicodeScalar(val) {
+                    rebuilt.unicodeScalars.append(scalar)
+                } else {
+                    rebuilt.append("\u{FFFD}")
+                }
+            } else if m.range(at: 2).location != NSNotFound {
+                rebuilt += ns.substring(with: m.range(at: 2))
+            }
+            cursor = m.range.location + m.range.length
+        }
+        rebuilt += ns.substring(from: cursor)
+        return rebuilt
+    }
+
+    private static func decodeSVGEntitiesSinglePass(_ raw: String) -> String {
+        let ns = raw as NSString
+        let matches = svgEntitySinglePassRegex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return raw }
+
+        var rebuilt = ""
+        var cursor = 0
+        for m in matches {
+            rebuilt += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+            if m.range(at: 1).location != NSNotFound {
+                switch ns.substring(with: m.range(at: 1)).lowercased() {
+                case "amp": rebuilt.append("&")
+                case "lt": rebuilt.append("<")
+                case "gt": rebuilt.append(">")
+                case "quot": rebuilt.append("\"")
+                default: break
+                }
+            } else if m.range(at: 2).location != NSNotFound {
+                switch ns.substring(with: m.range(at: 2)).lowercased() {
+                case "apos": rebuilt.append("'")
+                case "lpar": rebuilt.append("(")
+                case "rpar": rebuilt.append(")")
+                case "bsol": rebuilt.append("\\")
+                case "commat": rebuilt.append("@")
+                case "colon": rebuilt.append(":")
+                case "semi": rebuilt.append(";")
+                case "tab": rebuilt.append("\t")
+                case "newline": rebuilt.append("\n")
+                default: break
+                }
+            } else if m.range(at: 4).location != NSNotFound {
+                let hex = ns.substring(with: m.range(at: 4))
+                if let val = UInt32(hex, radix: 16), val != 0, val <= 0x10FFFF, let scalar = UnicodeScalar(val) {
+                    rebuilt.unicodeScalars.append(scalar)
+                } else {
+                    rebuilt.append("\u{FFFD}")
+                }
+            } else if m.range(at: 5).location != NSNotFound {
+                let dec = ns.substring(with: m.range(at: 5))
+                if let val = UInt32(dec, radix: 10), val != 0, val <= 0x10FFFF, let scalar = UnicodeScalar(val) {
+                    rebuilt.unicodeScalars.append(scalar)
+                } else {
+                    rebuilt.append("\u{FFFD}")
+                }
+            }
+            cursor = m.range.location + m.range.length
+        }
+        rebuilt += ns.substring(from: cursor)
+        return rebuilt
     }
 
     private static func normalizedMimeType(_ raw: String) -> String {
@@ -1442,45 +1951,14 @@ public enum ResearchMarkdownHTMLConverter {
         return allowedRasterDataURIMimeTypes.contains(normalized) ? normalized : nil
     }
 
-    private static func decodeBasicHTMLReferences(_ raw: String) -> String {
-        var out = raw
-            .replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&colon;", with: ":")
-            .replacingOccurrences(of: "&tab;", with: "\t")
-            .replacingOccurrences(of: "&newline;", with: "\n")
-        let ns = out as NSString
-        let matches = svgNumericCharRefRegex.matches(in: out, range: NSRange(location: 0, length: ns.length))
-        guard !matches.isEmpty else { return out }
-        var rebuilt = ""
-        var cursor = 0
-        for m in matches {
-            rebuilt += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
-            let scalarValue: UInt32?
-            if m.range(at: 1).location != NSNotFound {
-                scalarValue = UInt32(ns.substring(with: m.range(at: 1)), radix: 16)
-            } else if m.range(at: 2).location != NSNotFound {
-                scalarValue = UInt32(ns.substring(with: m.range(at: 2)), radix: 10)
-            } else {
-                scalarValue = nil
-            }
-            if let scalarValue, let scalar = UnicodeScalar(scalarValue) {
-                rebuilt.unicodeScalars.append(scalar)
-            }
-            cursor = m.range.location + m.range.length
-        }
-        rebuilt += ns.substring(from: cursor)
-        out = rebuilt
-        return out
-    }
-
     private static func isSafeSVGHrefValue(_ raw: String) -> Bool {
-        let decoded = decodeBasicHTMLReferences(raw)
+        let decoded = decodeSVGEntitiesSinglePass(raw)
         let compact = String(decoded.unicodeScalars.filter {
             !CharacterSet.controlCharacters.contains($0) && !CharacterSet.whitespacesAndNewlines.contains($0)
         })
         guard !compact.isEmpty else { return false }
         if compact.hasPrefix("#") {
-            return compact.count > 1 && !compact.contains(":")
+            return matchesRegex(compact, regex: svgSafeFragmentRefRegex)
         }
         let lower = compact.lowercased()
         guard lower.hasPrefix("data:") else { return false }

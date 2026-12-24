@@ -74,7 +74,7 @@ struct SVGChartWebView: UIViewRepresentable {
     func updateUIView(_ webView: WKWebView, context: Context) {
         guard context.coordinator.lastLoadedMarkup != svgMarkup else { return }
         context.coordinator.lastLoadedMarkup = svgMarkup
-        let safeSVG = Self.sanitizeSVGMarkup(svgMarkup)
+        let safeSVG = ResearchMarkdownHTMLConverter.sanitizeSVG(svgMarkup)
         let html = """
         <!DOCTYPE html>
         <html>
@@ -96,107 +96,6 @@ struct SVGChartWebView: UIViewRepresentable {
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         uiView.navigationDelegate = nil
         uiView.stopLoading()
-    }
-
-    // MARK: - Local Defense-in-Depth SVG Sanitizer
-
-    private static let dangerousElementPatterns: [NSRegularExpression] = [
-        #"<script\b[^>]*>[\s\S]*?</script\s*>"#,
-        #"<script\b[^>]*/?>"#,
-        #"<foreignObject\b[^>]*>[\s\S]*?</foreignObject\s*>"#,
-        #"<foreignObject\b[^>]*/?>"#,
-        #"<iframe\b[^>]*>[\s\S]*?</iframe\s*>"#,
-        #"<iframe\b[^>]*/?>"#,
-        #"<object\b[^>]*>[\s\S]*?</object\s*>"#,
-        #"<object\b[^>]*/?>"#,
-        #"<embed\b[^>]*>[\s\S]*?</embed\s*>"#,
-        #"<embed\b[^>]*/?>"#,
-    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
-
-    private static let eventHandlerRegex = try? NSRegularExpression(
-        pattern: #"\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#,
-        options: [.caseInsensitive]
-    )
-
-    private static let hrefAttrRegex = try? NSRegularExpression(
-        pattern: #"\s+(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#,
-        options: [.caseInsensitive]
-    )
-
-    private static let srcAttrRegex = try? NSRegularExpression(
-        pattern: #"\s+src\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#,
-        options: [.caseInsensitive]
-    )
-
-    private static let cssImportRegex = try? NSRegularExpression(
-        pattern: #"@import\b[^;]*;?"#,
-        options: [.caseInsensitive]
-    )
-
-    private static let externalCSSURLRegex = try? NSRegularExpression(
-        pattern: #"url\(\s*['"]?(?!#)[^)]*\)"#,
-        options: [.caseInsensitive]
-    )
-
-    private static let jsSchemeRegex = try? NSRegularExpression(
-        pattern: #"(?:javascript|vbscript)\s*:"#,
-        options: [.caseInsensitive]
-    )
-
-    private static func sanitizeSVGMarkup(_ raw: String) -> String {
-        var result = raw
-        for regex in dangerousElementPatterns {
-            let range = NSRange(result.startIndex..<result.endIndex, in: result)
-            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
-        }
-        if let regex = eventHandlerRegex {
-            let range = NSRange(result.startIndex..<result.endIndex, in: result)
-            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
-        }
-        if let regex = srcAttrRegex {
-            let range = NSRange(result.startIndex..<result.endIndex, in: result)
-            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
-        }
-        if let regex = hrefAttrRegex {
-            let ns = result as NSString
-            let matches = regex.matches(in: result, range: NSRange(location: 0, length: ns.length))
-            if !matches.isEmpty {
-                var rebuilt = ""
-                var cursor = 0
-                for match in matches {
-                    rebuilt += ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
-                    var value = ""
-                    for idx in 1...3 {
-                        let r = match.range(at: idx)
-                        if r.location != NSNotFound {
-                            value = ns.substring(with: r)
-                            break
-                        }
-                    }
-                    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                    // Preserve internal SVG fragment references (e.g. gradients/clipPaths) only.
-                    if trimmed.hasPrefix("#") && !trimmed.lowercased().contains("javascript:") {
-                        rebuilt += ns.substring(with: match.range)
-                    }
-                    cursor = match.range.location + match.range.length
-                }
-                rebuilt += ns.substring(from: cursor)
-                result = rebuilt
-            }
-        }
-        if let regex = cssImportRegex {
-            let range = NSRange(result.startIndex..<result.endIndex, in: result)
-            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
-        }
-        if let regex = externalCSSURLRegex {
-            let range = NSRange(result.startIndex..<result.endIndex, in: result)
-            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "none")
-        }
-        if let regex = jsSchemeRegex {
-            let range = NSRange(result.startIndex..<result.endIndex, in: result)
-            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
-        }
-        return result
     }
 }
 
