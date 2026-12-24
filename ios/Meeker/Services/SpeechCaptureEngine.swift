@@ -221,6 +221,8 @@ final class SpeechCaptureEngine {
     @ObservationIgnored private var isDrainingFinalResult = false
     @ObservationIgnored private var finalDrainTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var configRebuildTask: Task<Void, Never>?
+    @ObservationIgnored private let audioSessionFence = AudioSessionGenerationFence.sharedSpokenCapture
+    private let audioSessionQueue = AudioSessionGenerationFence.spokenCaptureDeactivationQueue
 
     init() {
         Task.detached(priority: .utility) {
@@ -252,14 +254,15 @@ final class SpeechCaptureEngine {
         isStarting = true
         defer { isStarting = false }
 
+        let token = UUID()
+        captureToken = token
         lastError = nil
         statusMessage = "Requesting microphone..."
         let perms = await requestPermissions()
+        guard captureToken == token else { return }
         guard perms.mic else { return }
 
         stopRecordingInternal(deactivateSession: false, allowFinalDrain: false)
-        let token = UUID()
-        captureToken = token
         isDrainingFinalResult = false
         finalDrainTimeoutTask?.cancel()
         finalDrainTimeoutTask = nil
@@ -271,7 +274,30 @@ final class SpeechCaptureEngine {
         lastCapturedAudioURL = nil
 
         do {
+            // Load contextual speech vocabulary off @MainActor so SharedStore's flock + JSON decode
+            // never stalls recording startup on the main thread.
+            let contextualVocabulary: [String]
+            if perms.speech {
+                contextualVocabulary = await Task.detached(priority: .userInitiated) {
+                    let cachedState = SharedStore.shared.load()
+                    let projectTitles = cachedState.actionItems
+                        .filter { $0.kind == .searchQuery && $0.status != .dismissed }
+                        .map(\.title)
+                        + cachedState.sessions.prefix(12).map(\.title)
+                    let tags = cachedState.actionItems.compactMap(\.tags).flatMap { $0 }
+                    return AppleSpeechVocabularyBuilder.build(
+                        projectTitles: projectTitles,
+                        tags: tags
+                    )
+                }.value
+                guard captureToken == token else { return }
+            } else {
+                contextualVocabulary = []
+            }
+
             AudioBriefPlayer.shared.stop()
+            await prepareForSessionActivation()
+            guard captureToken == token else { return }
             let audioSession = AVAudioSession.sharedInstance()
             try audioSession.setCategory(
                 .playAndRecord,
@@ -316,16 +342,7 @@ final class SpeechCaptureEngine {
                 req.shouldReportPartialResults = true
                 req.addsPunctuation = true
                 req.taskHint = .dictation
-                let cachedState = SharedStore.shared.load()
-                let projectTitles = cachedState.actionItems
-                    .filter { $0.kind == .searchQuery && $0.status != .dismissed }
-                    .map(\.title)
-                    + cachedState.sessions.prefix(12).map(\.title)
-                let tags = cachedState.actionItems.compactMap(\.tags).flatMap { $0 }
-                req.contextualStrings = AppleSpeechVocabularyBuilder.build(
-                    projectTitles: projectTitles,
-                    tags: tags
-                )
+                req.contextualStrings = contextualVocabulary
                 let preferOnDevice = UserDefaults.standard.bool(forKey: Self.preferOnDeviceSpeechKey)
                 req.requiresOnDeviceRecognition = AppleSpeechVocabularyBuilder.shouldRequireOnDeviceRecognition(
                     userPrefersOnDevice: preferOnDevice,
@@ -410,6 +427,10 @@ final class SpeechCaptureEngine {
     func stopRecording(allowFinalDrain: Bool = true, playHaptic: Bool = true) -> URL? {
         // Text-only conversations also call stop. Leave the shared audio session
         // available for other playback when this recorder is idle.
+        if isStarting {
+            // Cancel any suspended async startup (permissions, off-main vocab load, or session barrier).
+            captureToken = UUID()
+        }
         if !allowFinalDrain {
             finishDrainingFinalTranscript()
         }
@@ -470,9 +491,39 @@ final class SpeechCaptureEngine {
         }
 
         if deactivateSession {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            scheduleOffMainSessionDeactivation()
+        } else {
+            audioSessionFence.advance()
         }
         return savedURL
+    }
+
+    private func prepareForSessionActivation() async {
+        audioSessionFence.advance()
+        let queue = audioSessionQueue
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume()
+            }
+        }
+    }
+
+    private func scheduleOffMainSessionDeactivation() {
+        let token = audioSessionFence.advance()
+        let fence = audioSessionFence
+        let queue = audioSessionQueue
+        DispatchQueue.main.async {
+            guard fence.isCurrent(token) else { return }
+            let current = AVAudioSession.sharedInstance()
+            guard current.category == .playAndRecord, current.mode == .spokenAudio else { return }
+            queue.async {
+                guard fence.isCurrent(token) else { return }
+                let session = AVAudioSession.sharedInstance()
+                if session.category == .playAndRecord, session.mode == .spokenAudio {
+                    try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                }
+            }
+        }
     }
 
     private func installAudioSessionObservers() {
@@ -513,7 +564,21 @@ final class SpeechCaptureEngine {
                 }
             }
         }
-        var observers: [NSObjectProtocol] = [interruptObs, routeObs]
+        let resetObs = nc.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isRecording else { return }
+                let saved = self.stopRecordingInternal(deactivateSession: false, allowFinalDrain: false)
+                self.lastCapturedAudioURL = saved
+                let msg = "Audio system restarted — saved your recording for transcription."
+                self.statusMessage = msg
+                self.onUnexpectedStop?(saved, msg)
+            }
+        }
+        var observers: [NSObjectProtocol] = [interruptObs, routeObs, resetObs]
         if let engine = audioEngine {
             let configObs = nc.addObserver(
                 forName: .AVAudioEngineConfigurationChange,

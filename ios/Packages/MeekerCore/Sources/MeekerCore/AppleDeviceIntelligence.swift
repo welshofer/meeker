@@ -854,6 +854,15 @@ public enum AudioBriefSessionPolicy {
 /// Lock-protected monotonic generation counter fencing off-MainActor `AVAudioSession` deactivations
 /// against subsequent activations so a delayed background `setActive(false)` never silences new playback.
 public final class AudioSessionGenerationFence: @unchecked Sendable {
+    /// Shared fence & serial deactivation queue for `.playAndRecord` / `.spokenAudio` capture
+    /// engines (`SpeechCaptureEngine` and `MeetingCaptureEngine`) so an off-main deactivation
+    /// from one engine can never race an activation from the other.
+    public static let sharedSpokenCapture = AudioSessionGenerationFence()
+    public static let spokenCaptureDeactivationQueue = DispatchQueue(
+        label: "com.meeker.spokencapture.audiosession",
+        qos: .userInitiated
+    )
+
     private let lock = NSLock()
     private var generation: UInt64 = 0
 
@@ -871,5 +880,72 @@ public final class AudioSessionGenerationFence: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return generation == token
+    }
+}
+
+/// Deterministic pause/resume guard for `MeetingCaptureEngine` Bluetooth & route-change recovery.
+public enum MeetingAudioPausePolicy {
+    /// Returns `true` only when a meeting is actively recording, not externally interrupted,
+    /// and NOT explicitly paused by the user. Allows a transient hardware-error pause
+    /// (`userRequestedPause == false`) to recover automatically on retry without ever
+    /// un-pausing a user-paused meeting.
+    public static func shouldResumeOnRouteRebuildRetry(
+        isRecording: Bool,
+        isAudioInterrupted: Bool,
+        userRequestedPause: Bool
+    ) -> Bool {
+        isRecording && !isAudioInterrupted && !userRequestedPause
+    }
+}
+
+/// Pure, bounded RMS audio meter supporting both Float32 and Int16 CoreAudio PCM hardware routes.
+public enum AudioPCMLevelMeter {
+    public static let noiseFloor: Double = 0.06
+    public static let defaultGain: Double = 9.0
+
+    public static func normalizedRMS(
+        floatSamples: UnsafeBufferPointer<Float>,
+        stride: Int = 1,
+        gain: Double = defaultGain
+    ) -> Double {
+        guard !floatSamples.isEmpty else { return noiseFloor }
+        let step = max(1, stride)
+        var sum: Double = 0
+        var visited = 0
+        var index = 0
+        while index < floatSamples.count {
+            let sample = floatSamples[index]
+            if sample.isFinite {
+                let d = Double(sample)
+                sum += d * d
+            }
+            visited += 1
+            index += step
+        }
+        guard visited > 0 else { return noiseFloor }
+        let rms = sqrt(sum / Double(visited)) * gain
+        return rms.isFinite ? min(1.0, max(noiseFloor, rms)) : noiseFloor
+    }
+
+    public static func normalizedRMS(
+        int16Samples: UnsafeBufferPointer<Int16>,
+        stride: Int = 1,
+        gain: Double = defaultGain
+    ) -> Double {
+        guard !int16Samples.isEmpty else { return noiseFloor }
+        let step = max(1, stride)
+        let scale = 1.0 / 32768.0
+        var sum: Double = 0
+        var visited = 0
+        var index = 0
+        while index < int16Samples.count {
+            let normalized = Double(int16Samples[index]) * scale
+            sum += normalized * normalized
+            visited += 1
+            index += step
+        }
+        guard visited > 0 else { return noiseFloor }
+        let rms = sqrt(sum / Double(visited)) * gain
+        return rms.isFinite ? min(1.0, max(noiseFloor, rms)) : noiseFloor
     }
 }

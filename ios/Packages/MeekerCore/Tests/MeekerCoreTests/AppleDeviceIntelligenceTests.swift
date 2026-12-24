@@ -719,4 +719,56 @@ struct AppleDeviceIntelligenceTests {
         #expect(!fence.isCurrent(first))
         #expect(fence.isCurrent(second))
     }
+
+    @Test func meetingAudioPausePolicyRespectsUserPauseAndPermitsTransientHardwareRetry() {
+        // User-paused meeting must NEVER auto-resume on Bluetooth/route rebuild retry.
+        #expect(!MeetingAudioPausePolicy.shouldResumeOnRouteRebuildRetry(isRecording: true, isAudioInterrupted: false, userRequestedPause: true))
+        #expect(!MeetingAudioPausePolicy.shouldResumeOnRouteRebuildRetry(isRecording: true, isAudioInterrupted: true, userRequestedPause: false))
+        #expect(!MeetingAudioPausePolicy.shouldResumeOnRouteRebuildRetry(isRecording: false, isAudioInterrupted: false, userRequestedPause: false))
+
+        // Negative control: transient hardware pause (not user-paused, not interrupted) permits retry resume.
+        #expect(MeetingAudioPausePolicy.shouldResumeOnRouteRebuildRetry(isRecording: true, isAudioInterrupted: false, userRequestedPause: false))
+    }
+
+    @Test func audioPCMLevelMeterComputesBoundedRMSForBothFloat32AndInt16() {
+        // Positive Float32 & Int16 mid-level signals produce matching bounded levels above noiseFloor.
+        let floats: [Float] = [0.05, -0.05, 0.05, -0.05]
+        let floatLevel = floats.withUnsafeBufferPointer { AudioPCMLevelMeter.normalizedRMS(floatSamples: $0) }
+        #expect(floatLevel > AudioPCMLevelMeter.noiseFloor && floatLevel < 1.0)
+        #expect(abs(floatLevel - 0.45) < 0.01)
+
+        let int16s: [Int16] = [1638, -1638, 1638, -1638] // ~0.05 full-scale
+        let int16Level = int16s.withUnsafeBufferPointer { AudioPCMLevelMeter.normalizedRMS(int16Samples: $0) }
+        #expect(abs(int16Level - floatLevel) < 0.01)
+
+        // Interleaved 2-channel stride (Ch0 = signal, Ch1 = silent 0) reads exact Ch0 frames without -3dB attenuation.
+        let interleavedFloats: [Float] = [0.05, 0.0, -0.05, 0.0, 0.05, 0.0, -0.05, 0.0]
+        let interleavedFloatLevel = interleavedFloats.withUnsafeBufferPointer {
+            AudioPCMLevelMeter.normalizedRMS(floatSamples: $0, stride: 2)
+        }
+        #expect(abs(interleavedFloatLevel - floatLevel) < 0.001)
+
+        let interleavedInt16: [Int16] = [1638, 0, -1638, 0, 1638, 0, -1638, 0]
+        let interleavedInt16Level = interleavedInt16.withUnsafeBufferPointer {
+            AudioPCMLevelMeter.normalizedRMS(int16Samples: $0, stride: 2)
+        }
+        #expect(abs(interleavedInt16Level - int16Level) < 0.001)
+
+        // Negative controls: empty, silent, NaN, and full-scale Int16.min (-32768) never overflow or produce NaN.
+        let emptyFloat = [Float]().withUnsafeBufferPointer { AudioPCMLevelMeter.normalizedRMS(floatSamples: $0) }
+        let emptyInt16 = [Int16]().withUnsafeBufferPointer { AudioPCMLevelMeter.normalizedRMS(int16Samples: $0) }
+        #expect(emptyFloat == AudioPCMLevelMeter.noiseFloor)
+        #expect(emptyInt16 == AudioPCMLevelMeter.noiseFloor)
+
+        let silentInt16: [Int16] = [0, 0, 0, 0]
+        #expect(silentInt16.withUnsafeBufferPointer { AudioPCMLevelMeter.normalizedRMS(int16Samples: $0) } == AudioPCMLevelMeter.noiseFloor)
+
+        let minInt16: [Int16] = [Int16.min, Int16.max, Int16.min, Int16.max]
+        let clampedInt16 = minInt16.withUnsafeBufferPointer { AudioPCMLevelMeter.normalizedRMS(int16Samples: $0) }
+        #expect(clampedInt16 == 1.0)
+
+        let nanFloats: [Float] = [.nan, .infinity, 0.0]
+        let nanLevel = nanFloats.withUnsafeBufferPointer { AudioPCMLevelMeter.normalizedRMS(floatSamples: $0) }
+        #expect(nanLevel == AudioPCMLevelMeter.noiseFloor)
+    }
 }
