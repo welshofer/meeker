@@ -1056,7 +1056,7 @@ struct CaptureView: View {
                                         .foregroundStyle(MeekerTheme.coral)
                                 } else {
                                     Image(systemName: "arrow.right")
-                                        .font(.system(size: 9, weight: .bold))
+                                        .font(.caption2.weight(.bold))
                                         .foregroundStyle(.secondary)
                                     Text(diff.to)
                                         .font(.caption2.weight(.semibold))

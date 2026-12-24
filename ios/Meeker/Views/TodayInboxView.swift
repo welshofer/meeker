@@ -1399,13 +1399,17 @@ private struct SearchBox: View {
 }
 
 private struct BriefPlaybackProgress: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let player: AudioBriefPlayer
     let active: Bool
 
     var body: some View {
         if active && player.duration > 0 {
+            let clock = MediaDurationFormatter.clockString(seconds: player.currentTime)
             ProgressView(value: min(player.currentTime, player.duration), total: player.duration).tint(MeekerTheme.amber)
-            Text(Duration.seconds(player.currentTime).formatted(.time(pattern: .minuteSecond))).monospacedDigit()
+            Text(clock)
+                .monospacedDigit()
+                .numericTransition(value: clock, reduceMotion: reduceMotion)
         } else {
             Text(active ? "Playing brief" : "Listen to your brief").font(.headline)
             Spacer()

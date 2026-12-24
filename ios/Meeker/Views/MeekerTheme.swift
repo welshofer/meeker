@@ -186,6 +186,17 @@ extension View {
             .contentShape(Rectangle())
     }
 
+    /// Applies Apple's smooth `.numericText` content transition paired with an active
+    /// Reduce-Motion-gated animation transaction keyed to `value` so live counters actually roll.
+    func numericTransition<V: Equatable>(
+        value: V,
+        reduceMotion: Bool,
+        countsDown: Bool = false
+    ) -> some View {
+        contentTransition(reduceMotion ? .identity : .numericText(countsDown: countsDown))
+            .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: value)
+    }
+
     /// Presents a Project workspace filling the full parent window on macOS,
     /// and a page-sized sheet on iPadOS / standard modal sheet on iPhone.
     @ViewBuilder
@@ -444,11 +455,18 @@ struct PillBadge: View {
     let text: String
     let systemImage: String?
     let color: Color
+    let monospacedDigits: Bool
 
-    init(_ text: String, systemImage: String? = nil, color: Color = MeekerTheme.amber) {
+    init(
+        _ text: String,
+        systemImage: String? = nil,
+        color: Color = MeekerTheme.amber,
+        monospacedDigits: Bool = false
+    ) {
         self.text = text
         self.systemImage = systemImage
         self.color = color
+        self.monospacedDigits = monospacedDigits
     }
 
     var body: some View {
@@ -458,7 +476,7 @@ struct PillBadge: View {
                     .font(.caption2.weight(.semibold))
             }
             Text(text)
-                .font(.caption2.weight(.semibold))
+                .font(monospacedDigits ? .caption2.weight(.semibold).monospacedDigit() : .caption2.weight(.semibold))
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)

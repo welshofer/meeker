@@ -5,6 +5,7 @@ import SwiftUI
 
 struct MeetingModeSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var model: MeekerAppModel
     @State private var engine = MeetingCaptureEngine()
     @State private var meetingTitle = ""
@@ -187,10 +188,11 @@ struct MeetingModeSheet: View {
     }
 
     private func meetingHeader(_ meeting: MeetingSession) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let elapsedLabel = MediaDurationFormatter.clockString(wholeSeconds: engine.elapsedSeconds)
+        return VStack(alignment: .leading, spacing: 8) {
             if completed {
                 let count = meeting.distinctSpeakerIds.count
-                Label("Meeting · \(engine.formattedElapsed) · \(count) speaker\(count == 1 ? "" : "s")", systemImage: "waveform")
+                Label("Meeting · \(elapsedLabel) · \(count) speaker\(count == 1 ? "" : "s")", systemImage: "waveform")
                     .font(.subheadline).foregroundStyle(.secondary)
                 Label("Minutes saved to Memory", systemImage: "checkmark.circle.fill")
                     .font(.headline).foregroundStyle(MeekerTheme.sage)
@@ -207,8 +209,10 @@ struct MeetingModeSheet: View {
                 HStack {
                     Text(title).font(.title.bold()).lineLimit(2)
                     Spacer()
-                    Text(engine.formattedElapsed).font(.title2.monospacedDigit())
-                        .accessibilityLabel("Elapsed time, \(engine.formattedElapsed)")
+                    Text(elapsedLabel)
+                        .font(.title2.monospacedDigit())
+                        .numericTransition(value: elapsedLabel, reduceMotion: reduceMotion)
+                        .accessibilityLabel("Elapsed time, \(elapsedLabel)")
                 }
                 if engine.isRecording {
                     HStack(spacing: 4) {

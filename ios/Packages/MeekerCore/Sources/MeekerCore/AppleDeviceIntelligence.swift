@@ -424,6 +424,30 @@ public enum FigureZoomPolicy: Sendable {
     }
 }
 
+/// Deterministic clock formatter for audio playback and live recording elapsed timers.
+/// Formats `< 1 hour` as `MM:SS` and `>= 1 hour` as `H:MM:SS` without truncating hours.
+public enum MediaDurationFormatter: Sendable {
+    public static let maxDisplaySeconds = 359_999 // 99:59:59 ceiling prevents 32-bit %d format overflow
+
+    public static func clockString(seconds: Double) -> String {
+        guard seconds.isFinite, seconds > 0 else { return "00:00" }
+        let clamped = min(seconds, Double(maxDisplaySeconds))
+        return clockString(wholeSeconds: Int(clamped.rounded(.down)))
+    }
+
+    public static func clockString(wholeSeconds: Int) -> String {
+        guard wholeSeconds > 0 else { return "00:00" }
+        let clamped = min(wholeSeconds, maxDisplaySeconds)
+        let hours = clamped / 3600
+        let minutes = (clamped % 3600) / 60
+        let secs = clamped % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, secs)
+        }
+        return String(format: "%02d:%02d", minutes, secs)
+    }
+}
+
 /// Platform-aware guide entries describing shipped WidgetKit, Control Center, Focus Filter,
 /// and Siri App Shortcuts integrations in Settings.
 public struct AppleSurfaceGuideEntry: Identifiable, Equatable, Sendable {

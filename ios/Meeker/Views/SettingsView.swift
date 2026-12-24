@@ -1438,14 +1438,14 @@ private struct SettingsDetail: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(titleText.uppercased())
-                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .font(.caption2.weight(.bold).monospaced())
                     .foregroundStyle(.white.opacity(0.85))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
                     .background(primary, in: Capsule())
                 Spacer()
                 Text((brandDraft.defaultDeckMode ?? .strategy).shortName)
-                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .font(.caption2.weight(.bold).monospaced())
                     .foregroundStyle(secondary)
             }
             Text("Executive Research Briefing")

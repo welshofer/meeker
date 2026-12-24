@@ -852,4 +852,23 @@ struct AppleDeviceIntelligenceTests {
         #expect(FigureZoomPolicy.steppedScale(from: 1.0, delta: -1.0) == 1.0)
         #expect(FigureZoomPolicy.steppedScale(from: 2.0, delta: .nan) == 2.0)
     }
+
+    @Test func mediaDurationFormatterHandlesSubHourHoursAndInvalidInputs() {
+        #expect(MediaDurationFormatter.clockString(seconds: 0) == "00:00")
+        #expect(MediaDurationFormatter.clockString(seconds: 65.9) == "01:05")
+        #expect(MediaDurationFormatter.clockString(seconds: 3599) == "59:59")
+        #expect(MediaDurationFormatter.clockString(seconds: 3600) == "1:00:00")
+        #expect(MediaDurationFormatter.clockString(seconds: 3909) == "1:05:09")
+        #expect(MediaDurationFormatter.clockString(wholeSeconds: 7325) == "2:02:05")
+
+        // Negative controls: negative, NaN, ±infinity, Int.min/Int.max, and huge finite durations never trap or overflow.
+        #expect(MediaDurationFormatter.clockString(seconds: -5) == "00:00")
+        #expect(MediaDurationFormatter.clockString(wholeSeconds: -120) == "00:00")
+        #expect(MediaDurationFormatter.clockString(wholeSeconds: .min) == "00:00")
+        #expect(MediaDurationFormatter.clockString(wholeSeconds: .max) == "99:59:59")
+        #expect(MediaDurationFormatter.clockString(seconds: .nan) == "00:00")
+        #expect(MediaDurationFormatter.clockString(seconds: .infinity) == "00:00")
+        #expect(MediaDurationFormatter.clockString(seconds: -.infinity) == "00:00")
+        #expect(MediaDurationFormatter.clockString(seconds: .greatestFiniteMagnitude) == "99:59:59")
+    }
 }
