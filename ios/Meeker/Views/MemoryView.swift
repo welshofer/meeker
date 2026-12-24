@@ -263,10 +263,15 @@ struct MemoryView: View {
                     .submitLabel(.search)
                 if !search.isEmpty {
                     Button {
+                        MeekerHaptics.lightTap()
                         search = ""
                     } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .higTouchTarget()
                     }
+                    .buttonStyle(.plain)
+                    .hoverEffect(.highlight)
                     .accessibilityLabel("Clear search")
                 }
             }
@@ -292,6 +297,7 @@ struct MemoryView: View {
                     ForEach(topics) { topic in
                         let active = selectedTopic?.id == topic.id
                         Button {
+                            MeekerHaptics.lightTap()
                             selectedTopic = active ? nil : topic
                         } label: {
                             Text("#\(topic.label)")
@@ -299,7 +305,10 @@ struct MemoryView: View {
                                 .foregroundStyle(active ? MeekerTheme.onAccent : Color.primary)
                                 .padding(.horizontal, 12).padding(.vertical, 7)
                                 .background(active ? MeekerTheme.amber : MeekerTheme.field, in: Capsule())
+                                .higTouchTarget()
                         }
+                        .buttonStyle(.plain)
+                        .hoverEffect(.highlight)
                         .accessibilityAddTraits(active ? .isSelected : [])
                     }
                 }
@@ -442,6 +451,7 @@ private struct MemoryComposer: View {
                 .submitLabel(.send)
                 .onSubmit(submit)
                 .meekerPaste()
+            let canSubmit = !busy && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             Button(action: submit) {
                 Group {
                     if busy {
@@ -450,14 +460,16 @@ private struct MemoryComposer: View {
                         Image(systemName: "arrow.right").font(.headline)
                     }
                 }
-                .foregroundStyle(MeekerTheme.onAccent)
+                .foregroundStyle((canSubmit || busy) ? MeekerTheme.onAccent : Color.secondary)
                 .frame(width: 34, height: 34)
-                .background(MeekerTheme.amber, in: Circle())
+                .background((canSubmit || busy) ? MeekerTheme.amber : Color.primary.opacity(0.12), in: Circle())
                 .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
             }
             .accessibilityLabel("Ask Memory")
             .buttonStyle(.plain)
-            .disabled(busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .hoverEffect(.highlight)
+            .disabled(!canSubmit)
         }
         .padding(.leading, 12).padding(.trailing, 5)
         .padding(.vertical, 6)
@@ -1255,18 +1267,34 @@ private struct MemoryExports: View {
     var body: some View {
         let stats = model.effectiveMemoryStats
         let actionCount = model.actionItems.filter { $0.status != .dismissed }.count
+        let cadence = MemoryTopicExtractor.sevenDayCadence(from: model.sessions)
+        let maxDayCount = cadence.map(\.count).max() ?? 0
         List {
-            HStack {
-                ForEach(MemoryTopicExtractor.sevenDayCadence(from: model.sessions)) { day in
-                    VStack(spacing: 12) {
-                        Text(day.shortLabel).font(.caption).foregroundStyle(.secondary)
-                        Circle()
-                            .fill(day.count == 0 ? Color(.systemGray5) : MeekerTheme.amber)
-                            .frame(width: 12, height: 12)
+            HStack(alignment: .bottom, spacing: 8) {
+                ForEach(cadence) { day in
+                    let barHeight = CGFloat(CadenceBarMetrics.barHeight(
+                        count: day.count,
+                        maxCount: maxDayCount,
+                        minHeight: 6,
+                        maxHeight: 40
+                    ))
+                    VStack(spacing: 6) {
+                        Text(day.count > 0 ? day.count.formatted() : " ")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(day.count > 0 ? MeekerTheme.amber : .clear)
+                        ZStack(alignment: .bottom) {
+                            Color.clear.frame(height: 40)
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(day.count == 0 ? AnyShapeStyle(Color(.systemGray5)) : AnyShapeStyle(MeekerTheme.amber.gradient))
+                                .frame(width: 14, height: barHeight)
+                        }
+                        Text(day.shortLabel)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity)
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("\(day.shortLabel), \(day.count) conversations")
+                    .accessibilityLabel("\(day.shortLabel), \(day.count) conversation\(day.count == 1 ? "" : "s")")
                 }
             }
             .padding(.vertical, 14)
@@ -1297,10 +1325,18 @@ private struct MemoryExports: View {
             }
             .disabled(model.sessions.isEmpty)
             DisclosureGroup("Archive details") {
-                LabeledContent("Conversations", value: "\(stats.sessionCount)")
-                LabeledContent("Words", value: "\(stats.totalWords)")
-                LabeledContent("Average compression", value: "\(Int(stats.avgCompactionPercent))%")
-                LabeledContent("Estimated tokens saved", value: "\(stats.savedTokensEstimate)")
+                LabeledContent("Conversations") {
+                    Text(stats.sessionCount.formatted()).monospacedDigit()
+                }
+                LabeledContent("Words") {
+                    Text(stats.totalWords.formatted()).monospacedDigit()
+                }
+                LabeledContent("Average compression") {
+                    Text("\(Int(stats.avgCompactionPercent.rounded()))%").monospacedDigit()
+                }
+                LabeledContent("Estimated tokens saved") {
+                    Text(stats.savedTokensEstimate.formatted()).monospacedDigit()
+                }
                 LabeledContent("Memory bank", value: stats.memoryBankConfigured ? "Configured" : "Local")
             }
         }

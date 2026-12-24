@@ -290,7 +290,11 @@ struct CaptureView: View {
             }
             HStack(spacing: 4) {
                 ForEach(Array(model.speech.waveformSamples.enumerated()), id: \.offset) { _, sample in
-                    Capsule().fill(MeekerTheme.amber).frame(width: 3, height: 3 + min(1, abs(sample)) * 33)
+                    let barHeight = 3 + min(1, abs(sample)) * 33
+                    Capsule()
+                        .fill(MeekerTheme.amber)
+                        .frame(width: 3, height: barHeight)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: barHeight)
                 }
             }
             .frame(height: 36)
@@ -303,8 +307,15 @@ struct CaptureView: View {
                     .frame(width: 62, height: 62).modifier(CaptureActionSurface())
             }
             .accessibilityLabel("Stop recording")
-            Button("Cancel", role: .cancel) { model.cancelCurrentRecording() }
-                .foregroundStyle(.secondary)
+            Button(role: .cancel) {
+                model.cancelCurrentRecording()
+            } label: {
+                Text("Cancel")
+                    .foregroundStyle(.secondary)
+                    .higTouchTarget()
+            }
+            .buttonStyle(.plain)
+            .hoverEffect(.highlight)
         }
         .padding(.vertical)
     }

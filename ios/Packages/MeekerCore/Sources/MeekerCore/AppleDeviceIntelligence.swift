@@ -448,6 +448,23 @@ public enum MediaDurationFormatter: Sendable {
     }
 }
 
+/// Pure proportional bar-height geometry for 7-day Memory activity cadence spark-bars.
+public enum CadenceBarMetrics: Sendable {
+    public static func barHeight(
+        count: Int,
+        maxCount: Int,
+        minHeight: Double = 6.0,
+        maxHeight: Double = 40.0
+    ) -> Double {
+        let low = (minHeight.isFinite && minHeight >= 0) ? minHeight : 6.0
+        let high = (maxHeight.isFinite && maxHeight >= low) ? maxHeight : max(low, 40.0)
+        guard count > 0, maxCount > 0 else { return low }
+        let ratio = min(1.0, Double(count) / Double(maxCount))
+        let activeFloor = low + (high - low) * 0.25
+        return activeFloor + (high - activeFloor) * ratio
+    }
+}
+
 /// Platform-aware guide entries describing shipped WidgetKit, Control Center, Focus Filter,
 /// and Siri App Shortcuts integrations in Settings.
 public struct AppleSurfaceGuideEntry: Identifiable, Equatable, Sendable {

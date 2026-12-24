@@ -871,4 +871,21 @@ struct AppleDeviceIntelligenceTests {
         #expect(MediaDurationFormatter.clockString(seconds: -.infinity) == "00:00")
         #expect(MediaDurationFormatter.clockString(seconds: .greatestFiniteMagnitude) == "99:59:59")
     }
+
+    @Test func cadenceBarMetricsScalesProportionallyAndClampsInvalidBounds() {
+        #expect(CadenceBarMetrics.barHeight(count: 0, maxCount: 5, minHeight: 6, maxHeight: 40) == 6.0)
+        #expect(CadenceBarMetrics.barHeight(count: 5, maxCount: 5, minHeight: 6, maxHeight: 40) == 40.0)
+        let small = CadenceBarMetrics.barHeight(count: 1, maxCount: 10, minHeight: 6, maxHeight: 40)
+        let medium = CadenceBarMetrics.barHeight(count: 5, maxCount: 10, minHeight: 6, maxHeight: 40)
+        #expect(small > 6.0)
+        #expect(medium > small)
+        #expect(medium < 40.0)
+
+        // Negative controls: negative counts, zero maxCount, count > maxCount, NaN/inverted bounds.
+        #expect(CadenceBarMetrics.barHeight(count: -3, maxCount: 5, minHeight: 6, maxHeight: 40) == 6.0)
+        #expect(CadenceBarMetrics.barHeight(count: 2, maxCount: 0, minHeight: 6, maxHeight: 40) == 6.0)
+        #expect(CadenceBarMetrics.barHeight(count: 20, maxCount: 5, minHeight: 6, maxHeight: 40) == 40.0)
+        let sanitized = CadenceBarMetrics.barHeight(count: 1, maxCount: 2, minHeight: .nan, maxHeight: -10)
+        #expect(sanitized.isFinite && sanitized >= 6.0 && sanitized <= 40.0)
+    }
 }

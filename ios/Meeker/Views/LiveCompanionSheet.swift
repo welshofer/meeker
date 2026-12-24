@@ -521,11 +521,19 @@ struct LiveCompanionSheet: View {
                 .onSubmit(submitTextNudge)
                 .meekerPaste()
             if !textNudge.isEmpty {
+                let canSend = engine.state == .connected && !textNudge.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 Button(action: submitTextNudge) {
-                    Image(systemName: "arrow.up.circle.fill").font(.title2).frame(width: 44, height: 44)
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(canSend ? MeekerTheme.amber : .secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                        .opacity(canSend ? 1.0 : 0.38)
                 }
+                .buttonStyle(.plain)
+                .hoverEffect(.highlight)
                 .accessibilityLabel("Send message")
-                .disabled(engine.state != .connected || textNudge.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!canSend)
             }
         }
         .padding(.leading, 18).padding(.trailing, 6)
@@ -545,32 +553,30 @@ struct LiveCompanionSheet: View {
             control("Camera", icon: camera.isRunning ? "video.fill" : "video", compact: compact,
                     color: camera.isRunning ? MeekerTheme.amber : nil,
                     foreground: camera.isRunning ? MeekerTheme.onAccent : nil) {
+                MeekerHaptics.lightTap()
                 Task { await toggleCameraMode() }
             }
             .disabled(camera.isStarting)
             .accessibilityLabel(camera.isRunning ? "Turn off camera" : "Turn on camera and share video")
             control("Interrupt", icon: "pause", compact: compact) { engine.manualInterrupt() }
                 .disabled(!engine.isAssistantSpeaking)
-            control("End", icon: "phone.down.fill", compact: compact, color: .red, foreground: .white, action: endSessionAndDismiss)
+            control("End", icon: "phone.down.fill", compact: compact, color: .red, foreground: .white) {
+                MeekerHaptics.lightTap()
+                endSessionAndDismiss()
+            }
         }
         .padding(.top, compact ? 0 : 10)
     }
 
     private func control(_ label: String, icon: String, compact: Bool, color: Color? = nil, foreground: Color? = nil, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.title3)
-                    .frame(width: compact ? 44 : 50, height: compact ? 44 : 50)
-                    .foregroundStyle(foreground ?? (color == nil ? Color.primary : MeekerTheme.onAccent))
-                    .background(color ?? MeekerTheme.field, in: Circle())
-                if !compact { Text(label).font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.75) }
-            }
-            .frame(maxWidth: .infinity)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
+        LiveDockControlButton(
+            label: label,
+            icon: icon,
+            compact: compact,
+            color: color,
+            foreground: foreground,
+            action: action
+        )
     }
 
     private func endSessionAndDismiss() {
@@ -721,5 +727,39 @@ private struct LiveCompanionAudioSignalStrip: View {
         .padding(.vertical, 6)
         .background(MeekerTheme.field, in: Capsule())
         .accessibilityHidden(true)
+    }
+}
+
+private struct LiveDockControlButton: View {
+    @Environment(\.isEnabled) private var isEnabled
+    let label: String
+    let icon: String
+    let compact: Bool
+    let color: Color?
+    let foreground: Color?
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.title3)
+                    .frame(width: compact ? 44 : 50, height: compact ? 44 : 50)
+                    .foregroundStyle(foreground ?? (color == nil ? Color.primary : MeekerTheme.onAccent))
+                    .background(color ?? MeekerTheme.field, in: Circle())
+                if !compact {
+                    Text(label)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+            .opacity(isEnabled ? 1.0 : 0.38)
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .accessibilityLabel(label)
     }
 }
