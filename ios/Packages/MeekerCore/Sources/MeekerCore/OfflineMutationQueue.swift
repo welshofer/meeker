@@ -21,7 +21,7 @@ public struct PendingCloudMutation: Codable, Hashable, Sendable, Identifiable {
         id: String = UUID().uuidString,
         itemId: String,
         kind: CloudMutationKind,
-        queuedAt: String = ISO8601DateFormatter().string(from: Date()),
+        queuedAt: String = DateFormatting.isoString(),
         retryCount: Int = 0
     ) {
         self.id = id

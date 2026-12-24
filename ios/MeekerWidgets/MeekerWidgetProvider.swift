@@ -396,7 +396,7 @@ struct MeekerTimelineProvider: TimelineProvider {
                 authoritativeRemote: true
             )
             SharedStore.pruneDailyBriefing(in: &persisted)
-            persisted.cloudSettings.lastSyncISO = ISO8601DateFormatter().string(from: Date())
+            persisted.cloudSettings.lastSyncISO = DateFormatting.isoString()
         }
     }
 }

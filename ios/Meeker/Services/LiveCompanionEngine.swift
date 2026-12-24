@@ -1668,6 +1668,8 @@ final class LiveCompanionEngine {
         state = finalState
     }
 
+    private static let mathCommandRegex = try? NSRegularExpression(pattern: #"\\(?:text|mathrm|mathbf)\{([^}]*)\}"#)
+
     private static func normalizeMathToken(_ raw: String?) -> String {
         guard let raw else { return "" }
         var s = raw
@@ -1681,7 +1683,7 @@ final class LiveCompanionEngine {
             .replacingOccurrences(of: "−", with: "-")
             .replacingOccurrences(of: "–", with: "-")
             .replacingOccurrences(of: "—", with: "-")
-        if let regex = try? NSRegularExpression(pattern: #"\\(?:text|mathrm|mathbf)\{([^}]*)\}"#) {
+        if let regex = mathCommandRegex {
             s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "$1")
         }
         return s.components(separatedBy: .whitespacesAndNewlines).joined().lowercased()

@@ -27,7 +27,7 @@ public enum ICSExporter {
                 continue
             }
 
-            let safeUID = item.id.replacingOccurrences(of: #"[^A-Za-z0-9._-]"#, with: "-", options: .regularExpression)
+            let safeUID = sanitizeUID(item.id)
             lines.append("BEGIN:VEVENT")
             lines.append("UID:\(safeUID)@meeker.app")
             lines.append("DTSTAMP:\(stamp)")
@@ -84,9 +84,9 @@ public enum ICSExporter {
         filenameStem: String = "Meeker-Schedule"
     ) throws -> URL {
         let content = exportCalendar(events: events)
-        let cleanStem = filenameStem
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: #"[^A-Za-z0-9\s-]"#, with: "", options: .regularExpression)
+        let trimmedStem = filenameStem.trimmingCharacters(in: .whitespacesAndNewlines)
+        let strippedStem = sanitizeStem(trimmedStem)
+        let cleanStem = strippedStem
             .split(whereSeparator: \.isWhitespace)
             .prefix(6)
             .joined(separator: "-")
@@ -124,41 +124,77 @@ public enum ICSExporter {
         return folded
     }
 
+    private final class FormatterCache: @unchecked Sendable {
+        static let shared = FormatterCache()
+        let lock = NSLock()
+
+        let allDayParser: DateFormatter = {
+            let parser = DateFormatter()
+            parser.locale = Locale(identifier: "en_US_POSIX")
+            parser.calendar = Calendar(identifier: .gregorian)
+            parser.timeZone = TimeZone(identifier: "UTC")
+            parser.dateFormat = "yyyy-MM-dd"
+            return parser
+        }()
+
+        let utcDateTime: DateFormatter = {
+            let fmt = DateFormatter()
+            fmt.calendar = Calendar(identifier: .gregorian)
+            fmt.timeZone = TimeZone(identifier: "UTC")
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+            return fmt
+        }()
+
+        let allDayDate: DateFormatter = {
+            let fmt = DateFormatter()
+            fmt.calendar = Calendar(identifier: .gregorian)
+            fmt.timeZone = TimeZone(identifier: "UTC")
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.dateFormat = "yyyyMMdd"
+            return fmt
+        }()
+    }
+
+    private static let uidUnsafeRegex = try? NSRegularExpression(pattern: #"[^A-Za-z0-9._-]"#)
+    private static let stemUnsafeRegex = try? NSRegularExpression(pattern: #"[^A-Za-z0-9\s-]"#)
+
+    private static func sanitizeUID(_ raw: String) -> String {
+        guard let regex = uidUnsafeRegex else { return raw }
+        return regex.stringByReplacingMatches(in: raw, range: NSRange(raw.startIndex..., in: raw), withTemplate: "-")
+    }
+
+    private static func sanitizeStem(_ raw: String) -> String {
+        guard let regex = stemUnsafeRegex else { return raw }
+        return regex.stringByReplacingMatches(in: raw, range: NSRange(raw.startIndex..., in: raw), withTemplate: "")
+    }
+
     private static func eventDate(_ value: String, allDay: Bool) -> Date? {
         guard allDay else { return DateFormatting.parseISO(value) }
         // Parse the written day in UTC. Local midnight can be skipped by a
         // clock change, and converting an offset timestamp can shift its day.
         let day = String(value.prefix(while: { $0 != "T" }))
         // Foundation can normalize impossible dates such as February 30.
-        guard day.count == 10, let date = allDayParser.date(from: day),
-              allDayParser.string(from: date) == day else { return nil }
+        guard day.count == 10 else { return nil }
+        let cache = FormatterCache.shared
+        cache.lock.lock()
+        defer { cache.lock.unlock() }
+        guard let date = cache.allDayParser.date(from: day),
+              cache.allDayParser.string(from: date) == day else { return nil }
         return date
     }
 
-    private static let allDayParser: DateFormatter = {
-        let parser = DateFormatter()
-        parser.locale = Locale(identifier: "en_US_POSIX")
-        parser.calendar = Calendar(identifier: .gregorian)
-        parser.timeZone = TimeZone(identifier: "UTC")
-        parser.dateFormat = "yyyy-MM-dd"
-        return parser
-    }()
-
     private static func formatUTCDateTime(_ date: Date) -> String {
-        let fmt = DateFormatter()
-        fmt.calendar = Calendar(identifier: .gregorian)
-        fmt.timeZone = TimeZone(identifier: "UTC")
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
-        return fmt.string(from: date)
+        let cache = FormatterCache.shared
+        cache.lock.lock()
+        defer { cache.lock.unlock() }
+        return cache.utcDateTime.string(from: date)
     }
 
     private static func formatAllDayDate(_ date: Date) -> String {
-        let fmt = DateFormatter()
-        fmt.calendar = Calendar(identifier: .gregorian)
-        fmt.timeZone = TimeZone(identifier: "UTC")
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.dateFormat = "yyyyMMdd"
-        return fmt.string(from: date)
+        let cache = FormatterCache.shared
+        cache.lock.lock()
+        defer { cache.lock.unlock() }
+        return cache.allDayDate.string(from: date)
     }
 }

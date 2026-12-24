@@ -320,18 +320,15 @@ final class EventKitBridge: @unchecked Sendable {
                     .sorted { ($0.startDate ?? .distantFuture) < ($1.startDate ?? .distantFuture) }
                     .prefix(120)
 
-                let rfc3339Formatter = ISO8601DateFormatter()
-                rfc3339Formatter.timeZone = TimeZone.current
-                rfc3339Formatter.formatOptions = [.withInternetDateTime]
-
+                let localTimeZone = TimeZone.current
                 let serialized: [[String: Any]] = sorted.compactMap { ev in
                     guard let evStart = ev.startDate, let evEnd = ev.endDate else { return nil }
                     let startStr = ev.isAllDay
                         ? DateFormatting.ymdString(evStart)
-                        : rfc3339Formatter.string(from: evStart)
+                        : DateFormatting.rfc3339String(evStart, timeZone: localTimeZone)
                     let endStr = ev.isAllDay
                         ? DateFormatting.ymdString(evEnd)
-                        : rfc3339Formatter.string(from: evEnd)
+                        : DateFormatting.rfc3339String(evEnd, timeZone: localTimeZone)
                     var dict: [String: Any] = [
                         "title": (ev.title ?? "Untitled Event").trimmingCharacters(in: .whitespacesAndNewlines),
                         "start": startStr,

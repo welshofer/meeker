@@ -853,9 +853,53 @@ private struct MemoryEditor: View {
     @State private var replacing = false
     @State private var find = ""
     @State private var replacement = ""
+    @State private var findCache = FindCache()
     @State private var saving = false
     @State private var discard = false
     @State private var saveError: String?
+
+    @MainActor
+    private final class FindCache {
+        private struct CountKey: Equatable {
+            let term: String
+            let draft: Draft
+        }
+
+        private var compiledTerm: String?
+        private var matcher: WholeWordSearchMatcher?
+        private var countKey: CountKey?
+        private var count: Int = 0
+
+        func resolve(term: String, draft: Draft) -> (matcher: WholeWordSearchMatcher, count: Int)? {
+            guard !term.isEmpty else {
+                clear()
+                return nil
+            }
+            let activeMatcher: WholeWordSearchMatcher?
+            if compiledTerm == term {
+                activeMatcher = matcher
+            } else {
+                activeMatcher = WholeWordSearchMatcher(term: term)
+                compiledTerm = term
+                matcher = activeMatcher
+                countKey = nil
+            }
+            guard let activeMatcher else { return nil }
+            let key = CountKey(term: term, draft: draft)
+            if countKey != key {
+                count = activeMatcher.matchCount(in: [draft.title, draft.transcript, draft.takeaway, draft.notes])
+                countKey = key
+            }
+            return (activeMatcher, count)
+        }
+
+        func clear() {
+            compiledTerm = nil
+            matcher = nil
+            countKey = nil
+            count = 0
+        }
+    }
 
     // Keep draft messages, linked actions and cached answers out of the editor.
     private struct Draft: Equatable {
@@ -960,6 +1004,10 @@ private struct MemoryEditor: View {
                 }
             }
             .interactiveDismissDisabled(saving || draft != original)
+            .onChange(of: replacing) { _, isExpanded in
+                if !isExpanded { findCache.clear() }
+            }
+            .onDisappear { findCache.clear() }
             .alert("Couldn’t save memory", isPresented: Binding(
                 get: { saveError != nil }, set: { if !$0 { saveError = nil } }
             )) {
@@ -983,28 +1031,21 @@ private struct MemoryEditor: View {
             .meekerPaste()
         // A name can recur in model-generated notes and in both speakers' turns.
         // Match whole words so fixing “Jo” leaves “Jordan” alone.
-        if !term.isEmpty, let pattern = try? NSRegularExpression(
-            pattern: #"(?<![\p{L}\p{M}\p{N}_])\#(NSRegularExpression.escapedPattern(for: term))(?![\p{L}\p{M}\p{N}_])"#,
-            options: [.caseInsensitive]
-        ) {
+        if let resolved = findCache.resolve(term: term, draft: draft) {
             let fields = [\Draft.title, \Draft.transcript, \Draft.takeaway, \Draft.notes]
-            let count = fields.reduce(0) { sum, field in
-                let text = draft[keyPath: field]
-                return sum + pattern.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
-            }
-            if count == 0 {
+            if resolved.count == 0 {
                 Text("No whole-word matches.").foregroundStyle(.secondary)
             } else {
-                Button(count == 1 ? "Replace 1 match" : "Replace \(count) matches") {
+                Button(resolved.count == 1 ? "Replace 1 match" : "Replace \(resolved.count) matches") {
                     for field in fields {
-                        let text = draft[keyPath: field]
-                        draft[keyPath: field] = pattern.stringByReplacingMatches(
-                            in: text, range: NSRange(text.startIndex..., in: text),
-                            withTemplate: NSRegularExpression.escapedTemplate(for: value)
+                        draft[keyPath: field] = resolved.matcher.replacingMatches(
+                            in: draft[keyPath: field],
+                            with: value
                         )
                     }
                     find = ""
                     replacement = ""
+                    findCache.clear()
                     replacing = false
                 }
                 .disabled(value.isEmpty)

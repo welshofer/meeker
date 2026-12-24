@@ -591,7 +591,7 @@ struct CaptureThoughtIntent: AppIntent {
         }
         let accountKey = AccountSession.key(for: state.cloudSettings)
 
-        let startedAt = ISO8601DateFormatter().string(from: Date())
+        let startedAt = DateFormatting.isoString()
         let cloudCapture: QuickCaptureResponse?
         do {
             cloudCapture = try await runAuthedIntentCall(
@@ -757,7 +757,7 @@ struct QuickAddTaskIntent: AppIntent {
 
         let state = SharedStore.shared.load()
         let priority = ActionPriority.infer(from: cleaned)
-        let nowISO = ISO8601DateFormatter().string(from: Date())
+        let nowISO = DateFormatting.isoString()
         let item = ActionItem(
             id: "act_siri_\(UUID().uuidString.prefix(8))",
             userId: state.cloudSettings.userId,
