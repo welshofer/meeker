@@ -207,6 +207,20 @@ export const REPORT_STYLE_PALETTES: Record<ReportStyle, StylePalette> = {
     fontHeading: "'Helvetica Neue', Helvetica, Arial, sans-serif",
     fontBody: "'Helvetica Neue', Helvetica, Arial, sans-serif",
   },
+  tufte: {
+    bg: "#FFFFFF",
+    cardBg: "#FFFFFF",
+    border: "#D6D3C8",
+    title: "#111111",
+    subtitle: "#555555",
+    axis: "#444444",
+    grid: "#EAEAEA",
+    muted: "#777777",
+    primary: "#A62C2B",
+    series: ["#A62C2B", "#355C7D", "#555555", "#8B6F47", "#2F6B57", "#7A4960"],
+    fontHeading: "'EB Garamond', Georgia, 'Palatino Linotype', Palatino, serif",
+    fontBody: "'EB Garamond', Georgia, 'Palatino Linotype', Palatino, serif",
+  },
 };
 
 function escXml(s: string): string {
@@ -220,7 +234,15 @@ function escXml(s: string): string {
 
 function truncateLabel(s: string, maxLen: number): string {
   const clean = String(s ?? "").replace(/\s+/g, " ").trim();
-  return clean.length <= maxLen ? clean : `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+  if (clean.length <= maxLen) return clean;
+  const budget = Math.max(1, maxLen - 1);
+  let cutIdx = budget;
+  if (clean[budget] && !/\s/.test(clean[budget])) {
+    const lastSpace = clean.lastIndexOf(" ", budget);
+    if (lastSpace > 0) cutIdx = lastSpace;
+  }
+  const head = clean.slice(0, cutIdx).replace(/[\s,;:(\[/\-–—&]+$/, "").trim();
+  return `${head || clean.slice(0, budget).trimEnd()}…`;
 }
 
 function wrapLabelLines(s: string, maxCharsPerLine: number, maxLines = 2): string[] {
@@ -285,32 +307,39 @@ function renderWrappedText(opts: {
   return `<text x="${x.toFixed(1)}" y="${startY.toFixed(1)}" text-anchor="${anchor}" font-family="${escXml(fontFamily)}" font-size="${fontSize}"${weightAttr} fill="${fill}"${haloAttr}>${tspans}</text>`;
 }
 
-function subtractivePalette(basePal: StylePalette, canvasBgHex?: string, brandKit?: BrandKit): StylePalette {
-  const ground = canvasBgHex && isValidHexColor(canvasBgHex) ? canvasBgHex : "#FFFFFF";
+function subtractivePalette(basePal: StylePalette, canvasBgHex?: string, brandKit?: BrandKit, style?: ReportStyle): StylePalette {
+  const isTufte = style === "tufte";
+  const ground = canvasBgHex && isValidHexColor(canvasBgHex)
+    ? canvasBgHex
+    : "#FFFFFF";
   const rawAccent = brandKit?.enabled && isValidHexColor(brandKit.primaryHex)
     ? brandKit.primaryHex
     : basePal.primary === "#111111" ? "#1D4ED8" : basePal.primary;
   const accent = ensureAccessibleColorOnBg(rawAccent, ground, 3.5);
   const rawSecond = brandKit?.enabled && isValidHexColor(brandKit.secondaryHex)
     ? brandKit.secondaryHex
-    : "#0F766E";
+    : (isTufte ? "#355C7D" : "#0F766E");
   const secondHue = ensureAccessibleColorOnBg(rawSecond, ground, 3.5);
-  const sans = "-apple-system, BlinkMacSystemFont, 'Inter', 'Helvetica Neue', Arial, sans-serif";
+  const font = isTufte
+    ? basePal.fontBody
+    : "-apple-system, BlinkMacSystemFont, 'Inter', 'Helvetica Neue', Arial, sans-serif";
   return {
     subtractive: true,
     bg: ground,
     cardBg: ground,
-    border: "#D8DCE0",
+    border: isTufte ? "#D6D3C8" : "#D8DCE0",
     title: "#111111",
-    subtitle: "#575B5F",
-    axis: "#575B5F",
-    grid: "#E6E9ED",
-    muted: "#767B82",
+    subtitle: isTufte ? "#555555" : "#575B5F",
+    axis: isTufte ? "#444444" : "#575B5F",
+    grid: isTufte ? "#EAEAEA" : "#E6E9ED",
+    muted: isTufte ? "#777777" : "#767B82",
     primary: accent,
     // Restrained palette: focal accent first, neutral grays for supporting series, second hue only if multi-series demands it.
-    series: [accent, "#6B7280", secondHue, "#9CA3AF", "#374151", "#CBD5E1"],
-    fontHeading: sans,
-    fontBody: sans,
+    series: isTufte
+      ? [accent, "#555555", secondHue, "#8B6F47", "#444444", "#B8B2A3"]
+      : [accent, "#6B7280", secondHue, "#9CA3AF", "#374151", "#CBD5E1"],
+    fontHeading: font,
+    fontBody: font,
   };
 }
 
@@ -423,15 +452,16 @@ export function renderPublicationChartSVG(
     ...(bk && isValidHexColor(bk.primaryHex) ? { primary: bk.primaryHex, series: brandedSeries } : {}),
     ...(opts?.canvasBgHex ? { bg: opts.canvasBgHex, cardBg: opts.canvasBgHex } : {}),
   };
+  const isTufte = style === "tufte";
   const slide = opts?.slide;
   const isSubtractive = Boolean(!slide && opts?.subtractive);
   const pal = slide
     ? slideChartPalette(reportPalette, slide)
     : isSubtractive
-      ? subtractivePalette(basePal, opts?.canvasBgHex, opts?.brandKit)
+      ? subtractivePalette(basePal, opts?.canvasBgHex, opts?.brandKit, style)
       : reportPalette;
-  const borderless = Boolean(slide || isSubtractive || opts?.borderless);
-  const showTopRule = !slide && !isSubtractive && (opts?.showTopRule ?? !borderless);
+  const borderless = Boolean(slide || isSubtractive || isTufte || opts?.borderless);
+  const showTopRule = !slide && !isSubtractive && !isTufte && (opts?.showTopRule ?? !borderless);
   const W = slide ? (slide.wide ? 1600 : 900) : isSubtractive ? 960 : 920;
   const H = slide ? 640 : isSubtractive ? 640 : 520;
   const title = truncateLabel(spec.title || "Quantitative Analysis", isSubtractive ? 78 : 66);

@@ -463,7 +463,14 @@ function clampText(raw: unknown, maxLen: number, fallback = ""): string {
     .trim();
   if (!cleaned) return fallback;
   if (cleaned.length <= maxLen) return cleaned;
-  return `${cleaned.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+  const budget = Math.max(1, maxLen - 1);
+  let cutIdx = budget;
+  if (cleaned[budget] && !/\s/.test(cleaned[budget])) {
+    const lastSpace = cleaned.lastIndexOf(" ", budget);
+    if (lastSpace > 0) cutIdx = lastSpace;
+  }
+  const head = cleaned.slice(0, cutIdx).replace(/[\s,;:(\[/\-–—&]+$/, "").trim();
+  return `${head || cleaned.slice(0, budget).trimEnd()}…`;
 }
 
 function extractReportBulletsAndHeadings(report: WhitePaperReport): {

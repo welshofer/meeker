@@ -38,7 +38,7 @@ import { cleanJsonString } from "../utils/server-utils";
 import { registerStudioJob, STUDIO_RENDER_SEMAPHORE } from "../utils/resilience";
 import type { DataStore } from "./firebase";
 import { normalizeReportStyle, renderWhitePaperGoogleDocsHTML } from "./report-html";
-import { normalizeVisualThemeId, resolveVisualTheme } from "./visual-themes";
+import { getVisualThemeById, normalizeVisualThemeId, resolveVisualTheme } from "./visual-themes";
 import { ensureWavBuffer, extractPcmFromWav, prepareSpokenScript, synthesizeSpeechWav } from "./tts";
 import { DEFAULT_VOICE_NAME, normalizeVoiceName } from "./live-companion";
 import {
@@ -216,11 +216,14 @@ export async function exportWhitePaperToGoogleDocs(opts: {
 
   const chosenStyle = normalizeReportStyle(opts.style || report.style);
   const explicitThemeId = normalizeVisualThemeId(opts.visualTheme);
+  const explicitTheme = getVisualThemeById(explicitThemeId);
   const prefs = explicitThemeId ? null : await store.getPreferences(userId).catch(() => null);
   const visualThemeId =
-    explicitThemeId
-    || normalizeVisualThemeId(prefs?.defaultDocThemeId)
-    || resolveVisualTheme(undefined, chosenStyle).id;
+    chosenStyle === "tufte" && explicitTheme && explicitTheme.baseStyle !== "tufte"
+      ? "tufte_evidence"
+      : explicitThemeId
+        || normalizeVisualThemeId(prefs?.defaultDocThemeId)
+        || resolveVisualTheme(undefined, chosenStyle).id;
   const theme = resolveVisualTheme(visualThemeId, chosenStyle);
 
   // Load all visual blobs from storage
@@ -240,15 +243,10 @@ export async function exportWhitePaperToGoogleDocs(opts: {
     .replace(/[\\/:*?"<>|]/g, " ")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, 120);
+    .slice(0, 128);
 
-  const isAdditionalVariant = Boolean(
-    report.googleDocId || (report.googleDocVariants && report.googleDocVariants.length > 0),
-  );
-  const themeSuffix = ` (${theme.shortName})`;
-  const docTitle = isAdditionalVariant || Boolean(explicitThemeId)
-    ? `${safeTitle.slice(0, Math.max(1, 128 - themeSuffix.length)).trimEnd()}${themeSuffix}`.slice(0, 128)
-    : safeTitle;
+  // Never append internal visual style/theme names (e.g. "(Crispy)", "(Collage)") onto Google Docs titles.
+  const docTitle = safeTitle;
 
   const docsHtml = renderWhitePaperGoogleDocsHTML(report, docsBlobs, chosenStyle, theme.id);
 
@@ -304,8 +302,10 @@ export async function exportWhitePaperToGoogleDocs(opts: {
     }
   }
 
+  // Re-read the latest report after Drive uploads so we never clobber concurrent Studio jobs
+  const latestReport = (await store.getWhitePaperReport(userId, reportId)) || report;
   const now = new Date().toISOString();
-  const nextVariants = buildNextGoogleDocVariants(report, {
+  const nextVariants = buildNextGoogleDocVariants(latestReport, {
     docId: importedDoc.id,
     docUrl: importedDoc.webViewLink,
     folderUrl: assetsFolderUrl,
@@ -317,7 +317,7 @@ export async function exportWhitePaperToGoogleDocs(opts: {
   });
 
   const updatedReport = await store.upsertWhitePaperReport({
-    ...report,
+    ...latestReport,
     googleDocId: importedDoc.id,
     googleDocUrl: importedDoc.webViewLink,
     googleDocThemeId: theme.id,

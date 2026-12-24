@@ -807,10 +807,14 @@ function cleanSlideText(raw: unknown, maxLen: number): string {
     .trim();
   const stripped = stripInternalMentions(cleaned, false);
   if (stripped.length <= maxLen) return stripped;
-  const cut = stripped.slice(0, maxLen).trim();
-  const lastSpace = cut.lastIndexOf(" ");
-  const best = lastSpace > maxLen * 0.62 ? cut.slice(0, lastSpace) : cut;
-  return `${best.replace(/[,;:\s-]+$/, "").trim()}…`;
+  const budget = Math.max(1, maxLen - 1);
+  let cutIdx = budget;
+  if (stripped[budget] && !/\s/.test(stripped[budget])) {
+    const lastSpace = stripped.lastIndexOf(" ", budget);
+    if (lastSpace > 0) cutIdx = lastSpace;
+  }
+  const best = stripped.slice(0, cutIdx).replace(/[\s,;:(\[/\-–—&]+$/, "").trim();
+  return `${best || stripped.slice(0, budget).trimEnd()}…`;
 }
 
 function escXml(s: string): string {
@@ -4686,8 +4690,9 @@ async function runVideoPipeline(opts: {
       const workingAbstract = condensed || workingMarkdown.slice(0, 480);
       const wc = Math.max(1, workingMarkdown.trim().split(/\s+/).filter(Boolean).length);
 
+      const latestForGrounding = (await store.getWhitePaperReport(userId, current.id)) || current;
       current = {
-        ...current,
+        ...latestForGrounding,
         abstract: workingAbstract,
         markdown: workingMarkdown,
         sources: resolvedSources,

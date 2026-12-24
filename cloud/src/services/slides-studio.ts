@@ -488,6 +488,35 @@ function getBaseSlideTheme(style: ReportStyle): SlideTheme {
         bodyFont: "Inter",
         monoFont: "IBM Plex Mono",
       };
+    case "tufte":
+      return {
+        style: "tufte",
+        name: "Crispy",
+        canvasBgHex: "#FFFFFF",
+        darkBgHex: "#262320",
+        accentHex: "#A62C2B",
+        canvasBg: hexToRgb("#FFFFFF"),
+        darkBg: hexToRgb("#262320"),
+        darkSurface: hexToRgb("#332F2B"),
+        cardBg: hexToRgb("#FFFFFF"),
+        cardShadow: hexToRgb("#F2F2F0"),
+        cardBorder: hexToRgb("#E2E0DA"),
+        accent: hexToRgb("#A62C2B"),
+        accentSecondary: hexToRgb("#355C7D"),
+        accentOnDark: hexToRgb("#E07A74"),
+        accentSoft: hexToRgb("#F7F7F5"),
+        ink: hexToRgb("#111111"),
+        inkMuted: hexToRgb("#555555"),
+        inkOnDark: hexToRgb("#FFFFFF"),
+        inkMutedOnDark: hexToRgb("#D6D3C8"),
+        inkOnAccent: hexToRgb("#FFFFFF"),
+        tableHeaderBg: hexToRgb("#F7F7F5"),
+        tableHeaderInk: hexToRgb("#111111"),
+        tableStripeBg: hexToRgb("#FFFFFF"),
+        displayFont: "EB Garamond",
+        bodyFont: "EB Garamond",
+        monoFont: "IBM Plex Mono",
+      };
     case "editorial":
     default:
       return {
@@ -1411,7 +1440,7 @@ const VALID_LAYOUTS = new Set<SlideLayoutKind>([
 
 const VALID_CHART_KINDS = new Set<ChartKind>(["bar", "horizontalBar", "line", "donut", "waterfall"]);
 
-function stripMd(raw: string): string {
+function stripMd(raw: unknown): string {
   return String(raw || "")
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
     .replace(/\*\*\*(.+?)\*\*\*/g, "$1")
@@ -1423,25 +1452,56 @@ function stripMd(raw: string): string {
     .trim();
 }
 
+/**
+ * Word-boundary-safe text clamp. NEVER chops a word in half (e.g. "chea", "conteste", "LIABILIT").
+ * Preserves full text whenever it fits within `maxChars`; when genuinely oversized, backs up to
+ * the last clean word boundary and strips trailing dangling connectors/punctuation.
+ */
+export function clampAtWordBoundary(
+  raw: unknown,
+  maxChars: number,
+  opts?: { ellipsis?: boolean },
+): string {
+  const clean = stripMd(raw);
+  if (!clean || clean.length <= maxChars) return clean;
+  const useEllipsis = opts?.ellipsis === true;
+  const budget = useEllipsis ? Math.max(1, maxChars - 1) : Math.max(1, maxChars);
+  let cutIdx = budget;
+  if (clean[budget] && !/\s/.test(clean[budget])) {
+    const lastSpace = clean.lastIndexOf(" ", budget);
+    if (lastSpace > 0) {
+      cutIdx = lastSpace;
+    }
+  }
+  const trimmed = clean
+    .slice(0, cutIdx)
+    .replace(/[\s,;:(\[/\-–—&]+$/, "")
+    .trim();
+  if (!trimmed) {
+    return useEllipsis ? `${clean.slice(0, budget)}…` : clean.slice(0, budget);
+  }
+  return useEllipsis ? `${trimmed}…` : trimmed;
+}
+
 function sanitizeChartSpec(raw: any, fallbackTitle: string): PublicationChartSpec | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   let kind: ChartKind = VALID_CHART_KINDS.has(raw.kind) ? raw.kind : "bar";
-  const title = stripMd(raw.title || fallbackTitle).slice(0, 68);
-  const subtitle = raw.subtitle ? stripMd(raw.subtitle).slice(0, 92) : undefined;
-  const unit = raw.unit ? stripMd(raw.unit).slice(0, 14) : undefined;
-  const rawSource = raw.sourceNote ? stripMd(raw.sourceNote).slice(0, 100) : undefined;
+  const title = clampAtWordBoundary(raw.title || fallbackTitle, 96);
+  const subtitle = raw.subtitle ? clampAtWordBoundary(raw.subtitle, 130) : undefined;
+  const unit = raw.unit ? clampAtWordBoundary(raw.unit, 18) : undefined;
+  const rawSource = raw.sourceNote ? clampAtWordBoundary(raw.sourceNote, 120) : undefined;
   const sourceNote = rawSource && !/nano\s*banana/i.test(rawSource) ? rawSource : undefined;
 
   if (kind === "line") {
     const categories = Array.isArray(raw.categories)
-      ? raw.categories.slice(0, 10).map((c: any) => stripMd(c).slice(0, 18)).filter(Boolean)
+      ? raw.categories.slice(0, 10).map((c: any) => clampAtWordBoundary(c, 28)).filter(Boolean)
       : [];
     const series = Array.isArray(raw.series)
       ? raw.series
           .slice(0, 4)
           .filter((s: any) => s?.name && Array.isArray(s.values))
           .map((s: any) => ({
-            name: stripMd(s.name).slice(0, 26),
+            name: clampAtWordBoundary(s.name, 40),
             values: s.values.slice(0, categories.length).map((v: any) => Number(v)),
           }))
           .filter((s: any) => s.values.filter(Number.isFinite).length >= 2)
@@ -1458,7 +1518,7 @@ function sanitizeChartSpec(raw: any, fallbackTitle: string): PublicationChartSpe
         .slice(0, 8)
         .filter((p: any) => p?.label !== undefined && Number.isFinite(Number(p?.value)))
         .map((p: any) => ({
-          label: stripMd(p.label).slice(0, 34),
+          label: clampAtWordBoundary(p.label, 48),
           value: Number(p.value),
           highlight: Boolean(p.highlight),
         }))
@@ -1505,8 +1565,8 @@ function normalizeBulletsList(raw: any, maxItems: number): SlideBullet[] | undef
         return { lead: "", body: clean };
       }
       return {
-        lead: stripMd(b?.lead || "").slice(0, 44),
-        body: stripMd(b?.body || b?.text || "").slice(0, 155),
+        lead: clampAtWordBoundary(b?.lead || "", 64),
+        body: clampAtWordBoundary(b?.body || b?.text || "", 220),
       };
     })
     .filter((b: SlideBullet) => b.lead || b.body);
@@ -1635,25 +1695,26 @@ export function normalizeDeckStoryboard(
     || (raw?.audienceTone === "educational" || raw?.audienceTone === "general" || raw?.audienceTone === "executive"
       ? raw.audienceTone
       : "executive");
-  const deckTitle = stripMd(raw?.deckTitle || report.title || report.query || "Meeker Research Briefing").slice(0, 120);
-  const deckSubtitle = stripMd(
-    raw?.deckSubtitle || report.subtitle || report.abstract.slice(0, 140) || `Research Briefing · ${dateCtx.monthYear}`,
-  ).slice(0, 180);
+  const deckTitle = clampAtWordBoundary(raw?.deckTitle || report.title || report.query || "Meeker Research Briefing", 130);
+  const deckSubtitle = clampAtWordBoundary(
+    raw?.deckSubtitle || report.subtitle || clampAtWordBoundary(report.abstract, 160) || `Research Briefing · ${dateCtx.monthYear}`,
+    200,
+  );
   const visualArtBible = buildVisualArtBible(theme, visualTheme, raw?.visualArtBible);
   const narrativeArcId = typeof raw?.narrativeArcId === "string" && raw.narrativeArcId.trim()
     ? raw.narrativeArcId.trim().slice(0, 60)
     : undefined;
   const narrativeArcName = typeof raw?.narrativeArcName === "string" && raw.narrativeArcName.trim()
-    ? stripMd(raw.narrativeArcName).slice(0, 80)
+    ? clampAtWordBoundary(raw.narrativeArcName, 80)
     : undefined;
   const narrativeArcReasoning = typeof raw?.narrativeArcReasoning === "string" && raw.narrativeArcReasoning.trim()
-    ? stripMd(raw.narrativeArcReasoning).slice(0, 280)
+    ? clampAtWordBoundary(raw.narrativeArcReasoning, 280)
     : undefined;
   const audiencePersona = typeof raw?.audiencePersona === "string" && raw.audiencePersona.trim()
-    ? stripMd(raw.audiencePersona).slice(0, 60)
+    ? clampAtWordBoundary(raw.audiencePersona, 64)
     : undefined;
   const presentationGoal = typeof raw?.presentationGoal === "string" && raw.presentationGoal.trim()
-    ? stripMd(raw.presentationGoal).slice(0, 40)
+    ? clampAtWordBoundary(raw.presentationGoal, 48)
     : undefined;
 
   const existingIds = new Set(report.assets.map(a => a.id));
@@ -1664,7 +1725,7 @@ export function normalizeDeckStoryboard(
     : Math.max(modeMeta.maxSlides, 15);
 
   const cleanSourceNote = (val: unknown): string | undefined => {
-    const cleaned = val ? stripMd(String(val)).slice(0, 90) : "";
+    const cleaned = val ? clampAtWordBoundary(String(val), 110) : "";
     if (!cleaned || /nano\s*banana/i.test(cleaned)) return undefined;
     return cleaned;
   };
@@ -1672,11 +1733,11 @@ export function normalizeDeckStoryboard(
   for (let i = 0; i < Math.min(rawSlides.length, maxSlidesAllowed); i++) {
     const s = rawSlides[i] || {};
     const layout: SlideLayoutKind = VALID_LAYOUTS.has(s.layout) ? s.layout : "split_visual_right";
-    let title = stripMd(s.title || `Slide ${i + 1}`).slice(0, 110);
-    let eyebrow = s.eyebrow ? stripMd(s.eyebrow).toUpperCase().slice(0, 38) : undefined;
-    const subtitle = s.subtitle ? stripMd(s.subtitle).slice(0, 180) : undefined;
-    const callout = s.callout ? stripMd(s.callout).slice(0, 210) : undefined;
-    const sectionNumber = s.sectionNumber ? stripMd(s.sectionNumber).slice(0, 6) : undefined;
+    let title = clampAtWordBoundary(s.title || `Slide ${i + 1}`, 130);
+    let eyebrow = s.eyebrow ? clampAtWordBoundary(s.eyebrow, 48).toUpperCase() : undefined;
+    const subtitle = s.subtitle ? clampAtWordBoundary(s.subtitle, 220) : undefined;
+    const callout = s.callout ? clampAtWordBoundary(s.callout, 260) : undefined;
+    const sectionNumber = s.sectionNumber ? clampAtWordBoundary(s.sectionNumber, 8) : undefined;
 
     // Eliminate triple-repeated "01" / "ACT 01" / "Act 01: ..." headers on dark section dividers
     if (layout === "section_divider") {
@@ -1697,9 +1758,9 @@ export function normalizeDeckStoryboard(
           .slice(0, 4)
           .filter((m: any) => m?.value && m?.label)
           .map((m: any) => ({
-            value: stripMd(m.value).slice(0, 20),
-            label: stripMd(m.label).slice(0, 44),
-            note: m.note ? stripMd(m.note).slice(0, 72) : undefined,
+            value: clampAtWordBoundary(m.value, 28),
+            label: clampAtWordBoundary(m.label, 60),
+            note: m.note ? clampAtWordBoundary(m.note, 96) : undefined,
           }))
       : undefined;
 
@@ -1708,21 +1769,21 @@ export function normalizeDeckStoryboard(
           .slice(0, 3)
           .filter((p: any) => p?.title)
           .map((p: any, idx: number) => ({
-            number: stripMd(p.number || `0${idx + 1}`).slice(0, 4),
-            title: stripMd(p.title).slice(0, 44),
-            body: stripMd(p.body || "").slice(0, 195),
-            tag: p.tag ? stripMd(p.tag).slice(0, 32) : undefined,
+            number: clampAtWordBoundary(p.number || `0${idx + 1}`, 6),
+            title: clampAtWordBoundary(p.title, 60),
+            body: clampAtWordBoundary(p.body || "", 240),
+            tag: p.tag ? clampAtWordBoundary(p.tag, 44) : undefined,
           }))
       : undefined;
 
     let table: SlideTableSpec | undefined;
     if (s.table && Array.isArray(s.table.headers) && Array.isArray(s.table.rows)) {
-      const headers = s.table.headers.slice(0, 5).map((h: any) => stripMd(h).slice(0, 32));
+      const headers = s.table.headers.slice(0, 5).map((h: any) => clampAtWordBoundary(h, 44));
       const rows = s.table.rows
         .slice(0, 5)
         .filter((r: any) => Array.isArray(r) && r.length > 0)
         .map((r: any[]) =>
-          headers.map((_: string, colIdx: number) => stripMd(r[colIdx] ?? "—").slice(0, 72)),
+          headers.map((_: string, colIdx: number) => clampAtWordBoundary(r[colIdx] ?? "—", 110)),
         );
       if (headers.length >= 2 && rows.length >= 2) {
         const rawHighlight = Number(s.table.highlightColumn);
@@ -1738,14 +1799,14 @@ export function normalizeDeckStoryboard(
           .slice(0, 4)
           .filter((r: any) => r?.title)
           .map((r: any, idx: number) => ({
-            phase: stripMd(r.phase || `Phase ${idx + 1}`).slice(0, 18),
-            horizon: stripMd(r.horizon || "").slice(0, 22),
-            title: stripMd(r.title).slice(0, 42),
+            phase: clampAtWordBoundary(r.phase || `Phase ${idx + 1}`, 28),
+            horizon: clampAtWordBoundary(r.horizon || "", 32),
+            title: clampAtWordBoundary(r.title, 60),
             actions: (Array.isArray(r.actions) ? r.actions : [])
               .slice(0, 3)
-              .map((a: any) => stripMd(a).slice(0, 92))
+              .map((a: any) => clampAtWordBoundary(a, 140))
               .filter(Boolean),
-            impact: r.impact ? stripMd(r.impact).slice(0, 64) : undefined,
+            impact: r.impact ? clampAtWordBoundary(r.impact, 96) : undefined,
           }))
       : undefined;
 
@@ -1755,11 +1816,11 @@ export function normalizeDeckStoryboard(
       const rightPoints = normalizeBulletsList(s.contrast.rightPoints, 4) || [];
       if (s.contrast.leftTitle && s.contrast.rightTitle && (leftPoints.length > 0 || rightPoints.length > 0)) {
         contrast = {
-          leftTitle: stripMd(s.contrast.leftTitle).slice(0, 44),
-          leftTag: s.contrast.leftTag ? stripMd(s.contrast.leftTag).slice(0, 26) : undefined,
+          leftTitle: clampAtWordBoundary(s.contrast.leftTitle, 64),
+          leftTag: s.contrast.leftTag ? clampAtWordBoundary(s.contrast.leftTag, 40) : undefined,
           leftPoints,
-          rightTitle: stripMd(s.contrast.rightTitle).slice(0, 44),
-          rightTag: s.contrast.rightTag ? stripMd(s.contrast.rightTag).slice(0, 26) : undefined,
+          rightTitle: clampAtWordBoundary(s.contrast.rightTitle, 64),
+          rightTag: s.contrast.rightTag ? clampAtWordBoundary(s.contrast.rightTag, 40) : undefined,
           rightPoints,
         };
       }
@@ -1768,10 +1829,10 @@ export function normalizeDeckStoryboard(
     let quote: SlideQuoteSpec | undefined;
     if (s.quote && typeof s.quote === "object" && stripMd(s.quote.quote || "").length >= 12) {
       quote = {
-        quote: stripMd(s.quote.quote).slice(0, 260),
-        attribution: stripMd(s.quote.attribution || report.title).slice(0, 80),
-        role: s.quote.role ? stripMd(s.quote.role).slice(0, 80) : undefined,
-        context: s.quote.context ? stripMd(s.quote.context).slice(0, 130) : undefined,
+        quote: clampAtWordBoundary(s.quote.quote, 280),
+        attribution: clampAtWordBoundary(s.quote.attribution || report.title, 96),
+        role: s.quote.role ? clampAtWordBoundary(s.quote.role, 96) : undefined,
+        context: s.quote.context ? clampAtWordBoundary(s.quote.context, 150) : undefined,
         isVerbatimQuote: s.quote.isVerbatimQuote === true,
       };
     }
@@ -1780,18 +1841,18 @@ export function normalizeDeckStoryboard(
     if (s.matrix && typeof s.matrix === "object" && Array.isArray(s.matrix.quadrants) && s.matrix.quadrants.length >= 1) {
       // Preserve 1..4 quadrants here so enforceLayoutVarietyAndNormalize salvages malformed (<4) matrices cleanly
       const quadrants = s.matrix.quadrants.slice(0, 4).map((q: any, qIdx: number) => ({
-        title: stripMd(q?.title || `Quadrant ${qIdx + 1}`).slice(0, 40),
-        body: stripMd(q?.body || "").slice(0, 130),
-        tag: q?.tag ? stripMd(q.tag).slice(0, 28) : undefined,
+        title: clampAtWordBoundary(q?.title || `Quadrant ${qIdx + 1}`, 56),
+        body: clampAtWordBoundary(q?.body || "", 170),
+        tag: q?.tag ? clampAtWordBoundary(q.tag, 40) : undefined,
       }));
       const rawHi = Number(s.matrix.highlightIndex);
       matrix = {
-        xAxisLabel: stripMd(s.matrix.xAxisLabel || "STRATEGIC LEVERAGE").toUpperCase().slice(0, 32),
-        xLowLabel: stripMd(s.matrix.xLowLabel || "Low").slice(0, 20),
-        xHighLabel: stripMd(s.matrix.xHighLabel || "High").slice(0, 20),
-        yAxisLabel: stripMd(s.matrix.yAxisLabel || "EXECUTION IMPACT").toUpperCase().slice(0, 32),
-        yLowLabel: stripMd(s.matrix.yLowLabel || "Low").slice(0, 20),
-        yHighLabel: stripMd(s.matrix.yHighLabel || "High").slice(0, 20),
+        xAxisLabel: clampAtWordBoundary(s.matrix.xAxisLabel || "STRATEGIC LEVERAGE", 56).toUpperCase(),
+        xLowLabel: clampAtWordBoundary(s.matrix.xLowLabel || "Low", 36),
+        xHighLabel: clampAtWordBoundary(s.matrix.xHighLabel || "High", 36),
+        yAxisLabel: clampAtWordBoundary(s.matrix.yAxisLabel || "EXECUTION IMPACT", 56).toUpperCase(),
+        yLowLabel: clampAtWordBoundary(s.matrix.yLowLabel || "Low", 36),
+        yHighLabel: clampAtWordBoundary(s.matrix.yHighLabel || "High", 36),
         quadrants,
         highlightIndex: Number.isInteger(rawHi) && rawHi >= 0 && rawHi <= 3 ? rawHi : 1,
       };
@@ -1802,10 +1863,10 @@ export function normalizeDeckStoryboard(
           .slice(0, 5)
           .filter((st: any) => st?.title)
           .map((st: any, idx: number) => ({
-            step: stripMd(st.step || `0${idx + 1}`).slice(0, 8),
-            title: stripMd(st.title).slice(0, 34),
-            body: stripMd(st.body || "").slice(0, 145),
-            metric: st.metric ? stripMd(st.metric).slice(0, 28) : undefined,
+            step: clampAtWordBoundary(st.step || `0${idx + 1}`, 12),
+            title: clampAtWordBoundary(st.title, 52),
+            body: clampAtWordBoundary(st.body || "", 190),
+            metric: st.metric ? clampAtWordBoundary(st.metric, 40) : undefined,
           }))
       : undefined;
 
@@ -1823,14 +1884,14 @@ export function normalizeDeckStoryboard(
         visual = {
           source: "existing_asset",
           existingAssetId: String(s.visual.existingAssetId),
-          caption: s.visual.caption ? stripMd(s.visual.caption).slice(0, 140) : undefined,
+          caption: s.visual.caption ? clampAtWordBoundary(s.visual.caption, 160) : undefined,
           sourceNote: cleanSourceNote(s.visual.sourceNote),
         };
       } else if (cleanChartSpec) {
         visual = {
           source: "render_chart",
           chartSpec: cleanChartSpec,
-          caption: s.visual.caption ? stripMd(s.visual.caption).slice(0, 140) : cleanChartSpec.subtitle,
+          caption: s.visual.caption ? clampAtWordBoundary(s.visual.caption, 160) : cleanChartSpec.subtitle,
           sourceNote: cleanSourceNote(s.visual.sourceNote || cleanChartSpec.sourceNote),
         };
       } else if (s.visual.prompt && stripMd(s.visual.prompt).length >= 14) {
@@ -1847,7 +1908,7 @@ export function normalizeDeckStoryboard(
           modelTier: s.visual.modelTier === "nano_banana_pro" ? "nano_banana_pro" : "nano_banana_3",
           aspectRatio: ar,
           prompt: stripMd(s.visual.prompt).slice(0, 1200),
-          caption: s.visual.caption ? stripMd(s.visual.caption).slice(0, 140) : undefined,
+          caption: s.visual.caption ? clampAtWordBoundary(s.visual.caption, 160) : undefined,
           sourceNote: cleanSourceNote(s.visual.sourceNote),
         };
       }
@@ -2166,7 +2227,7 @@ async function planPresentationStoryboard(
 
 DATE: ${dateCtx.fullDate}. Prefer the latest verified measurements available for the question. Preserve the dates attached to the data. Distinguish forecasts from observations.
 DECK MODE: ${modeMeta.name} (${deckMode})${tone === "executive" ? ` — ${modeMeta.guidance}` : ""}${audienceBlock}${instructionsBlock}
-STYLE THEME: ${theme.name} (${visualTheme ? visualTheme.id : style}${theme.isDark ? " · DARK MODE" : ""}) — content slide canvas ${theme.canvasBgHex}, dark cover/divider canvas ${theme.darkBgHex}, accent ${theme.accentHex}.
+STYLE THEME: ${theme.name} (${visualTheme ? visualTheme.id : style}${theme.isDark ? " · DARK MODE" : ""}) — content slide canvas ${theme.canvasBgHex}, dark cover/divider canvas ${theme.darkBgHex}, accent ${theme.accentHex}.${(style === "tufte" || visualTheme?.id === "tufte_evidence") ? "\nTUFTE EVIDENCE DIRECTIVE (Homage to The Cognitive Style of PowerPoint): Favor high-resolution quantitative exhibits (chart_split, full_visual_showcase, table_highlight, comparison_columns) over generic bullet slides; write declarative empirical sentence headlines; keep copy concise, factual, and free of corporate pitch slogans or figure numbers; use exact units and explicit source attributions." : ""}
 THEME ART DIRECTION MEDIUM (MANDATORY FOR ALL SUPPORTING VISUALS): ${artDir}
 TOPIC TITLE: ${report.title}
 SUBTITLE: ${report.subtitle || ""}
@@ -3857,12 +3918,12 @@ export function buildSlidesApiRequests(opts: {
         const y = 91;
         const w = (CONTENT_WIDTH - 95) / 2;
         const h = 116;
-        const axis = { color: theme.inkMuted, fontSize: 11, lineSpacing: 106 };
-        addText(slideId, mat.yHighLabel, MARGIN_X, y, 88, 30, axis);
-        addText(slideId, mat.yAxisLabel, MARGIN_X, y + 78, 88, 74, {
+        const axis = { color: theme.inkMuted, fontSize: 11, minFontSize: 8.5, lineSpacing: 106 };
+        addText(slideId, mat.yHighLabel, MARGIN_X, y, 88, 34, axis);
+        addText(slideId, mat.yAxisLabel, MARGIN_X, y + 66, 88, 96, {
           ...axis, weight: 700, color: theme.ink, valign: "MIDDLE",
         });
-        addText(slideId, mat.yLowLabel, MARGIN_X, y + 2 * h - 30, 88, 30, { ...axis, valign: "BOTTOM" });
+        addText(slideId, mat.yLowLabel, MARGIN_X, y + 2 * h - 34, 88, 34, { ...axis, valign: "BOTTOM" });
         mat.quadrants.slice(0, 4).forEach((q, i) => {
           const left = x + (i % 2) * w;
           const top = y + Math.floor(i / 2) * h;
@@ -3871,7 +3932,7 @@ export function buildSlidesApiRequests(opts: {
             fill: focus ? theme.accentSoft : theme.tableStripeBg,
           });
           addText(slideId, q.title, left + 6, top + 6, w - 14, 35, {
-            color: focus ? theme.accent : theme.ink, fontSize: 14, weight: 700, lineSpacing: 104,
+            color: focus ? theme.accent : theme.ink, fontSize: 14, minFontSize: 10.5, weight: 700, lineSpacing: 104,
           });
           addText(slideId, q.body, left + 6, top + 41, w - 14, q.tag ? 48 : 67, {
             color: theme.ink, fontSize: 11.5, minFontSize: 9, lineSpacing: 110,
@@ -3880,11 +3941,11 @@ export function buildSlidesApiRequests(opts: {
             ...axis, fontSize: 10, weight: 600,
           });
         });
-        addText(slideId, mat.xLowLabel, x, 331, 132, 34, axis);
-        addText(slideId, mat.xAxisLabel, x + 132, 331, w * 2 - 264, 34, {
+        addText(slideId, mat.xLowLabel, x, 331, 156, 36, axis);
+        addText(slideId, mat.xAxisLabel, x + 156, 331, Math.max(120, w * 2 - 312), 36, {
           ...axis, color: theme.ink, weight: 700, align: "CENTER",
         });
-        addText(slideId, mat.xHighLabel, x + w * 2 - 132, 331, 132, 34, { ...axis, align: "END" });
+        addText(slideId, mat.xHighLabel, x + w * 2 - 156, 331, 156, 36, { ...axis, align: "END" });
         addSlideFooter(slideId, slideNum, totalSlides);
         break;
       }
@@ -4290,7 +4351,7 @@ export function buildSlidesApiRequests(opts: {
               }
             } catch {}
             const prefix = `[${sIdx + 1}]  `;
-            const label = sanitizeSlideText(s.title || host || s.uri).slice(0, 56);
+            const label = clampAtWordBoundary(sanitizeSlideText(s.title || host || s.uri), 64, { ellipsis: true });
             const line = `${prefix}${label}`;
             if (validUrl && label.length > 0) {
               linkSpans.push({
@@ -5171,8 +5232,9 @@ async function runGoogleSlidesPipeline(opts: {
         .join("\n\n---\n\n") || groundingTopic;
       const wc = Math.max(1, combinedMarkdown.split(/\s+/).length);
 
+      const latestForGrounding = (await store.getWhitePaperReport(userId, current.id)) || current;
       current = {
-        ...current,
+        ...latestForGrounding,
         abstract: combinedAbstract,
         markdown: combinedMarkdown,
         sources: resolvedSources,
@@ -5361,17 +5423,15 @@ async function runGoogleSlidesPipeline(opts: {
       || (Boolean(opts.visualTheme) && resolvedVisualTheme.id !== priorThemeId && !refinementInstructions);
     const isRefiningExisting = Boolean(refinementInstructions && current.googleSlidesId && !shouldCreateFreshDeck);
     if (!(await checkpoint("building", `${isRefiningExisting ? "Updating" : "Rendering"} ${totalSlides}-slide ${modeMeta.shortName} deck (${theme.name}) in Google Slides...`, 70))) return;
-    const safeDeckTitle = (storyboard.deckTitle || current.title || "Meeker Research Presentation")
-      .replace(/[\\/:*?"<>|]/g, " ")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 140);
-    const hadPriorDeck = Boolean(priorSlidesId || (current.slidesVariants?.length || 0) > 0);
-    const themeTitleSuffix = ` — ${resolvedVisualTheme.shortName}`;
-    const presentationTitle =
-      shouldCreateFreshDeck && hadPriorDeck && !safeDeckTitle.endsWith(themeTitleSuffix)
-        ? `${safeDeckTitle.slice(0, Math.max(1, 140 - themeTitleSuffix.length))}${themeTitleSuffix}`
-        : safeDeckTitle;
+    const safeDeckTitle = clampAtWordBoundary(
+      (storyboard.deckTitle || current.title || "Meeker Research Presentation")
+        .replace(/[\\/:*?"<>|]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim(),
+      140,
+    );
+    // Never append internal visual style/theme names (e.g. "— Crispy", "— Collage") onto Drive artifact titles.
+    const presentationTitle = safeDeckTitle;
 
     let presentationId = "";
     let presentationUrl = "";
@@ -6027,7 +6087,7 @@ Return ONLY valid JSON:
 
 if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   // 1. Verify hexToRgb, all 5 themes, & all 4 Deck Modes
-  for (const st of ["editorial", "consulting", "academic", "technical", "minimalist"] as ReportStyle[]) {
+  for (const st of ["editorial", "consulting", "academic", "technical", "minimalist", "tufte"] as ReportStyle[]) {
     const t = getSlideTheme(st);
     assert.ok(t.displayFont.length > 0 && t.canvasBgHex.startsWith("#") && t.darkBgHex.startsWith("#"));
     assert.ok(t.cardShadow.red >= 0 && t.cardShadow.red <= 1);
@@ -6155,12 +6215,12 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
           context: "Across 140 production repositories",
         }, speakerNotes: "Quote breather." },
         { layout: "two_by_two_matrix", eyebrow: "PRIORITIZATION", title: "Target high-impact, deterministic workflows first", matrix: {
-          xAxisLabel: "VERIFICATION DETERMINISM",
-          xLowLabel: "Subjective",
-          xHighLabel: "Deterministic",
-          yAxisLabel: "BUSINESS IMPACT",
-          yLowLabel: "Low",
-          yHighLabel: "High",
+          xAxisLabel: "OUTPUT VERIFICATION AMBIGUITY",
+          xLowLabel: "Deterministic & cheap",
+          xHighLabel: "Ambiguous & contested",
+          yAxisLabel: "COMMERCIAL & REGULATORY LIABILITY",
+          yLowLabel: "Low liability",
+          yHighLabel: "High liability",
           highlightIndex: 1,
           quadrants: [
             { title: "Human-in-Loop Drafts", body: "Strategy memos and design proposals.", tag: "Assistive" },
@@ -6209,6 +6269,13 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
 
   assert.equal(storyboard.slides.length, 15);
   assert.ok(storyboard.visualArtBible.length > 10);
+  // Regression: 2x2 matrix axis labels must NEVER be sliced mid-word ("chea", "conteste", "LIABILIT")
+  const matSlide = storyboard.slides.find(s => s.layout === "two_by_two_matrix");
+  assert.equal(matSlide?.matrix?.xLowLabel, "Deterministic & cheap");
+  assert.equal(matSlide?.matrix?.xHighLabel, "Ambiguous & contested");
+  assert.equal(matSlide?.matrix?.yAxisLabel, "COMMERCIAL & REGULATORY LIABILITY");
+  assert.equal(clampAtWordBoundary("Deterministic & cheap", 20), "Deterministic");
+  assert.equal(clampAtWordBoundary("COMMERCIAL & REGULATORY LIABILITY", 32), "COMMERCIAL & REGULATORY");
   assert.equal(storyboard.slides[5].visual?.source, "render_chart");
   assert.equal(storyboard.slides[5].visual?.chartSpec?.kind, "waterfall");
   const benchmarkChart = (value: unknown) => normalizeDeckStoryboard({

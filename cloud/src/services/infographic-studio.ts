@@ -234,9 +234,13 @@ function cleanPlainLine(raw: unknown, maxLen: number): string {
     .replace(/\s+/g, " ")
     .trim();
   if (cleaned.length <= maxLen) return cleaned;
-  const cut = cleaned.slice(0, maxLen).trim();
-  const lastSpace = cut.lastIndexOf(" ");
-  return (lastSpace > maxLen * 0.65 ? cut.slice(0, lastSpace) : cut).replace(/[,;:\s-]+$/, "").trim();
+  let cutIdx = maxLen;
+  if (cleaned[maxLen] && !/\s/.test(cleaned[maxLen])) {
+    const lastSpace = cleaned.lastIndexOf(" ", maxLen);
+    if (lastSpace > 0) cutIdx = lastSpace;
+  }
+  const head = cleaned.slice(0, cutIdx).replace(/[\s,;:(\[/\-–—&]+$/, "").trim();
+  return head || cleaned.slice(0, maxLen).trim();
 }
 
 function extractSourceDisplayNames(sources?: GroundingSource[]): string[] {
@@ -570,6 +574,7 @@ export function buildInfographicRenderPrompt(
     ? `BRAND IDENTITY: Styled for "${palette.brandName}" using exact brand colors Primary ${palette.primaryHex}, Secondary ${palette.secondaryHex}, Canvas ${palette.canvasHex}, Body Ink ${palette.inkHex}.`
     : `VISUAL THEME (${palette.styleName} — ${palette.isDark ? "DARK CANVAS" : "LIGHT CANVAS"}): Canvas ${palette.canvasHex}, Card Surface ${palette.cardBgHex}, Masthead/Dark ${palette.darkBgHex}, Primary Accent ${palette.accentHex}, Secondary ${palette.secondaryHex}, Body Ink ${palette.inkHex}, Muted Ink ${palette.mutedInkHex}, Header Text ${palette.headerInkHex}.`;
 
+  const isTufte = palette.visualThemeId === "tufte_evidence" || style === "tufte";
   const canvasDirective = palette.isDark
     ? [
         `DARK-CANVAS RENDERING REQUIREMENT (${palette.styleName}):`,
@@ -577,7 +582,13 @@ export function buildInfographicRenderPrompt(
         `- Render all headlines, hero metrics, and labels in crisp high-contrast light ink (${palette.inkHex} primary, ${palette.mutedInkHex} secondary) illuminated by ${palette.accentHex} and ${palette.secondaryHex} data highlights.`,
         `- Maintain deep dark atmospheric contrast across 100% of the frame with zero pale or paper-colored backdrop fills.`,
       ].join("\n")
-    : `CANVAS SURFACE (${palette.styleName}): Render edge-to-edge on ${palette.canvasHex} canvas with ${palette.cardBgHex} panels, ${palette.inkHex} body ink, ${palette.mutedInkHex} captions, and ${palette.accentHex} / ${palette.secondaryHex} accents.`;
+    : isTufte
+      ? [
+          "ARCHIVAL BROADSHEET CANVAS (Edward Tufte / Charles Minard Homage):",
+          `- Fill the entire edge-to-edge broadsheet in crisp pure white paper (${palette.canvasHex}) with fine charcoal ink (${palette.inkHex}), muted stone-gray annotations (${palette.mutedInkHex}), restrained vermilion-crimson (${palette.accentHex}) focal data highlights, and muted slate-blue (${palette.secondaryHex}) secondary comparisons.`,
+          "- ZERO dark masthead banners, ZERO cream or beige background boxes, ZERO rounded cards, ZERO shaded panel boxes, ZERO decorative icons, ZERO figure numbers, ZERO legend boxes — place direct horizontal serif labels right beside every plotted line, curve, slopegraph endpoint, small multiple, and borderless booktabs table.",
+        ].join("\n")
+      : `CANVAS SURFACE (${palette.styleName}): Render edge-to-edge on ${palette.canvasHex} canvas with ${palette.cardBgHex} panels, ${palette.inkHex} body ink, ${palette.mutedInkHex} captions, and ${palette.accentHex} / ${palette.secondaryHex} accents.`;
 
   const safeTitle = stripInternalToolMentions(plan.title);
   const safeSubtitle = stripInternalToolMentions(plan.subtitle);
@@ -606,7 +617,9 @@ export function buildInfographicRenderPrompt(
     "STRICT LEGIBILITY & DESIGN CRAFT RULES:",
     `- Crystal-clear high-contrast typography (${palette.inkHex} on ${palette.canvasHex}/${palette.cardBgHex}) with strong visual hierarchy (oversized numbers, bold short section titles, ultra-concise 3–10 word labels).`,
     "- ZERO walls of tiny illegible paragraph text, ZERO overlapping labels, ZERO clipped edges, ZERO gibberish or misspelled words.",
-    "- Crisp editorial vector icons, subtle hairline dividers, clean alignment grid, and generous negative space and padding around every module.",
+    isTufte
+      ? "- Classical Bembo/EB Garamond serif typography, direct inline labeling, high-density micro/macro visual layering (small multiples, slopegraphs, sparklines, range frames, borderless 3-rule booktabs tables), whisper-thin hairline dividers, and ZERO decorative icons, ZERO card boxes, and ZERO figure numbers."
+      : "- Crisp editorial vector icons, subtle hairline dividers, clean alignment grid, and generous negative space and padding around every module.",
     "- Flat 2D editorial graphic poster filling the entire frame edge-to-edge (no 3D mockups, no tilted paper frames, no hands holding posters).",
     `- Strictly NO stock watermarks, NO AI generator logos, NO internal software credits, NO visual style or theme preset names (NEVER print "${palette.styleName}" or any style/theme label as visible text), and NO slide/page numbers (e.g., "01 / 06") anywhere in the artwork or footer.`,
   ].join("\n");
@@ -646,7 +659,9 @@ export async function planInfographic(
 
   const darkThemeDirective = palette.isDark
     ? `DARK CANVAS REQUIREMENT (${palette.styleName}): Render strictly on rich dark ${palette.canvasHex} canvas with elevated dark cards (${palette.cardBgHex}), masthead (${palette.darkBgHex}), crisp high-contrast ${palette.inkHex} typography, and luminous ${palette.accentHex} / ${palette.secondaryHex} highlights. Never request a pale, cream, or light-paper backdrop in visualTheme or imagePrompt.`
-    : "";
+    : (palette.visualThemeId === "tufte_evidence" || style === "tufte")
+      ? `TUFTE BROADSHEET REQUIREMENT: Compose an Edward Tufte / Charles Minard archival broadsheet on pure white paper (${palette.canvasHex}) with classical serif typography, direct inline labels, small multiples, slopegraphs, inline sparklines, and borderless booktabs tables. Strictly omit dark masthead banners, cream/tinted background blocks, boxed KPI cards, decorative vector icons, legend boxes, and figure numbers.`
+      : "";
 
   const refinementSection = opts.existingPlan
     ? [
@@ -1020,8 +1035,9 @@ async function runInfographicPipeline(opts: {
       const workingAbstract = condensed || workingMarkdown.slice(0, 480);
       const wc = Math.max(1, workingMarkdown.trim().split(/\s+/).filter(Boolean).length);
 
+      const latestForGrounding = (await store.getWhitePaperReport(userId, current.id)) || current;
       current = {
-        ...current,
+        ...latestForGrounding,
         abstract: workingAbstract,
         markdown: workingMarkdown,
         sources: resolvedSources,
