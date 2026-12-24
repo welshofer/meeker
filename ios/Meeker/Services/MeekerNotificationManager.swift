@@ -91,7 +91,7 @@ final class MeekerNotificationManager: NSObject {
             UNNotificationAction(
                 identifier: AppleNotificationQuickAction.extendFocus5m.rawValue,
                 title: AppleNotificationQuickAction.extendFocus5m.title,
-                options: [],
+                options: [.authenticationRequired],
                 icon: UNNotificationActionIcon(systemImageName: AppleNotificationQuickAction.extendFocus5m.symbol)
             )
         ]
@@ -103,13 +103,13 @@ final class MeekerNotificationManager: NSObject {
             UNNotificationAction(
                 identifier: AppleNotificationQuickAction.completeTask.rawValue,
                 title: AppleNotificationQuickAction.completeTask.title,
-                options: [],
+                options: [.authenticationRequired],
                 icon: UNNotificationActionIcon(systemImageName: AppleNotificationQuickAction.completeTask.symbol)
             ),
             UNNotificationAction(
                 identifier: AppleNotificationQuickAction.snoozeTaskTomorrow.rawValue,
                 title: AppleNotificationQuickAction.snoozeTaskTomorrow.title,
-                options: [],
+                options: [.authenticationRequired],
                 icon: UNNotificationActionIcon(systemImageName: AppleNotificationQuickAction.snoozeTaskTomorrow.symbol)
             )
         ]
@@ -486,6 +486,13 @@ extension MeekerNotificationManager: UNUserNotificationCenterDelegate {
         let itemId = content.userInfo["itemId"] as? String
         if let command = AppleNotificationQuickAction.backgroundCommand(actionIdentifier: action, itemId: itemId) {
             Task.detached(priority: .userInitiated) {
+                let allowed = await MainActor.run {
+                    BiometricLockManager.shared.shouldAllowBackgroundMutation()
+                }
+                guard allowed else {
+                    await MainActor.run { completionHandler() }
+                    return
+                }
                 switch command {
                 case .extendFocus(let minutes):
                     _ = SharedStore.shared.extendActiveFocusTimer(minutes: minutes)
