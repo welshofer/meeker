@@ -151,6 +151,10 @@ struct TodayInboxView: View {
         model.actionItems.filter { $0.kind == .task && $0.status == .created }
     }
 
+    private var completedCount: Int {
+        model.actionItems.count { $0.kind == .task && $0.status == .completed }
+    }
+
     private var completed: [ActionItem] {
         model.actionItems.filter { $0.kind == .task && $0.status == .completed }
             .sorted { $0.updatedAt > $1.updatedAt }
@@ -189,13 +193,13 @@ struct TodayInboxView: View {
 
     // The stored brief may predate a change of approval state, including a pending
     // suggestion. Only use its suggestions when they refer to confirmed work.
-    private func briefing(for plan: DaySchedule, due: [PlanReminder]) -> DailyBriefing {
+    private func briefing(for plan: DaySchedule, due: [PlanReminder], sortedOpenReminders: [ActionItem]) -> DailyBriefing {
         let todaysEvents = plan.events.map(\.item)
-        let confirmed = todaysEvents + openReminders
+        let confirmed = todaysEvents + sortedOpenReminders
         let titles = Set(confirmed.map(\.title))
         var result = model.dailyBriefing ?? DailyBriefing()
         result.pendingApprovalsCount = 0
-        result.priorityTasks = Array(openReminders.prefix(5))
+        result.priorityTasks = Array(sortedOpenReminders.prefix(5))
         result.upcomingEvents = todaysEvents
         result.conflicts = result.conflicts.filter { titles.contains($0.proposedTitle) }
         let remaining = plan.events.filter { ($0.end ?? .distantPast) > .now }
@@ -218,13 +222,15 @@ struct TodayInboxView: View {
     }
 
     var body: some View {
+        let todayPlan = dayPlanReminders
+        let doneCount = completedCount
         NavigationStack(path: $path) {
             DuoSplitContainer(primaryRatio: 0.50, minSplitWidth: 720) {
-                homeColumn { todaySchedule(detailed: false) }
+                homeColumn { todaySchedule(detailed: false, dayPlan: todayPlan) }
             } secondary: {
-                homeColumn { todayReminders }
+                homeColumn { todayReminders(dayPlan: todayPlan) }
             } compact: {
-                homeColumn { todaySchedule(detailed: false); Divider(); todayReminders }
+                homeColumn { todaySchedule(detailed: false, dayPlan: todayPlan); Divider(); todayReminders(dayPlan: todayPlan) }
             }
             .background(MeekerTheme.groupedBackground)
             .toolbar(.hidden, for: .navigationBar)
@@ -283,7 +289,7 @@ struct TodayInboxView: View {
         .confirmationDialog("Delete “\(deletingApple?.title ?? "")” from Apple Reminders?", isPresented: isShowing($deletingApple), titleVisibility: .visible, presenting: deletingApple) { reminder in
             Button("Delete reminder", role: .destructive) { Task { await model.deleteAppleReminder(reminder) } }
         }
-        .confirmationDialog("Archive \(completed.count) completed reminder\(completed.count == 1 ? "" : "s")?", isPresented: $showArchive, titleVisibility: .visible) {
+        .confirmationDialog("Archive \(doneCount) completed reminder\(doneCount == 1 ? "" : "s")?", isPresented: $showArchive, titleVisibility: .visible) {
             Button("Archive", role: .destructive) { _ = model.archiveCompletedTasks() }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -435,18 +441,19 @@ struct TodayInboxView: View {
         .refreshable { await refresh() }
     }
 
-    private func todaySchedule(detailed: Bool) -> some View {
+    private func todaySchedule(detailed: Bool, dayPlan: [PlanReminder]) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             if !detailed { PlanHeading("Today", date: today) { quickAdd = NewPlanItem() } }
             ScheduleWindow(model: model, day: today, revision: calendarRevision) { rows, loading, notice in
                 let plan = DaySchedule(day: today, events: rows)
                 let key = DateFormatting.ymdString(today)
-                let due = dayPlanReminders.filter { $0.isDue(on: key, includingOverdue: true) }
-                let brief = briefing(for: plan, due: due)
+                let due = dayPlan.filter { $0.isDue(on: key, includingOverdue: true) }
+                let sortedOpen = openReminders
+                let brief = briefing(for: plan, due: due, sortedOpenReminders: sortedOpen)
                 let local = plan.events.contains { $0.isNative || $0.calendarName != nil } || due.contains { $0.listID != nil }
                 BriefPlayback(model: model, brief: brief, deviceOnly: local, open: detailed ? nil : { path.append(.brief) })
                     .disabled(loading)
-                if detailed && !loading { briefHighlights(brief) }
+                if detailed && !loading { briefHighlights(brief, firstOpenReminder: sortedOpen.first) }
                 activeFocus
                 Divider()
                 sectionLink("Schedule", .schedule)
@@ -462,7 +469,8 @@ struct TodayInboxView: View {
                         }), let date = next.start {
                             Button { openEvent(next) } label: {
                                 Label("\(next.item.title) starts in \(date, style: .relative)", systemImage: "clock")
-                                    .font(.subheadline.weight(.medium)).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                    .font(.subheadline.weight(.medium)).monospacedDigit()
+                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                     .padding(.horizontal, 14).background(MeekerTheme.sage.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
                             }.buttonStyle(.plain)
                         }
@@ -476,12 +484,11 @@ struct TodayInboxView: View {
         }
     }
 
-    private var todayReminders: some View {
-        let all = dayPlanReminders
+    private func todayReminders(dayPlan: [PlanReminder]) -> some View {
         let key = DateFormatting.ymdString(today)
-        let due = all.filter { $0.isDue(on: key, includingOverdue: true) }
+        let due = dayPlan.filter { $0.isDue(on: key, includingOverdue: true) }
         let tomorrowKey = DateFormatting.ymdString(tomorrow)
-        let next = all.filter { $0.dueDay == tomorrowKey }
+        let next = dayPlan.filter { $0.dueDay == tomorrowKey }
         return VStack(alignment: .leading, spacing: 8) {
             sectionLink("Reminders", .reminders)
             dueRows(due, key: key)
@@ -491,7 +498,7 @@ struct TodayInboxView: View {
             }
             if due.isEmpty && next.isEmpty { Text("Nothing due today.").foregroundStyle(.secondary) }
             remindersAccess
-            if all.count > due.count {
+            if dayPlan.count > due.count {
                 Button("See all reminders") { resetFilters(); selectedScope = .open; path.append(.reminders) }
                     .frame(minHeight: 44)
             }
@@ -559,7 +566,7 @@ struct TodayInboxView: View {
 
 
     @ViewBuilder
-    private func briefHighlights(_ brief: DailyBriefing) -> some View {
+    private func briefHighlights(_ brief: DailyBriefing, firstOpenReminder: ActionItem?) -> some View {
         Text(brief.headline).font(.title2.bold())
         ForEach(Array(brief.focusBullets.enumerated()), id: \.offset) { _, suggestion in
             Text(suggestion).frame(maxWidth: .infinity, alignment: .leading)
@@ -568,7 +575,7 @@ struct TodayInboxView: View {
             Label("\(conflict.proposedTitle) overlaps \(conflict.conflictingTitle).", systemImage: "calendar.badge.exclamationmark")
                 .foregroundStyle(.orange)
         }
-        if model.activeFocusSession == nil, let first = openReminders.first {
+        if model.activeFocusSession == nil, let first = firstOpenReminder {
             Button { startFocus(first) } label: {
                 Label("Focus on \(first.title) for 25 minutes", systemImage: "timer")
                     .frame(maxWidth: .infinity).padding(.vertical, 6)
@@ -577,12 +584,13 @@ struct TodayInboxView: View {
     }
 
     private var briefDetails: some View {
-        ScrollView {
+        let todayPlan = dayPlanReminders
+        return ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 Text(today, format: .dateTime.weekday(.wide).month(.wide).day()).foregroundStyle(.secondary)
-                todaySchedule(detailed: true)
+                todaySchedule(detailed: true, dayPlan: todayPlan)
                 Divider()
-                todayReminders
+                todayReminders(dayPlan: todayPlan)
             }.padding(18)
         }
         .navigationTitle("Morning brief")
@@ -736,7 +744,7 @@ struct TodayInboxView: View {
     private var completedLink: some View {
         Button { path.append(.completed) } label: {
             HStack {
-                Label("Completed (\(completed.count))", systemImage: "checkmark.circle")
+                Label("Completed (\(completedCount))", systemImage: "checkmark.circle")
                 Spacer()
                 Image(systemName: "chevron.right").foregroundStyle(.secondary)
             }.frame(minHeight: 44).contentShape(Rectangle())
@@ -763,9 +771,19 @@ struct TodayInboxView: View {
     private func reminderChoices(_ all: [PlanReminder], wide: Bool, today: String) -> some View {
         let lists = remindersConnected ? model.appleReminderLists : []
         let scopes: [ReminderScope] = [.today, .open, .overdue, .priority] + lists.map { .list($0.id) }
+        let counts = PlanReminder.scopeCounts(in: all, today: today)
+        let activeScope = reminderScope
         ForEach(scopes, id: \.self) { scope in
-            let selected = scope == reminderScope
-            let count = all.count { scope.includes($0, today: today) }
+            let selected = scope == activeScope
+            let count: Int = {
+                switch scope {
+                case .today: counts.today
+                case .open: counts.open
+                case .overdue: counts.overdue
+                case .priority: counts.priority
+                case .list(let id): counts.count(forListID: id)
+                }
+            }()
             let title = scope.title(in: lists)
             if scope == scopes.dropFirst(4).first {
                 if wide { Text("Apple Reminders").font(.headline).padding(.top, 16) }
@@ -865,18 +883,19 @@ struct TodayInboxView: View {
 
 
     private var completedList: some View {
-        ScrollView {
+        let items = completed
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
-                if completed.isEmpty {
+                if items.isEmpty {
                     ContentUnavailableView("Nothing completed yet", systemImage: "checkmark.square")
                 } else {
                     Text("Tap a checkmark to reopen a reminder.").font(.subheadline).foregroundStyle(.secondary).padding(.bottom, 10)
                     SearchBox(query: $completedSearch, hint: "Search completed").padding(.bottom, 10)
-                    ForEach(ActionSyncMerger.filterActions(completed, query: completedSearch)) { item in
+                    ForEach(ActionSyncMerger.filterActions(items, query: completedSearch)) { item in
                         reminderRow(item)
                         Divider()
                     }
-                    Button("Archive all \(completed.count) completed", role: .destructive) { showArchive = true }
+                    Button("Archive all \(items.count) completed", role: .destructive) { showArchive = true }
                         .padding(.vertical)
                 }
             }.padding(18)
@@ -1375,16 +1394,60 @@ private struct SearchBox: View {
     }
 }
 
+private struct BriefPlaybackProgress: View {
+    let player: AudioBriefPlayer
+    let active: Bool
+
+    var body: some View {
+        if active && player.duration > 0 {
+            ProgressView(value: min(player.currentTime, player.duration), total: player.duration).tint(MeekerTheme.amber)
+            Text(Duration.seconds(player.currentTime).formatted(.time(pattern: .minuteSecond))).monospacedDigit()
+        } else {
+            Text(active ? "Playing brief" : "Listen to your brief").font(.headline)
+            Spacer()
+        }
+    }
+}
+
 private struct BriefPlayback: View {
+    private struct ScriptKey: Equatable {
+        let greeting: String
+        let headline: String
+        let focusBullets: [String]
+        let conflicts: [BriefingConflict]
+
+        init(_ brief: DailyBriefing) {
+            greeting = brief.greeting
+            headline = brief.headline
+            focusBullets = Array(brief.focusBullets.prefix(4))
+            conflicts = Array(brief.conflicts.prefix(2))
+        }
+    }
+
+    @MainActor
+    private final class DurationCache {
+        private var cached: (key: ScriptKey, minutes: Int)?
+
+        func estimatedMinutes(for brief: DailyBriefing) -> Int {
+            let key = ScriptKey(brief)
+            if let cached, cached.key == key {
+                return cached.minutes
+            }
+            let minutes = brief.estimatedListeningMinutes()
+            cached = (key, minutes)
+            return minutes
+        }
+    }
+
     let model: MeekerAppModel
     let brief: DailyBriefing
     let deviceOnly: Bool
     var open: (() -> Void)?
     private let player = AudioBriefPlayer.shared
+    @State private var durationCache = DurationCache()
 
     var body: some View {
         let active = player.isActive(id: "daily-briefing")
-        let words = AudioBriefPlayer.briefingScript(from: brief).split(separator: " ").count
         return HStack(spacing: 12) {
             Button {
                 if deviceOnly {
@@ -1398,19 +1461,16 @@ private struct BriefPlayback: View {
                 }.frame(width: 44, height: 44)
             }.accessibilityLabel(active ? "Stop brief" : "Listen to morning brief")
             if let open {
+                let minutes = durationCache.estimatedMinutes(for: brief)
                 Button(action: open) {
                     HStack {
                         Text("Morning brief").font(.headline)
                         Spacer()
-                        Text("~\(max(1, Int(ceil(Double(words) / 145)))) min").font(.subheadline).foregroundStyle(.secondary)
+                        Text("~\(minutes) min").font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
                     }.frame(minHeight: 44).contentShape(Rectangle())
                 }
-            } else if active && player.duration > 0 {
-                ProgressView(value: min(player.currentTime, player.duration), total: player.duration).tint(MeekerTheme.amber)
-                Text(Duration.seconds(player.currentTime).formatted(.time(pattern: .minuteSecond))).monospacedDigit()
             } else {
-                Text(active ? "Playing brief" : "Listen to your brief").font(.headline)
-                Spacer()
+                BriefPlaybackProgress(player: player, active: active)
             }
         }.buttonStyle(.plain).padding(.leading, 6).padding(.trailing, 14).padding(.vertical, 6)
             .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 15))

@@ -651,21 +651,7 @@ final class AudioBriefPlayer: NSObject {
     // MARK: - Spoken Script Builders
 
     static func briefingScript(from briefing: DailyBriefing) -> String {
-        var parts: [String] = []
-        parts.append("\(briefing.greeting).")
-        parts.append("\(briefing.headline).")
-        if !briefing.focusBullets.isEmpty {
-            parts.append("Here are your key focus points:")
-            for bullet in briefing.focusBullets.prefix(4) {
-                parts.append("\(bullet).")
-            }
-        }
-        if !briefing.conflicts.isEmpty {
-            for conflict in briefing.conflicts.prefix(2) {
-                parts.append("Heads up: \(conflict.proposedTitle) overlaps with \(conflict.conflictingTitle).")
-            }
-        }
-        return parts.joined(separator: " ")
+        briefing.spokenScript()
     }
 
     /// Builds a crisp, executive spoken summary (matching Cloud Run's background pre-warm script
