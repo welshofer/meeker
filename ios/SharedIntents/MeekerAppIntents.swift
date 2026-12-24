@@ -72,9 +72,16 @@ private func runAuthedIntentCall<T>(
 
 // MARK: - Interactive Widget Intents (Home Screen, Lock Screen, Control Center & Shortcuts)
 
+private let meekerAppLockedDialog = "Meeker is locked. Open Meeker to unlock and continue."
+
+private func isAppBiometricLockEnabled() -> Bool {
+    BiometricLockPreferenceStore.isEnabledInAppGroup()
+}
+
 struct ToggleTaskCompletionIntent: AppIntent {
     static let title: LocalizedStringResource = "Toggle Task Completion"
     static let description = IntentDescription("Check off or reopen a Meeker task right from your Home Screen widget.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Item ID")
     var itemId: String
@@ -83,7 +90,7 @@ struct ToggleTaskCompletionIntent: AppIntent {
     init(itemId: String) { self.itemId = itemId }
 
     func perform() async throws -> some IntentResult {
-        guard !itemId.isEmpty else { return .result() }
+        guard !isAppBiometricLockEnabled(), !itemId.isEmpty else { return .result() }
         let initialState = SharedStore.shared.load()
         guard !initialState.isReadOnlySnapshot else { return .result() }
         let accountKey = AccountSession.key(for: initialState.cloudSettings)
@@ -145,6 +152,7 @@ struct ToggleTaskCompletionIntent: AppIntent {
 struct ApproveActionIntent: AppIntent {
     static let title: LocalizedStringResource = "Approve Captured Action"
     static let description = IntentDescription("Approve a captured suggestion by its item ID.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Item ID")
     var itemId: String
@@ -153,7 +161,7 @@ struct ApproveActionIntent: AppIntent {
     init(itemId: String) { self.itemId = itemId }
 
     func perform() async throws -> some IntentResult {
-        guard !itemId.isEmpty else { return .result() }
+        guard !isAppBiometricLockEnabled(), !itemId.isEmpty else { return .result() }
         let initialState = SharedStore.shared.load()
         guard !initialState.isReadOnlySnapshot else { return .result() }
         let accountKey = AccountSession.key(for: initialState.cloudSettings)
@@ -237,6 +245,7 @@ struct ApproveActionIntent: AppIntent {
 struct DismissActionIntent: AppIntent {
     static let title: LocalizedStringResource = "Dismiss Captured Action"
     static let description = IntentDescription("Dismiss a captured suggestion by its item ID.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Item ID")
     var itemId: String
@@ -245,7 +254,7 @@ struct DismissActionIntent: AppIntent {
     init(itemId: String) { self.itemId = itemId }
 
     func perform() async throws -> some IntentResult {
-        guard !itemId.isEmpty else { return .result() }
+        guard !isAppBiometricLockEnabled(), !itemId.isEmpty else { return .result() }
         let initialState = SharedStore.shared.load()
         guard !initialState.isReadOnlySnapshot else { return .result() }
         let accountKey = AccountSession.key(for: initialState.cloudSettings)
@@ -294,6 +303,7 @@ struct DismissActionIntent: AppIntent {
 struct SnoozeTaskIntent: AppIntent {
     static let title: LocalizedStringResource = "Snooze Task by 1 Day"
     static let description = IntentDescription("Defer a Meeker task to tomorrow directly from your Home Screen widget.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Item ID")
     var itemId: String
@@ -302,7 +312,7 @@ struct SnoozeTaskIntent: AppIntent {
     init(itemId: String) { self.itemId = itemId }
 
     func perform() async throws -> some IntentResult {
-        guard !itemId.isEmpty else { return .result() }
+        guard !isAppBiometricLockEnabled(), !itemId.isEmpty else { return .result() }
         let initialState = SharedStore.shared.load()
         guard !initialState.isReadOnlySnapshot else { return .result() }
         let accountKey = AccountSession.key(for: initialState.cloudSettings)
@@ -355,6 +365,7 @@ struct SnoozeTaskIntent: AppIntent {
 struct ToggleAppleReminderCompletionIntent: AppIntent {
     static let title: LocalizedStringResource = "Complete Reminder"
     static let description = IntentDescription("Check off a synced reminder directly from your Meeker widget.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Reminder ID")
     var reminderId: String
@@ -363,6 +374,7 @@ struct ToggleAppleReminderCompletionIntent: AppIntent {
     init(reminderId: String) { self.reminderId = reminderId }
 
     func perform() async throws -> some IntentResult {
+        guard !isAppBiometricLockEnabled() else { return .result() }
         let trimmed = reminderId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .result() }
         let saved = await WidgetEventKitBridge.shared.setReminderCompleted(identifier: trimmed, completed: true)
@@ -414,6 +426,7 @@ struct ToggleAppleReminderCompletionIntent: AppIntent {
 struct SnoozeAppleReminderIntent: AppIntent {
     static let title: LocalizedStringResource = "Snooze Reminder by 1 Day"
     static let description = IntentDescription("Defer a synced reminder to tomorrow directly from your Meeker widget.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Reminder ID")
     var reminderId: String
@@ -422,6 +435,7 @@ struct SnoozeAppleReminderIntent: AppIntent {
     init(reminderId: String) { self.reminderId = reminderId }
 
     func perform() async throws -> some IntentResult {
+        guard !isAppBiometricLockEnabled() else { return .result() }
         let trimmed = reminderId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .result() }
         guard await WidgetEventKitBridge.shared.snoozeReminder(identifier: trimmed, byDays: 1) != nil else {
@@ -435,6 +449,7 @@ struct SnoozeAppleReminderIntent: AppIntent {
 struct TogglePinActionIntent: AppIntent {
     static let title: LocalizedStringResource = "Pin or Unpin Action"
     static let description = IntentDescription("Pin an important Meeker task to the top of your widget.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Item ID")
     var itemId: String
@@ -443,7 +458,7 @@ struct TogglePinActionIntent: AppIntent {
     init(itemId: String) { self.itemId = itemId }
 
     func perform() async throws -> some IntentResult {
-        guard !itemId.isEmpty else { return .result() }
+        guard !isAppBiometricLockEnabled(), !itemId.isEmpty else { return .result() }
         let initialState = SharedStore.shared.load()
         guard !initialState.isReadOnlySnapshot else { return .result() }
         let accountKey = AccountSession.key(for: initialState.cloudSettings)
@@ -476,8 +491,10 @@ struct TogglePinActionIntent: AppIntent {
 struct CycleAutonomyModeIntent: AppIntent {
     static let title: LocalizedStringResource = "Cycle Autonomy Mode"
     static let description = IntentDescription("Switch Meeker between Manual, Consent, and Auto modes directly from your widget.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     func perform() async throws -> some IntentResult {
+        guard !isAppBiometricLockEnabled() else { return .result() }
         let initialState = SharedStore.shared.load()
         guard !initialState.isReadOnlySnapshot else { return .result() }
         let accountKey = AccountSession.key(for: initialState.cloudSettings)
@@ -503,8 +520,10 @@ struct CycleAutonomyModeIntent: AppIntent {
 struct CycleWidgetFilterIntent: AppIntent {
     static let title: LocalizedStringResource = "Switch Widget Filter"
     static let description = IntentDescription("Switch the Today widget between today’s tasks and all open tasks.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     func perform() async throws -> some IntentResult {
+        guard !isAppBiometricLockEnabled() else { return .result() }
         SharedStore.shared.mutate { state in
             state.widgetFilter = state.widgetFilter == .all ? .today : .all
         }
@@ -528,11 +547,15 @@ struct OpenCaptureIntent: AppIntent {
 struct CaptureThoughtIntent: AppIntent {
     static let title: LocalizedStringResource = "Capture Thought in Meeker"
     static let description = IntentDescription("Speak or pass a thought to Meeker to extract calendar events, tasks, and memories.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Thought", requestValueDialog: IntentDialog("What's on your mind?"))
     var thought: String
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard !isAppBiometricLockEnabled() else {
+            return .result(dialog: IntentDialog(stringLiteral: meekerAppLockedDialog))
+        }
         let trimmed = thought.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return .result(dialog: "Tell me what you'd like Meeker to capture.")
@@ -614,11 +637,15 @@ struct CaptureThoughtIntent: AppIntent {
 struct AskMemoryIntent: AppIntent {
     static let title: LocalizedStringResource = "Ask Meeker Memory"
     static let description = IntentDescription("Ask about your past conversations.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Question", requestValueDialog: IntentDialog("What would you like to recall?"))
     var question: String
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard !isAppBiometricLockEnabled() else {
+            return .result(dialog: IntentDialog(stringLiteral: meekerAppLockedDialog))
+        }
         let state = SharedStore.shared.load()
         let accountKey = AccountSession.key(for: state.cloudSettings)
 
@@ -647,8 +674,12 @@ struct AskMemoryIntent: AppIntent {
 struct TodayBriefingIntent: AppIntent {
     static let title: LocalizedStringResource = "Read Meeker Daily Briefing"
     static let description = IntentDescription("Hear your overdue tasks, next calendar event, and top focus priorities from Meeker.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard !isAppBiometricLockEnabled() else {
+            return .result(dialog: IntentDialog(stringLiteral: meekerAppLockedDialog))
+        }
         let state = SharedStore.shared.load()
         let accountKey = AccountSession.key(for: state.cloudSettings)
 
@@ -686,11 +717,15 @@ struct TodayBriefingIntent: AppIntent {
 struct QuickAddTaskIntent: AppIntent {
     static let title: LocalizedStringResource = "Quick Add Task in Meeker"
     static let description = IntentDescription("Add a prioritized task directly to Meeker and your Home Screen widgets.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Task", requestValueDialog: IntentDialog("What task should I add?"))
     var taskTitle: String
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard !isAppBiometricLockEnabled() else {
+            return .result(dialog: IntentDialog(stringLiteral: meekerAppLockedDialog))
+        }
         let cleaned = taskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
             return .result(dialog: "Tell me the task you'd like to add to Meeker.")
@@ -816,6 +851,7 @@ struct MeekerTaskEntity: AppEntity, Identifiable {
 
 struct MeekerTaskQuery: EntityStringQuery {
     func entities(for identifiers: [String]) async throws -> [MeekerTaskEntity] {
+        guard !isAppBiometricLockEnabled() else { return [] }
         let idSet = Set(identifiers)
         let state = SharedStore.shared.load()
         return state.actionItems
@@ -824,6 +860,7 @@ struct MeekerTaskQuery: EntityStringQuery {
     }
 
     func entities(matching string: String) async throws -> [MeekerTaskEntity] {
+        guard !isAppBiometricLockEnabled() else { return [] }
         let state = SharedStore.shared.load()
         return AppleEntityLookup.openTasks(
             from: state.actionItems,
@@ -833,6 +870,7 @@ struct MeekerTaskQuery: EntityStringQuery {
     }
 
     func suggestedEntities() async throws -> [MeekerTaskEntity] {
+        guard !isAppBiometricLockEnabled() else { return [] }
         let state = SharedStore.shared.load()
         return AppleEntityLookup.openTasks(
             from: state.actionItems,
@@ -867,6 +905,7 @@ struct MeekerProjectEntity: AppEntity, Identifiable {
 
 struct MeekerProjectQuery: EntityStringQuery {
     func entities(for identifiers: [String]) async throws -> [MeekerProjectEntity] {
+        guard !isAppBiometricLockEnabled() else { return [] }
         let idSet = Set(identifiers)
         let state = SharedStore.shared.load()
         return state.actionItems
@@ -875,12 +914,14 @@ struct MeekerProjectQuery: EntityStringQuery {
     }
 
     func entities(matching string: String) async throws -> [MeekerProjectEntity] {
+        guard !isAppBiometricLockEnabled() else { return [] }
         let state = SharedStore.shared.load()
         return AppleEntityLookup.activeProjects(from: state.actionItems, matching: string)
             .map(MeekerProjectEntity.init)
     }
 
     func suggestedEntities() async throws -> [MeekerProjectEntity] {
+        guard !isAppBiometricLockEnabled() else { return [] }
         let state = SharedStore.shared.load()
         return AppleEntityLookup.activeProjects(from: state.actionItems)
             .map(MeekerProjectEntity.init)
@@ -892,6 +933,7 @@ struct MeekerProjectQuery: EntityStringQuery {
 struct StartFocusTimerIntent: AppIntent {
     static let title: LocalizedStringResource = "Start Focus Timer in Meeker"
     static let description = IntentDescription("Start a focused work sprint on a Meeker task.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Task")
     var task: MeekerTaskEntity?
@@ -902,6 +944,9 @@ struct StartFocusTimerIntent: AppIntent {
     init() { self.minutes = 25 }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard !isAppBiometricLockEnabled() else {
+            return .result(dialog: IntentDialog(stringLiteral: meekerAppLockedDialog))
+        }
         guard let session = SharedStore.shared.startFocusTimer(itemId: task?.id, minutes: minutes) else {
             return .result(dialog: "You don’t have an open task ready to focus on in Meeker.")
         }
@@ -913,10 +958,14 @@ struct StartFocusTimerIntent: AppIntent {
 struct ToggleFocusTimerIntent: AppIntent {
     static let title: LocalizedStringResource = "Pause or Resume Meeker Focus"
     static let description = IntentDescription("Pause an active Meeker Focus timer or resume a paused one.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     init() {}
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard !isAppBiometricLockEnabled() else {
+            return .result(dialog: IntentDialog(stringLiteral: meekerAppLockedDialog))
+        }
         guard let updated = SharedStore.shared.toggleActiveFocusTimer() else {
             return .result(dialog: "There’s no active Meeker Focus timer right now.")
         }
@@ -933,6 +982,7 @@ struct ToggleFocusTimerIntent: AppIntent {
 struct ExtendFocusTimerIntent: AppIntent {
     static let title: LocalizedStringResource = "Extend Meeker Focus Timer"
     static let description = IntentDescription("Add 5 minutes to the active Meeker Focus timer from the Dynamic Island or Lock Screen.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Minutes", default: 5)
     var minutes: Int
@@ -941,6 +991,9 @@ struct ExtendFocusTimerIntent: AppIntent {
     init(minutes: Int) { self.minutes = minutes }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard !isAppBiometricLockEnabled() else {
+            return .result(dialog: IntentDialog(stringLiteral: meekerAppLockedDialog))
+        }
         guard let updated = SharedStore.shared.extendActiveFocusTimer(minutes: minutes) else {
             return .result(dialog: "There’s no active Meeker Focus timer to extend.")
         }
@@ -953,6 +1006,7 @@ struct ExtendFocusTimerIntent: AppIntent {
 struct CompleteTaskEntityIntent: AppIntent {
     static let title: LocalizedStringResource = "Complete Meeker Task"
     static let description = IntentDescription("Mark a specific Meeker task complete.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Task")
     var task: MeekerTaskEntity
@@ -960,6 +1014,9 @@ struct CompleteTaskEntityIntent: AppIntent {
     init() {}
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard !isAppBiometricLockEnabled() else {
+            return .result(dialog: IntentDialog(stringLiteral: meekerAppLockedDialog))
+        }
         let toggle = ToggleTaskCompletionIntent(itemId: task.id)
         _ = try await toggle.perform()
         return .result(dialog: IntentDialog(stringLiteral: "Updated \"\(task.title)\" in Meeker."))
@@ -993,6 +1050,7 @@ struct StartLiveTalkIntent: AppIntent {
 struct SetFocusRunningControlIntent: SetValueIntent {
     static let title: LocalizedStringResource = "Toggle Meeker Focus Timer"
     static let description = IntentDescription("Start, pause, or resume your Meeker Focus timer from Control Center.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Focus Active")
     var value: Bool
@@ -1001,6 +1059,12 @@ struct SetFocusRunningControlIntent: SetValueIntent {
     init(value: Bool) { self.value = value }
 
     func perform() async throws -> some IntentResult {
+        guard !isAppBiometricLockEnabled() else {
+            #if !targetEnvironment(macCatalyst)
+            ControlCenter.shared.reloadControls(ofKind: "com.meeker.control.focustimer")
+            #endif
+            return .result()
+        }
         _ = SharedStore.shared.setFocusTimerRunning(value)
         notifyWidgetsAndApp()
         #if !targetEnvironment(macCatalyst)

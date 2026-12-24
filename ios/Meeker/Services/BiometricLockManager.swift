@@ -56,8 +56,13 @@ final class BiometricLockManager {
         }
     }
 
+    private var sharedDefaults: UserDefaults? {
+        UserDefaults(suiteName: SharedStore.resolvedAppGroupIdentifier())
+    }
+
     private init() {
-        let enabled = UserDefaults.standard.bool(forKey: Self.preferenceKey)
+        let shared = UserDefaults(suiteName: SharedStore.resolvedAppGroupIdentifier())
+        let enabled = BiometricLockPreferenceStore.load(standard: .standard, shared: shared)
         self.policy = BiometricLockPolicy(isEnabled: enabled, graceIntervalSeconds: 5)
     }
 
@@ -97,10 +102,17 @@ final class BiometricLockManager {
 
     private func applyEnabled(_ enabled: Bool) {
         let wasLocked = policy.isLocked
-        UserDefaults.standard.set(enabled, forKey: Self.preferenceKey)
+        BiometricLockPreferenceStore.save(enabled, standard: .standard, shared: sharedDefaults)
         policy.setEnabled(enabled)
         lastError = nil
         notifyLockStateIfChanged(from: wasLocked)
+    }
+
+    func shouldAllowBackgroundMutation(at now: Date = Date()) -> Bool {
+        let wasLocked = policy.isLocked
+        let allowed = policy.shouldAllowBackgroundMutation(at: now)
+        notifyLockStateIfChanged(from: wasLocked)
+        return allowed
     }
 
     /// Enabling lock takes effect immediately; disabling requires biometric/passcode authentication

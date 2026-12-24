@@ -120,6 +120,13 @@ public struct BiometricLockPolicy: Equatable, Sendable {
         needsAutoPrompt = false
     }
 
+    /// Evaluates grace expiry and returns `true` only when background mutations (such as
+    /// Lock Screen notification quick actions) are permitted under the current lock state.
+    public mutating func shouldAllowBackgroundMutation(at now: Date = Date()) -> Bool {
+        lockIfGraceExpired(at: now)
+        return !isLocked
+    }
+
     public mutating func setEnabled(_ enabled: Bool) {
         isEnabled = enabled
         if !enabled {
@@ -128,6 +135,42 @@ public struct BiometricLockPolicy: Equatable, Sendable {
             pendingDeepLink = nil
             needsAutoPrompt = false
         }
+    }
+}
+
+/// Synchronizes the biometric app-lock preference between the app's standard `UserDefaults`
+/// and the shared App Group suite so WidgetKit and Siri App Intents can respect app lock.
+public enum BiometricLockPreferenceStore {
+    public static let key = "meeker.apple.biometricLockEnabled"
+
+    public static func load(
+        standard: UserDefaults = .standard,
+        shared: UserDefaults?
+    ) -> Bool {
+        if let shared, shared.object(forKey: key) != nil {
+            return shared.bool(forKey: key)
+        }
+        let value = standard.bool(forKey: key)
+        if let shared, standard.object(forKey: key) != nil {
+            shared.set(value, forKey: key)
+        }
+        return value
+    }
+
+    public static func save(
+        _ enabled: Bool,
+        standard: UserDefaults = .standard,
+        shared: UserDefaults?
+    ) {
+        standard.set(enabled, forKey: key)
+        shared?.set(enabled, forKey: key)
+    }
+
+    public static func isEnabledInAppGroup(
+        suiteName: String = SharedStore.resolvedAppGroupIdentifier()
+    ) -> Bool {
+        guard let shared = UserDefaults(suiteName: suiteName) else { return false }
+        return shared.bool(forKey: key)
     }
 }
 

@@ -116,6 +116,63 @@ struct AppleDeviceIntelligenceTests {
         #expect(!policy.needsAutoPrompt)
     }
 
+    @Test func biometricLockPolicyBackgroundMutationEnforcesGraceExpiry() {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        var lockedAtLaunch = BiometricLockPolicy(isEnabled: true, graceIntervalSeconds: 5)
+        let allowedAtLaunch = lockedAtLaunch.shouldAllowBackgroundMutation(at: t0)
+        #expect(!allowedAtLaunch)
+
+        lockedAtLaunch.markUnlocked()
+        let allowedUnlocked = lockedAtLaunch.shouldAllowBackgroundMutation(at: t0)
+        #expect(allowedUnlocked)
+
+        // Backgrounding within grace still permits background quick action.
+        lockedAtLaunch.noteBackgrounded(at: t0)
+        let allowedInGrace = lockedAtLaunch.shouldAllowBackgroundMutation(at: t0.addingTimeInterval(3))
+        #expect(allowedInGrace)
+        #expect(!lockedAtLaunch.isLocked)
+
+        // Past grace expiry, background quick action is denied and policy transitions to locked.
+        let allowedPastGrace = lockedAtLaunch.shouldAllowBackgroundMutation(at: t0.addingTimeInterval(8))
+        #expect(!allowedPastGrace)
+        #expect(lockedAtLaunch.isLocked)
+
+        // Negative control: disabled biometric lock always permits background mutations.
+        var disabled = BiometricLockPolicy(isEnabled: false, graceIntervalSeconds: 5)
+        disabled.noteBackgrounded(at: t0)
+        let allowedDisabled = disabled.shouldAllowBackgroundMutation(at: t0.addingTimeInterval(120))
+        #expect(allowedDisabled)
+    }
+
+    @Test func biometricLockPreferenceStoreMirrorsAndMigratesToAppGroup() throws {
+        let stdSuite = "meeker.test.biometric.std.\(UUID().uuidString)"
+        let sharedSuite = "meeker.test.biometric.shared.\(UUID().uuidString)"
+        let standard = try #require(UserDefaults(suiteName: stdSuite))
+        let shared = try #require(UserDefaults(suiteName: sharedSuite))
+        defer {
+            standard.removePersistentDomain(forName: stdSuite)
+            shared.removePersistentDomain(forName: sharedSuite)
+        }
+
+        // Legacy install: only standard has true -> load migrates into shared.
+        standard.set(true, forKey: BiometricLockPreferenceStore.key)
+        #expect(!BiometricLockPreferenceStore.isEnabledInAppGroup(suiteName: sharedSuite))
+        #expect(BiometricLockPreferenceStore.load(standard: standard, shared: shared) == true)
+        #expect(BiometricLockPreferenceStore.isEnabledInAppGroup(suiteName: sharedSuite) == true)
+
+        // Disabling updates both suites so stale true is never revived.
+        BiometricLockPreferenceStore.save(false, standard: standard, shared: shared)
+        #expect(BiometricLockPreferenceStore.load(standard: standard, shared: shared) == false)
+        #expect(BiometricLockPreferenceStore.isEnabledInAppGroup(suiteName: sharedSuite) == false)
+
+        // Negative control: fresh defaults without key report disabled.
+        shared.removeObject(forKey: BiometricLockPreferenceStore.key)
+        standard.removeObject(forKey: BiometricLockPreferenceStore.key)
+        #expect(BiometricLockPreferenceStore.load(standard: standard, shared: shared) == false)
+        #expect(BiometricLockPreferenceStore.isEnabledInAppGroup(suiteName: sharedSuite) == false)
+    }
+
     @Test func visionOCRFormatterDropsLowConfidenceNoiseAndPreservesReadingOrder() {
         let observations: [AppleVisionOCRFormatter.Observation] = [
             .init(text: "  Whiteboard Notes  ", confidence: 0.94),
