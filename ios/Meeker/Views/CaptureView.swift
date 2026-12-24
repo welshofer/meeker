@@ -379,8 +379,10 @@ struct CaptureView: View {
                         Capsule()
                             .stroke(selected ? MeekerTheme.amber.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 1)
                     )
+                    .higTouchTarget()
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
                 .disabled(busy)
                 .accessibilityLabel("\(mode.label) mode")
                 .accessibilityAddTraits(selected ? .isSelected : [])
@@ -402,8 +404,10 @@ struct CaptureView: View {
                     .padding(.horizontal, 9)
                     .padding(.vertical, 6)
                     .foregroundStyle(.secondary)
+                    .higTouchTarget()
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
                 .disabled(busy)
                 .accessibilityLabel("Clear draft")
                 .accessibilityIdentifier("capture.draft.clear")
@@ -706,8 +710,10 @@ struct CaptureView: View {
                 Capsule()
                     .stroke(Color.primary.opacity(0.1), lineWidth: 1)
             )
+            .higTouchTarget()
         }
         .buttonStyle(.plain)
+        .hoverEffect(.highlight)
         .disabled(busy)
         .accessibilityIdentifier(id)
     }
@@ -993,8 +999,10 @@ struct CaptureView: View {
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }
+                    .higTouchTarget(minWidth: nil, alignment: .leading)
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
                 .accessibilityLabel(showProofreadDiffs ? "Hide AI proofread fixes" : "Show \(count) AI proofread fixes")
 
                 Spacer()
@@ -1010,8 +1018,10 @@ struct CaptureView: View {
                             .padding(.vertical, 5)
                             .background(MeekerTheme.coral.opacity(0.14), in: Capsule())
                             .foregroundStyle(MeekerTheme.coral)
+                            .higTouchTarget()
                     }
                     .buttonStyle(.plain)
+                    .hoverEffect(.highlight)
                     .accessibilityLabel("Revert AI proofread edits")
                 }
 
@@ -1024,8 +1034,10 @@ struct CaptureView: View {
                         .foregroundStyle(MeekerTheme.sage)
                         .padding(6)
                         .background(MeekerTheme.sage.opacity(0.14), in: Circle())
+                        .higTouchTarget()
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
                 .accessibilityLabel("Keep AI proofread edits")
             }
 
@@ -1094,7 +1106,10 @@ struct CaptureView: View {
                             .padding(.vertical, 6)
                             .background(MeekerTheme.amber.opacity(0.16), in: Capsule())
                             .foregroundStyle(MeekerTheme.amber)
+                            .higTouchTarget()
                         }
+                        .hoverEffect(.highlight)
+                        .accessibilityLabel("Fix misheard word \(token.text)")
                     }
                 }
             }

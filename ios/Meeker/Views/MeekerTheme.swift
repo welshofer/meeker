@@ -173,6 +173,19 @@ enum MeekerPlatform {
 }
 
 extension View {
+    /// Expands an interactive control's hit area to at least Apple's 44×44 pt HIG floor
+    /// without altering the inner compact visual pill or glyph styling.
+    func higTouchTarget(
+        minWidth: CGFloat? = CGFloat(AppleHIGMetrics.minimumTouchTargetPt),
+        minHeight: CGFloat = CGFloat(AppleHIGMetrics.minimumTouchTargetPt),
+        alignment: Alignment = .center
+    ) -> some View {
+        let resolvedW = minWidth.map { CGFloat(AppleHIGMetrics.resolvedTargetDimension(Double($0))) }
+        let resolvedH = CGFloat(AppleHIGMetrics.resolvedTargetDimension(Double(minHeight)))
+        return frame(minWidth: resolvedW, minHeight: resolvedH, alignment: alignment)
+            .contentShape(Rectangle())
+    }
+
     /// Presents a Project workspace filling the full parent window on macOS,
     /// and a page-sized sheet on iPadOS / standard modal sheet on iPhone.
     @ViewBuilder
@@ -493,9 +506,12 @@ struct GuestSyncBanner: View {
                     Button {
                         model.dismissedGuestSyncBanner = true
                     } label: {
-                        Image(systemName: "xmark").foregroundStyle(.secondary)
-                            .frame(width: 36, height: 44).contentShape(Rectangle())
+                        Image(systemName: "xmark")
+                            .foregroundStyle(.secondary)
+                            .higTouchTarget()
                     }
+                    .buttonStyle(.plain)
+                    .hoverEffect(.highlight)
                     .accessibilityLabel("Dismiss sign-in prompt")
                 }
             }

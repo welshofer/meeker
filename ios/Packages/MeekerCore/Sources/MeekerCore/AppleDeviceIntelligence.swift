@@ -373,6 +373,25 @@ public enum AppleMotionPolicy {
     }
 }
 
+/// Apple Human Interface Guidelines layout metrics shared across iOS, iPadOS, and Mac Catalyst.
+public enum AppleHIGMetrics: Sendable {
+    /// Minimum interactive touch target dimension on iOS/iPadOS (44×44 pt per Apple HIG).
+    public static let minimumTouchTargetPt: Double = 44.0
+
+    /// Ensures an interactive dimension meets at least `minimum` (clamping sub-minimum, zero,
+    /// negative, or non-finite values safely to the HIG floor).
+    public static func resolvedTargetDimension(
+        _ requested: Double,
+        minimum: Double = minimumTouchTargetPt
+    ) -> Double {
+        let floor = (minimum.isFinite && minimum > 0) ? minimum : minimumTouchTargetPt
+        guard requested.isFinite, requested >= floor else {
+            return floor
+        }
+        return requested
+    }
+}
+
 /// Platform-aware guide entries describing shipped WidgetKit, Control Center, Focus Filter,
 /// and Siri App Shortcuts integrations in Settings.
 public struct AppleSurfaceGuideEntry: Identifiable, Equatable, Sendable {
