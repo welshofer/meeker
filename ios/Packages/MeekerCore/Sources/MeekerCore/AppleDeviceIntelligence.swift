@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(ImageIO)
+import ImageIO
+#endif
 #if canImport(NaturalLanguage)
 import NaturalLanguage
 #endif
@@ -412,6 +415,37 @@ public enum AppleSurfaceGuideCatalog {
         return result
     }
 }
+
+#if canImport(ImageIO)
+/// Extracts and validates EXIF `CGImagePropertyOrientation` metadata for Apple Vision OCR
+/// so rotated portrait camera photos, whiteboards, and receipts are analyzed upright.
+public enum AppleVisionOrientation {
+    public static func cgOrientation(fromEXIFRawValue rawValue: UInt32?) -> CGImagePropertyOrientation {
+        guard let rawValue, let orientation = CGImagePropertyOrientation(rawValue: rawValue) else {
+            return .up
+        }
+        return orientation
+    }
+
+    public static func extractOrientation(from imageData: Data) -> CGImagePropertyOrientation {
+        guard !imageData.isEmpty,
+              let source = CGImageSourceCreateWithData(imageData as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return .up
+        }
+        if let topLevel = props[kCGImagePropertyOrientation] as? NSNumber {
+            let value = topLevel.intValue
+            return value > 0 ? cgOrientation(fromEXIFRawValue: UInt32(value)) : .up
+        }
+        if let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any],
+           let tiffOrientation = tiff[kCGImagePropertyTIFFOrientation] as? NSNumber {
+            let value = tiffOrientation.intValue
+            return value > 0 ? cgOrientation(fromEXIFRawValue: UInt32(value)) : .up
+        }
+        return .up
+    }
+}
+#endif
 
 /// Interactive `UNNotificationAction` identifiers handled from iPhone Lock Screen,
 /// Apple Watch wrist alerts, iPad, and macOS Notification Center.

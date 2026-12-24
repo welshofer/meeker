@@ -1,5 +1,10 @@
 import Foundation
 import Testing
+#if canImport(CoreGraphics) && canImport(ImageIO) && canImport(UniformTypeIdentifiers)
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
+#endif
 @testable import MeekerCore
 
 struct AppleDeviceIntelligenceTests {
@@ -615,4 +620,55 @@ struct AppleDeviceIntelligenceTests {
         #expect(macFocus.instructions.contains("System Settings"))
         #expect(!macFocus.instructions.contains("iOS Settings"))
     }
+
+    #if canImport(CoreGraphics) && canImport(ImageIO) && canImport(UniformTypeIdentifiers)
+    @Test func visionOrientationExtractsEXIFAndFallsBackSafelyOnInvalidInputs() throws {
+        func makeJPEG(exifOrientation: Int?) throws -> Data {
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let ctx = try #require(CGContext(
+                data: nil,
+                width: 16,
+                height: 12,
+                bitsPerComponent: 8,
+                bytesPerRow: 16 * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ))
+            ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 12))
+            let cg = try #require(ctx.makeImage())
+
+            let out = NSMutableData()
+            let dest = try #require(CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil))
+            var props: [CFString: Any] = [:]
+            if let exifOrientation {
+                props[kCGImagePropertyOrientation] = exifOrientation
+            }
+            CGImageDestinationAddImage(dest, cg, props.isEmpty ? nil : (props as CFDictionary))
+            #expect(CGImageDestinationFinalize(dest))
+            return out as Data
+        }
+
+        // Positive paths: EXIF orientation 6 (.right, portrait camera) and 3 (.down) round-trip accurately.
+        let rotatedRight = try makeJPEG(exifOrientation: 6)
+        let rotatedDown = try makeJPEG(exifOrientation: 3)
+        let upright = try makeJPEG(exifOrientation: nil)
+        #expect(AppleVisionOrientation.extractOrientation(from: rotatedRight) == .right)
+        #expect(AppleVisionOrientation.extractOrientation(from: rotatedDown) == .down)
+        #expect(AppleVisionOrientation.extractOrientation(from: upright) == .up)
+
+        // All 8 valid EXIF raw values map cleanly.
+        for raw: UInt32 in 1...8 {
+            #expect(AppleVisionOrientation.cgOrientation(fromEXIFRawValue: raw).rawValue == raw)
+        }
+
+        // Negative controls: empty, corrupt bytes, nil, 0, 9, and UInt32.max all fall back safely to .up.
+        #expect(AppleVisionOrientation.extractOrientation(from: Data()) == .up)
+        #expect(AppleVisionOrientation.extractOrientation(from: Data("not-an-image".utf8)) == .up)
+        #expect(AppleVisionOrientation.cgOrientation(fromEXIFRawValue: nil) == .up)
+        #expect(AppleVisionOrientation.cgOrientation(fromEXIFRawValue: 0) == .up)
+        #expect(AppleVisionOrientation.cgOrientation(fromEXIFRawValue: 9) == .up)
+        #expect(AppleVisionOrientation.cgOrientation(fromEXIFRawValue: .max) == .up)
+    }
+    #endif
 }
