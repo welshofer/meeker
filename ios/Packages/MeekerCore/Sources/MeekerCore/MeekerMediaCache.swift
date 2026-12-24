@@ -530,3 +530,57 @@ public enum ByteBoundedLRUPolicy {
         return evicted
     }
 }
+
+/// Unified RAM ceiling constants shared between `MeekerAppModel` and `WhitePaperAssetCache`
+/// so dual-layer visual payload caching stays strictly within a 48 MiB combined peak ceiling.
+public enum WhitePaperMemoryBudget {
+    public static let appModelPayloadBytes = 24 * 1024 * 1024
+    public static let appModelPayloadEntries = 36
+    public static let diskCachePayloadBytes = 24 * 1024 * 1024
+    public static let diskCachePayloadEntries = 48
+    public static let combinedPeakPayloadBytes = appModelPayloadBytes + diskCachePayloadBytes
+    public static let maxMissingReportLookupEntries = 256
+}
+
+/// Bounded LRU set for negative disk-lookup caches (such as missing report IDs) so long sessions
+/// never leak unbounded keys in memory.
+public struct BoundedNegativeLookupCache<Key: Hashable & Sendable>: Sendable {
+    public let maxEntries: Int
+    private var members: Set<Key> = []
+    private var order: [Key] = []
+
+    public init(maxEntries: Int = WhitePaperMemoryBudget.maxMissingReportLookupEntries) {
+        self.maxEntries = max(0, maxEntries)
+    }
+
+    public var count: Int { members.count }
+    public var isEmpty: Bool { members.isEmpty }
+
+    public func contains(_ key: Key) -> Bool {
+        members.contains(key)
+    }
+
+    public mutating func insert(_ key: Key) {
+        guard maxEntries > 0 else { return }
+        if members.contains(key) {
+            ByteBoundedLRUPolicy.touch(key, in: &order)
+            return
+        }
+        members.insert(key)
+        order.append(key)
+        while members.count > maxEntries, !order.isEmpty {
+            let oldest = order.removeFirst()
+            members.remove(oldest)
+        }
+    }
+
+    public mutating func remove(_ key: Key) {
+        guard members.remove(key) != nil else { return }
+        order.removeAll { $0 == key }
+    }
+
+    public mutating func removeAll() {
+        members.removeAll()
+        order.removeAll()
+    }
+}
