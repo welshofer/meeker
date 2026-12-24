@@ -315,4 +315,31 @@ struct WidgetAgendaTests {
         #expect(!lowSummary.contains("Tagged"))
         #expect(!lowSummary.contains("List"))
     }
+
+    @Test func quickCaptureWidgetSnapshotCountsOnlyActionablePendingSuggestions() {
+        var activeResearch = ActionItem(
+            id: "s2",
+            kind: .searchQuery,
+            title: "Active background research",
+            status: .pending
+        )
+        activeResearch.whitePaperStatus = .researching
+        var state = SharedStore.PersistedState(
+            actionItems: [
+                ActionItem(id: "s1", kind: .task, title: "Pending suggestion", status: .pending),
+                activeResearch,
+                ActionItem(id: "s3", kind: .task, title: "Already created", status: .created),
+                ActionItem(id: "s4", kind: .task, title: "Dismissed", status: .dismissed),
+            ]
+        )
+        state.preferences.autonomyMode = .auto
+
+        let snap = QuickCaptureWidgetSnapshot(state: state)
+        #expect(snap.autonomyMode == .auto)
+        #expect(snap.suggestionCount == 1)
+        #expect(snap.suggestionCount == WidgetAgenda(state).suggestionCount)
+
+        // Negative control: negative direct count clamps cleanly to zero.
+        #expect(QuickCaptureWidgetSnapshot(autonomyMode: .manual, suggestionCount: -3).suggestionCount == 0)
+    }
 }

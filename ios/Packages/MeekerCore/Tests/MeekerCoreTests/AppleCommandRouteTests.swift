@@ -106,6 +106,56 @@ struct AppleCommandRouteTests {
         ))
         #expect(safeFallback.absoluteString == "meeker://memory")
         #expect(AppleHandoffActivity.resolveURL(activityType: "com.other.unknown", userInfo: nil) == nil)
+
+        // Reserved characters (&, =, #, spaces, %) must percent-encode into a single `id` parameter
+        // without injecting extra query parameters or returning nil.
+        let trickyId = "item&autostart=true#frag 100% +alpha"
+        for (activity, expectedHost) in [
+            (AppleHandoffActivity.today, "today"),
+            (AppleHandoffActivity.project, "projects"),
+            (AppleHandoffActivity.memory, "memory"),
+        ] {
+            let info = activity.userInfo(targetId: trickyId)
+            let resolved = try #require(AppleHandoffActivity.resolveURL(activityType: activity.rawValue, userInfo: info))
+            let comps = try #require(URLComponents(url: resolved, resolvingAgainstBaseURL: false))
+            #expect(comps.scheme == "meeker")
+            #expect(comps.host == expectedHost)
+            #expect(comps.fragment == nil)
+            #expect(comps.queryItems == [URLQueryItem(name: "id", value: trickyId)])
+        }
+
+        // Negative control: whitespace-only targetId produces bare host URL with no query item.
+        let bareToday = try #require(AppleHandoffActivity.resolveURL(
+            activityType: AppleHandoffActivity.today.rawValue,
+            userInfo: AppleHandoffActivity.today.userInfo(targetId: "   \n\t ")
+        ))
+        #expect(bareToday.absoluteString == "meeker://today")
+    }
+
+    @Test func morningBriefingRefreshPolicyGatesBackgroundScheduling() {
+        #expect(MorningBriefingRefreshPolicy.taskIdentifier == "com.meeker.morning-briefing")
+        #expect(MorningBriefingRefreshPolicy.refreshInterval == 6 * 3600)
+        #expect(MorningBriefingRefreshPolicy.shouldScheduleBackgroundRefresh(
+            morningBriefingEnabled: true,
+            isReadOnlySnapshot: false,
+            notificationsAuthorized: true
+        ))
+        // Negative controls: disabled, read-only snapshot, or unauthorized notifications block scheduling.
+        #expect(!MorningBriefingRefreshPolicy.shouldScheduleBackgroundRefresh(
+            morningBriefingEnabled: false,
+            isReadOnlySnapshot: false,
+            notificationsAuthorized: true
+        ))
+        #expect(!MorningBriefingRefreshPolicy.shouldScheduleBackgroundRefresh(
+            morningBriefingEnabled: true,
+            isReadOnlySnapshot: true,
+            notificationsAuthorized: true
+        ))
+        #expect(!MorningBriefingRefreshPolicy.shouldScheduleBackgroundRefresh(
+            morningBriefingEnabled: true,
+            isReadOnlySnapshot: false,
+            notificationsAuthorized: false
+        ))
     }
 
     @Test func spotlightIndexBuilderExcludesDismissedAndResolvesDeepLinks() throws {

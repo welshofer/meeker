@@ -3,11 +3,43 @@ import MeekerCore
 import SwiftUI
 import WidgetKit
 
+private struct QuickCaptureWidgetEntry: TimelineEntry {
+    let date: Date
+    let snapshot: QuickCaptureWidgetSnapshot
+
+    static var placeholder: QuickCaptureWidgetEntry {
+        QuickCaptureWidgetEntry(date: Date(), snapshot: .placeholder)
+    }
+}
+
+private struct QuickCaptureTimelineProvider: TimelineProvider {
+    func placeholder(in context: Context) -> QuickCaptureWidgetEntry {
+        .placeholder
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (QuickCaptureWidgetEntry) -> Void) {
+        if context.isPreview {
+            completion(.placeholder)
+            return
+        }
+        let state = SharedStore.shared.seedStarterDataIfNeeded()
+        completion(QuickCaptureWidgetEntry(date: Date(), snapshot: QuickCaptureWidgetSnapshot(state: state)))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<QuickCaptureWidgetEntry>) -> Void) {
+        let state = SharedStore.shared.seedStarterDataIfNeeded()
+        let entry = QuickCaptureWidgetEntry(date: Date(), snapshot: QuickCaptureWidgetSnapshot(state: state))
+        // QuickCaptureWidget only displays local autonomy mode and pending suggestion count;
+        // both the main app and CycleAutonomyModeIntent explicitly reload widget timelines on change.
+        completion(Timeline(entries: [entry], policy: .never))
+    }
+}
+
 struct QuickCaptureWidget: Widget {
     let kind = "MeekerQuickCaptureWidget"
 
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: kind, provider: MeekerTimelineProvider()) { entry in
+        StaticConfiguration(kind: kind, provider: QuickCaptureTimelineProvider()) { entry in
             QuickCaptureWidgetView(entry: entry)
                 .containerBackground(.fill.tertiary, for: .widget)
         }
@@ -22,7 +54,7 @@ private struct QuickCaptureWidgetView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.widgetRenderingMode) private var renderingMode
     @Environment(\.showsWidgetContainerBackground) private var showsBackground
-    let entry: MeekerWidgetEntry
+    let entry: QuickCaptureWidgetEntry
 
     private var surface: WidgetSurfaceProfile {
         WidgetSurfaceProfile(isFullColor: renderingMode == .fullColor, showsBackground: showsBackground)
@@ -75,10 +107,10 @@ private struct QuickCaptureWidgetView: View {
                     }
                 }
             }
-            if entry.suggestionCount > 0 {
+            if entry.snapshot.suggestionCount > 0 {
                 Link(destination: URL(string: "meeker://capture?bucket=review")!) {
                     HStack(spacing: 4) {
-                        Text("\(entry.suggestionCount) suggestion\(entry.suggestionCount == 1 ? "" : "s") waiting")
+                        Text("\(entry.snapshot.suggestionCount) suggestion\(entry.snapshot.suggestionCount == 1 ? "" : "s") waiting")
                             .lineLimit(1).minimumScaleFactor(0.8)
                             .privacySensitive()
                         Spacer(minLength: 0)
