@@ -28,7 +28,7 @@ settings:
     MEEKER_APP_GROUP_ID: "group.com.meeker.shared"
     "MEEKER_APP_GROUP_ID[sdk=macosx*]": "$(DEVELOPMENT_TEAM).group.com.meeker.shared"
     MARKETING_VERSION: "2.9.1"
-    CURRENT_PROJECT_VERSION: "51"
+    CURRENT_PROJECT_VERSION: "52"
 
 targets:
   Meeker:
