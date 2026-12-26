@@ -2377,10 +2377,18 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
     @Binding var showShareWebReaderSheet: Bool
     @Binding var shareFileURL: URL?
     @Binding var pendingDeleteArtifact: UnifiedArtifactDescriptor?
+    private enum ReaderFollowUp: Equatable, Sendable {
+        case createWhitePaper
+        case shareWebReader
+    }
+
     let onPresentCreator: (PeerArtifactKind) -> Void
     let onPerformVideoRefinement: (VideoRefinePresentation, VideoRefinementRequest) async throws -> Void
     let onConfirmDelete: (UnifiedArtifactDescriptor) -> Void
     let onOpenArtifacts: () -> Void
+    @State private var pendingReaderFollowUp = PendingModalTransition<ReaderFollowUp>()
+    @State private var pendingAudioShareURL = PendingModalTransition<URL>()
+    @State private var pendingShareReaderURL = PendingModalTransition<URL>()
 
     func body(content: Content) -> some View {
         content
@@ -2395,23 +2403,26 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                 .environment(appModel)
                 .macSpaciousSheetSizing()
             }
-            .fullScreenCover(item: $readerPresentation) { presentation in
+            .fullScreenCover(item: $readerPresentation, onDismiss: {
+                switch pendingReaderFollowUp.consume() {
+                case .createWhitePaper:
+                    onPresentCreator(.whitePaper)
+                case .shareWebReader:
+                    showShareWebReaderSheet = true
+                case nil:
+                    break
+                }
+            }) { presentation in
                 WhitePaperReaderSheet(
                     report: presentation.report,
                     initialVariantId: presentation.initialVariantId,
                     onCreateNewStyle: {
+                        pendingReaderFollowUp.schedule(.createWhitePaper)
                         readerPresentation = nil
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(280))
-                            onPresentCreator(.whitePaper)
-                        }
                     },
                     onShareWebReader: {
+                        pendingReaderFollowUp.schedule(.shareWebReader)
                         readerPresentation = nil
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(280))
-                            showShareWebReaderSheet = true
-                        }
                     }
                 )
                 .environment(appModel)
@@ -2428,7 +2439,11 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                 .presentationDetents([.medium, .large])
                 .macSpaciousSheetSizing()
             }
-            .sheet(item: $audioPlayerPresentation) { payload in
+            .sheet(item: $audioPlayerPresentation, onDismiss: {
+                if let url = pendingAudioShareURL.consume() {
+                    shareFileURL = url
+                }
+            }) { payload in
                 let currentItem = liveItem
                 let modelRef = appModel
                 let targetReportId = payload.reportId
@@ -2447,11 +2462,8 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                         return try await modelRef.downloadFullWhitePaperAudioFile(report: report)
                     },
                     onShareFile: { url in
+                        pendingAudioShareURL.schedule(url)
                         audioPlayerPresentation = nil
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(260))
-                            shareFileURL = url
-                        }
                     }
                 )
                 .presentationDetents([.medium])
@@ -2473,7 +2485,11 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                     }
                 }
             }
-            .sheet(isPresented: $showShareWebReaderSheet) {
+            .sheet(isPresented: $showShareWebReaderSheet, onDismiss: {
+                if let url = pendingShareReaderURL.consume() {
+                    shareFileURL = url
+                }
+            }) {
                 if let appModel {
                     let resolvedId = snapshot.reportId
                         ?? WorkspaceReportResolver.resolveWorkspaceReportId(for: liveItem, in: appModel)
@@ -2510,11 +2526,8 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                             onOpenArtifacts()
                         },
                         onPresentSystemShare: { url in
+                            pendingShareReaderURL.schedule(url)
                             showShareWebReaderSheet = false
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(260))
-                                shareFileURL = url
-                            }
                         }
                     )
                     .environment(appModel)
@@ -2559,25 +2572,31 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
     @Binding var parallaxPresentation: ParallaxPlayerPresentation?
     @Binding var parallaxPlayerShareURL: URL?
     @Binding var infographicLightboxPresentation: InfographicLightboxPresentation?
+    private enum InfographicFollowUp: Equatable, Sendable {
+        case renderAnotherStyle
+    }
+
     let onPresentCreator: (PeerArtifactKind) -> Void
     let onPresentVideoRefine: (UnifiedArtifactDescriptor) -> Void
     let onShareParallaxStory: (String) -> Void
     @State private var confirmStoryShare = false
+    @State private var pendingVideoRefineArtifact = PendingModalTransition<UnifiedArtifactDescriptor>()
+    @State private var pendingInfographicFollowUp = PendingModalTransition<InfographicFollowUp>()
 
     func body(content: Content) -> some View {
         content
             .fullScreenCover(item: $videoPlayerPresentation, onDismiss: {
                 videoPlayerArtifact = nil
+                if let artifact = pendingVideoRefineArtifact.consume() {
+                    onPresentVideoRefine(artifact)
+                }
             }) { presentation in
                 WorkspaceVideoPlayerCover(
                     presentation: presentation,
                     onRefine: videoPlayerArtifact.map { artifact in
                         {
+                            pendingVideoRefineArtifact.schedule(artifact)
                             videoPlayerPresentation = nil
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(280))
-                                onPresentVideoRefine(artifact)
-                            }
                         }
                     }
                 )
@@ -2613,19 +2632,25 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
                     }
                 }
             }
-            .fullScreenCover(item: $infographicLightboxPresentation) { payload in
+            .fullScreenCover(item: $infographicLightboxPresentation, onDismiss: {
+                if pendingInfographicFollowUp.consume() == .renderAnotherStyle {
+                    onPresentCreator(.infographic)
+                }
+            }) { payload in
+                let resolved = LiveInfographicLightboxResolver.resolve(
+                    liveReport: appModel?.whitePaperReports[payload.reportId],
+                    fallbackVariants: payload.variants,
+                    fallbackDriveUrl: payload.fallbackDriveUrl
+                )
                 MultiVariantInfographicLightbox(
                     reportId: payload.reportId,
-                    variants: payload.variants,
+                    variants: resolved.variants,
                     initialVariantId: payload.initialVariantId,
-                    fallbackDriveUrl: payload.fallbackDriveUrl,
+                    fallbackDriveUrl: resolved.fallbackDriveUrl,
                     accent: PeerArtifactPalette.infographicAccent,
                     onRenderAnotherStyle: {
+                        pendingInfographicFollowUp.schedule(.renderAnotherStyle)
                         infographicLightboxPresentation = nil
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(280))
-                            onPresentCreator(.infographic)
-                        }
                     },
                     onDeleteVariant: { variant in
                         await appModel?.deleteInfographicVariant(

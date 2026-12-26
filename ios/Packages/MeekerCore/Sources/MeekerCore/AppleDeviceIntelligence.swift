@@ -1568,3 +1568,58 @@ public enum ExternalWebURL {
         return validated(components.url)
     }
 }
+
+/// Deterministic single-slot follow-up handoff for chained SwiftUI `.sheet` / `.fullScreenCover`
+/// dismissals, replacing fragile `Task.sleep` transition delays.
+public struct PendingModalTransition<Action> {
+    public private(set) var pending: Action?
+
+    public init(pending: Action? = nil) {
+        self.pending = pending
+    }
+
+    public mutating func schedule(_ action: Action) {
+        pending = action
+    }
+
+    public mutating func consume() -> Action? {
+        defer { pending = nil }
+        return pending
+    }
+
+    public mutating func cancel() {
+        pending = nil
+    }
+}
+
+extension PendingModalTransition: Equatable where Action: Equatable {}
+extension PendingModalTransition: Sendable where Action: Sendable {}
+
+/// Resolves live infographic variants and fallback Drive URL for an open lightbox from the active
+/// `WhitePaperReport` store, falling back to the initial presentation snapshot only when the report
+/// is temporarily absent from memory.
+public enum LiveInfographicLightboxResolver {
+    public struct Resolved: Equatable, Sendable {
+        public let variants: [InfographicVariant]
+        public let fallbackDriveUrl: String?
+
+        public init(variants: [InfographicVariant], fallbackDriveUrl: String?) {
+            self.variants = variants
+            self.fallbackDriveUrl = fallbackDriveUrl
+        }
+    }
+
+    public static func resolve(
+        liveReport: WhitePaperReport?,
+        fallbackVariants: [InfographicVariant],
+        fallbackDriveUrl: String?
+    ) -> Resolved {
+        guard let liveReport else {
+            return Resolved(variants: fallbackVariants, fallbackDriveUrl: fallbackDriveUrl)
+        }
+        return Resolved(
+            variants: liveReport.resolvedInfographicVariants,
+            fallbackDriveUrl: liveReport.infographicDriveUrl
+        )
+    }
+}
