@@ -9,6 +9,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 import { z } from "zod";
 import { Background, GoogleGenAI, ImageTask, ThinkingLevel, type ImageConfig } from "@google/genai";
 import type {
@@ -28,7 +29,7 @@ import type {
   WhitePaperVariantStatus,
 } from "../types";
 import { briefSlidesReportIdForItem, type DataStore } from "./firebase";
-import { cleanJsonString, safeSeg, usesOnlyProjectSources } from "../utils/server-utils";
+import { cleanJsonString, hydrateReportAssetsBounded, safeSeg, usesOnlyProjectSources } from "../utils/server-utils";
 import {
   renderAnnotatedCutoutSVG,
   renderPublicationChartSVG,
@@ -3574,31 +3575,49 @@ export async function refineWhitePaperJob(opts: {
   return queued;
 }
 
+export const DEFAULT_ZIP_ASSET_HYDRATION_CONCURRENCY = 4;
+// 12 MiB raw assets -> ~16 MiB base64 in standalone HTML + 12 MiB raw ZIP assets = ~28 MiB (< 32 MiB Cloud Run limit).
+export const DEFAULT_ZIP_ASSET_HYDRATION_MAX_BYTES = 12 * 1024 * 1024;
+
 export async function buildWhitePaperZipBundle(opts: {
   store: DataStore;
   userId: string;
   reportId: string;
   style?: ReportStyle;
+  assetConcurrency?: number;
+  maxAssetBytes?: number;
 }): Promise<{ fileName: string; buffer: Buffer }> {
   const { store, userId, reportId } = opts;
   const report = await store.getWhitePaperReport(userId, reportId);
   if (!report) throw new Error("White paper report not found");
 
-  const blobs: WhitePaperAssetBlob[] = [];
-  for (const asset of report.assets) {
-    const blob = await store.getWhitePaperAssetBlob(userId, reportId, asset.id);
-    if (blob) blobs.push(blob);
-  }
+  const blobs = await hydrateReportAssetsBounded(
+    report.assets,
+    asset => store.getWhitePaperAssetBlob(userId, reportId, asset.id),
+    {
+      concurrency: opts.assetConcurrency ?? DEFAULT_ZIP_ASSET_HYDRATION_CONCURRENCY,
+      maxTotalBytes: opts.maxAssetBytes ?? DEFAULT_ZIP_ASSET_HYDRATION_MAX_BYTES,
+    },
+  );
+  const includedAssetIds = new Set(blobs.map(b => b.assetId));
+  const omittedAssetIds = report.assets.filter(a => !includedAssetIds.has(a.id)).map(a => a.id);
 
   const slug = slugifyTitle(report.title);
   const style = normalizeReportStyle(opts.style || report.style);
   const markdown = buildWhitePaperExportMarkdown(report);
   const standaloneHtml = renderWhitePaperStandaloneHTML(report, blobs, style);
 
+  const sourcesManifest: Record<string, unknown> = {
+    title: report.title,
+    sources: report.sources,
+    assets: report.assets,
+    ...(omittedAssetIds.length > 0 ? { omittedAssetIds } : {}),
+  };
+
   const entries = [
     { name: `${slug}/${slug}.md`, data: markdown },
     { name: `${slug}/${slug}.html`, data: standaloneHtml },
-    { name: `${slug}/sources.json`, data: JSON.stringify({ title: report.title, sources: report.sources, assets: report.assets }, null, 2) },
+    { name: `${slug}/sources.json`, data: JSON.stringify(sourcesManifest, null, 2) },
     ...blobs.map(b => ({ name: `${slug}/assets/${b.fileName}`, data: b.data })),
   ];
 
@@ -5463,6 +5482,97 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       } finally {
         globalThis.fetch = originalFetch;
       }
+    }
+
+    // REL-5: buildWhitePaperZipBundle bounds concurrency & total asset bytes, isolates per-blob errors,
+    // and records omittedAssetIds in sources.json only when assets are skipped.
+    {
+      const parseZipEntries = (buf: Buffer): Map<string, Buffer> => {
+        const out = new Map<string, Buffer>();
+        let pos = 0;
+        while (pos + 30 <= buf.length && buf.readUInt32LE(pos) === 0x04034b50) {
+          const method = buf.readUInt16LE(pos + 8);
+          const compSize = buf.readUInt32LE(pos + 18);
+          const nameLen = buf.readUInt16LE(pos + 26);
+          const extraLen = buf.readUInt16LE(pos + 28);
+          const name = buf.subarray(pos + 30, pos + 30 + nameLen).toString("utf8");
+          const dataStart = pos + 30 + nameLen + extraLen;
+          const payload = buf.subarray(dataStart, dataStart + compSize);
+          out.set(name, method === 8 ? zlib.inflateRawSync(payload) : Buffer.from(payload));
+          pos = dataStart + compSize;
+        }
+        return out;
+      };
+
+      const nowIso = new Date().toISOString();
+      const zipReport: WhitePaperReport = {
+        id: "wp_zip_rel5",
+        userId: "u_zip",
+        actionItemId: "act_zip",
+        query: "ZIP Hydration Bounds",
+        title: "ZIP Hydration Bounds",
+        abstract: "Abstract",
+        markdown: "# ZIP Hydration Bounds\n\nBody text.",
+        sources: [],
+        assets: [
+          { id: "a1", kind: "chart", title: "Fig 1", caption: "Small 1", fileName: "fig1.svg", mimeType: "image/svg+xml", createdAt: nowIso },
+          { id: "a2", kind: "diagram", title: "Fig 2", caption: "Transient Fail", fileName: "fig2.png", mimeType: "image/png", createdAt: nowIso },
+          { id: "a3", kind: "photo", title: "Fig 3", caption: "Oversized", fileName: "fig3.png", mimeType: "image/png", createdAt: nowIso },
+          { id: "a4", kind: "cover", title: "Fig 4", caption: "Small Trailing", fileName: "fig4.png", mimeType: "image/png", createdAt: nowIso },
+        ],
+        style: "editorial",
+        engine: "test",
+        status: "completed",
+        stageLabel: "Completed",
+        progressPercent: 100,
+        wordCount: 10,
+        estimatedReadMinutes: 1,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const fakeZipStore = {
+        getWhitePaperReport: async (_uid: string, rid: string) => (rid === zipReport.id ? zipReport : null),
+        getWhitePaperAssetBlob: async (_uid: string, _rid: string, assetId: string): Promise<WhitePaperAssetBlob | null> => {
+          inFlight++;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          await new Promise(r => setTimeout(r, 10));
+          inFlight--;
+          if (assetId === "a2") throw new Error("Simulated transient GCS read failure");
+          if (assetId === "a1") return { assetId: "a1", fileName: "fig1.svg", mimeType: "image/svg+xml", data: Buffer.alloc(400, 0x61) };
+          if (assetId === "a3") return { assetId: "a3", fileName: "fig3.png", mimeType: "image/png", data: Buffer.alloc(900, 0x63) };
+          if (assetId === "a4") return { assetId: "a4", fileName: "fig4.png", mimeType: "image/png", data: Buffer.alloc(300, 0x64) };
+          return null;
+        },
+      } as unknown as DataStore;
+
+      const boundedBundle = await buildWhitePaperZipBundle({
+        store: fakeZipStore,
+        userId: "u_zip",
+        reportId: zipReport.id,
+        assetConcurrency: 2,
+        maxAssetBytes: 1000,
+      });
+      assert.ok(maxInFlight <= 2, `ZIP asset hydration concurrency must be <= 2, got ${maxInFlight}`);
+      const boundedEntries = parseZipEntries(boundedBundle.buffer);
+      assert.ok(boundedEntries.has("zip-hydration-bounds/assets/fig1.svg"), "within-budget asset a1 must be included");
+      assert.ok(boundedEntries.has("zip-hydration-bounds/assets/fig4.png"), "within-budget trailing asset a4 must be included");
+      assert.equal(boundedEntries.has("zip-hydration-bounds/assets/fig2.png"), false, "failed asset a2 must be isolated and skipped");
+      assert.equal(boundedEntries.has("zip-hydration-bounds/assets/fig3.png"), false, "oversized asset a3 must be skipped");
+      const sourcesJson = JSON.parse(boundedEntries.get("zip-hydration-bounds/sources.json")!.toString("utf8"));
+      assert.deepEqual(sourcesJson.omittedAssetIds, ["a2", "a3"], "sources.json must report omittedAssetIds when assets are skipped");
+
+      // Normal report where all assets fit must NOT inject omittedAssetIds
+      const smallReport: WhitePaperReport = { ...zipReport, id: "wp_zip_small", assets: [zipReport.assets[0]] };
+      const smallStore = {
+        getWhitePaperReport: async () => smallReport,
+        getWhitePaperAssetBlob: async () => ({ assetId: "a1", fileName: "fig1.svg", mimeType: "image/svg+xml", data: Buffer.from("<svg/>") }),
+      } as unknown as DataStore;
+      const fullBundle = await buildWhitePaperZipBundle({ store: smallStore, userId: "u_zip", reportId: smallReport.id });
+      const fullManifest = JSON.parse(parseZipEntries(fullBundle.buffer).get("zip-hydration-bounds/sources.json")!.toString("utf8"));
+      assert.equal("omittedAssetIds" in fullManifest, false, "sources.json must omit omittedAssetIds when all assets hydrated cleanly");
     }
 
     console.log("whitepaper self-check ✓");
