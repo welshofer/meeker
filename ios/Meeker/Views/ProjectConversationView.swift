@@ -160,8 +160,10 @@ struct ProjectConversationView: View {
                                 .foregroundStyle(.secondary)
                                 .frame(width: 28, height: 28)
                                 .background(Color.primary.opacity(0.06), in: Circle())
+                                .higTouchTarget()
                         }
                         .buttonStyle(.plain)
+                        .hoverEffect(.highlight)
                         .accessibilityLabel("Hide project chat")
                     }
                 }

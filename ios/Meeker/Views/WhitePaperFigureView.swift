@@ -297,6 +297,9 @@ struct WhitePaperFigureLightboxSheet: View {
 
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
+    @State private var viewportSize: CGSize = .zero
     @State private var customDirection = ""
     @State private var showRegenerateBox = false
     @State private var isRegenerating = false
@@ -313,71 +316,148 @@ struct WhitePaperFigureLightboxSheet: View {
         decodeFailed || (payload == nil && !isLoading && !isRegenerating)
     }
 
+    private var visualAspectRatio: Double? {
+        if asset.isSVG { return 920.0 / 500.0 }
+        guard let img = decodedImage, img.size.width > 0, img.size.height > 0 else { return nil }
+        return Double(img.size.width / img.size.height)
+    }
+
+    private func boundedOffset(_ proposed: CGSize, for targetScale: CGFloat) -> CGSize {
+        let clamped = FigureZoomPolicy.clampedOffset(
+            width: Double(proposed.width),
+            height: Double(proposed.height),
+            scale: Double(targetScale),
+            containerWidth: Double(viewportSize.width),
+            containerHeight: Double(viewportSize.height),
+            aspectRatio: visualAspectRatio
+        )
+        return CGSize(width: clamped.width, height: clamped.height)
+    }
+
     private func applyScale(_ target: Double) {
         guard hasRenderedVisual else { return }
         let clamped = CGFloat(FigureZoomPolicy.clampedScale(target))
+        let nextOffset = FigureZoomPolicy.canReset(scale: Double(clamped))
+            ? boundedOffset(offset, for: clamped)
+            : .zero
         withAnimation(reduceMotion ? nil : .snappy) {
             scale = clamped
             lastScale = clamped
+            offset = nextOffset
+            lastOffset = nextOffset
         }
+    }
+
+    @ViewBuilder
+    private var figureCanvas: some View {
+        let baseCanvas = ZStack {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color.white)
+
+            if payload != nil {
+                if asset.isSVG, let svg = decodedSVG {
+                    SVGChartWebView(svgMarkup: svg)
+                        .aspectRatio(920.0 / 500.0, contentMode: .fit)
+                        .scaleEffect(scale)
+                        .offset(offset)
+                } else if let img = decodedImage {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .scaleEffect(scale)
+                        .offset(offset)
+                } else if decodeFailed {
+                    unavailableVisualView(
+                        title: "Could not display visual",
+                        message: "Try regenerating this artwork or sharing the raw asset."
+                    )
+                } else {
+                    ProgressView()
+                        .frame(height: 220)
+                }
+            } else if isLoading || isRegenerating {
+                ProgressView()
+                    .frame(height: 220)
+            } else {
+                unavailableVisualView(
+                    title: "Visual not loaded",
+                    message: "This figure is currently unavailable. Try regenerating or returning to the report."
+                )
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.primary.opacity(0.1), lineWidth: 1)
+        )
+        .onGeometryChange(for: CGSize.self) { proxy in
+            proxy.size
+        } action: { _, newSize in
+            viewportSize = newSize
+            let bounded = boundedOffset(offset, for: scale)
+            offset = bounded
+            lastOffset = bounded
+        }
+        .onTapGesture(count: 2) {
+            applyScale(FigureZoomPolicy.toggledDoubleTapScale(from: Double(scale)))
+        }
+
+        let magnification = MagnificationGesture()
+            .onChanged { value in
+                guard hasRenderedVisual else { return }
+                let nextScale = CGFloat(FigureZoomPolicy.clampedScale(Double(lastScale * value)))
+                scale = nextScale
+                offset = boundedOffset(offset, for: nextScale)
+            }
+            .onEnded { _ in
+                guard hasRenderedVisual else { return }
+                if !FigureZoomPolicy.canReset(scale: Double(scale)) {
+                    let minScale = CGFloat(FigureZoomPolicy.minScale)
+                    withAnimation(reduceMotion ? nil : .snappy) {
+                        scale = minScale
+                        offset = .zero
+                    }
+                    lastScale = minScale
+                    lastOffset = .zero
+                } else {
+                    lastScale = scale
+                    let bounded = boundedOffset(offset, for: scale)
+                    withAnimation(reduceMotion ? nil : .snappy) {
+                        offset = bounded
+                    }
+                    lastOffset = bounded
+                }
+            }
+
+        // Gate pan gesture in place via `isEnabled` (single structural view identity) so crossing
+        // 1.05x never tears down SVGChartWebView or cancels an active MagnificationGesture, while
+        // keeping vertical ScrollView scrolling unimpeded at 1.0x.
+        let canPan = hasRenderedVisual && FigureZoomPolicy.canReset(scale: Double(scale))
+        baseCanvas
+            .gesture(
+                DragGesture(minimumDistance: 4)
+                    .onChanged { value in
+                        let proposed = CGSize(
+                            width: lastOffset.width + value.translation.width,
+                            height: lastOffset.height + value.translation.height
+                        )
+                        offset = boundedOffset(proposed, for: scale)
+                    }
+                    .onEnded { _ in
+                        let bounded = boundedOffset(offset, for: scale)
+                        offset = bounded
+                        lastOffset = bounded
+                    },
+                isEnabled: canPan
+            )
+            .simultaneousGesture(magnification, isEnabled: hasRenderedVisual)
     }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(Color.white)
-
-                        if payload != nil {
-                            if asset.isSVG, let svg = decodedSVG {
-                                SVGChartWebView(svgMarkup: svg)
-                                    .aspectRatio(920.0 / 500.0, contentMode: .fit)
-                                    .scaleEffect(scale)
-                            } else if let img = decodedImage {
-                                Image(uiImage: img)
-                                    .resizable()
-                                    .scaledToFit()
-                                    .scaleEffect(scale)
-                            } else if decodeFailed {
-                                unavailableVisualView(
-                                    title: "Could not display visual",
-                                    message: "Try regenerating this artwork or sharing the raw asset."
-                                )
-                            } else {
-                                ProgressView()
-                                    .frame(height: 220)
-                            }
-                        } else if isLoading || isRegenerating {
-                            ProgressView()
-                                .frame(height: 220)
-                        } else {
-                            unavailableVisualView(
-                                title: "Visual not loaded",
-                                message: "This figure is currently unavailable. Try regenerating or returning to the report."
-                            )
-                        }
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .stroke(Color.primary.opacity(0.1), lineWidth: 1)
-                    )
-                    .gesture(
-                        MagnificationGesture()
-                            .onChanged { value in
-                                guard hasRenderedVisual else { return }
-                                scale = CGFloat(FigureZoomPolicy.clampedScale(Double(lastScale * value)))
-                            }
-                            .onEnded { _ in
-                                guard hasRenderedVisual else { return }
-                                lastScale = scale
-                            }
-                    )
-                    .onTapGesture(count: 2) {
-                        applyScale(FigureZoomPolicy.toggledDoubleTapScale(from: Double(scale)))
-                    }
+                    figureCanvas
                     .accessibilityElement(children: .ignore)
                     .accessibilityAddTraits(.isImage)
                     .accessibilityLabel(
@@ -423,8 +503,10 @@ struct WhitePaperFigureLightboxSheet: View {
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 11)
                                     .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .higTouchTarget(minWidth: nil)
                             }
                             .buttonStyle(.plain)
+                            .hoverEffect(.highlight)
                         }
 
                         if onRegenerate != nil && !asset.isSVG {
@@ -437,8 +519,10 @@ struct WhitePaperFigureLightboxSheet: View {
                                     .padding(.vertical, 11)
                                     .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                     .foregroundStyle(MeekerTheme.onAccent)
+                                    .higTouchTarget(minWidth: nil)
                             }
                             .buttonStyle(.plain)
+                            .hoverEffect(.highlight)
                             .disabled(isRegenerating)
                         }
                     }
@@ -471,8 +555,10 @@ struct WhitePaperFigureLightboxSheet: View {
                                 .padding(.vertical, 11)
                                 .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 .foregroundStyle(MeekerTheme.onAccent)
+                                .higTouchTarget(minWidth: nil)
                             }
                             .buttonStyle(.plain)
+                            .hoverEffect(.highlight)
                             .disabled(isRegenerating)
                         }
                         .padding(14)
@@ -509,6 +595,8 @@ struct WhitePaperFigureLightboxSheet: View {
             .task(id: WhitePaperFigureDataFingerprint(payload?.data)) {
                 scale = CGFloat(FigureZoomPolicy.minScale)
                 lastScale = CGFloat(FigureZoomPolicy.minScale)
+                offset = .zero
+                lastOffset = .zero
                 guard let data = payload?.data else {
                     decodedImage = nil
                     decodedSVG = nil

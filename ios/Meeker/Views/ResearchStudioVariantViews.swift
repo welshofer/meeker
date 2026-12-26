@@ -1717,7 +1717,9 @@ struct SlidesThemeAndVariantsBar: View {
         if let url = ExternalWebURL.validated(variant.slidesUrl) {
             Link(destination: url) {
                 chipContent
+                    .higTouchTarget(minWidth: nil)
             }
+            .hoverEffect(.highlight)
             .accessibilityLabel("Open \(theme.name) Google Slides deck")
         } else {
             chipContent
@@ -1873,7 +1875,9 @@ struct GoogleDocsThemeAndVariantsSection: View {
         if let url = ExternalWebURL.validated(variant.docUrl) {
             Link(destination: url) {
                 pillContent
+                    .higTouchTarget(minWidth: nil)
             }
+            .hoverEffect(.highlight)
             .accessibilityLabel("Open \(theme.name) Google Doc")
         } else {
             pillContent
