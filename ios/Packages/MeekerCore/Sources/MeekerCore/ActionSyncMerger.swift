@@ -740,3 +740,84 @@ public enum ActionSyncMerger {
         return lhsISO > rhsISO
     }
 }
+
+/// Deterministic merger for cloud-synced `UserPreferences` across both pull sync and live SSE
+/// `.preferencesUpdate` events, enforcing monotonic `updatedAt` ordering while preserving
+/// device-specific Apple integration settings.
+public enum PreferencesSyncMerger {
+    public struct MergeResult: Equatable, Sendable {
+        public let preferences: UserPreferences
+        public let didApply: Bool
+        public let briefingScheduleChanged: Bool
+        public let hapticsChanged: Bool
+
+        public init(
+            preferences: UserPreferences,
+            didApply: Bool,
+            briefingScheduleChanged: Bool,
+            hapticsChanged: Bool
+        ) {
+            self.preferences = preferences
+            self.didApply = didApply
+            self.briefingScheduleChanged = briefingScheduleChanged
+            self.hapticsChanged = hapticsChanged
+        }
+    }
+
+    public static func merge(
+        local: UserPreferences,
+        remote: UserPreferences,
+        localUntouched: Bool
+    ) -> MergeResult {
+        let localDate = DateFormatting.parseISO(local.updatedAt) ?? .distantPast
+        let remoteDate = DateFormatting.parseISO(remote.updatedAt) ?? .distantPast
+        guard localUntouched || remoteDate > localDate else {
+            return MergeResult(
+                preferences: local,
+                didApply: false,
+                briefingScheduleChanged: false,
+                hapticsChanged: false
+            )
+        }
+
+        var next = local
+        next.autonomyMode = remote.autonomyMode
+        next.allowUncertain = remote.allowUncertain
+        next.enableDiarization = remote.enableDiarization
+        next.maxSpeakers = remote.maxSpeakers
+        next.enableHaptics = remote.enableHaptics
+        next.enableCompletionNotifications = remote.enableCompletionNotifications
+        next.morningBriefingEnabled = remote.morningBriefingEnabled
+        next.morningBriefingHour = remote.morningBriefingHour
+        next.morningBriefingMinute = remote.morningBriefingMinute
+        next.brandKit = remote.brandKit
+        next.voiceName = remote.voiceName
+        next.liveThinkingLevel = remote.liveThinkingLevel
+        next.reportStyle = remote.reportStyle
+        next.editorialVoice = remote.editorialVoice
+        next.defaultInfographicOrientation = remote.defaultInfographicOrientation
+        next.defaultInfographicThemeId = remote.defaultInfographicThemeId
+        next.defaultSlidesThemeId = remote.defaultSlidesThemeId
+        next.defaultDocThemeId = remote.defaultDocThemeId
+        next.defaultVideoThemeId = remote.defaultVideoThemeId
+        next.defaultVideoMode = remote.defaultVideoMode
+        next.defaultVideoAspectRatio = remote.defaultVideoAspectRatio
+        next.defaultVideoBurnCaptions = remote.defaultVideoBurnCaptions
+        if !remote.updatedAt.isEmpty {
+            next.updatedAt = remote.updatedAt
+        }
+
+        let briefingChanged =
+            next.morningBriefingEnabled != local.morningBriefingEnabled
+            || next.morningBriefingHour != local.morningBriefingHour
+            || next.morningBriefingMinute != local.morningBriefingMinute
+        let hapticsChanged = next.enableHaptics != local.enableHaptics
+
+        return MergeResult(
+            preferences: next,
+            didApply: true,
+            briefingScheduleChanged: briefingChanged,
+            hapticsChanged: hapticsChanged
+        )
+    }
+}

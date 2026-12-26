@@ -159,10 +159,10 @@ struct MemoryView: View {
                 focused = .search
             }
             .onChange(of: model.requestedMemorySessionId, initial: true) { _, sessionId in
-                guard let sessionId,
-                      model.sessions.contains(where: { $0.id == sessionId }) else { return }
+                guard let sessionId else { return }
                 model.requestedMemorySessionId = nil
-                path = [.conversation(sessionId)]
+                guard let validId = AppleWindowSceneID.validatedSessionID(sessionId) else { return }
+                path = [.conversation(validId)]
             }
             .onKeyPress(.escape) {
                 guard filtering else { return .ignored }
@@ -640,26 +640,34 @@ private struct ConversationDestination: View {
     @State private var opened = false
 
     var body: some View {
-        if let session = model.sessions.first(where: { $0.id == id }) {
-            ConversationDetail(model: model, session: session)
-                .onAppear { opened = true }
-        } else if opened {
-            // Don't refetch a source removed while the detail view was open.
-            ContentUnavailableView("Conversation unavailable", systemImage: "bubble.left")
-        } else if let loadError {
-            ContentUnavailableView {
-                Label("Conversation unavailable", systemImage: "bubble.left")
-            } description: {
-                Text(loadError)
-            } actions: {
-                Button("Try again") { self.loadError = nil }
-            }
-        } else {
-            ProgressView("Opening conversation…")
-                .task {
-                    do { try await model.loadMemorySource(id: id) }
-                    catch { loadError = error.localizedDescription }
+        Group {
+            if let session = model.sessions.first(where: { $0.id == id }) {
+                ConversationDetail(model: model, session: session)
+                    .id(session.id)
+                    .onAppear { opened = true }
+            } else if opened {
+                // Don't refetch a source removed while the detail view was open.
+                ContentUnavailableView("Conversation unavailable", systemImage: "bubble.left")
+            } else if let loadError {
+                ContentUnavailableView {
+                    Label("Conversation unavailable", systemImage: "bubble.left")
+                } description: {
+                    Text(loadError)
+                } actions: {
+                    Button("Try again") { self.loadError = nil }
                 }
+            } else {
+                ProgressView("Opening conversation…")
+                    .task(id: id) {
+                        do { try await model.loadMemorySource(id: id) }
+                        catch is CancellationError where Task.isCancelled { }
+                        catch { loadError = error.localizedDescription }
+                    }
+            }
+        }
+        .onChange(of: id) { _, _ in
+            loadError = nil
+            opened = false
         }
     }
 }
