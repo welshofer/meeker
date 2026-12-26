@@ -46,6 +46,7 @@ import {
   normalizeRequestId,
   parseAllowedOrigins,
   parseByteRange,
+  preservedSessionArtifacts,
   rankPriorityTasks,
   resolvePublicBaseUrl,
   resolveWorkspaceAction,
@@ -1108,7 +1109,10 @@ api.post("/live", aiRateLimit, asyncHandler(async (req, res) => {
       title: deriveSessionTitle(effectiveTranscript, latestPlan?.ideasSummary || existingSession?.ideasSummary),
       memoryEditedAt: existingSession?.memoryEditedAt,
       rawText: data.text,
-      correctedText: latestCorrected,
+      ...preservedSessionArtifacts(existingSession, {
+        preserveCorrectedIfRawTextMatches: latestCorrected ? undefined : data.text,
+      }),
+      ...(latestCorrected ? { correctedText: latestCorrected } : {}),
       liveSummary: latestSummary,
       ideasSummary: latestPlan?.ideasSummary ?? existingSession?.ideasSummary ?? "",
       actionItemIds: syncedItems.filter(i => i.status !== "dismissed").map(i => i.id),
@@ -1218,6 +1222,7 @@ api.post("/analyze", aiRateLimit, asyncHandler(async (req, res) => {
       memoryEditedAt: previousSession?.memoryEditedAt,
       title: deriveSessionTitle(data.text, parsed.ideasSummary),
       rawText: data.text,
+      ...preservedSessionArtifacts(previousSession, { preserveCorrectedIfRawTextMatches: data.text }),
       liveSummary: liveSum,
       ideasSummary: parsed.ideasSummary,
       actionItemIds: actionItems.filter(i => i.status !== "dismissed").map(i => i.id),
@@ -2068,6 +2073,10 @@ api.post("/research/infographic", aiRateLimit, asyncHandler(async (req, res) => 
       ? safeSeg(data.actionItemId, `info_${crypto.randomUUID().slice(0, 12)}`)
       : `info_${crypto.randomUUID().slice(0, 12)}`;
     const existingItem = await store.getActionItem(userId, actionItemId).catch(() => null);
+    if (existingItem && existingItem.kind !== "searchQuery") {
+      res.status(400).json({ error: "Infographic generation requires a research item" });
+      return;
+    }
     if (existingItem && isTerminalActionStatus(existingItem.status)) {
       res.status(409).json({ error: `Cannot start infographic generation on a ${existingItem.status} action item.` });
       return;
@@ -2292,6 +2301,10 @@ api.post("/research/video", aiRateLimit, asyncHandler(async (req, res) => {
       ? safeSeg(data.actionItemId, `vid_${crypto.randomUUID().slice(0, 12)}`)
       : `vid_${crypto.randomUUID().slice(0, 12)}`;
     const existingItem = await store.getActionItem(userId, actionItemId).catch(() => null);
+    if (existingItem && existingItem.kind !== "searchQuery") {
+      res.status(400).json({ error: "Video generation requires a research item" });
+      return;
+    }
     if (existingItem && isTerminalActionStatus(existingItem.status)) {
       res.status(409).json({ error: `Cannot start video generation on a ${existingItem.status} action item.` });
       return;
@@ -2981,6 +2994,10 @@ api.post("/research/google-sheet", aiRateLimit, asyncHandler(async (req, res) =>
     const existingItem = requestedItemId
       ? await store.getActionItem(userId, actionItemId).catch(() => null)
       : null;
+    if (existingItem && existingItem.kind !== "searchQuery") {
+      res.status(400).json({ error: "Google Sheet generation requires a research item" });
+      return;
+    }
     if (existingItem && isTerminalActionStatus(existingItem.status)) {
       res.status(409).json({ error: `Cannot start Google Sheet generation on a ${existingItem.status} action item.` });
       return;

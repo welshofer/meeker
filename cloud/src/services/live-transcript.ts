@@ -282,18 +282,18 @@ export class LiveTranscript {
   }
 
   /** Keep completed turns recoverable if a long-running connection or its host disappears. */
-  checkpointIfDue() {
+  checkpointIfDue(nowMs = Date.now()) {
     if (
       this.finished
       || !this.dirty
       || !this.turns.length
       || this.saved === null
       || this.checkpoint
-      || Date.now() - this.checkpointTime < 15_000
+      || nowMs - this.checkpointTime < 15_000
     ) {
       return;
     }
-    this.checkpointTime = Date.now();
+    this.checkpointTime = nowMs;
     this.checkpoint = this.save()
       .then(() => {})
       .catch(() => { console.warn("[live-companion] Transcript checkpoint failed. Will retry on next save."); })
@@ -412,13 +412,20 @@ export class LiveTranscript {
       wordCount: rawText.split(/\s+/).filter(Boolean).length,
     };
     this.dirty = false;
-    if (this.saved === undefined) {
-      this.saved = await this.store.upsertSession({
-        id: this.sessionId, userId: this.userId, createdAt: this.createdAt, updatedAt: this.createdAt, ...fields,
-      });
-    } else if (this.saved) {
-      // The archive may already have been edited or deleted on another device.
-      this.saved = await this.store.updateSession(this.userId, this.sessionId, fields, this.saved.updatedAt);
+    try {
+      if (this.saved === undefined) {
+        this.saved = await this.store.upsertSession({
+          id: this.sessionId, userId: this.userId, createdAt: this.createdAt, updatedAt: this.createdAt, ...fields,
+        });
+      } else if (this.saved) {
+        // The archive may already have been edited or deleted on another device.
+        this.saved = await this.store.updateSession(this.userId, this.sessionId, fields, this.saved.updatedAt);
+      }
+    } catch (err) {
+      // Restore dirty so checkpointIfDue() retries after transient persistence errors while
+      // leaving permanent suppression intact when updateSession returns null (edited/deleted elsewhere).
+      this.dirty = true;
+      throw err;
     }
     if (!this.saved) throw new Error("Live transcript was edited or deleted.");
     return this.saved;

@@ -75,7 +75,7 @@ import {
   splitTiers,
   type ResearchDepth,
 } from "../utils/server-utils";
-import type { ActionItemRecord, ActionPriority, LiveThinkingLevel, ReportStyle, UserPreferences, VideoProductionMode, WhitePaperReport } from "../types";
+import type { ActionItemRecord, ActionPriority, LiveThinkingLevel, ReportStyle, SessionRecord, UserPreferences, VideoProductionMode, WhitePaperReport } from "../types";
 
 export const CURATED_MEEKER_VOICES = [
   "Aoede",
@@ -7027,6 +7027,68 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       );
       assert.equal(fastSession.id, "ok");
       assert.equal(fastClosed, false);
+    }
+
+    // REL-4: LiveTranscript.checkpointIfDue() must retry after transient upsert/update failures
+    // without requiring new turns, while staying permanently suppressed when edited/deleted elsewhere.
+    {
+      let upsertAttempts = 0;
+      let updateAttempts = 0;
+      let persisted: SessionRecord | null = null;
+      let failFirstUpsert = true;
+      let failFirstUpdate = true;
+      let returnNullOnUpdate = false;
+      const flakyStore = {
+        upsertSession: async (s: SessionRecord) => {
+          upsertAttempts++;
+          if (failFirstUpsert) {
+            failFirstUpsert = false;
+            throw new Error("Transient Firestore unavailable");
+          }
+          persisted = { ...s, updatedAt: "2026-12-25T10:00:01.000Z" };
+          return persisted;
+        },
+        updateSession: async (_u: string, _id: string, fields: Partial<SessionRecord>) => {
+          updateAttempts++;
+          if (failFirstUpdate) {
+            failFirstUpdate = false;
+            throw new Error("Transient deadline exceeded");
+          }
+          if (returnNullOnUpdate) return null;
+          persisted = { ...(persisted as SessionRecord), ...fields, updatedAt: `2026-12-25T10:00:0${updateAttempts + 1}.000Z` };
+          return persisted;
+        },
+      } as unknown as DataStore;
+
+      const lt = new LiveTranscript(flakyStore, "u_rel4", "sess_live_retry", new Set(), () => {});
+      lt.typed("First spoken thought");
+      const t0 = 1_700_000_000_000;
+      // 1. Initial checkpoint fails transiently -> dirty must be restored.
+      await lt.checkpointIfDue(t0);
+      assert.equal(upsertAttempts, 1);
+      assert.equal(persisted, null);
+      // 2. Throttle still holds before 15s.
+      assert.equal(lt.checkpointIfDue(t0 + 5_000), undefined);
+      // 3. After 15s with ZERO new turns, checkpoint retries and succeeds!
+      await lt.checkpointIfDue(t0 + 15_000);
+      assert.equal(upsertAttempts, 2);
+      assert.ok(persisted !== null);
+
+      // 4. Subsequent update throws transiently -> retries after 15s with no new turns.
+      lt.typed("Second thought");
+      await lt.checkpointIfDue(t0 + 30_000);
+      assert.equal(updateAttempts, 1);
+      await lt.checkpointIfDue(t0 + 45_000);
+      assert.equal(updateAttempts, 2);
+      assert.ok((persisted as SessionRecord).rawText.includes("Second thought"));
+
+      // 5. Negative control: when updateSession returns null (edited/deleted elsewhere), retries stop permanently.
+      returnNullOnUpdate = true;
+      lt.typed("Third thought");
+      await lt.checkpointIfDue(t0 + 60_000);
+      assert.equal(updateAttempts, 3);
+      assert.equal(lt.checkpointIfDue(t0 + 90_000), undefined);
+      assert.equal(updateAttempts, 3);
     }
 
     console.log("live-companion.ts: all checks passed!");

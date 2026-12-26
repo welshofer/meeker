@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as chrono from "chrono-node";
 import type { RequestHandler } from "express";
-import type { ActionItemRecord, AutonomyMode, BrandKit, Correction, WhitePaperReport, Word } from "../types";
+import type { ActionItemRecord, AutonomyMode, BrandKit, Correction, SessionRecord, WhitePaperReport, Word } from "../types";
 
 export const CONFIDENCE_THRESHOLD = 0.7;
 
@@ -1095,6 +1095,32 @@ export function rankPriorityTasks<T extends { pinned?: boolean; priority?: strin
   });
 }
 
+/**
+ * Extracts durable session artifacts (`mathExpressions`, `visuals`, and optionally `correctedText`
+ * when `rawText` is unchanged) from an existing `SessionRecord` before a full-overwrite `upsertSession`.
+ */
+export function preservedSessionArtifacts(
+  existing: Pick<SessionRecord, "mathExpressions" | "visuals" | "rawText" | "correctedText"> | null | undefined,
+  opts?: { preserveCorrectedIfRawTextMatches?: string },
+): Partial<Pick<SessionRecord, "mathExpressions" | "visuals" | "correctedText">> {
+  if (!existing) return {};
+  const out: Partial<Pick<SessionRecord, "mathExpressions" | "visuals" | "correctedText">> = {};
+  if (existing.mathExpressions && existing.mathExpressions.length > 0) {
+    out.mathExpressions = existing.mathExpressions;
+  }
+  if (existing.visuals && existing.visuals.length > 0) {
+    out.visuals = existing.visuals;
+  }
+  if (
+    opts?.preserveCorrectedIfRawTextMatches !== undefined
+    && existing.correctedText
+    && existing.rawText === opts.preserveCorrectedIfRawTextMatches
+  ) {
+    out.correctedText = existing.correctedText;
+  }
+  return out;
+}
+
 // Self-check
 if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   (async () => {
@@ -1643,6 +1669,35 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   const hydratedTotalBytes = hydrated.reduce((sum, b) => sum + b.data.length, 0);
   assert.ok(hydratedTotalBytes <= 1000, `Expected hydrated bytes <= 1000, got ${hydratedTotalBytes}`);
   assert.deepEqual(hydrated.map(b => b.id), ["a0", "a1", "a3"], "Must preserve deterministic index order and keep small trailing asset after skipping oversized blob");
+
+  // REL-4: preservedSessionArtifacts keeps mathExpressions & visuals across full-overwrite session saves
+  // and preserves correctedText only when rawText matches.
+  const preservedSameRaw = preservedSessionArtifacts(
+    {
+      rawText: "Solve x^2 = 9",
+      correctedText: "Solve x^2 = 9.",
+      mathExpressions: [{ id: "m1", title: "Quadratic", resultLatex: "x = \\pm 3", steps: [] }],
+      visuals: [{ id: "v1", assetId: "vis_1", title: "Parabola", mode: "graph", mimeType: "image/png" }],
+    },
+    { preserveCorrectedIfRawTextMatches: "Solve x^2 = 9" },
+  );
+  assert.equal(preservedSameRaw.mathExpressions?.length, 1);
+  assert.equal(preservedSameRaw.visuals?.length, 1);
+  assert.equal(preservedSameRaw.correctedText, "Solve x^2 = 9.");
+
+  const preservedChangedRaw = preservedSessionArtifacts(
+    {
+      rawText: "Old text",
+      correctedText: "Old corrected.",
+      mathExpressions: [{ id: "m1", title: "Quadratic", resultLatex: "x = \\pm 3", steps: [] }],
+      visuals: [],
+    },
+    { preserveCorrectedIfRawTextMatches: "New text" },
+  );
+  assert.equal(preservedChangedRaw.mathExpressions?.length, 1);
+  assert.equal("visuals" in preservedChangedRaw, false, "empty visuals array must not be injected");
+  assert.equal("correctedText" in preservedChangedRaw, false, "stale correctedText must drop when rawText changes");
+  assert.deepEqual(preservedSessionArtifacts(null), {});
 
   console.log("server-utils self-check ✓");
   })().catch(err => {
