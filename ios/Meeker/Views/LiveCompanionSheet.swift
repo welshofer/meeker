@@ -22,6 +22,7 @@ struct LiveCompanionSheet: View {
     @State private var reconnected = false
     @State private var preparingConnection = true
     @State private var connectTask: Task<Void, Never>?
+    @State private var closedByAccountBoundary = false
 
     private var needsReconnectCTA: Bool {
         switch engine.state {
@@ -182,7 +183,23 @@ struct LiveCompanionSheet: View {
                 camera.stop()
                 camera.tearDownObservers()
                 engine.stop()
-                model.handleLiveSessionClosed(liveActions: actionsSnapshot, hadConversation: hadTurns)
+                if !closedByAccountBoundary {
+                    model.handleLiveSessionClosed(liveActions: actionsSnapshot, hadConversation: hadTurns)
+                }
+            }
+            .onChange(of: model.accountBoundaryToken) { _, _ in
+                closedByAccountBoundary = true
+                connectTask?.cancel()
+                connectTask = nil
+                engine.onActionUpsert = nil
+                engine.onSessionSaved = nil
+                engine.onSessionSaveFailed = nil
+                engine.onDeviceToolRequest = nil
+                camera.onJPEGFrame = nil
+                camera.stop()
+                camera.tearDownObservers()
+                engine.stop()
+                dismiss()
             }
         }
     }
