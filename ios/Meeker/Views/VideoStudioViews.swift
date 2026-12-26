@@ -1156,10 +1156,7 @@ private struct VideoActiveActionBar: View {
     let onRequestDelete: () -> Void
 
     private var driveURL: URL? {
-        let raw = (variant.driveUrl ?? fallbackDriveUrl)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, !raw.isEmpty else { return nil }
-        return URL(string: raw)
+        ExternalWebURL.validated(variant.driveUrl ?? fallbackDriveUrl)
     }
 
     var body: some View {

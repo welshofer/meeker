@@ -291,7 +291,7 @@ struct InfographicVariantGalleryView: View {
 
     @ViewBuilder
     private func activeVariantActions(for variant: InfographicVariant) -> some View {
-        let driveURL = (variant.driveUrl ?? fallbackDriveUrl).flatMap(URL.init(string:))
+        let driveURL = ExternalWebURL.validated(variant.driveUrl ?? fallbackDriveUrl)
         let isSaved = savedToPhotosVariantId == variant.id
 
         VStack(spacing: 8) {
@@ -1141,7 +1141,7 @@ struct MultiVariantInfographicLightbox: View {
     }
 
     private func bottomActionBar(for variant: InfographicVariant) -> some View {
-        let driveURL = (variant.driveUrl ?? fallbackDriveUrl).flatMap(URL.init(string:))
+        let driveURL = ExternalWebURL.validated(variant.driveUrl ?? fallbackDriveUrl)
         let isSaved = savedToPhotosVariantId == variant.id
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -1720,7 +1720,7 @@ struct SlidesThemeAndVariantsBar: View {
                 .stroke(Color(meekerHex: theme.accentHex).opacity(0.42), lineWidth: 1)
         )
 
-        if let url = URL(string: variant.slidesUrl) {
+        if let url = ExternalWebURL.validated(variant.slidesUrl) {
             Link(destination: url) {
                 chipContent
             }
@@ -1804,8 +1804,8 @@ struct GoogleDocsThemeAndVariantsSection: View {
                     .disabled(isExporting)
                     .accessibilityLabel("Export a new Google Doc styled in \(selectedTheme.name)")
 
-                    if let folderURL {
-                        Link(destination: folderURL) {
+                    if let safeFolderURL = ExternalWebURL.validated(folderURL) {
+                        Link(destination: safeFolderURL) {
                             Label("Assets", systemImage: "folder.fill")
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 12)
@@ -1814,8 +1814,8 @@ struct GoogleDocsThemeAndVariantsSection: View {
                                 .foregroundStyle(accent)
                         }
                         .accessibilityLabel("Open Google Drive assets folder")
-                    } else if let latestDocURL {
-                        Link(destination: latestDocURL) {
+                    } else if let safeLatestDocURL = ExternalWebURL.validated(latestDocURL) {
+                        Link(destination: safeLatestDocURL) {
                             Image(systemName: "arrow.up.right.square.fill")
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 12)
@@ -1876,7 +1876,7 @@ struct GoogleDocsThemeAndVariantsSection: View {
                 .stroke(Color(meekerHex: theme.accentHex).opacity(0.42), lineWidth: 1)
         )
 
-        if let url = URL(string: variant.docUrl) {
+        if let url = ExternalWebURL.validated(variant.docUrl) {
             Link(destination: url) {
                 pillContent
             }
