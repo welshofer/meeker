@@ -212,17 +212,27 @@ final class WidgetEventKitBridge: @unchecked Sendable {
                     return
                 }
                 let cal = Calendar.current
-                guard let schedule = AppleReminderDueSchedule(dueDate: rawDueDate, dueTime: nil, calendar: cal) else {
+                let existingDay = AppleReminderDueSchedule.ymdString(from: reminder.dueDateComponents)
+                let existingTime = AppleReminderDueSchedule.clockString(from: reminder.dueDateComponents)
+                guard let schedule = AppleReminderDueSchedule(
+                    dueDate: rawDueDate,
+                    dueTime: nil,
+                    fallbackDueTime: existingTime,
+                    calendar: cal
+                ) else {
                     continuation.resume(returning: nil)
                     return
                 }
-                Self.applySchedule(schedule, to: reminder)
-                do {
-                    try ekStore.save(reminder, commit: true)
-                    continuation.resume(returning: (schedule.dueYMD, schedule.dueTimeString))
-                } catch {
-                    continuation.resume(returning: nil)
+                if schedule.dueYMD != existingDay || schedule.dueTimeString != existingTime {
+                    Self.applySchedule(schedule, to: reminder)
+                    do {
+                        try ekStore.save(reminder, commit: true)
+                    } catch {
+                        continuation.resume(returning: nil)
+                        return
+                    }
                 }
+                continuation.resume(returning: (schedule.dueYMD, schedule.dueTimeString))
             }
         }
 

@@ -2153,11 +2153,7 @@ struct ProjectWorkspaceSheet: View {
             }
 
         case .slides, .googleDoc, .googleSheet:
-            if let raw = artifact.externalURL?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !raw.isEmpty,
-               let url = URL(string: raw),
-               let scheme = url.scheme?.lowercased(),
-               scheme == "http" || scheme == "https" {
+            if let url = ExternalWebURL.validated(artifact.externalURL) {
                 openURL(url)
             } else {
                 MeekerHaptics.warning()
@@ -4507,14 +4503,7 @@ private struct WorkspaceUserSourceRow: View {
     }
 
     private var externalURL: URL? {
-        guard let raw = source.url?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty,
-              let url = URL(string: raw),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
-            return nil
-        }
-        return url
+        ExternalWebURL.validated(source.url)
     }
 
     private var metaLine: String {
@@ -4749,9 +4738,7 @@ private struct WorkspaceWebCitationsSection: View {
 
     @ViewBuilder
     private func citationLinkOrRow(index: Int, source: GroundingSource) -> some View {
-        if let url = URL(string: source.uri.trimmingCharacters(in: .whitespacesAndNewlines)),
-           let scheme = url.scheme?.lowercased(),
-           scheme == "http" || scheme == "https" {
+        if let url = ExternalWebURL.validated(source.uri) {
             Link(destination: url) {
                 citationRow(index: index, title: source.title, host: WorkspaceFormatters.cleanHost(for: source.uri))
             }
@@ -5105,15 +5092,7 @@ private struct WorkspaceShareSheet: View {
         let meta = resolveShareMeta()
         let shareURLString = meta.urlString?.trimmingCharacters(in: .whitespacesAndNewlines)
         let expired = meta.expiresAt.flatMap(DateFormatting.parseISO).map { $0 <= Date() } ?? false
-        let shareURL: URL? = expired ? nil : shareURLString.flatMap { raw -> URL? in
-            guard !raw.isEmpty,
-                  let url = URL(string: raw),
-                  let scheme = url.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https" else {
-                return nil
-            }
-            return url
-        }
+        let shareURL: URL? = expired ? nil : ExternalWebURL.validated(shareURLString)
 
         NavigationStack {
             ScrollView {
