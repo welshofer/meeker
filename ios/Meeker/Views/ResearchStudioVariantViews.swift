@@ -291,7 +291,7 @@ struct InfographicVariantGalleryView: View {
 
     @ViewBuilder
     private func activeVariantActions(for variant: InfographicVariant) -> some View {
-        let driveURL = ExternalWebURL.validated(variant.driveUrl ?? fallbackDriveUrl)
+        let driveURL = ExternalWebURL.validated(variant.driveUrl) ?? ExternalWebURL.validated(fallbackDriveUrl)
         let isSaved = savedToPhotosVariantId == variant.id
 
         VStack(spacing: 8) {
@@ -1136,7 +1136,7 @@ struct MultiVariantInfographicLightbox: View {
     }
 
     private func bottomActionBar(for variant: InfographicVariant) -> some View {
-        let driveURL = ExternalWebURL.validated(variant.driveUrl ?? fallbackDriveUrl)
+        let driveURL = ExternalWebURL.validated(variant.driveUrl) ?? ExternalWebURL.validated(fallbackDriveUrl)
         let isSaved = savedToPhotosVariantId == variant.id
 
         return VStack(alignment: .leading, spacing: 10) {

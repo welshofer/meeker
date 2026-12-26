@@ -192,6 +192,56 @@ struct AppleEventKitTests {
         #expect(AppleReminderDueSchedule(dueDate: "not-a-valid-date", dueTime: nil, calendar: cal) == nil)
         #expect(AppleReminderDueSchedule(dueDate: "2026-02-31", dueTime: nil, calendar: cal) == nil)
         #expect(AppleReminderDueSchedule(dueDate: "2026-12-25T09:81", dueTime: nil, calendar: cal) == nil)
+
+        // 5. Existing clock extraction & fallbackDueTime preservation on date-only updates/snoozes.
+        let timedComps = DateComponents(year: 2026, month: 12, day: 25, hour: 9, minute: 30)
+        #expect(AppleReminderDueSchedule.ymdString(from: timedComps) == "2026-12-25")
+        #expect(AppleReminderDueSchedule.clockString(from: timedComps) == "09:30")
+        #expect(AppleReminderDueSchedule.clockString(from: DateComponents(year: 2026, month: 12, day: 25)) == nil)
+        #expect(AppleReminderDueSchedule.clockString(from: DateComponents(hour: 25, minute: 0)) == nil)
+
+        // Date-only snooze preserves existing 09:30 clock and reschedules alarm onto the new day.
+        let preservedSnooze = try #require(
+            AppleReminderDueSchedule(dueDate: "2026-12-26", dueTime: nil, fallbackDueTime: "09:30", calendar: cal)
+        )
+        #expect(preservedSnooze.dueYMD == "2026-12-26")
+        #expect(preservedSnooze.dueTimeString == "09:30")
+        let preservedFire = try #require(preservedSnooze.absoluteAlarmDate)
+        let preservedFireComps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: preservedFire)
+        #expect(preservedFireComps.year == 2026 && preservedFireComps.month == 12 && preservedFireComps.day == 26)
+        #expect(preservedFireComps.hour == 9 && preservedFireComps.minute == 30)
+
+        // Explicit ISO timestamp or explicit dueTime overrides fallbackDueTime.
+        let isoOverride = try #require(
+            AppleReminderDueSchedule(dueDate: "2026-12-26T14:15", dueTime: nil, fallbackDueTime: "09:30", calendar: cal)
+        )
+        #expect(isoOverride.dueTimeString == "14:15")
+
+        let explicitOverride = try #require(
+            AppleReminderDueSchedule(dueDate: "2026-12-26", dueTime: "16:45", fallbackDueTime: "09:30", calendar: cal)
+        )
+        #expect(explicitOverride.dueTimeString == "16:45")
+
+        // Explicit empty dueTime ("") or cleared dueDate (nil) MUST NOT resurrect fallbackDueTime.
+        let explicitClearTime = try #require(
+            AppleReminderDueSchedule(dueDate: "2026-12-26", dueTime: "", fallbackDueTime: "09:30", calendar: cal)
+        )
+        #expect(explicitClearTime.dueTimeString == nil)
+        #expect(explicitClearTime.absoluteAlarmDate == nil)
+
+        let clearedDueWithFallback = try #require(
+            AppleReminderDueSchedule(dueDate: nil, dueTime: nil, fallbackDueTime: "09:30", calendar: cal)
+        )
+        #expect(clearedDueWithFallback.dueDateComponents == nil)
+        #expect(clearedDueWithFallback.absoluteAlarmDate == nil)
+
+        // Malformed fallbackDueTime is safely ignored without failing the valid date-only schedule.
+        let invalidFallback = try #require(
+            AppleReminderDueSchedule(dueDate: "2026-12-26", dueTime: nil, fallbackDueTime: "99:99", calendar: cal)
+        )
+        #expect(invalidFallback.dueYMD == "2026-12-26")
+        #expect(invalidFallback.dueTimeString == nil)
+        #expect(invalidFallback.absoluteAlarmDate == nil)
     }
 
     @Test func oneShotGateClaimsOnceAndReportsResolvedState() {

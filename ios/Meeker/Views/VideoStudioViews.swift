@@ -1156,7 +1156,7 @@ private struct VideoActiveActionBar: View {
     let onRequestDelete: () -> Void
 
     private var driveURL: URL? {
-        ExternalWebURL.validated(variant.driveUrl ?? fallbackDriveUrl)
+        ExternalWebURL.validated(variant.driveUrl) ?? ExternalWebURL.validated(fallbackDriveUrl)
     }
 
     var body: some View {

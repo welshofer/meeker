@@ -220,9 +220,33 @@ public struct AppleReminderDueSchedule: Equatable, Sendable {
         return String(format: "%02d:%02d", h, m)
     }
 
+    /// Extracts a canonical `"YYYY-MM-DD"` date string from existing `EKReminder.dueDateComponents`,
+    /// returning `nil` when year/month/day are missing or out of range.
+    public static func ymdString(from components: DateComponents?) -> String? {
+        guard let comps = components,
+              let y = comps.year, (1...9999).contains(y),
+              let m = comps.month, (1...12).contains(m),
+              let d = comps.day, (1...31).contains(d) else {
+            return nil
+        }
+        return String(format: "%04d-%02d-%02d", y, m, d)
+    }
+
+    /// Extracts a canonical `"HH:MM"` clock string from existing `EKReminder.dueDateComponents`,
+    /// returning `nil` when the reminder has no valid clock time.
+    public static func clockString(from components: DateComponents?) -> String? {
+        guard let comps = components,
+              let h = comps.hour, (0...23).contains(h),
+              let m = comps.minute, (0...59).contains(m) else {
+            return nil
+        }
+        return String(format: "%02d:%02d", h, m)
+    }
+
     public init?(
         dueDate: String?,
         dueTime: String?,
+        fallbackDueTime: String? = nil,
         calendar: Calendar = .current
     ) {
         let trimmedDate = dueDate?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -276,6 +300,12 @@ public struct AppleReminderDueSchedule: Equatable, Sendable {
         } else if let embedded = parsedEmbeddedTime {
             comps.hour = embedded.hour
             comps.minute = embedded.minute
+        } else if let rawFallback = fallbackDueTime {
+            let trimmedFallback = rawFallback.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedFallback.isEmpty, let preserved = Self.parseClock(trimmedFallback) {
+                comps.hour = preserved.hour
+                comps.minute = preserved.minute
+            }
         }
 
         self.dueDateComponents = comps

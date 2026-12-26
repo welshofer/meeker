@@ -559,8 +559,10 @@ final class EventKitBridge: @unchecked Sendable {
                 do {
                     let store = self.storeOnQueue()
                     let reminder: EKReminder
+                    let isExistingReminder: Bool
                     if let existingId = item.appleEventId, let found = store.calendarItem(withIdentifier: existingId) as? EKReminder {
                         reminder = found
+                        isExistingReminder = true
                         if let listID = item.suggestedReminderListId,
                            let list = store.calendar(withIdentifier: listID),
                            list.allowedEntityTypes.contains(.reminder), list.allowsContentModifications {
@@ -568,6 +570,7 @@ final class EventKitBridge: @unchecked Sendable {
                         }
                     } else {
                         reminder = EKReminder(eventStore: store)
+                        isExistingReminder = false
                         reminder.calendar = self.resolveReminderCalendarOnQueue(
                             store: store,
                             preferredListId: preferredListId,
@@ -580,7 +583,19 @@ final class EventKitBridge: @unchecked Sendable {
                     reminder.notes = item.notes.isEmpty ? nil : item.notes
                     reminder.isCompleted = item.status == .completed
                     reminder.priority = Self.ekPriority(from: item.effectivePriority)
-                    Self.applyDue(dueDate: item.dueDate, dueTime: nil, to: reminder)
+                    let cal = Calendar.current
+                    let existingDay = AppleReminderDueSchedule.ymdString(from: reminder.dueDateComponents)
+                    let existingTime = AppleReminderDueSchedule.clockString(from: reminder.dueDateComponents)
+                    if let schedule = AppleReminderDueSchedule(
+                        dueDate: item.dueDate,
+                        dueTime: nil,
+                        fallbackDueTime: isExistingReminder ? existingTime : nil,
+                        calendar: cal
+                    ) {
+                        if !isExistingReminder || schedule.dueYMD != existingDay || schedule.dueTimeString != existingTime {
+                            Self.applySchedule(schedule, to: reminder)
+                        }
+                    }
                     if let deepLink = AppleEventKitLinks.deepLinkURL(forActionId: item.id) {
                         reminder.url = deepLink
                     }
@@ -1226,6 +1241,10 @@ final class EventKitBridge: @unchecked Sendable {
         guard let schedule = AppleReminderDueSchedule(dueDate: dueDate, dueTime: dueTime, calendar: cal) else {
             return
         }
+        applySchedule(schedule, to: reminder)
+    }
+
+    private static func applySchedule(_ schedule: AppleReminderDueSchedule, to reminder: EKReminder) {
         reminder.dueDateComponents = schedule.dueDateComponents
         let existingAlarms = reminder.alarms ?? []
         let descriptors = existingAlarms.map {
