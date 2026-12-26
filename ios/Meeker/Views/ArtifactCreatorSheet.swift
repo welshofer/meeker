@@ -304,7 +304,7 @@ struct ArtifactCreatorSheet: View {
                                     .padding(.top, 4)
                             }
                             if selectedKind == .googleSheet,
-                               let raw = report.googleSheetUrl, let url = URL(string: raw) {
+                               let url = ExternalWebURL.validated(report.googleSheetUrl) {
                                 Link("Open in Google Sheets", destination: url).padding(.top, 6)
                             }
                         }

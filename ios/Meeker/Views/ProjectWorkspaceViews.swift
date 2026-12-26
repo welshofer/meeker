@@ -247,11 +247,7 @@ private enum WorkspaceFormatters {
     }
 
     static func storyShareURL(from baseShareUrl: String) -> URL? {
-        let trimmed = baseShareUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let normalized = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
-        let storyString = normalized.hasSuffix("/story") ? normalized : "\(normalized)/story"
-        return URL(string: storyString)
+        ExternalWebURL.storyShareURL(from: baseShareUrl)
     }
 }
 

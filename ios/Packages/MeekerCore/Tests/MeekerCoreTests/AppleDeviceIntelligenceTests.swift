@@ -1260,4 +1260,60 @@ struct AppleDeviceIntelligenceTests {
         #expect(SelectionAccessibilityFormatter.combinedLabel(title: "  Tufte  ", detail: "   \n ") == "Tufte")
         #expect(SelectionAccessibilityFormatter.combinedLabel(title: "   ", detail: "Subtitle only") == "Subtitle only")
     }
+
+    @Test func externalWebURLValidatesHTTPAndHTTPSWithHostAndRejectsNonWebSchemes() {
+        // Valid http/https URLs (trimmed, case-insensitive scheme, preserving path/query/fragment).
+        let slides = ExternalWebURL.validated("  https://docs.google.com/presentation/d/abc123/edit?usp=sharing#slide=id.p  ")
+        #expect(slides?.absoluteString == "https://docs.google.com/presentation/d/abc123/edit?usp=sharing#slide=id.p")
+
+        let upper = ExternalWebURL.validated("HTTPS://Example.COM/r/tok123")
+        #expect(upper?.host == "Example.COM")
+
+        let local = ExternalWebURL.validated("http://127.0.0.1:8080/r/tok123")
+        #expect(local?.absoluteString == "http://127.0.0.1:8080/r/tok123")
+
+        // URL overload mirrors String validation.
+        #expect(ExternalWebURL.validated(URL(string: "https://drive.google.com/file/d/xyz")) != nil)
+        #expect(ExternalWebURL.validated(URL(string: "tel:+15551234567")) == nil)
+        #expect(ExternalWebURL.validated(nil as URL?) == nil)
+
+        // Negative controls: non-web schemes, hostless URLs, control chars, whitespace, and nil return nil.
+        let rejected = [
+            "",
+            "   \n\t ",
+            "tel:+15551234567",
+            "sms:5551234",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "shortcuts://run-shortcut?name=Meeker",
+            "meeker://capture",
+            "data:text/html,<h1>x</h1>",
+            "https://",
+            "http://",
+            "https:///only-path",
+            "https://example.com/a\nb",
+            "https://example.com/has space",
+        ]
+        for candidate in rejected {
+            #expect(ExternalWebURL.validated(candidate) == nil)
+        }
+        #expect(ExternalWebURL.validated(nil as String?) == nil)
+
+        // storyShareURL appends /story cleanly and preserves query items while rejecting unsafe schemes.
+        #expect(
+            ExternalWebURL.storyShareURL(from: "https://meeker.example.com/r/tok123/")?.absoluteString
+                == "https://meeker.example.com/r/tok123/story"
+        )
+        #expect(
+            ExternalWebURL.storyShareURL(from: "https://meeker.example.com/r/tok123/story")?.absoluteString
+                == "https://meeker.example.com/r/tok123/story"
+        )
+        #expect(
+            ExternalWebURL.storyShareURL(from: "https://meeker.example.com/r/tok123?v=2")?.absoluteString
+                == "https://meeker.example.com/r/tok123/story?v=2"
+        )
+        #expect(ExternalWebURL.storyShareURL(from: "javascript:alert(1)") == nil)
+        #expect(ExternalWebURL.storyShareURL(from: "meeker://r/tok123") == nil)
+        #expect(ExternalWebURL.storyShareURL(from: "https://") == nil)
+    }
 }

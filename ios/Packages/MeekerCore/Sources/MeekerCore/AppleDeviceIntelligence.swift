@@ -1522,3 +1522,49 @@ public struct BiometryProbePolicy: Equatable, Sendable {
         hasProbedInCurrentForegroundCycle = false
     }
 }
+
+/// Validates server- or model-sourced external web URLs (`http`/`https` with a non-empty host
+/// and no embedded control characters) before passing them to SwiftUI `Link(destination:)` or share sheets.
+public enum ExternalWebURL {
+    public static func validated(_ raw: String?) -> URL? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.unicodeScalars.contains(where: {
+            $0.value <= 0x20 || $0.value == 0x7F || CharacterSet.whitespacesAndNewlines.contains($0)
+        }) else {
+            return nil
+        }
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host,
+              !host.isEmpty,
+              let url = components.url else {
+            return nil
+        }
+        return url
+    }
+
+    public static func validated(_ url: URL?) -> URL? {
+        guard let url else { return nil }
+        return validated(url.absoluteString)
+    }
+
+    /// Derives a validated `/story` web-reader URL from a base share URL without mangling query items.
+    public static func storyShareURL(from baseShareUrl: String?) -> URL? {
+        guard let base = validated(baseShareUrl),
+              var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        var path = components.path
+        while path.hasSuffix("/") {
+            path.removeLast()
+        }
+        if !path.hasSuffix("/story") {
+            path += "/story"
+        }
+        components.path = path
+        return validated(components.url)
+    }
+}

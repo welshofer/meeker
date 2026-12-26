@@ -332,7 +332,7 @@ struct ProjectConversationView: View {
                     .font(.headline)
                 Text([draft.count.map { "\($0) slides" } ?? "Auto length", draft.mode.shortName, draft.theme.shortName].joined(separator: " · "))
                     .foregroundStyle(.secondary).font(.subheadline)
-                if let raw = draft.revisionURL, let url = URL(string: raw) {
+                if let url = ExternalWebURL.validated(draft.revisionURL) {
                     Link("Check current deck", destination: url)
                 } else {
                     Text("Saved to Google Drive").font(.footnote).foregroundStyle(.secondary)
@@ -597,7 +597,7 @@ private struct ProjectDeckStatus: View {
             } else if report?.googleSlidesStatus == .failed || item.googleSlidesStatus == .failed {
                 Text(report?.googleSlidesError ?? "Slides couldn’t finish.")
                 Button("Review and retry", action: retry).buttonStyle(.bordered)
-            } else if let raw = report?.googleSlidesUrl ?? item.googleSlidesUrl, let url = URL(string: raw) {
+            } else if let url = ExternalWebURL.validated(report?.googleSlidesUrl ?? item.googleSlidesUrl) {
                 Label(draft.revising ? "Deck updated" : "Your slides are ready", systemImage: "checkmark.circle.fill")
                     .font(.headline)
                 Text(report?.googleSlidesTitle ?? item.title)
