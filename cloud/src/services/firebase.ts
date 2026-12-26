@@ -24,6 +24,29 @@ import { createKeyedSingleflight, deriveSessionTitle, isSameItem, safeSeg } from
 
 export const MAX_DEVICES_PER_USER = 10;
 
+function mergeDevicePushRegistration(
+  existing: Partial<DevicePushRegistration> | undefined,
+  incoming: DevicePushRegistration,
+  devId: string,
+  nowIso: string,
+): DevicePushRegistration {
+  const clean: DevicePushRegistration = {
+    ...incoming,
+    deviceId: devId,
+    updatedAt: nowIso,
+  };
+  const apns = incoming.apnsToken?.trim() || existing?.apnsToken?.trim() || undefined;
+  const fcm = incoming.fcmToken?.trim() || existing?.fcmToken?.trim() || undefined;
+  const lastYmd = incoming.lastBriefingDateYmd?.trim() || existing?.lastBriefingDateYmd?.trim() || undefined;
+  if (apns) clean.apnsToken = apns;
+  else delete clean.apnsToken;
+  if (fcm) clean.fcmToken = fcm;
+  else delete clean.fcmToken;
+  if (lastYmd) clean.lastBriefingDateYmd = lastYmd;
+  else delete clean.lastBriefingDateYmd;
+  return clean;
+}
+
 export function briefingScheduleDocId(userId: string, deviceId: string): string {
   const devId = safeSeg(deviceId, "dev");
   const digest = crypto
@@ -994,8 +1017,9 @@ export class InMemoryStore implements DataStore {
 
   async upsertDevicePushRegistration(reg: DevicePushRegistration): Promise<DevicePushRegistration> {
     const devId = safeSeg(reg.deviceId, "dev");
-    const clean: DevicePushRegistration = { ...reg, deviceId: devId, updatedAt: new Date().toISOString() };
-    this.devices.set(this.sk(reg.userId, devId), clean);
+    const key = this.sk(reg.userId, devId);
+    const clean = mergeDevicePushRegistration(this.devices.get(key), reg, devId, new Date().toISOString());
+    this.devices.set(key, clean);
     const userDevices = [...this.devices.values()].filter(d => d.userId === reg.userId);
     if (userDevices.length > MAX_DEVICES_PER_USER) {
       const evictCandidates = userDevices
@@ -2299,12 +2323,13 @@ export class FirestoreStore implements DataStore {
 
   async upsertDevicePushRegistration(reg: DevicePushRegistration): Promise<DevicePushRegistration> {
     const devId = safeSeg(reg.deviceId, "dev");
-    const clean: DevicePushRegistration = {
-      ...reg,
-      deviceId: devId,
-      updatedAt: new Date().toISOString(),
-    };
-    await this.userRef(reg.userId).collection("devices").doc(devId).set(clean, { merge: true });
+    const deviceRef = this.userRef(reg.userId).collection("devices").doc(devId);
+    const existingDeviceSnap = await deviceRef.get().catch(() => null);
+    const existing = existingDeviceSnap?.exists
+      ? (existingDeviceSnap.data() as Partial<DevicePushRegistration>)
+      : undefined;
+    const clean = mergeDevicePushRegistration(existing, reg, devId, new Date().toISOString());
+    await deviceRef.set(clean, { merge: true });
     const schedRef = this.db.collection("briefing_schedules").doc(this.scheduleDocId(reg.userId, devId));
     const legacyRef = this.db.collection("briefing_schedules").doc(this.legacyScheduleDocId(reg.userId, devId));
     if (clean.morningBriefingEnabled) {
@@ -4373,6 +4398,80 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         assert.equal(docs.has(`briefing_schedules/${briefingScheduleDocId("u_devcap", "dev_cap_00")}`), false, "Evicted oldest device must be removed from briefing_schedules");
         assert.equal(docs.has(`briefing_schedules/${briefingScheduleDocId("u_devcap", "dev_cap_01")}`), false, "Evicted second-oldest device must be removed from briefing_schedules");
         assert.equal(docs.has(`briefing_schedules/${briefingScheduleDocId("u_devcap", "dev_cap_11")}`), true, "Newest device must remain in briefing_schedules");
+
+        // REL-5: upsertDevicePushRegistration preserves omitted apnsToken, fcmToken & lastBriefingDateYmd
+        // across preference updates and morningBriefingEnabled false -> true toggles in BOTH stores.
+        const initialReg: DevicePushRegistration = {
+          deviceId: "dev_keep_tokens",
+          userId: "u_push_rel5",
+          apnsToken: "apns_initial_token_0123456789abcdef",
+          fcmToken: "fcm_initial_token_0123456789abcdef",
+          platform: "ios",
+          environment: "production",
+          timeZone: "America/Los_Angeles",
+          morningBriefingEnabled: true,
+          morningBriefingHour: 7,
+          morningBriefingMinute: 30,
+          updatedAt: new Date().toISOString(),
+        };
+        await store.upsertDevicePushRegistration(initialReg);
+        await fsStore.upsertDevicePushRegistration(initialReg);
+        await store.markDeviceBriefingSent("u_push_rel5", "dev_keep_tokens", "2026-12-25");
+        await fsStore.markDeviceBriefingSent("u_push_rel5", "dev_keep_tokens", "2026-12-25");
+
+        // Disable morning briefing with omitted tokens -> schedule deleted, device doc preserves tokens & lastBriefingDateYmd.
+        const disableReg: DevicePushRegistration = {
+          deviceId: "dev_keep_tokens",
+          userId: "u_push_rel5",
+          platform: "ios",
+          environment: "production",
+          timeZone: "America/New_York",
+          morningBriefingEnabled: false,
+          morningBriefingHour: 8,
+          morningBriefingMinute: 0,
+          updatedAt: new Date().toISOString(),
+        };
+        const memDisabled = await store.upsertDevicePushRegistration(disableReg);
+        const fsDisabled = await fsStore.upsertDevicePushRegistration(disableReg);
+        assert.equal(memDisabled.apnsToken, initialReg.apnsToken);
+        assert.equal(memDisabled.fcmToken, initialReg.fcmToken);
+        assert.equal(memDisabled.lastBriefingDateYmd, "2026-12-25");
+        assert.equal(fsDisabled.apnsToken, initialReg.apnsToken);
+        assert.equal(fsDisabled.fcmToken, initialReg.fcmToken);
+        assert.equal(fsDisabled.lastBriefingDateYmd, "2026-12-25");
+        const rel5SchedKey = `briefing_schedules/${briefingScheduleDocId("u_push_rel5", "dev_keep_tokens")}`;
+        assert.equal(docs.has(rel5SchedKey), false, "Disabling briefing must remove schedule doc");
+
+        // Re-enable morning briefing with omitted tokens -> recreated schedule doc MUST include preserved tokens & lastBriefingDateYmd!
+        const reenableReg: DevicePushRegistration = {
+          ...disableReg,
+          morningBriefingEnabled: true,
+          morningBriefingHour: 8,
+          morningBriefingMinute: 15,
+        };
+        const memReenabled = await store.upsertDevicePushRegistration(reenableReg);
+        const fsReenabled = await fsStore.upsertDevicePushRegistration(reenableReg);
+        assert.equal(memReenabled.apnsToken, initialReg.apnsToken);
+        assert.equal(memReenabled.fcmToken, initialReg.fcmToken);
+        assert.equal(memReenabled.lastBriefingDateYmd, "2026-12-25");
+        assert.equal(fsReenabled.apnsToken, initialReg.apnsToken);
+        const recreatedSched = docs.get(rel5SchedKey) as Partial<DevicePushRegistration> | undefined;
+        assert.equal(recreatedSched?.apnsToken, initialReg.apnsToken, "Recreated briefing_schedules doc must retain preserved apnsToken");
+        assert.equal(recreatedSched?.fcmToken, initialReg.fcmToken, "Recreated briefing_schedules doc must retain preserved fcmToken");
+        assert.equal(recreatedSched?.lastBriefingDateYmd, "2026-12-25", "Recreated briefing_schedules doc must retain lastBriefingDateYmd");
+
+        // Explicit token rotation replaces only the rotated token while keeping the other preserved.
+        const rotatedReg: DevicePushRegistration = {
+          ...reenableReg,
+          apnsToken: "apns_rotated_token_fedcba9876543210",
+        };
+        const memRotated = await store.upsertDevicePushRegistration(rotatedReg);
+        const fsRotated = await fsStore.upsertDevicePushRegistration(rotatedReg);
+        assert.equal(memRotated.apnsToken, "apns_rotated_token_fedcba9876543210");
+        assert.equal(memRotated.fcmToken, initialReg.fcmToken);
+        assert.equal(fsRotated.apnsToken, "apns_rotated_token_fedcba9876543210");
+        assert.equal((docs.get(rel5SchedKey) as Partial<DevicePushRegistration> | undefined)?.apnsToken, "apns_rotated_token_fedcba9876543210");
+        assert.equal((docs.get(rel5SchedKey) as Partial<DevicePushRegistration> | undefined)?.fcmToken, initialReg.fcmToken);
 
         // REL-4: Orphaned chunks/ cleanup on inline & GCS overwrite + singleflight auto-promote preventing thundering-herd OOM
         const prevBucket = process.env.RESEARCH_STORAGE_BUCKET;
