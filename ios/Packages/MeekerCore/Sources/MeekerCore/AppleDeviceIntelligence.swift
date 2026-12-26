@@ -626,6 +626,28 @@ public enum FigureZoomPolicy: Sendable {
         let pct = Int((clampedScale(scale) * 100.0).rounded())
         return "\(pct)% zoom"
     }
+
+    /// Clamps a figure lightbox drag offset to the scaled visual overhang within the container,
+    /// snapping cleanly to `(0, 0)` whenever the scale is at or below `resetThreshold`.
+    public static func clampedOffset(
+        width: Double,
+        height: Double,
+        scale: Double,
+        containerWidth: Double,
+        containerHeight: Double,
+        aspectRatio: Double? = nil
+    ) -> (width: Double, height: Double) {
+        let safeScale = clampedScale(scale)
+        guard canReset(scale: safeScale) else { return (0, 0) }
+        return LightboxZoomGeometry.clampedOffset(
+            width: width,
+            height: height,
+            scale: safeScale,
+            containerWidth: containerWidth,
+            containerHeight: containerHeight,
+            imageAspectRatio: aspectRatio
+        )
+    }
 }
 
 /// Deterministic clock formatter for audio playback and live recording elapsed timers.

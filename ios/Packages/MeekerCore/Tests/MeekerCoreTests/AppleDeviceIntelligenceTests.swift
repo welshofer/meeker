@@ -851,6 +851,42 @@ struct AppleDeviceIntelligenceTests {
         #expect(FigureZoomPolicy.steppedScale(from: 3.5, delta: 1.0) == 3.5)
         #expect(FigureZoomPolicy.steppedScale(from: 1.0, delta: -1.0) == 1.0)
         #expect(FigureZoomPolicy.steppedScale(from: 2.0, delta: .nan) == 2.0)
+
+        // Bounded pan clamping at 2.0x inside a 400x250 container with 920/500 SVG aspect ratio:
+        // fittedWidth = 400, fittedHeight = 400 / 1.84 ≈ 217.39 -> scaled = 800 x 434.78 -> maxX = 200, maxY ≈ 92.39.
+        let panned = FigureZoomPolicy.clampedOffset(
+            width: 500,
+            height: -500,
+            scale: 2.0,
+            containerWidth: 400,
+            containerHeight: 250,
+            aspectRatio: 920.0 / 500.0
+        )
+        #expect(abs(panned.width - 200.0) < 0.01)
+        #expect(panned.height < 0 && abs(panned.height + 92.39) < 0.5)
+
+        // Clamps above FigureZoomPolicy.maxScale (3.5x) rather than LightboxZoomGeometry's 4.0x.
+        let maxClamped = FigureZoomPolicy.clampedOffset(
+            width: 10_000,
+            height: 0,
+            scale: 9.0,
+            containerWidth: 400,
+            containerHeight: 400,
+            aspectRatio: 1.0
+        )
+        // At 3.5x on 400x400: scaled = 1400 -> overhang = (1400 - 400) / 2 = 500.
+        #expect(abs(maxClamped.width - 500.0) < 0.01)
+        #expect(maxClamped.height == 0)
+
+        // Negative controls: <= 1.05x, NaN/infinity, or zero container always return (0, 0).
+        let unzoomed = FigureZoomPolicy.clampedOffset(
+            width: 80, height: 80, scale: 1.05, containerWidth: 400, containerHeight: 250, aspectRatio: 1.0
+        )
+        #expect(unzoomed.width == 0 && unzoomed.height == 0)
+        let invalidDims = FigureZoomPolicy.clampedOffset(
+            width: .nan, height: .infinity, scale: 2.0, containerWidth: 400, containerHeight: 0, aspectRatio: 1.0
+        )
+        #expect(invalidDims.width == 0 && invalidDims.height == 0)
     }
 
     @Test func mediaDurationFormatterHandlesSubHourHoursAndInvalidInputs() {

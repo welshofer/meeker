@@ -1633,7 +1633,7 @@ struct ProjectWorkspaceSheet: View {
                                 .foregroundStyle(showChatInspector ? MeekerTheme.amber : Color.primary)
                         }
                         .accessibilityLabel(showChatInspector ? "Hide project chat" : "Show project chat")
-                        .keyboardShortcut("l", modifiers: [.command, .shift])
+                        .keyboardShortcut("s", modifiers: [.command, .option])
                     }
 
                     Button {
@@ -4570,33 +4570,40 @@ private struct WorkspaceUserSourceRow: View {
                 }
                 .buttonStyle(.plain)
 
-                if let externalURL {
-                    Link(destination: externalURL) {
-                        Image(systemName: "arrow.up.right.square")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(MeekerTheme.cobalt)
-                            .padding(5)
+                HStack(spacing: 0) {
+                    if let externalURL {
+                        Link(destination: externalURL) {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(MeekerTheme.cobalt)
+                                .higTouchTarget()
+                        }
+                        .hoverEffect(.highlight)
+                        .accessibilityLabel("Open \(source.title)")
                     }
-                }
 
-                if hasDetails {
-                    Button(action: onToggleExpand) {
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.secondary)
-                            .padding(5)
+                    if hasDetails {
+                        Button(action: onToggleExpand) {
+                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.secondary)
+                                .higTouchTarget()
+                        }
+                        .buttonStyle(.plain)
+                        .hoverEffect(.highlight)
+                        .accessibilityLabel(isExpanded ? "Collapse \(source.title) details" : "Expand \(source.title) details")
+                    }
+
+                    Button(action: onRequestDelete) {
+                        Image(systemName: "trash")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(MeekerTheme.coral.opacity(0.85))
+                            .higTouchTarget()
                     }
                     .buttonStyle(.plain)
+                    .hoverEffect(.highlight)
+                    .accessibilityLabel("Remove \(source.title)")
                 }
-
-                Button(action: onRequestDelete) {
-                    Image(systemName: "trash")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(MeekerTheme.coral.opacity(0.85))
-                        .padding(5)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Remove \(source.title)")
             }
 
             if isExpanded && hasDetails {
