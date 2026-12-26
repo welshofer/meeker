@@ -623,10 +623,12 @@ struct WhitePaperReaderSheet: View {
     ) async {
         if let existing = loadedMarkdownByVariant[variant.id],
            !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            variantFetchError = nil
             return
         }
         if snapshot.canUsePrimaryMarkdownDirectly(for: variant) {
             loadedMarkdownByVariant[variant.id] = snapshot.primaryMarkdown
+            variantFetchError = nil
             return
         }
         guard loadingVariantId != variant.id else { return }
@@ -648,22 +650,31 @@ struct WhitePaperReaderSheet: View {
             let trimmed = response.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 loadedMarkdownByVariant[variant.id] = response.markdown
+                if !Task.isCancelled && (selectedVariantId == nil || selectedVariantId == variant.id) {
+                    variantFetchError = nil
+                }
                 return
             }
         } catch {
+            if Task.isCancelled || error is CancellationError {
+                return
+            }
             if !snapshot.primaryMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                (variant.id == snapshot.activeReportVariantId || variant.id == "wpv_primary") {
                 loadedMarkdownByVariant[variant.id] = snapshot.primaryMarkdown
                 return
             }
-            variantFetchError = "Could not load this White Paper edition: \(error.localizedDescription)"
+            if selectedVariantId == nil || selectedVariantId == variant.id {
+                variantFetchError = "Could not load this White Paper edition: \(error.localizedDescription)"
+            }
             return
         }
 
+        guard !Task.isCancelled else { return }
         if !snapshot.primaryMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            (variant.id == snapshot.activeReportVariantId || variant.id == "wpv_primary") {
             loadedMarkdownByVariant[variant.id] = snapshot.primaryMarkdown
-        } else {
+        } else if selectedVariantId == nil || selectedVariantId == variant.id {
             variantFetchError = "Could not load this White Paper edition. Showing available content."
         }
     }

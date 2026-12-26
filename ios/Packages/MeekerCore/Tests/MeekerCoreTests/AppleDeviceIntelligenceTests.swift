@@ -1316,4 +1316,78 @@ struct AppleDeviceIntelligenceTests {
         #expect(ExternalWebURL.storyShareURL(from: "meeker://r/tok123") == nil)
         #expect(ExternalWebURL.storyShareURL(from: "https://") == nil)
     }
+
+    @Test func pendingModalTransitionAndLiveInfographicLightboxResolverWorkDeterministically() {
+        // PendingModalTransition fires at most once on consume(), stays nil on manual dismiss, and respects cancel/overwrite.
+        var slot = PendingModalTransition<String>()
+        let emptyConsume = slot.consume()
+        #expect(emptyConsume == nil)
+
+        slot.schedule("openCreator")
+        slot.schedule("openShare")
+        let firstConsume = slot.consume()
+        let secondConsume = slot.consume()
+        #expect(firstConsume == "openShare")
+        #expect(secondConsume == nil)
+
+        slot.schedule("openRefine")
+        slot.cancel()
+        let afterCancel = slot.consume()
+        #expect(afterCancel == nil)
+
+        // LiveInfographicLightboxResolver reflects live deletions (2 -> 1 -> 0) and drops stale pre-deletion driveUrl.
+        let v1 = InfographicVariant(
+            id: "v1",
+            assetId: "asset_1",
+            visualThemeId: "editorial",
+            visualThemeName: "Editorial",
+            title: "Variant 1",
+            driveUrl: "https://drive.google.com/file/d/v1",
+            createdAt: "2026-12-25T10:00:00Z"
+        )
+        let v2 = InfographicVariant(
+            id: "v2",
+            assetId: "asset_2",
+            visualThemeId: "swiss",
+            visualThemeName: "Swiss",
+            title: "Variant 2",
+            driveUrl: "https://drive.google.com/file/d/v2",
+            createdAt: "2026-12-25T10:01:00Z"
+        )
+
+        var liveReport = WhitePaperReport(id: "wp_1", actionItemId: "act_1", query: "Q", title: "Title")
+        liveReport.infographicStatus = .completed
+        liveReport.infographicVariants = [v2]
+        liveReport.infographicDriveUrl = "https://drive.google.com/file/d/v2"
+
+        let afterFirstDelete = LiveInfographicLightboxResolver.resolve(
+            liveReport: liveReport,
+            fallbackVariants: [v1, v2],
+            fallbackDriveUrl: "https://drive.google.com/file/d/v1"
+        )
+        #expect(afterFirstDelete.variants == [v2])
+        #expect(afterFirstDelete.fallbackDriveUrl == "https://drive.google.com/file/d/v2")
+
+        // Deleting the final variant yields empty variants and nil driveUrl so the lightbox auto-dismisses cleanly.
+        liveReport.infographicStatus = nil
+        liveReport.infographicVariants = []
+        liveReport.infographicAssetId = nil
+        liveReport.infographicDriveUrl = nil
+        let afterFinalDelete = LiveInfographicLightboxResolver.resolve(
+            liveReport: liveReport,
+            fallbackVariants: [v1, v2],
+            fallbackDriveUrl: "https://drive.google.com/file/d/v1"
+        )
+        #expect(afterFinalDelete.variants.isEmpty)
+        #expect(afterFinalDelete.fallbackDriveUrl == nil)
+
+        // Negative control: temporarily nil liveReport falls back to initial presentation snapshot instead of dismissing.
+        let fallback = LiveInfographicLightboxResolver.resolve(
+            liveReport: nil,
+            fallbackVariants: [v1, v2],
+            fallbackDriveUrl: "https://drive.google.com/file/d/v1"
+        )
+        #expect(fallback.variants == [v1, v2])
+        #expect(fallback.fallbackDriveUrl == "https://drive.google.com/file/d/v1")
+    }
 }

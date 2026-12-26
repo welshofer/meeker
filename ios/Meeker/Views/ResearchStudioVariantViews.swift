@@ -918,7 +918,6 @@ struct MultiVariantInfographicLightbox: View {
     @State private var statusError: String?
     @State private var pendingDeleteVariant: InfographicVariant?
     @State private var isDeleting = false
-    @State private var shouldRenderAnotherStyleOnDisappear = false
     @State private var savedToPhotosResetTask: Task<Void, Never>?
 
     init(
@@ -1012,10 +1011,6 @@ struct MultiVariantInfographicLightbox: View {
         .onDisappear {
             savedToPhotosResetTask?.cancel()
             savedToPhotosResetTask = nil
-            if shouldRenderAnotherStyleOnDisappear {
-                shouldRenderAnotherStyleOnDisappear = false
-                onRenderAnotherStyle()
-            }
         }
         .onChange(of: selectedVariantId) { _, _ in
             currentZoomScale = 1.0
@@ -1232,8 +1227,7 @@ struct MultiVariantInfographicLightbox: View {
             HStack(spacing: 8) {
                 Button {
                     MeekerHaptics.lightTap()
-                    shouldRenderAnotherStyleOnDisappear = true
-                    dismiss()
+                    onRenderAnotherStyle()
                 } label: {
                     Label("Render Another Style", systemImage: "paintpalette.fill")
                         .font(.caption.weight(.semibold))
