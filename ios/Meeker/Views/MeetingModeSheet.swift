@@ -427,16 +427,7 @@ struct MeetingModeSheet: View {
 
     @ViewBuilder private func exports(_ report: WhitePaperReport) -> some View {
         let liveReport = model.whitePaperReports[report.id] ?? report
-        let slidesURL: URL? = {
-            guard let raw = liveReport.googleSlidesUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !raw.isEmpty,
-                  let url = URL(string: raw),
-                  let scheme = url.scheme?.lowercased(),
-                  scheme == "https" || scheme == "http" else {
-                return nil
-            }
-            return url
-        }()
+        let slidesURL = ExternalWebURL.validated(liveReport.googleSlidesUrl)
         let slidesFailed = liveReport.googleSlidesStatus == .failed
         let slidesInProgress = liveReport.isGeneratingGoogleSlides || (slidesStarted && !slidesFailed && slidesURL == nil)
 
@@ -532,9 +523,7 @@ struct MeetingModeSheet: View {
             defer { isExportingDoc = false }
             do {
                 let res = try await model.exportMeetingReportToGoogleDocs(report)
-                if let url = URL(string: res.googleDocUrl),
-                   let scheme = url.scheme?.lowercased(),
-                   scheme == "https" || scheme == "http" {
+                if let url = ExternalWebURL.validated(res.googleDocUrl) {
                     exportedDocURL = url
                 }
                 model.showToast("Meeting Minutes saved to Google Docs!")

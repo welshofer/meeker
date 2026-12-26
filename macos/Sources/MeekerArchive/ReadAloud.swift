@@ -147,20 +147,59 @@ final class MacReadingEngine: NSObject, ReadingEngine, AVSpeechSynthesizerDelega
     }
 
     private nonisolated static let voiceCacheLock = NSLock()
-    private nonisolated(unsafe) static var cachedVoices: [VoiceOption]?
+    private nonisolated(unsafe) static var cachedAllEligibleVoices: [VoiceOption]?
+
+    /// Caps picker voice options to `limit` while keeping an explicitly persisted eligible
+    /// voice selectable even when it sorts past `limit`.
+    nonisolated static func boundedPickerVoices(
+        from sortedEligible: [VoiceOption],
+        preferredIdentifier: String?,
+        limit: Int = 40
+    ) -> [VoiceOption] {
+        let cap = max(0, limit)
+        var options = Array(sortedEligible.prefix(cap))
+        let trimmed = preferredIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty,
+           !options.contains(where: { $0.id == trimmed }),
+           let match = sortedEligible.first(where: { $0.id == trimmed }) {
+            options.append(match)
+        }
+        return options
+    }
+
+    /// Reconciles a persisted voice identifier against the currently available picker options,
+    /// falling back to `""` ("Automatic Voice") when the saved voice is uninstalled or ineligible.
+    nonisolated static func reconciledVoiceSelection(
+        preferred: String,
+        available: [VoiceOption]
+    ) -> String {
+        let trimmed = preferred.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        return available.contains(where: { $0.id == trimmed }) ? trimmed : ""
+    }
 
     /// Returns cached eligible macOS speech voices off `@MainActor` without re-enumerating
     /// `AVSpeechSynthesisVoice.speechVoices()` inside SwiftUI `View.body`.
-    nonisolated static func cachedInstalledEligibleVoices(forceRefresh: Bool = false) -> [VoiceOption] {
-        if !forceRefresh, let existing = voiceCacheLock.withLock({ cachedVoices }) {
-            return existing
+    nonisolated static func cachedInstalledEligibleVoices(
+        includingPreferred preferredIdentifier: String? = nil,
+        forceRefresh: Bool = false
+    ) -> [VoiceOption] {
+        let allEligible: [VoiceOption]
+        if !forceRefresh, let existing = voiceCacheLock.withLock({ cachedAllEligibleVoices }) {
+            allEligible = existing
+        } else {
+            let loaded = allInstalledEligibleVoices()
+            voiceCacheLock.withLock { cachedAllEligibleVoices = loaded }
+            allEligible = loaded
         }
-        let loaded = installedEligibleVoices()
-        voiceCacheLock.withLock { cachedVoices = loaded }
-        return loaded
+        return boundedPickerVoices(from: allEligible, preferredIdentifier: preferredIdentifier)
     }
 
-    nonisolated static func installedEligibleVoices() -> [VoiceOption] {
+    nonisolated static func installedEligibleVoices(includingPreferred preferredIdentifier: String? = nil) -> [VoiceOption] {
+        boundedPickerVoices(from: allInstalledEligibleVoices(), preferredIdentifier: preferredIdentifier)
+    }
+
+    private nonisolated static func allInstalledEligibleVoices() -> [VoiceOption] {
         let voices = AVSpeechSynthesisVoice.speechVoices()
             .filter { isEligibleVoice(VoiceDescriptor($0)) }
             .sorted { lhs, rhs in
@@ -185,7 +224,6 @@ final class MacReadingEngine: NSObject, ReadingEngine, AVSpeechSynthesizerDelega
                 language: voice.language,
                 qualityLabel: qualityLabel
             ))
-            if options.count >= 40 { break }
         }
         return options
     }
@@ -413,7 +451,15 @@ struct ReadAloudBar: View {
                 if narration.phase == .idle {
                     Spacer(minLength: 0)
                     if !eligibleVoices.isEmpty {
-                        Picker("Voice", selection: $narration.preferredVoiceIdentifier) {
+                        Picker("Voice", selection: Binding(
+                            get: {
+                                MacReadingEngine.reconciledVoiceSelection(
+                                    preferred: narration.preferredVoiceIdentifier,
+                                    available: eligibleVoices
+                                )
+                            },
+                            set: { narration.preferredVoiceIdentifier = $0 }
+                        )) {
                             Text("Automatic Voice").tag("")
                             ForEach(eligibleVoices) { voice in
                                 Text(voice.displayName).tag(voice.id)
@@ -449,12 +495,22 @@ struct ReadAloudBar: View {
             reduceTransparency: reduceTransparency,
             highContrast: colorSchemeContrast == .increased
         ))
-        .task {
+        .task(id: narration.preferredVoiceIdentifier) {
+            let preferred = narration.preferredVoiceIdentifier
             let loaded = await Task.detached(priority: .utility) {
-                MacReadingEngine.cachedInstalledEligibleVoices()
+                MacReadingEngine.cachedInstalledEligibleVoices(includingPreferred: preferred)
             }.value
             guard !Task.isCancelled else { return }
             eligibleVoices = loaded
+            if !loaded.isEmpty {
+                let reconciled = MacReadingEngine.reconciledVoiceSelection(
+                    preferred: narration.preferredVoiceIdentifier,
+                    available: loaded
+                )
+                if narration.preferredVoiceIdentifier != reconciled {
+                    narration.preferredVoiceIdentifier = reconciled
+                }
+            }
         }
     }
 }

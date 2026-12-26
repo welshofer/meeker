@@ -46,15 +46,43 @@ struct ReadingCopy: Transferable {
         return operation
     }
 
+    nonisolated static func printFailureMessage(for error: Error) -> String {
+        if let issue = error as? Issue, let description = issue.errorDescription, !description.isEmpty {
+            return description
+        }
+        let localized = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        return localized.isEmpty ? "The note couldn’t be printed. You can still select and copy text." : localized
+    }
+
+    @MainActor
+    static func presentPrintError(_ error: Error) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Couldn’t Print Note"
+        alert.informativeText = printFailureMessage(for: error)
+        alert.addButton(withTitle: "OK")
+        if let window = NSApp.keyWindow {
+            alert.beginSheetModal(for: window)
+        } else {
+            alert.runModal()
+        }
+    }
+
     @MainActor
     static func printEntry(_ entry: Archive.Entry) {
         Task { @MainActor in
-            guard let copy = try? await ReadingCopy.make(for: entry),
-                  let operation = try? copy.makePrintOperation(title: entry.title) else { return }
-            if let window = NSApp.keyWindow {
-                operation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
-            } else {
-                operation.run()
+            do {
+                let copy = try await ReadingCopy.make(for: entry)
+                let operation = try copy.makePrintOperation(title: entry.title)
+                if let window = NSApp.keyWindow {
+                    operation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
+                } else {
+                    operation.run()
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                presentPrintError(error)
             }
         }
     }
@@ -338,11 +366,15 @@ struct ReadingCopyPreview: View {
                     .background(.quaternary, in: Capsule())
                     .draggable(copy) { Label("Meeker note.pdf", systemImage: "doc.richtext").padding() }
                 Button("Print…", systemImage: "printer") {
-                    guard let operation = try? copy.makePrintOperation(title: title) else { return }
-                    if let window = NSApp.keyWindow {
-                        operation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
-                    } else {
-                        operation.run()
+                    do {
+                        let operation = try copy.makePrintOperation(title: title)
+                        if let window = NSApp.keyWindow {
+                            operation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
+                        } else {
+                            operation.run()
+                        }
+                    } catch {
+                        ReadingCopy.presentPrintError(error)
                     }
                 }
                 .keyboardShortcut("p", modifiers: .command)
