@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
-import type {} from "firebase-admin";
+import admin from "firebase-admin";
 import type { ActionItemRecord, SessionRecord, UserPreferences, WhitePaperReport } from "../types";
 import type { DataStore } from "./firebase";
 import { safeSeg } from "../utils/server-utils";
@@ -34,9 +34,16 @@ export interface SyncEventBridgeDeps {
 export const SYNC_RING_BUFFER_SIZE = 32;
 export const SYNC_PUBLISH_COALESCE_MS = 15;
 export const SYNC_RING_ENTRY_TTL_MS = 15_000;
+export const MAX_STALE_RING_KEYS_PER_USER = 128;
 const MAX_PUBLISHED_RING_USERS = 1_000;
+const MAX_STALE_RING_USERS = MAX_PUBLISHED_RING_USERS;
 const MAX_SEEN_SIGNAL_KEYS = 512;
 const PUBLISH_ERROR_WARN_INTERVAL_MS = 60_000;
+const UNSAFE_RING_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isSafeRingInstanceId(instId: string): boolean {
+  return Boolean(instId) && !UNSAFE_RING_KEYS.has(instId);
+}
 
 interface SyncSignalEntry {
   instanceId: string;
@@ -49,6 +56,10 @@ interface SyncSignalEntry {
 interface SyncSignalDoc extends SyncSignalEntry {
   recent?: SyncSignalEntry[];
   rings?: Record<string, SyncSignalEntry[] | null>;
+}
+
+interface SyncSignalWriteDoc extends SyncSignalEntry {
+  rings: Record<string, SyncSignalEntry[] | FirebaseFirestore.FieldValue>;
 }
 
 function signalEntryKey(entry: Partial<SyncSignalEntry>): string {
@@ -250,17 +261,24 @@ class UserSyncEventHub {
       }
       this.publishedRings.set(cleanUid, currentRing);
       const latest = currentRing[currentRing.length - 1];
-      const ringsPatch: Record<string, SyncSignalEntry[] | null> = {
+      const ringsPatch: Record<string, SyncSignalEntry[] | FirebaseFirestore.FieldValue> = {
         [this.instanceId]: currentRing.map(e => ({ ...e })),
       };
       const staleKeys = this.staleInstanceKeysByUser.get(cleanUid);
       if (staleKeys && staleKeys.size > 0) {
-        for (const staleId of staleKeys) {
-          if (staleId !== this.instanceId) ringsPatch[staleId] = null;
+        let pruned = 0;
+        for (const staleId of Array.from(staleKeys)) {
+          if (pruned >= MAX_STALE_RING_KEYS_PER_USER) break;
+          staleKeys.delete(staleId);
+          if (!isSafeRingInstanceId(staleId) || staleId === this.instanceId) continue;
+          ringsPatch[staleId] = admin.firestore.FieldValue.delete();
+          pruned++;
         }
-        staleKeys.clear();
+        if (staleKeys.size === 0) {
+          this.staleInstanceKeysByUser.delete(cleanUid);
+        }
       }
-      const doc: SyncSignalDoc = {
+      const doc: SyncSignalWriteDoc = {
         ...latest,
         rings: ringsPatch,
       };
@@ -312,6 +330,48 @@ class UserSyncEventHub {
     }
   }
 
+  private collectStaleRingKeys(
+    cleanUid: string,
+    rawDoc: Partial<SyncSignalDoc> | undefined,
+    nowMs: number,
+  ): void {
+    if (!rawDoc?.rings || typeof rawDoc.rings !== "object" || Array.isArray(rawDoc.rings)) return;
+    let staleSet = this.staleInstanceKeysByUser.get(cleanUid);
+    for (const [instId, list] of Object.entries(rawDoc.rings)) {
+      if (!isSafeRingInstanceId(instId) || instId === this.instanceId) continue;
+      const isLegacyNullTombstone = list === null;
+      const isExpiredArray =
+        Array.isArray(list) &&
+        (list.length === 0 || list.every(e => isEntryExpired(e, nowMs, this.ringEntryTtlMs * 2)));
+
+      if (isLegacyNullTombstone || isExpiredArray) {
+        if (!staleSet) {
+          staleSet = new Set();
+          this.staleInstanceKeysByUser.set(cleanUid, staleSet);
+        }
+        if (staleSet.size < MAX_STALE_RING_KEYS_PER_USER) {
+          staleSet.add(instId);
+        }
+      } else if (Array.isArray(list) && staleSet) {
+        // Peer published a fresh non-expired entry; never delete its revived ring.
+        staleSet.delete(instId);
+      }
+    }
+    if (staleSet && staleSet.size === 0) {
+      this.staleInstanceKeysByUser.delete(cleanUid);
+    } else if (staleSet) {
+      // Refresh user LRU order and enforce global map cap.
+      this.staleInstanceKeysByUser.delete(cleanUid);
+      this.staleInstanceKeysByUser.set(cleanUid, staleSet);
+      if (this.staleInstanceKeysByUser.size > MAX_STALE_RING_USERS) {
+        const oldestUid = this.staleInstanceKeysByUser.keys().next().value;
+        if (oldestUid !== undefined && oldestUid !== cleanUid) {
+          this.staleInstanceKeysByUser.delete(oldestUid);
+        }
+      }
+    }
+  }
+
   private ensureRemoteListener(cleanUid: string): void {
     const deps = this.bridgeDeps;
     if (!deps || !cleanUid || this.remoteUnsubs.has(cleanUid)) return;
@@ -336,9 +396,12 @@ class UserSyncEventHub {
           if (!initialized) {
             initialized = true;
             // Seed seenKeys from initial snapshot so older entries inside a ring buffer
-            // are never replayed when the first post-subscribe signal appends to it.
+            // are never replayed when the first post-subscribe signal appends to it,
+            // and queue any pre-existing expired or legacy-null keys for FieldValue.delete().
             if (snap.exists) {
-              const initialEntries = extractSignalEntries(snap.data() as Partial<SyncSignalDoc> | undefined);
+              const initialDoc = snap.data() as Partial<SyncSignalDoc> | undefined;
+              this.collectStaleRingKeys(cleanUid, initialDoc, Date.now());
+              const initialEntries = extractSignalEntries(initialDoc);
               for (const entry of initialEntries) {
                 recordSeenSignalKey(seenKeys, signalEntryKey(entry));
               }
@@ -348,20 +411,7 @@ class UserSyncEventHub {
           if (!snap.exists) return;
           const rawDoc = snap.data() as Partial<SyncSignalDoc> | undefined;
           const nowMs = Date.now();
-          if (rawDoc?.rings && typeof rawDoc.rings === "object" && !Array.isArray(rawDoc.rings)) {
-            let staleSet = this.staleInstanceKeysByUser.get(cleanUid);
-            for (const [instId, list] of Object.entries(rawDoc.rings)) {
-              if (instId === this.instanceId || !Array.isArray(list)) continue;
-              const allExpired = list.length === 0 || list.every(e => isEntryExpired(e, nowMs, this.ringEntryTtlMs * 2));
-              if (allExpired) {
-                if (!staleSet) {
-                  staleSet = new Set();
-                  this.staleInstanceKeysByUser.set(cleanUid, staleSet);
-                }
-                staleSet.add(instId);
-              }
-            }
-          }
+          this.collectStaleRingKeys(cleanUid, rawDoc, nowMs);
           const entries = extractSignalEntries(rawDoc);
           const freshEntries: Array<Partial<SyncSignalEntry>> = [];
           for (const entry of entries) {
@@ -598,21 +648,43 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     const snapListeners = new Map<string, Set<SnapCb>>();
     let setWriteCount = 0;
 
+    const deleteFieldSentinel = admin.firestore.FieldValue.delete();
+    const isDeleteFieldValue = (val: unknown): boolean =>
+      Boolean(
+        val &&
+          typeof val === "object" &&
+          typeof (val as { isEqual?: unknown }).isEqual === "function" &&
+          (val as FirebaseFirestore.FieldValue).isEqual(deleteFieldSentinel),
+      );
+    const recordedSetPayloads: Array<{ path: string; data: Record<string, unknown> }> = [];
+
     const makeDocRef = (path: string) => ({
       collection: (sub: string) => ({
         doc: (id: string) => makeDocRef(`${path}/${sub}/${id}`),
       }),
       set: async (data: Record<string, unknown>, opts?: { merge?: boolean }) => {
         setWriteCount++;
+        recordedSetPayloads.push({ path, data });
         const prev = docs.get(path) || {};
         let merged: Record<string, unknown>;
         if (opts?.merge) {
           const prevRings = (prev.rings && typeof prev.rings === "object") ? (prev.rings as Record<string, unknown>) : {};
           const nextRings = (data.rings && typeof data.rings === "object") ? (data.rings as Record<string, unknown>) : undefined;
+          let mergedRings: Record<string, unknown> | undefined;
+          if (nextRings) {
+            mergedRings = { ...prevRings };
+            for (const [k, v] of Object.entries(nextRings)) {
+              if (isDeleteFieldValue(v)) {
+                delete mergedRings[k];
+              } else {
+                mergedRings[k] = v;
+              }
+            }
+          }
           merged = {
             ...prev,
             ...data,
-            ...(nextRings ? { rings: { ...prevRings, ...nextRings } } : {}),
+            ...(mergedRings ? { rings: mergedRings } : {}),
           };
         } else {
           merged = data;
@@ -831,6 +903,107 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(epochReceived2.length, 0, "stale pre-disconnect hydration must be dropped by listenerEpoch after reconnect");
     unsubEpoch2();
     epochHub.detachBridge();
+
+    // 6. Verify stale & legacy-null rings keys are deleted via FieldValue.delete(),
+    //    revived peers and active peers are preserved, and per-flush stale deletion is bounded.
+    const pruneNow = Date.now();
+    docs.set("users/dave/_meta/sync_signal", {
+      instanceId: "active-peer",
+      type: "action_delete",
+      targetId: "act_active",
+      ts: pruneNow,
+      seq: 1,
+      rings: {
+        "legacy-null-inst": null,
+        "expired-dead-inst": [
+          { instanceId: "expired-dead-inst", type: "action_delete", targetId: "old_1", ts: pruneNow - 5_000, seq: 1 },
+        ],
+        "reviving-peer": [
+          { instanceId: "reviving-peer", type: "action_delete", targetId: "stale_revive", ts: pruneNow - 5_000, seq: 1 },
+        ],
+        "active-peer": [
+          { instanceId: "active-peer", type: "action_delete", targetId: "act_active", ts: pruneNow, seq: 1 },
+        ],
+      },
+    });
+    const cleanerHub = new UserSyncEventHub("instance-cleaner", 0, 500);
+    const revivingHub = new UserSyncEventHub("reviving-peer", 0, 500);
+    cleanerHub.attachBridge({ db: mockDb, store: mockStore });
+    revivingHub.attachBridge({ db: mockDb, store: mockStore });
+    const daveEvents: UserSyncEvent[] = [];
+    const unsubDave = cleanerHub.subscribe("dave", e => daveEvents.push(e));
+
+    // reviving-peer wakes up and publishes a fresh entry BEFORE cleanerHub flushes
+    revivingHub.emit("dave", { type: "action_delete", itemId: "revived_fresh" });
+    await new Promise(resolve => setTimeout(resolve, 15));
+
+    const payloadsBeforeCleaner = recordedSetPayloads.length;
+    cleanerHub.emit("dave", { type: "action_delete", itemId: "cleaner_emit" });
+    await new Promise(resolve => setTimeout(resolve, 15));
+
+    const cleanerPayload = recordedSetPayloads[payloadsBeforeCleaner];
+    assert.ok(cleanerPayload, "cleanerHub must have flushed a set(..., { merge: true }) write");
+    const cleanerPatchRings = cleanerPayload.data.rings as Record<string, unknown>;
+    assert.ok(
+      isDeleteFieldValue(cleanerPatchRings["legacy-null-inst"]),
+      "legacy null tombstones must be deleted with FieldValue.delete(), not literal null",
+    );
+    assert.ok(
+      isDeleteFieldValue(cleanerPatchRings["expired-dead-inst"]),
+      "expired peer rings must be deleted with FieldValue.delete()",
+    );
+    assert.equal("active-peer" in cleanerPatchRings, false, "active peer ring must not be patched for deletion");
+    assert.equal("reviving-peer" in cleanerPatchRings, false, "revived peer ring must be un-marked and preserved");
+
+    const daveDoc = docs.get("users/dave/_meta/sync_signal") as { rings?: Record<string, unknown> } | undefined;
+    assert.ok(daveDoc?.rings);
+    assert.equal("legacy-null-inst" in daveDoc.rings, false, "legacy null key must be removed from doc.rings");
+    assert.equal("expired-dead-inst" in daveDoc.rings, false, "expired peer key must be removed from doc.rings");
+    assert.ok(Array.isArray(daveDoc.rings["active-peer"]), "active peer ring must remain intact");
+    assert.ok(Array.isArray(daveDoc.rings["reviving-peer"]), "revived peer ring must remain intact");
+    assert.ok(Array.isArray(daveDoc.rings["instance-cleaner"]), "publisher own ring must remain intact");
+
+    // 7. Verify MAX_STALE_RING_KEYS_PER_USER bounds single-flush deletes and overflow keys self-heal on next flush
+    const overflowRings: Record<string, unknown> = {
+      "active-cap-peer": [
+        { instanceId: "active-cap-peer", type: "action_delete", targetId: "keep", ts: Date.now(), seq: 1 },
+      ],
+    };
+    const totalOverflowStale = MAX_STALE_RING_KEYS_PER_USER + 25;
+    for (let i = 0; i < totalOverflowStale; i++) {
+      overflowRings[`stale-null-${i}`] = null;
+    }
+    docs.set("users/eve/_meta/sync_signal", {
+      instanceId: "active-cap-peer",
+      type: "action_delete",
+      targetId: "keep",
+      ts: Date.now(),
+      seq: 1,
+      rings: overflowRings,
+    });
+    const unsubEve = cleanerHub.subscribe("eve", () => {});
+    const payloadsBeforeCap1 = recordedSetPayloads.length;
+    cleanerHub.emit("eve", { type: "action_delete", itemId: "eve_1" });
+    await new Promise(resolve => setTimeout(resolve, 15));
+
+    const capPatch1 = recordedSetPayloads[payloadsBeforeCap1]?.data.rings as Record<string, unknown>;
+    const deletedInFlush1 = Object.values(capPatch1).filter(isDeleteFieldValue).length;
+    assert.equal(deletedInFlush1, MAX_STALE_RING_KEYS_PER_USER, "first flush must cap deletions at MAX_STALE_RING_KEYS_PER_USER");
+    const eveDoc1 = docs.get("users/eve/_meta/sync_signal") as { rings?: Record<string, unknown> };
+    const remainingStale1 = Object.keys(eveDoc1.rings || {}).filter(k => k.startsWith("stale-null-")).length;
+    assert.equal(remainingStale1, 25, "remaining overflow tombstones stay queued for subsequent flush");
+
+    cleanerHub.emit("eve", { type: "action_delete", itemId: "eve_2" });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    const eveDoc2 = docs.get("users/eve/_meta/sync_signal") as { rings?: Record<string, unknown> };
+    const remainingStale2 = Object.keys(eveDoc2.rings || {}).filter(k => k.startsWith("stale-null-")).length;
+    assert.equal(remainingStale2, 0, "overflow tombstones must fully self-heal on subsequent flush");
+    assert.ok(Array.isArray(eveDoc2.rings?.["active-cap-peer"]), "active peer must survive bounded cleanup");
+
+    unsubEve();
+    unsubDave();
+    cleanerHub.detachBridge();
+    revivingHub.detachBridge();
 
     // Disconnecting first subscriber on B keeps remote listener alive; last subscriber cleans it up
     unsubB1();
