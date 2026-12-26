@@ -22,6 +22,8 @@ struct CaptureView: View {
     @State private var importedProject: ActionItem?
     @State private var editingTranscript = false
     @State private var corrections = ""
+    @State private var transcriptEditorBaseline = ""
+    @State private var hasUnappliedTranscriptUpdate = false
     @State private var showingOptions = false
     @State private var showingTools = false
     @State private var showingMicHelp = false
@@ -130,6 +132,16 @@ struct CaptureView: View {
                 selectingExchange = nil
                 lastDismissed = nil
                 editorFocused = false
+                editingTranscript = false
+                corrections = ""
+                transcriptEditorBaseline = ""
+                hasUnappliedTranscriptUpdate = false
+            }
+            .onChange(of: model.accountBoundaryToken) { _, _ in
+                editingTranscript = false
+                corrections = ""
+                transcriptEditorBaseline = ""
+                hasUnappliedTranscriptUpdate = false
             }
             .onChange(of: model.selectedTab) { editorFocused = false }
             .onChange(of: model.requestedCaptureOverlay, initial: true) { _, overlay in
@@ -503,6 +515,8 @@ struct CaptureView: View {
                                 Spacer(minLength: 42)
                                 Button {
                                     corrections = model.transcript
+                                    transcriptEditorBaseline = model.transcript
+                                    hasUnappliedTranscriptUpdate = false
                                     editingTranscript = true
                                 } label: {
                                     MathAwareText(text: exchange.text, font: .body, fontSizePt: 16)
@@ -836,11 +850,44 @@ struct CaptureView: View {
             Form {
                 TextField("Transcript", text: $corrections, axis: .vertical).lineLimit(3...18)
                     .meekerPaste()
-                if !appliedCorrections.isEmpty { proofreadCorrectionsBar }
-                if !flaggedTokens.isEmpty { flaggedWordsBar }
+                if hasUnappliedTranscriptUpdate {
+                    HStack(spacing: 10) {
+                        Label("The transcript updated in the background.", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Use latest") {
+                            corrections = model.transcript
+                            transcriptEditorBaseline = model.transcript
+                            hasUnappliedTranscriptUpdate = false
+                        }
+                        .font(.footnote.weight(.semibold))
+                    }
+                }
+                if corrections == transcriptEditorBaseline {
+                    if !appliedCorrections.isEmpty { proofreadCorrectionsBar }
+                    if !flaggedTokens.isEmpty { flaggedWordsBar }
+                }
                 Text("Saving updates open suggestions. Items you’ve approved stay as they are.").font(.footnote).foregroundStyle(.secondary)
             }
-            .onChange(of: model.transcript) { _, text in corrections = text }
+            .onChange(of: corrections) { _, updated in
+                if updated == model.transcript {
+                    transcriptEditorBaseline = model.transcript
+                    hasUnappliedTranscriptUpdate = false
+                }
+            }
+            .onChange(of: model.transcript) { _, incoming in
+                let resolved = TranscriptDraftSyncPolicy.resolveIncomingUpdate(
+                    draft: corrections,
+                    baseline: transcriptEditorBaseline,
+                    incoming: incoming
+                )
+                corrections = resolved.draft
+                hasUnappliedTranscriptUpdate = resolved.hasUnappliedRemoteUpdate
+                if !resolved.hasUnappliedRemoteUpdate {
+                    transcriptEditorBaseline = incoming
+                }
+            }
             .navigationTitle("Edit transcript").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { editingTranscript = false } }

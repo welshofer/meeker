@@ -1645,3 +1645,36 @@ public enum LiveInfographicLightboxResolver {
         )
     }
 }
+
+/// Guards an open transcript editor draft against silent clobbering by background
+/// transcription or live-sync updates once the user has begun typing edits.
+public enum TranscriptDraftSyncPolicy: Sendable {
+    public struct SyncResult: Equatable, Sendable {
+        public let draft: String
+        public let hasUnappliedRemoteUpdate: Bool
+
+        public init(draft: String, hasUnappliedRemoteUpdate: Bool) {
+            self.draft = draft
+            self.hasUnappliedRemoteUpdate = hasUnappliedRemoteUpdate
+        }
+    }
+
+    /// Resolves an incoming transcript update (`incoming`) against the editor's current `draft`
+    /// and the `baseline` transcript it was last synced from.
+    public static func resolveIncomingUpdate(
+        draft: String,
+        baseline: String,
+        incoming: String
+    ) -> SyncResult {
+        if draft == incoming {
+            return SyncResult(draft: draft, hasUnappliedRemoteUpdate: false)
+        }
+        if draft == baseline {
+            return SyncResult(draft: incoming, hasUnappliedRemoteUpdate: false)
+        }
+        if incoming == baseline {
+            return SyncResult(draft: draft, hasUnappliedRemoteUpdate: false)
+        }
+        return SyncResult(draft: draft, hasUnappliedRemoteUpdate: true)
+    }
+}

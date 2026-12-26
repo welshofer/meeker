@@ -1426,4 +1426,51 @@ struct AppleDeviceIntelligenceTests {
         #expect(fallback.variants == [v1, v2])
         #expect(fallback.fallbackDriveUrl == "https://drive.google.com/file/d/v1")
     }
+
+    @Test func transcriptDraftSyncPolicyProtectsDirtyEditsWhileSyncingUneditedDrafts() {
+        // Unedited draft accepts incoming background updates seamlessly.
+        let cleanUpdate = TranscriptDraftSyncPolicy.resolveIncomingUpdate(
+            draft: "Book flight to Denver",
+            baseline: "Book flight to Denver",
+            incoming: "Book flight to Denver tomorrow at 9 AM"
+        )
+        #expect(cleanUpdate.draft == "Book flight to Denver tomorrow at 9 AM")
+        #expect(cleanUpdate.hasUnappliedRemoteUpdate == false)
+
+        // Dirty user draft must NEVER be clobbered by background STT or live sync updates.
+        let dirtyUpdate = TranscriptDraftSyncPolicy.resolveIncomingUpdate(
+            draft: "Book flight to Denver on Friday",
+            baseline: "Book flight to Denver",
+            incoming: "Book flight to Denver tomorrow at 9 AM"
+        )
+        #expect(dirtyUpdate.draft == "Book flight to Denver on Friday")
+        #expect(dirtyUpdate.hasUnappliedRemoteUpdate == true)
+
+        // Consecutive remote updates while still dirty continue preserving user draft.
+        let secondDirtyUpdate = TranscriptDraftSyncPolicy.resolveIncomingUpdate(
+            draft: dirtyUpdate.draft,
+            baseline: "Book flight to Denver",
+            incoming: "Book flight to Denver next week"
+        )
+        #expect(secondDirtyUpdate.draft == "Book flight to Denver on Friday")
+        #expect(secondDirtyUpdate.hasUnappliedRemoteUpdate == true)
+
+        // If incoming bounces back to baseline (A -> B -> A) while draft is dirty, the unapplied-update notice clears cleanly.
+        let bouncedBack = TranscriptDraftSyncPolicy.resolveIncomingUpdate(
+            draft: "Book flight to Denver on Friday",
+            baseline: "Book flight to Denver",
+            incoming: "Book flight to Denver"
+        )
+        #expect(bouncedBack.draft == "Book flight to Denver on Friday")
+        #expect(bouncedBack.hasUnappliedRemoteUpdate == false)
+
+        // If incoming matches the user's draft, the unapplied-update notice clears cleanly.
+        let matched = TranscriptDraftSyncPolicy.resolveIncomingUpdate(
+            draft: "Book flight to Denver on Friday",
+            baseline: "Book flight to Denver",
+            incoming: "Book flight to Denver on Friday"
+        )
+        #expect(matched.draft == "Book flight to Denver on Friday")
+        #expect(matched.hasUnappliedRemoteUpdate == false)
+    }
 }

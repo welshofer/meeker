@@ -628,28 +628,12 @@ struct LiveImageCardView: View {
         }
         .sheet(isPresented: $showingFullScreen) {
             if let uiImage = decodedImage {
-                NavigationStack {
-                    ZStack {
-                        Color.black.ignoresSafeArea()
-                        Image(uiImage: uiImage)
-                            .resizable()
-                            .scaledToFit()
-                            .padding()
-                    }
-                    .navigationTitle(generatedImage.title)
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button("Done") { showingFullScreen = false }
-                        }
-                        ToolbarItem(placement: .topBarTrailing) {
-                            ShareLink(
-                                item: Image(uiImage: uiImage),
-                                preview: SharePreview(generatedImage.title, image: Image(uiImage: uiImage))
-                            )
-                        }
-                    }
-                }
+                ZoomableVisualLightboxView(
+                    uiImage: uiImage,
+                    title: generatedImage.title,
+                    caption: generatedImage.caption,
+                    onDone: { showingFullScreen = false }
+                )
             }
         }
     }
@@ -751,6 +735,7 @@ struct SavedSessionVisualCardView: View {
                             .background(MeekerTheme.field, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(savedToPhotos ? "Saved to Photos" : "Save image to Photos")
 
                     ShareLink(
                         item: Image(uiImage: uiImage),
@@ -763,6 +748,7 @@ struct SavedSessionVisualCardView: View {
                             .background(MeekerTheme.field, in: Circle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Share saved visual")
                 }
             }
 
@@ -777,6 +763,7 @@ struct SavedSessionVisualCardView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("View \(MathMLRenderer.prettyPlainText(for: visual.title)) full screen")
             } else if isLoading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -818,30 +805,170 @@ struct SavedSessionVisualCardView: View {
         }
         .sheet(isPresented: $showingFullScreen) {
             if let uiImage = loadedImage {
-                NavigationStack {
-                    ZStack {
-                        Color.black.ignoresSafeArea()
-                        Image(uiImage: uiImage)
-                            .resizable()
-                            .scaledToFit()
-                            .padding()
+                ZoomableVisualLightboxView(
+                    uiImage: uiImage,
+                    title: MathMLRenderer.prettyPlainText(for: visual.title),
+                    caption: visual.caption.map { MathMLRenderer.prettyPlainText(for: $0) },
+                    onDone: { showingFullScreen = false }
+                )
+            }
+        }
+    }
+}
+
+/// Interactive single-identity pinch/pan/double-tap visual lightbox shared by Live and Memory visual cards.
+private struct ZoomableVisualLightboxView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let uiImage: UIImage
+    let title: String
+    let caption: String?
+    let onDone: () -> Void
+
+    @State private var scale: CGFloat = 1.0
+    @State private var lastScale: CGFloat = 1.0
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
+    @State private var viewportSize: CGSize = .zero
+
+    private var imageAspectRatio: Double? {
+        guard uiImage.size.width > 0, uiImage.size.height > 0 else { return nil }
+        return Double(uiImage.size.width / uiImage.size.height)
+    }
+
+    private var accessibilityDescription: String {
+        let trimmedCaption = caption?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmedCaption.isEmpty { return title }
+        return "\(title). \(trimmedCaption)"
+    }
+
+    private func boundedOffset(_ proposed: CGSize, for targetScale: CGFloat) -> CGSize {
+        let clamped = FigureZoomPolicy.clampedOffset(
+            width: Double(proposed.width),
+            height: Double(proposed.height),
+            scale: Double(targetScale),
+            containerWidth: Double(viewportSize.width),
+            containerHeight: Double(viewportSize.height),
+            aspectRatio: imageAspectRatio
+        )
+        return CGSize(width: clamped.width, height: clamped.height)
+    }
+
+    private func applyScale(_ target: Double) {
+        let clamped = FigureZoomPolicy.clampedScale(target)
+        let effective = FigureZoomPolicy.canReset(scale: clamped) ? clamped : FigureZoomPolicy.minScale
+        let cgScale = CGFloat(effective)
+        let nextOffset = FigureZoomPolicy.canReset(scale: effective)
+            ? boundedOffset(offset, for: cgScale)
+            : .zero
+        withAnimation(reduceMotion ? nil : .snappy) {
+            scale = cgScale
+            lastScale = cgScale
+            offset = nextOffset
+            lastOffset = nextOffset
+        }
+    }
+
+    var body: some View {
+        let magnification = MagnificationGesture()
+            .onChanged { value in
+                let nextScale = CGFloat(FigureZoomPolicy.clampedScale(Double(lastScale * value)))
+                scale = nextScale
+                offset = boundedOffset(offset, for: nextScale)
+            }
+            .onEnded { _ in
+                if !FigureZoomPolicy.canReset(scale: Double(scale)) {
+                    let minScale = CGFloat(FigureZoomPolicy.minScale)
+                    withAnimation(reduceMotion ? nil : .snappy) {
+                        scale = minScale
+                        offset = .zero
                     }
-                    .navigationTitle(MathMLRenderer.prettyPlainText(for: visual.title))
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button("Done") { showingFullScreen = false }
-                        }
-                        ToolbarItem(placement: .topBarTrailing) {
-                            ShareLink(
-                                item: Image(uiImage: uiImage),
-                                preview: SharePreview(visual.title, image: Image(uiImage: uiImage))
-                            )
-                        }
+                    lastScale = minScale
+                    lastOffset = .zero
+                } else {
+                    lastScale = scale
+                    let bounded = boundedOffset(offset, for: scale)
+                    withAnimation(reduceMotion ? nil : .snappy) {
+                        offset = bounded
                     }
+                    lastOffset = bounded
+                }
+            }
+        let canPan = FigureZoomPolicy.canReset(scale: Double(scale))
+
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFit()
+                    .scaleEffect(scale)
+                    .offset(offset)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                    .contentShape(Rectangle())
+                    .onGeometryChange(for: CGSize.self) { proxy in
+                        proxy.size
+                    } action: { _, newSize in
+                        viewportSize = newSize
+                        let bounded = boundedOffset(offset, for: scale)
+                        offset = bounded
+                        lastOffset = bounded
+                    }
+                    .onTapGesture(count: 2) {
+                        applyScale(FigureZoomPolicy.toggledDoubleTapScale(from: Double(scale)))
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 4)
+                            .onChanged { value in
+                                let proposed = CGSize(
+                                    width: lastOffset.width + value.translation.width,
+                                    height: lastOffset.height + value.translation.height
+                                )
+                                offset = boundedOffset(proposed, for: scale)
+                            }
+                            .onEnded { _ in
+                                let bounded = boundedOffset(offset, for: scale)
+                                offset = bounded
+                                lastOffset = bounded
+                            },
+                        isEnabled: canPan
+                    )
+                    .simultaneousGesture(magnification)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityAddTraits(.isImage)
+                    .accessibilityLabel(accessibilityDescription)
+                    .accessibilityValue(FigureZoomPolicy.accessibilityZoomLabel(for: Double(scale)))
+                    .accessibilityAction(named: "Zoom In") {
+                        applyScale(FigureZoomPolicy.steppedScale(from: Double(scale), delta: FigureZoomPolicy.stepDelta))
+                    }
+                    .accessibilityAction(named: "Zoom Out") {
+                        applyScale(FigureZoomPolicy.steppedScale(from: Double(scale), delta: -FigureZoomPolicy.stepDelta))
+                    }
+                    .accessibilityAction(named: "Reset Zoom") {
+                        applyScale(FigureZoomPolicy.minScale)
+                    }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Done", action: onDone)
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if canPan {
+                        Button("Reset") {
+                            applyScale(FigureZoomPolicy.minScale)
+                        }
+                        .accessibilityLabel("Reset zoom")
+                    }
+                    ShareLink(
+                        item: Image(uiImage: uiImage),
+                        preview: SharePreview(title, image: Image(uiImage: uiImage))
+                    )
                 }
             }
         }
+        .preferredColorScheme(.dark)
     }
 }
 
