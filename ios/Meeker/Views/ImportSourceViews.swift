@@ -2323,14 +2323,7 @@ private struct AttachedSourceRowView: View {
     }
 
     private var externalURL: URL? {
-        guard let raw = source.url?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty,
-              let parsed = URL(string: raw),
-              let scheme = parsed.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
-            return nil
-        }
-        return parsed
+        ExternalWebURL.validated(source.url)
     }
 
     private var subtitleLine: String {

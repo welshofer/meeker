@@ -235,4 +235,13 @@ struct ReadingCopyTests {
             }
         }
     }
+
+    @Test func printFailureMessageSurfacesLocalizedIssueDescriptionsAndGenericFallback() {
+        #expect(ReadingCopy.printFailureMessage(for: ReadingCopy.Issue.tooLarge) == ReadingCopy.Issue.tooLarge.errorDescription)
+        #expect(ReadingCopy.printFailureMessage(for: ReadingCopy.Issue.layout) == ReadingCopy.Issue.layout.errorDescription)
+        struct EmptyError: LocalizedError {
+            var errorDescription: String? { "   " }
+        }
+        #expect(ReadingCopy.printFailureMessage(for: EmptyError()).contains("couldn’t be printed"))
+    }
 }

@@ -223,4 +223,39 @@ struct ReadAloudTests {
             #expect(narration.spokenRange == nil)
         }
     }
+
+    @Test func voicePickerBoundingPreservesEligiblePreferredPastCapAndReconcilesUninstalledVoices() {
+        let allVoices = (1...45).map { idx in
+            MacReadingEngine.VoiceOption(
+                id: "com.apple.voice.enhanced.en-US.Voice\(idx)",
+                displayName: "Voice \(idx) · en-US (Enhanced)",
+                language: "en-US",
+                qualityLabel: "Enhanced"
+            )
+        }
+
+        // Standard cap truncates at 40 when no preferred voice is past the cap.
+        let capped = MacReadingEngine.boundedPickerVoices(from: allVoices, preferredIdentifier: nil, limit: 40)
+        #expect(capped.count == 40)
+
+        // Persisted eligible voice at index 44 (past cap 40) is appended so Picker keeps it matched.
+        let preferred44 = allVoices[43].id
+        let withPreferred44 = MacReadingEngine.boundedPickerVoices(from: allVoices, preferredIdentifier: preferred44, limit: 40)
+        #expect(withPreferred44.count == 41)
+        #expect(withPreferred44.last?.id == preferred44)
+        #expect(MacReadingEngine.reconciledVoiceSelection(preferred: preferred44, available: withPreferred44) == preferred44)
+
+        // Preferred voice already within top 40 is not duplicated.
+        let preferred5 = allVoices[4].id
+        let withPreferred5 = MacReadingEngine.boundedPickerVoices(from: allVoices, preferredIdentifier: preferred5, limit: 40)
+        #expect(withPreferred5.count == 40)
+        #expect(MacReadingEngine.reconciledVoiceSelection(preferred: preferred5, available: withPreferred5) == preferred5)
+
+        // Uninstalled / missing voice reconciles cleanly to "" ("Automatic Voice") instead of a blank unmatched tag.
+        let uninstalled = "com.apple.voice.premium.en-US.RemovedVoice"
+        let withUninstalled = MacReadingEngine.boundedPickerVoices(from: allVoices, preferredIdentifier: uninstalled, limit: 40)
+        #expect(withUninstalled.count == 40)
+        #expect(MacReadingEngine.reconciledVoiceSelection(preferred: uninstalled, available: withUninstalled) == "")
+        #expect(MacReadingEngine.reconciledVoiceSelection(preferred: "  ", available: withUninstalled) == "")
+    }
 }

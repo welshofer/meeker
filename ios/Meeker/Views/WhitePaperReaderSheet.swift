@@ -1497,9 +1497,7 @@ private struct WhitePaperReaderSourcesCard: View {
             }
 
             ForEach(visibleSources, id: \.element.id) { idx, src in
-                if let url = URL(string: src.uri.trimmingCharacters(in: .whitespacesAndNewlines)),
-                   let scheme = url.scheme?.lowercased(),
-                   scheme == "http" || scheme == "https" {
+                if let url = ExternalWebURL.validated(src.uri) {
                     Link(destination: url) {
                         HStack(spacing: 10) {
                             Text("\(idx + 1)")

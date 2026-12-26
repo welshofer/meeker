@@ -1702,9 +1702,8 @@ private final class ParallaxMotionCoordinator: NSObject, WKNavigationDelegate {
                 : .cancel
         }
         if navigationAction.navigationType == .linkActivated,
-           let scheme = url.scheme?.lowercased(),
-           scheme == "https" || scheme == "http" {
-            await UIApplication.shared.open(url)
+           let safeURL = ExternalWebURL.validated(url) {
+            await UIApplication.shared.open(safeURL)
             return .cancel
         }
         return .cancel
