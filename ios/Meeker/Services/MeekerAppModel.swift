@@ -1449,29 +1449,9 @@ final class MeekerAppModel {
             persistAndReloadWidgets()
 
         case .preferencesUpdate(let remotePrefs):
-            var next = preferences
-            next.autonomyMode = remotePrefs.autonomyMode
-            next.allowUncertain = remotePrefs.allowUncertain
-            next.voiceName = remotePrefs.voiceName
-            next.liveThinkingLevel = remotePrefs.liveThinkingLevel
-            next.reportStyle = remotePrefs.reportStyle
-            next.editorialVoice = remotePrefs.editorialVoice
-            next.defaultInfographicOrientation = remotePrefs.defaultInfographicOrientation
-            next.defaultInfographicThemeId = remotePrefs.defaultInfographicThemeId
-            next.defaultSlidesThemeId = remotePrefs.defaultSlidesThemeId
-            next.defaultDocThemeId = remotePrefs.defaultDocThemeId
-            next.defaultVideoThemeId = remotePrefs.defaultVideoThemeId
-            next.defaultVideoMode = remotePrefs.defaultVideoMode
-            next.defaultVideoAspectRatio = remotePrefs.defaultVideoAspectRatio
-            next.defaultVideoBurnCaptions = remotePrefs.defaultVideoBurnCaptions
-            next.brandKit = remotePrefs.brandKit
-            next.morningBriefingEnabled = remotePrefs.morningBriefingEnabled
-            next.morningBriefingHour = remotePrefs.morningBriefingHour
-            next.morningBriefingMinute = remotePrefs.morningBriefingMinute
-            next.enableHaptics = remotePrefs.enableHaptics
-            preferences = next
-            applyHapticsPreference(next.enableHaptics)
-            persistAndReloadWidgets()
+            if mergeCloudPreferences(remotePrefs, allowUntouchedOverride: false) {
+                persistAndReloadWidgets()
+            }
         }
     }
 
@@ -2395,32 +2375,21 @@ final class MeekerAppModel {
 
     /// Merges cloud preferences into this device when remote settings are newer, while keeping
     /// device-specific Apple hardware preferences (local timezone & local Reminders list ID) intact.
-    private func mergeCloudPreferences(_ remote: UserPreferences) {
-        let localDate = DateFormatting.parseISO(preferences.updatedAt) ?? .distantPast
-        let remoteDate = DateFormatting.parseISO(remote.updatedAt) ?? .distantPast
-        let localUntouched = sessions.isEmpty && actionItems.isEmpty
-        guard localUntouched || remoteDate > localDate else { return }
-
-        preferences.autonomyMode = remote.autonomyMode
-        preferences.allowUncertain = remote.allowUncertain
-        preferences.enableDiarization = remote.enableDiarization
-        preferences.maxSpeakers = remote.maxSpeakers
-        preferences.enableHaptics = remote.enableHaptics
-        preferences.enableCompletionNotifications = remote.enableCompletionNotifications
-        preferences.voiceName = remote.voiceName
-        preferences.liveThinkingLevel = remote.liveThinkingLevel
-        preferences.reportStyle = remote.reportStyle
-        preferences.editorialVoice = remote.editorialVoice
-        preferences.defaultInfographicOrientation = remote.defaultInfographicOrientation
-        preferences.defaultInfographicThemeId = remote.defaultInfographicThemeId
-        preferences.defaultSlidesThemeId = remote.defaultSlidesThemeId
-        preferences.defaultDocThemeId = remote.defaultDocThemeId
-        preferences.defaultVideoThemeId = remote.defaultVideoThemeId
-        preferences.defaultVideoMode = remote.defaultVideoMode
-        preferences.defaultVideoAspectRatio = remote.defaultVideoAspectRatio
-        preferences.defaultVideoBurnCaptions = remote.defaultVideoBurnCaptions
-        preferences.updatedAt = remote.updatedAt
+    @discardableResult
+    private func mergeCloudPreferences(_ remote: UserPreferences, allowUntouchedOverride: Bool = true) -> Bool {
+        let localUntouched = allowUntouchedOverride && sessions.isEmpty && actionItems.isEmpty
+        let result = PreferencesSyncMerger.merge(
+            local: preferences,
+            remote: remote,
+            localUntouched: localUntouched
+        )
+        guard result.didApply else { return false }
+        preferences = result.preferences
         applyHapticsPreference(preferences.enableHaptics)
+        if result.briefingScheduleChanged {
+            syncMorningBriefingLocally()
+        }
+        return true
     }
 
     // MARK: - Deep Linking (from Interactive Widgets, Lock Screen, Control Center)

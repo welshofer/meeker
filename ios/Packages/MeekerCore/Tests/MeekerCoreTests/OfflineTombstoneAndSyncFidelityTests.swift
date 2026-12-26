@@ -287,4 +287,116 @@ struct OfflineTombstoneAndSyncFidelityTests {
         #expect(store.load().stateVersion == terminalVersion)
         #expect(store.load().pendingMutations.count == terminalMutationCount)
     }
+
+    @Test("PreferencesSyncMerger enforces updatedAt ordering, syncs all cloud fields, detects briefing changes, and preserves device-local fields")
+    func preferencesSyncMergerFidelityAndNegativeControls() {
+        let local = UserPreferences(
+            autonomyMode: .consent,
+            allowUncertain: false,
+            enableDiarization: false,
+            maxSpeakers: 2,
+            syncAppleCalendar: false,
+            syncAppleReminders: false,
+            appleRemindersDefaultListId: "local-reminders-list-42",
+            showAppleRemindersInToday: false,
+            enableHaptics: true,
+            enableCompletionNotifications: true,
+            morningBriefingEnabled: true,
+            morningBriefingHour: 7,
+            morningBriefingMinute: 30,
+            brandKit: nil,
+            voiceName: "Aoede",
+            timeZone: "America/Los_Angeles",
+            updatedAt: "2026-12-25T10:00:00.000Z"
+        )
+
+        // Negative control 1: older SSE/cloud update does NOT overwrite newer local preferences.
+        let staleRemote = UserPreferences(
+            autonomyMode: .auto,
+            enableDiarization: true,
+            maxSpeakers: 6,
+            enableHaptics: false,
+            enableCompletionNotifications: false,
+            morningBriefingEnabled: false,
+            morningBriefingHour: 9,
+            morningBriefingMinute: 15,
+            timeZone: "Europe/Berlin",
+            updatedAt: "2026-12-25T09:59:59.000Z"
+        )
+        let staleResult = PreferencesSyncMerger.merge(local: local, remote: staleRemote, localUntouched: false)
+        #expect(!staleResult.didApply)
+        #expect(!staleResult.briefingScheduleChanged)
+        #expect(!staleResult.hapticsChanged)
+        #expect(staleResult.preferences == local)
+
+        // Negative control 2: equal timestamp does not clobber local state.
+        var sameTimeRemote = staleRemote
+        sameTimeRemote.updatedAt = local.updatedAt
+        let sameTimeResult = PreferencesSyncMerger.merge(local: local, remote: sameTimeRemote, localUntouched: false)
+        #expect(!sameTimeResult.didApply)
+        #expect(sameTimeResult.preferences == local)
+
+        // Positive case: newer remote merges all cloud fields including diarization, completion alerts, BrandKit & Morning Briefing,
+        // advances updatedAt, reports briefingScheduleChanged + hapticsChanged, and preserves all 5 device-local settings.
+        let remoteBrand = BrandKit(enabled: true, brandName: "Acme Lab", primaryHex: "#112233", secondaryHex: "#445566")
+        let newerRemote = UserPreferences(
+            autonomyMode: .auto,
+            allowUncertain: true,
+            enableDiarization: true,
+            maxSpeakers: 5,
+            syncAppleCalendar: true,
+            syncAppleReminders: true,
+            appleRemindersDefaultListId: "other-device-list-99",
+            showAppleRemindersInToday: true,
+            enableHaptics: false,
+            enableCompletionNotifications: false,
+            morningBriefingEnabled: true,
+            morningBriefingHour: 8,
+            morningBriefingMinute: 45,
+            brandKit: remoteBrand,
+            voiceName: "Kore",
+            timeZone: "Asia/Tokyo",
+            updatedAt: "2026-12-25T10:05:00.000Z"
+        )
+        let merged = PreferencesSyncMerger.merge(local: local, remote: newerRemote, localUntouched: false)
+        #expect(merged.didApply)
+        #expect(merged.briefingScheduleChanged)
+        #expect(merged.hapticsChanged)
+        #expect(merged.preferences.autonomyMode == .auto)
+        #expect(merged.preferences.allowUncertain == true)
+        #expect(merged.preferences.enableDiarization == true)
+        #expect(merged.preferences.maxSpeakers == 5)
+        #expect(merged.preferences.enableHaptics == false)
+        #expect(merged.preferences.enableCompletionNotifications == false)
+        #expect(merged.preferences.morningBriefingEnabled == true)
+        #expect(merged.preferences.morningBriefingHour == 8)
+        #expect(merged.preferences.morningBriefingMinute == 45)
+        #expect(merged.preferences.brandKit == remoteBrand)
+        #expect(merged.preferences.voiceName == "Kore")
+        #expect(merged.preferences.updatedAt == "2026-12-25T10:05:00.000Z")
+
+        // Device-local Apple settings remain strictly preserved.
+        #expect(merged.preferences.timeZone == "America/Los_Angeles")
+        #expect(merged.preferences.syncAppleCalendar == false)
+        #expect(merged.preferences.syncAppleReminders == false)
+        #expect(merged.preferences.appleRemindersDefaultListId == "local-reminders-list-42")
+        #expect(merged.preferences.showAppleRemindersInToday == false)
+
+        // Fresh-install pull sync (localUntouched == true) adopts older cloud prefs while preserving local updatedAt if remote is empty.
+        let untouched = PreferencesSyncMerger.merge(local: local, remote: staleRemote, localUntouched: true)
+        #expect(untouched.didApply)
+        #expect(untouched.briefingScheduleChanged)
+        #expect(untouched.preferences.autonomyMode == .auto)
+        #expect(untouched.preferences.timeZone == "America/Los_Angeles")
+
+        // When Morning Briefing fields are unchanged, briefingScheduleChanged stays false (avoids unnecessary notification XPC).
+        var noBriefingChange = local
+        noBriefingChange.voiceName = "Puck"
+        noBriefingChange.updatedAt = "2026-12-25T10:10:00.000Z"
+        let voiceOnly = PreferencesSyncMerger.merge(local: local, remote: noBriefingChange, localUntouched: false)
+        #expect(voiceOnly.didApply)
+        #expect(!voiceOnly.briefingScheduleChanged)
+        #expect(!voiceOnly.hapticsChanged)
+        #expect(voiceOnly.preferences.voiceName == "Puck")
+    }
 }
