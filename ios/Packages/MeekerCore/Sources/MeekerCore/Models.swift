@@ -1225,6 +1225,102 @@ public enum WhitePaperTutorialStatus: String, Codable, CaseIterable, Hashable, S
     }
 }
 
+public enum TutorialProblemMasteryStatus: String, Codable, CaseIterable, Identifiable, Sendable, Hashable {
+    case unreviewed
+    case mastered
+    case revisit
+    case stuck
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .unreviewed: return "Not Yet"
+        case .mastered: return "Got It"
+        case .revisit: return "Revisit"
+        case .stuck: return "Stuck"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .unreviewed: return "circle"
+        case .mastered: return "checkmark.circle.fill"
+        case .revisit: return "arrow.clockwise.circle.fill"
+        case .stuck: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    public var needsPractice: Bool {
+        self == .revisit || self == .stuck
+    }
+}
+
+public struct TutorialProblemProgressEntry: Codable, Sendable, Hashable {
+    public let status: TutorialProblemMasteryStatus
+    public let note: String?
+    public let updatedAt: String
+
+    public init(status: TutorialProblemMasteryStatus, note: String? = nil, updatedAt: String = DateFormatting.isoString()) {
+        self.status = status
+        self.note = note
+        self.updatedAt = updatedAt
+    }
+}
+
+public enum TutorialDocumentKind: String, Codable, Sendable {
+    case tutor
+    case worksheet
+}
+
+public enum TutorialPracticeDifficulty: String, Codable, CaseIterable, Identifiable, Sendable {
+    case same
+    case stepUp = "step_up"
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .same: return "Same Difficulty"
+        case .stepUp: return "Step-Up Challenge"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .same: return "Isomorphic twin problems with fresh numbers and exact same skills."
+        case .stepUp: return "Slightly tougher variations adding an extra twist on the same topics."
+        }
+    }
+}
+
+public enum TutorialCoachMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case gentleHint = "gentle_hint"
+    case deeper
+    case alternateMethod = "alternate_method"
+    case checkWork = "check_work"
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .gentleHint: return "Gentle Hint"
+        case .deeper: return "Explain Deeper"
+        case .alternateMethod: return "Alternate Way"
+        case .checkWork: return "Check Work"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .gentleHint: return "lightbulb.fill"
+        case .deeper: return "magnifyingglass.circle.fill"
+        case .alternateMethod: return "arrow.triangle.branch"
+        case .checkWork: return "camera.viewfinder"
+        }
+    }
+}
+
 public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
     public let id: String
     public let title: String
@@ -1241,12 +1337,19 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
     public let verifiedMath: Bool
     public let pdfEngine: String
     public let pdfAssetId: String?
+    public let worksheetPdfAssetId: String?
+    public let worksheetTexAssetId: String?
+    public let worksheetPageCount: Int?
+    public let worksheetDriveUrl: String?
     public let htmlAssetId: String
     public let texAssetId: String?
     public let jsonAssetId: String?
     public let thumbnailAssetId: String?
     public let driveUrl: String?
     public let byteSize: Int?
+    public let problemProgress: [String: TutorialProblemProgressEntry]?
+    public let isPracticeSet: Bool?
+    public let sourceVariantId: String?
     public let createdAt: String
 
     public init(
@@ -1265,12 +1368,19 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
         verifiedMath: Bool = false,
         pdfEngine: String = "xelatex",
         pdfAssetId: String? = nil,
+        worksheetPdfAssetId: String? = nil,
+        worksheetTexAssetId: String? = nil,
+        worksheetPageCount: Int? = nil,
+        worksheetDriveUrl: String? = nil,
         htmlAssetId: String = "",
         texAssetId: String? = nil,
         jsonAssetId: String? = nil,
         thumbnailAssetId: String? = nil,
         driveUrl: String? = nil,
         byteSize: Int? = nil,
+        problemProgress: [String: TutorialProblemProgressEntry]? = nil,
+        isPracticeSet: Bool? = nil,
+        sourceVariantId: String? = nil,
         createdAt: String = DateFormatting.isoString()
     ) {
         self.id = id
@@ -1288,12 +1398,19 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
         self.verifiedMath = verifiedMath
         self.pdfEngine = pdfEngine
         self.pdfAssetId = pdfAssetId
+        self.worksheetPdfAssetId = worksheetPdfAssetId
+        self.worksheetTexAssetId = worksheetTexAssetId
+        self.worksheetPageCount = worksheetPageCount
+        self.worksheetDriveUrl = worksheetDriveUrl
         self.htmlAssetId = htmlAssetId
         self.texAssetId = texAssetId
         self.jsonAssetId = jsonAssetId
         self.thumbnailAssetId = thumbnailAssetId
         self.driveUrl = driveUrl
         self.byteSize = byteSize
+        self.problemProgress = problemProgress
+        self.isPracticeSet = isPracticeSet
+        self.sourceVariantId = sourceVariantId
         self.createdAt = createdAt
     }
 
@@ -1301,8 +1418,9 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
         case id, title, subtitle, learnerName, subject, coachingMode
         case style, visualThemeId, visualThemeName
         case problemCount, plotCount, pageCount, verifiedMath, pdfEngine
-        case pdfAssetId, htmlAssetId, texAssetId, jsonAssetId, thumbnailAssetId
-        case driveUrl, byteSize, createdAt
+        case pdfAssetId, worksheetPdfAssetId, worksheetTexAssetId, worksheetPageCount, worksheetDriveUrl
+        case htmlAssetId, texAssetId, jsonAssetId, thumbnailAssetId
+        case driveUrl, byteSize, problemProgress, isPracticeSet, sourceVariantId, createdAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -1329,12 +1447,19 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
         self.verifiedMath = (try? c.decodeIfPresent(Bool.self, forKey: .verifiedMath)) ?? false
         self.pdfEngine = (try? c.decodeIfPresent(String.self, forKey: .pdfEngine)) ?? "html"
         self.pdfAssetId = try? c.decodeIfPresent(String.self, forKey: .pdfAssetId)
+        self.worksheetPdfAssetId = try? c.decodeIfPresent(String.self, forKey: .worksheetPdfAssetId)
+        self.worksheetTexAssetId = try? c.decodeIfPresent(String.self, forKey: .worksheetTexAssetId)
+        self.worksheetPageCount = try? c.decodeIfPresent(Int.self, forKey: .worksheetPageCount)
+        self.worksheetDriveUrl = try? c.decodeIfPresent(String.self, forKey: .worksheetDriveUrl)
         self.htmlAssetId = (try? c.decodeIfPresent(String.self, forKey: .htmlAssetId)) ?? ""
         self.texAssetId = try? c.decodeIfPresent(String.self, forKey: .texAssetId)
         self.jsonAssetId = try? c.decodeIfPresent(String.self, forKey: .jsonAssetId)
         self.thumbnailAssetId = try? c.decodeIfPresent(String.self, forKey: .thumbnailAssetId)
         self.driveUrl = try? c.decodeIfPresent(String.self, forKey: .driveUrl)
         self.byteSize = try? c.decodeIfPresent(Int.self, forKey: .byteSize)
+        self.problemProgress = try? c.decodeIfPresent([String: TutorialProblemProgressEntry].self, forKey: .problemProgress)
+        self.isPracticeSet = try? c.decodeIfPresent(Bool.self, forKey: .isPracticeSet)
+        self.sourceVariantId = try? c.decodeIfPresent(String.self, forKey: .sourceVariantId)
         let rawCreated = (try? c.decodeIfPresent(String.self, forKey: .createdAt))?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.createdAt = (rawCreated?.isEmpty == false) ? rawCreated! : DateFormatting.isoString()
     }
@@ -1394,6 +1519,84 @@ public struct TutorialRetypesetResponse: Codable, Sendable {
         self.variant = variant
         self.retypesetMs = retypesetMs
     }
+}
+
+public struct TutorialGuideStepOutline: Codable, Identifiable, Sendable, Hashable {
+    public let stepNumber: Int
+    public let title: String
+    public let explanation: String
+
+    public var id: Int { stepNumber }
+}
+
+public struct TutorialGuideProblemOutline: Codable, Identifiable, Sendable, Hashable {
+    public let id: String
+    public let numberLabel: String
+    public let shortTitle: String
+    public let topicTag: String
+    public let statement: String
+    public let exactAnswerText: String
+    public let coachingPrompt: String
+    public let commonMistake: String
+    public let steps: [TutorialGuideStepOutline]
+    public var status: TutorialProblemMasteryStatus
+    public var note: String?
+}
+
+public struct TutorialGuideProgressSummary: Codable, Sendable, Hashable {
+    public let total: Int
+    public let mastered: Int
+    public let revisit: Int
+    public let stuck: Int
+    public let unreviewed: Int
+
+    public init(total: Int, mastered: Int, revisit: Int, stuck: Int, unreviewed: Int) {
+        self.total = total
+        self.mastered = mastered
+        self.revisit = revisit
+        self.stuck = stuck
+        self.unreviewed = unreviewed
+    }
+}
+
+public struct TutorialGuideOutline: Codable, Sendable, Hashable {
+    public let variantId: String
+    public let title: String
+    public let subtitle: String
+    public let subject: String
+    public let learnerName: String?
+    public let coachingMode: String
+    public let verifiedMath: Bool
+    public let isPracticeSet: Bool?
+    public var problems: [TutorialGuideProblemOutline]
+    public var summary: TutorialGuideProgressSummary
+}
+
+public struct TutorialGuideOutlineResponse: Codable, Sendable {
+    public let outline: TutorialGuideOutline
+}
+
+public struct TutorialProgressUpdateResponse: Codable, Sendable {
+    public let report: WhitePaperReport
+    public let variant: TutorialVariant
+    public let problemProgress: [String: TutorialProblemProgressEntry]
+}
+
+public struct TutorialCoachResult: Codable, Sendable {
+    public let problemId: String
+    public let numberLabel: String
+    public let mode: String
+    public let verdict: String
+    public let headline: String
+    public let whatWentWell: String
+    public let spotOfDivergence: String?
+    public let guidance: String
+    public let nextCoachingQuestion: String
+    public let renderedHtml: String
+}
+
+public struct TutorialCoachResponse: Codable, Sendable {
+    public let result: TutorialCoachResult
 }
 
 public struct ParallaxStoryGenerateResponse: Codable, Sendable {

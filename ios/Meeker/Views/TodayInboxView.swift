@@ -2009,6 +2009,7 @@ private struct ProjectsModalSheet: Identifiable {
     enum Kind {
         case composer
         case importSource
+        case quickScanTutorial
         case workspace(ProjectRequest)
         case edit(ActionItem)
         case share(URL)
@@ -2020,6 +2021,7 @@ private struct ProjectsModalSheet: Identifiable {
 
 private enum ProjectsModalFollowUp {
     case importSource
+    case quickScanTutorial
     case openProject(ActionItem)
     case deleteProject(ActionItem)
 }
@@ -2062,6 +2064,10 @@ struct ProjectsView: View {
         activeSheet = ProjectsModalSheet(kind: .importSource)
     }
 
+    private func presentQuickScanTutorial() {
+        activeSheet = ProjectsModalSheet(kind: .quickScanTutorial)
+    }
+
     private func presentWorkspace(_ request: ProjectRequest) {
         if MeekerPlatform.isMac {
             macWorkspace = request
@@ -2083,6 +2089,8 @@ struct ProjectsView: View {
         switch next {
         case .importSource:
             presentImportSource()
+        case .quickScanTutorial:
+            presentQuickScanTutorial()
         case .openProject(let item):
             if item.status == .pending && !item.isAnyBackgroundJobActive {
                 model.reviewInCapture(item)
@@ -2122,12 +2130,18 @@ struct ProjectsView: View {
                 ProjectComposer(
                     model: model,
                     onImport: { pendingModalFollowUp.schedule(.importSource) },
+                    onQuickScanTutorial: { pendingModalFollowUp.schedule(.quickScanTutorial) },
                     onCreate: { pendingModalFollowUp.schedule(.openProject($0)) }
                 )
             case .importSource:
                 ImportSourceSheet(
                     model: model,
                     onImportedNewItem: { pendingModalFollowUp.schedule(.openProject($0)) }
+                )
+            case .quickScanTutorial:
+                TutorialQuickScanSheet(
+                    model: model,
+                    onCreated: { pendingModalFollowUp.schedule(.openProject($0)) }
                 )
             case .workspace(let request):
                 ResearchReportSheet(item: request.item, initialLaunch: request.launch) { depth in
@@ -2190,6 +2204,7 @@ struct ProjectsView: View {
     @ViewBuilder
     private func libraryActionsMenu(visible: [ActionItem], wide: Bool) -> some View {
         Menu {
+            Button("Scan assignment → Tutorial", systemImage: "doc.viewfinder.fill") { presentQuickScanTutorial() }
             Button("Import a source", systemImage: "square.and.arrow.down") { presentImportSource() }
             Button("Export projects as Markdown", systemImage: "square.and.arrow.up") { exportLibrary(visible) }
                 .disabled(visible.isEmpty)
@@ -2272,6 +2287,7 @@ struct ProjectsView: View {
                     Text("Research a question or bring in a source to get started.")
                 } actions: {
                     Button("New project") { presentComposer() }.buttonStyle(.borderedProminent)
+                    Button("Scan assignment → Tutorial") { presentQuickScanTutorial() }
                     Button("Import a source") { presentImportSource() }
                 }
                 .frame(maxWidth: .infinity)
@@ -2826,6 +2842,7 @@ private struct ProjectComposer: View {
 
     let model: MeekerAppModel
     let onImport: () -> Void
+    let onQuickScanTutorial: () -> Void
     let onCreate: (ActionItem) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
@@ -2871,7 +2888,16 @@ private struct ProjectComposer: View {
                     Text(output.footerDescription)
                 }
                 if let failure { Text(failure).foregroundStyle(.red) }
-                Button { onImport(); dismiss() } label: { Label("Import a source", systemImage: "square.and.arrow.down") }
+                Section("Quick Shortcuts") {
+                    Button {
+                        onQuickScanTutorial()
+                        dismiss()
+                    } label: {
+                        Label("Scan Assignment → Tutorial", systemImage: "doc.viewfinder.fill")
+                            .foregroundStyle(TutorialStudioPalette.teal)
+                    }
+                    Button { onImport(); dismiss() } label: { Label("Import a source", systemImage: "square.and.arrow.down") }
+                }
             }.disabled(busy)
             .navigationTitle("New project").navigationBarTitleDisplayMode(.inline)
             .interactiveDismissDisabled(busy)

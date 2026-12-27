@@ -8630,15 +8630,202 @@ final class MeekerAppModel {
         }.value
     }
 
-    func exportTutorialToGoogleDrive(reportId: String, variantId: String? = nil) async throws -> String {
+    func prepareLocalTutorialWorksheetPDF(
+        reportId: String,
+        variant: TutorialVariant,
+        forceRefresh: Bool = false
+    ) async throws -> URL {
+        let cacheKey = (variant.worksheetPdfAssetId?.isEmpty == false ? variant.worksheetPdfAssetId! : "\(variant.id)-ws")
+        if !forceRefresh,
+           let cached = ParallaxStoryCache.shared.cachedTutorialFileURL(reportId: reportId, variantId: cacheKey, ext: "pdf") {
+            return cached
+        }
+        await ensureFirebaseAuthSession()
+        let data = try await performAuthedCloudCall {
+            try await self.api.downloadTutorialWorksheetPDF(
+                reportId: reportId,
+                variantId: variant.id,
+                refresh: forceRefresh
+            )
+        }
+        return try await Task.detached(priority: .userInitiated) {
+            try ParallaxStoryCache.shared.writeTutorialFile(reportId: reportId, variantId: cacheKey, ext: "pdf", data: data)
+        }.value
+    }
+
+    func fetchTutorialGuideOutline(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> TutorialGuideOutline {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.fetchTutorialGuideOutline(reportId: reportId, variantId: variantId)
+        }
+    }
+
+    @discardableResult
+    func updateTutorialProblemProgress(
+        reportId: String,
+        variantId: String? = nil,
+        problemId: String,
+        status: TutorialProblemMasteryStatus,
+        note: String? = nil
+    ) async throws -> TutorialVariant {
         await ensureFirebaseAuthSession()
         let response = try await performAuthedCloudCall {
-            try await self.api.exportTutorialToGoogleDrive(reportId: reportId, variantId: variantId)
+            try await self.api.updateTutorialProblemProgress(
+                reportId: reportId,
+                variantId: variantId,
+                problemId: problemId,
+                status: status,
+                note: note
+            )
         }
         let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: response.report.actionItemId)?.id
         applyTutorialReport(response.report, itemId: matchedItemId, isStandaloneBrief: false)
-        showToast("Saved Tutorial PDF to Google Drive!")
+        return response.variant
+    }
+
+    func generateTutorialPracticeSet(
+        reportId: String,
+        variantId: String? = nil,
+        problemIds: [String]? = nil,
+        difficulty: TutorialPracticeDifficulty = .same,
+        learnerName: String? = nil,
+        coachingMode: TutorialCoachingMode? = nil
+    ) async throws -> TutorialGenerateResponse {
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+        let response = try await performAuthedCloudCall {
+            try await self.api.generateTutorialPracticeSet(
+                reportId: reportId,
+                variantId: variantId,
+                problemIds: problemIds,
+                difficulty: difficulty,
+                learnerName: learnerName,
+                coachingMode: coachingMode
+            )
+        }
+        let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: response.report.actionItemId)?.id
+        applyTutorialReport(response.report, itemId: matchedItemId, isStandaloneBrief: false)
+        startPollingTutorial(reportId: response.report.id, itemId: matchedItemId, isStandaloneBrief: false)
+        let label = (problemIds?.isEmpty == false)
+            ? "Building \(problemIds!.count) targeted practice problems..."
+            : "Building Practice Exam Twin..."
+        showToast(label)
+        return response
+    }
+
+    func coachTutorialProblem(
+        reportId: String,
+        variantId: String? = nil,
+        problemId: String,
+        stepNumber: Int? = nil,
+        mode: TutorialCoachMode = .deeper,
+        question: String? = nil,
+        imageData: Data? = nil,
+        imageMimeType: String? = nil
+    ) async throws -> TutorialCoachResult {
+        await ensureFirebaseAuthSession()
+        let b64 = imageData?.base64EncodedString()
+        return try await performAuthedCloudCall {
+            try await self.api.coachTutorialProblem(
+                reportId: reportId,
+                variantId: variantId,
+                problemId: problemId,
+                stepNumber: stepNumber,
+                mode: mode,
+                question: question,
+                imageBase64: b64,
+                imageMimeType: imageMimeType
+            )
+        }
+    }
+
+    func exportTutorialToGoogleDrive(
+        reportId: String,
+        variantId: String? = nil,
+        documentKind: TutorialDocumentKind = .tutor,
+        annotatedPdfData: Data? = nil
+    ) async throws -> String {
+        await ensureFirebaseAuthSession()
+        let b64 = annotatedPdfData?.base64EncodedString()
+        let response = try await performAuthedCloudCall {
+            try await self.api.exportTutorialToGoogleDrive(
+                reportId: reportId,
+                variantId: variantId,
+                documentKind: documentKind,
+                annotatedPdfBase64: b64
+            )
+        }
+        let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: response.report.actionItemId)?.id
+        applyTutorialReport(response.report, itemId: matchedItemId, isStandaloneBrief: false)
+        let kindLabel = annotatedPdfData != nil
+            ? (documentKind == .worksheet ? "Annotated Worksheet PDF" : "Annotated Tutorial PDF")
+            : (documentKind == .worksheet ? "Student Worksheet PDF" : "Tutorial PDF")
+        showToast("Saved \(kindLabel) to Google Drive!")
         return response.driveUrl
+    }
+
+    @discardableResult
+    func quickScanAssignmentToTutorial(
+        kind: UserSourceKind,
+        fileName: String,
+        mimeType: String,
+        data: Data,
+        title: String? = nil,
+        instructions: String? = nil,
+        learnerName: String? = nil,
+        subject: TutorialSubject = .auto,
+        coachingMode: TutorialCoachingMode = .tutor
+    ) async throws -> ActionItem {
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+        let cleanLearner = learnerName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveLearner = (cleanLearner?.isEmpty == false) ? cleanLearner : nil
+        if effectiveLearner != preferences.defaultTutorialLearnerName
+            || coachingMode != preferences.defaultTutorialCoachingMode {
+            updatePreferences { prefs in
+                prefs.defaultTutorialLearnerName = effectiveLearner
+                prefs.defaultTutorialCoachingMode = coachingMode
+            }
+        }
+        let response = try await performAuthedCloudCall {
+            try await self.api.ingestSource(
+                kind: kind,
+                fileName: fileName,
+                mimeType: mimeType,
+                dataBase64: data.base64EncodedString(),
+                title: title,
+                instructions: instructions,
+                autoLaunchArtifact: "tutorial",
+                tutorialLearnerName: effectiveLearner,
+                tutorialSubject: subject,
+                tutorialCoachingMode: coachingMode
+            )
+        }
+        whitePaperReports[response.report.id] = response.report
+        wpCache.saveReport(response.report)
+        var syncedItem = response.item
+        if syncedItem.whitePaperId == nil {
+            syncedItem.whitePaperId = response.report.id
+        }
+        let srcCount = response.report.userSources?.count ?? 0
+        if srcCount > 0 { syncedItem.userSourceCount = srcCount }
+        syncedItem.tutorialStatus = WhitePaperTutorialStatus.queued.rawValue
+        syncedItem.tutorialProgress = max(5, syncedItem.tutorialProgress ?? 5)
+        replaceItem(syncedItem)
+        lastActionsETag = nil
+        syncLocalBriefingWithCurrentActions()
+        persistAndReloadWidgets()
+        startPollingTutorial(reportId: response.report.id, itemId: syncedItem.id, isStandaloneBrief: false)
+        MeekerHaptics.actionApproved()
+        showToast("Assignment scanned — building Tutorial & Worksheet!")
+        return syncedItem
     }
 
     func retypesetTutorial(

@@ -14,11 +14,12 @@ struct CaptureView: View {
     @State private var isExportingPDF = false
     @State private var showingLiveCompanion = false
     @State private var showingMeetingMode = false
-    private enum CaptureTool { case live, meeting, options, compose, source(ImportSourceSheet.Start) }
+    private enum CaptureTool { case live, meeting, options, compose, scanTutorial, source(ImportSourceSheet.Start) }
     @State private var nextTool: CaptureTool?
     @State private var lastInsertion: CaptureTemplate.Insertion?
     @State private var sourceStart = ImportSourceSheet.Start.link
     @State private var importing = false
+    @State private var showingQuickTutorialScan = false
     @State private var importedProject: ActionItem?
     @State private var editingTranscript = false
     @State private var corrections = ""
@@ -120,6 +121,14 @@ struct CaptureView: View {
                 }
             }) {
                 ImportSourceSheet(model: model, start: sourceStart, onImportedNewItem: { importedProject = $0 })
+            }
+            .sheet(isPresented: $showingQuickTutorialScan, onDismiss: {
+                if let item = importedProject {
+                    importedProject = nil
+                    model.openProject(item)
+                }
+            }) {
+                TutorialQuickScanSheet(model: model, onCreated: { importedProject = $0 })
             }
             .sheet(isPresented: $showingMicHelp) { microphoneHelp }
             .quickLookPreview($exportedPDFURL)
@@ -769,6 +778,7 @@ struct CaptureView: View {
         case .meeting: showingMeetingMode = true
         case .options: showingOptions = true
         case .compose: editorFocused = true
+        case .scanTutorial: showingQuickTutorialScan = true
         case .source(let start):
             sourceStart = start
             importing = true
@@ -814,6 +824,14 @@ struct CaptureView: View {
                         choose(.meeting)
                     } label: { Label("Start a meeting", systemImage: "video") }
                     .disabled(busy || model.pendingRetryAudioURL != nil)
+                    Button {
+                        choose(.scanTutorial)
+                    } label: {
+                        Label("Scan assignment → Tutorial", systemImage: "doc.viewfinder.fill")
+                            .foregroundStyle(TutorialStudioPalette.teal)
+                    }
+                    .disabled(busy)
+                    .accessibilityIdentifier("capture.tool.scanTutorial")
                     Button {
                         choose(.source(.link))
                     } label: { Label("Attach a source", systemImage: "paperclip") }
