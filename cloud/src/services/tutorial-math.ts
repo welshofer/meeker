@@ -497,36 +497,186 @@ function escapeXml(raw: string): string {
     .replace(/'/g, "&#39;");
 }
 
-function escapeTexPlotText(raw: string): string {
-  const clean = String(raw || "")
-    .replace(/\$/g, "")
-    .replace(/−|–|—/g, "-")
-    .replace(/≥/g, ">=")
-    .replace(/≤/g, "<=")
-    .replace(/∞/g, "oo");
-
-  // Format clean algebraic tokens like 4^x, log_4(x), log_{1/4}(x), x^3 nicely for pgfplots titles/legends
-  const parts = clean.split(/(\blog_\{[^}]+\}\([^)]*\)|\blog_[a-zA-Z0-9]+\([^)]*\)|[a-zA-Z0-9)]+\^\{[^}]+\}|[a-zA-Z0-9)]+\^[a-zA-Z0-9+-]+)/g);
-  return parts
-    .map((part, idx) => {
-      if (idx % 2 === 1) {
-        const mathFrag = part
-          .replace(/^log_\{([^}]+)\}\(([^)]*)\)$/, "\\log_{$1}($2)")
-          .replace(/^log_([a-zA-Z0-9]+)\(([^)]*)\)$/, "\\log_{$1}($2)")
-          .replace(/\^([a-zA-Z0-9+-]+)$/, "^{$1}");
-        return `$${mathFrag}$`;
+function escapeTexPlainSinglePass(raw: string): string {
+  return String(raw || "")
+    .replace(/[\\#$%&_{}^~]/g, ch => {
+      switch (ch) {
+        case "\\": return "\\textbackslash{}";
+        case "#": return "\\#";
+        case "$": return "\\$";
+        case "%": return "\\%";
+        case "&": return "\\&";
+        case "_": return "\\_";
+        case "{": return "\\{";
+        case "}": return "\\}";
+        case "^": return "\\textasciicircum{}";
+        case "~": return "\\textasciitilde{}";
+        default: return ch;
       }
-      return part
-        .replace(/\\/g, "\\textbackslash{}")
-        .replace(/([#$%&_{}])/g, "\\$1")
-        .replace(/\^/g, "\\textasciicircum{}")
-        .replace(/~/g, "\\textasciitilde{}")
-        .replace(/π/g, "$\\pi$")
-        .replace(/\boo\b/g, "$\\infty$")
-        .replace(/>=/g, "$\\ge$")
-        .replace(/<=/g, "$\\le$");
     })
-    .join("");
+    .replace(/−/g, "-")
+    .replace(/–/g, "--")
+    .replace(/—/g, "---")
+    .replace(/“/g, "``")
+    .replace(/”/g, "''")
+    .replace(/‘/g, "`")
+    .replace(/’/g, "'")
+    .replace(/…/g, "\\ldots{}")
+    .replace(/π/g, "$\\pi$")
+    .replace(/∞/g, "$\\infty$")
+    .replace(/×/g, "$\\times$")
+    .replace(/·/g, "$\\cdot$")
+    .replace(/±/g, "$\\pm$")
+    .replace(/≥/g, "$\\ge$")
+    .replace(/≤/g, "$\\le$")
+    .replace(/≠/g, "$\\ne$")
+    .replace(/\boo\b/g, "$\\infty$")
+    .replace(/>=/g, "$\\ge$")
+    .replace(/<=/g, "$\\le$");
+}
+
+const DISALLOWED_PLOT_MATH_RE =
+  /\\(?:input|include|openin|openout|read|write|immediate|special|catcode|def|edef|gdef|xdef|let|csname|endcsname|usepackage|documentclass|directlua|ShellEscape|loop|repeat|everypar|output|shipout|newwrite|newread)\b/gi;
+
+function sanitizePlotMathSpan(raw: string): string {
+  let s = String(raw || "")
+    .replace(DISALLOWED_PLOT_MATH_RE, "")
+    .replace(/\\dfrac(?![a-zA-Z])/g, "\\tfrac")
+    .replace(/−/g, "-")
+    .replace(/×/g, "\\times ")
+    .replace(/·/g, "\\cdot ")
+    .replace(/±/g, "\\pm ")
+    .replace(/≤/g, "\\le ")
+    .replace(/≥/g, "\\ge ")
+    .replace(/≠/g, "\\ne ")
+    .replace(/∞/g, "\\infty ")
+    .replace(/π/g, "\\pi ")
+    .trim();
+
+  // Balance curly braces
+  let depth = 0;
+  let balanced = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "\\" && i + 1 < s.length) {
+      balanced += ch + s[i + 1];
+      i++;
+      continue;
+    }
+    if (ch === "{") {
+      depth++;
+      balanced += ch;
+    } else if (ch === "}") {
+      if (depth > 0) {
+        depth--;
+        balanced += ch;
+      }
+    } else {
+      balanced += ch;
+    }
+  }
+  if (depth > 0) balanced += "}".repeat(depth);
+  s = balanced;
+
+  // Balance \left / \right
+  const leftCount = (s.match(/\\left(?![a-zA-Z])/g) || []).length;
+  const rightCount = (s.match(/\\right(?![a-zA-Z])/g) || []).length;
+  if (leftCount !== rightCount) {
+    s = s.replace(/\\left(?![a-zA-Z])/g, "").replace(/\\right(?![a-zA-Z])/g, "");
+  }
+  return s;
+}
+
+/**
+ * Safely renders plot titles, legends, captions, and point labels for pgfplots/XeLaTeX.
+ * Preserves explicit `$...$` / `\(...\)` math spans, upgrades bare LaTeX commands (`\times`,
+ * `\dfrac`, `\log_4(x)`, `\left(...\right)^x`) and ASCII equations (`y = -x + 3`, `4^x`,
+ * `log_{1/4}(x)`) into real math mode, and single-pass escapes plain text so backslashes can
+ * never double-escape into literal `\{}`.
+ */
+export function escapeTexPlotText(raw: string, opts?: { preferFullMath?: boolean }): string {
+  const input = String(raw || "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ").trim();
+  if (!input) return "";
+
+  // If this is a short legend/equation label like "y = -x + 3" or "y = 1/(x - 1) - 3" with no prose words
+  if (
+    opts?.preferFullMath
+    && !input.includes("$")
+    && /^[a-zA-Z](?:\([a-zA-Z]\))?\s*=\s*[0-9a-zA-Z\s+\-*/^().,\\{}[\]_]+$/.test(input)
+    && !/\b(?:on|for|and|with|from|to|axis|shifted|graph|part|step|curve|line|point|vertex|max|min|int)\b/i.test(input)
+  ) {
+    const mathBody = input
+      .replace(/(?<!\\)\blog_\{([^}]+)\}/g, "\\log_{$1}")
+      .replace(/(?<!\\)\blog_([a-zA-Z0-9]+)/g, "\\log_{$1}")
+      .replace(/(?<!\\)\bln(?=\s*\()/g, "\\ln")
+      .replace(/(?<!\\)\b(sin|cos|tan|csc|sec|cot)\b/g, "\\$1")
+      .replace(/\^([a-zA-Z0-9+-]+)(?![{])/g, "^{$1}");
+    return `$${sanitizePlotMathSpan(mathBody)}$`;
+  }
+
+  // Pass 1: preserve explicit $...$ and \(...\) math spans
+  const explicitMathRe = /\\\(([\s\S]+?)\\\)|(?<!\\)\$((?:\\\$|[^$\n])+?)(?<!\\)\$/g;
+  let out = "";
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = explicitMathRe.exec(input)) !== null) {
+    if (match.index > lastIndex) {
+      out += renderUnwrappedPlotSegmentToTex(input.slice(lastIndex, match.index));
+    }
+    const mathSrc = match[1] ?? match[2] ?? "";
+    const clean = sanitizePlotMathSpan(mathSrc);
+    if (clean) out += `$${clean}$`;
+    lastIndex = explicitMathRe.lastIndex;
+  }
+  if (lastIndex < input.length) {
+    out += renderUnwrappedPlotSegmentToTex(input.slice(lastIndex));
+  }
+  return out;
+}
+
+function renderUnwrappedPlotSegmentToTex(segment: string): string {
+  if (!segment) return "";
+
+  // Recognize bare LaTeX equations/commands and clean ASCII algebraic tokens that lack $...$
+  const tokenRe = new RegExp(
+    [
+      // Full equation containing a bare LaTeX command (e.g. "y = \left(\dfrac{1}{4}\right)^x", "y = \dfrac{1}{x - 1} - 3", "y = \log_{1/4}(x)")
+      "(?:\\b[a-zA-Z](?:\\([a-zA-Z]\\))?\\s*=\\s*[^,;.\n]*\\\\(?:left|d?frac|t?frac|log|ln|sqrt|sin|cos|tan)[^,;.\n]*?(?=\\s+(?:with|and|from|for|showing|where|shifted|on)\\b|[.,;]|$))",
+      // Bare LaTeX fraction, log, sqrt, or \left...\right
+      "(?:\\\\left\\([^\\n]*?\\\\right\\)(?:\\^\\{[^}]+\\}|\\^[a-zA-Z0-9+-]+)?)",
+      "(?:\\\\(?:d?frac|t?frac)\\{[^{}]+\\}\\{[^{}]+\\})",
+      "(?:\\\\(?:log|ln)(?:_\\{[^}]+\\}|_[a-zA-Z0-9]+)?\\([^)]*\\))",
+      "(?:\\\\sqrt\\{[^{}]+\\})",
+      // Standalone LaTeX math operator / symbol (e.g. \times, \infty, \pi, \ge, \le)
+      "(?:\\\\(?:times|cdot|div|pm|mp|le|leq|ge|geq|ne|neq|approx|infty|pi|theta|to|rightarrow|Rightarrow|cup|cap|in)\\b)",
+      // Clean ASCII algebraic tokens (log_{1/4}(x), log_4(x), y = -(x + 3)^3, 4^x, (1/4)^x, x^3)
+      "(?:\\blog_\\{[^}]+\\}\\([^)]*\\))",
+      "(?:\\blog_[a-zA-Z0-9]+\\([^)]*\\))",
+      "(?:(?:\\([^()\\s]+\\)|[a-zA-Z0-9]+)\\^\\{[^}]+\\})",
+      "(?:(?:\\([^()\\s]+\\)|[a-zA-Z0-9]+)\\^[a-zA-Z0-9+-]+)",
+    ].join("|"),
+    "g",
+  );
+
+  let out = "";
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(segment)) !== null) {
+    if (m.index > last) {
+      out += escapeTexPlainSinglePass(segment.slice(last, m.index));
+    }
+    const tok = m[0];
+    const mathFrag = tok
+      .replace(/(?<!\\)\blog_\{([^}]+)\}/g, "\\log_{$1}")
+      .replace(/(?<!\\)\blog_([a-zA-Z0-9]+)/g, "\\log_{$1}")
+      .replace(/\^([a-zA-Z0-9+-]+)(?![{])/g, "^{$1}");
+    out += `$${sanitizePlotMathSpan(mathFrag)}$`;
+    last = tokenRe.lastIndex;
+  }
+  if (last < segment.length) {
+    out += escapeTexPlainSinglePass(segment.slice(last));
+  }
+  return out;
 }
 
 const SUPERSCRIPT_MAP: Record<string, string> = {
@@ -561,11 +711,18 @@ function toUnicodeSub(s: string): string | null {
   return out;
 }
 
-/** Formats plain ASCII math strings cleanly for SVG plot titles, legends, and point callouts. */
+/** Formats plain ASCII or inline LaTeX math strings cleanly for SVG plot titles, legends, and point callouts. */
 export function formatPrettyPlotText(raw: string): string {
   return String(raw || "")
     .replace(/\$/g, "")
     .replace(/\\(?:left|right)\b/g, "")
+    .replace(/\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}/g, (_m, n: string, d: string) => {
+      const num = n.trim();
+      const den = d.trim();
+      const wrapN = /[+\-\s]/.test(num) ? `(${num})` : num;
+      const wrapD = /[+\-\s]/.test(den) ? `(${den})` : den;
+      return `${wrapN}/${wrapD}`;
+    })
     .replace(/\\infty\b/g, "∞")
     .replace(/\\pi\b/g, "π")
     .replace(/\\ge\b|\\geq\b/g, "≥")
@@ -1211,6 +1368,7 @@ export function renderPlotToPgfplotsTex(
   const lines: string[] = [];
 
   lines.push("\\begin{center}");
+  lines.push("\\begin{minipage}{\\linewidth}\\centering");
   lines.push("\\begin{tikzpicture}");
   lines.push("\\begin{axis}[");
   lines.push("  width=0.86\\linewidth,");
@@ -1254,14 +1412,18 @@ export function renderPlotToPgfplotsTex(
     lines.push(`\\draw[TutInk!75, line width=0.8pt] (axis cs:0,${bounds.yMin}) -- (axis cs:0,${bounds.yMax});`);
   }
 
-  // Guide lines (axes of symmetry / asymptotes)
+  // Guide lines (axes of symmetry / asymptotes) with offset opaque pill labels so they never sit on lines
+  const xSpan = Math.max(1e-6, bounds.xMax - bounds.xMin);
+  const ySpan = Math.max(1e-6, bounds.yMax - bounds.yMin);
   for (const vl of spec.verticalLines || []) {
     if (!Number.isFinite(vl.value)) continue;
     const style = vl.style === "solid" ? "" : vl.style === "dotted" ? ", dotted" : ", dashed";
     lines.push(`\\draw[TutMuted, line width=0.8pt${style}] (axis cs:${vl.value},${bounds.yMin}) -- (axis cs:${vl.value},${bounds.yMax});`);
     if (vl.label) {
-      const labelY = bounds.yMax - (bounds.yMax - bounds.yMin) * 0.08;
-      lines.push(`\\node[anchor=west, font=\\scriptsize\\bfseries, text=TutMuted, fill=white, fill opacity=0.85, text opacity=1, inner sep=1.5pt] at (axis cs:${vl.value},${labelY.toFixed(4)}) {${escapeTexPlotText(vl.label)}};`);
+      const nearRight = (bounds.xMax - vl.value) / xSpan < 0.24;
+      const anchorOpt = nearRight ? "anchor=east, xshift=-4pt" : "anchor=west, xshift=4pt";
+      const labelY = bounds.yMax - ySpan * 0.11;
+      lines.push(`\\node[${anchorOpt}, font=\\scriptsize\\bfseries, text=TutMuted, fill=white, fill opacity=0.95, text opacity=1, inner sep=1.8pt, rounded corners=1.5pt] at (axis cs:${vl.value},${labelY.toFixed(4)}) {${escapeTexPlotText(vl.label)}};`);
     }
   }
   for (const hl of spec.horizontalLines || []) {
@@ -1269,8 +1431,10 @@ export function renderPlotToPgfplotsTex(
     const style = hl.style === "solid" ? "" : hl.style === "dotted" ? ", dotted" : ", dashed";
     lines.push(`\\draw[TutMuted, line width=0.8pt${style}] (axis cs:${bounds.xMin},${hl.value}) -- (axis cs:${bounds.xMax},${hl.value});`);
     if (hl.label) {
-      const labelX = bounds.xMin + (bounds.xMax - bounds.xMin) * 0.04;
-      lines.push(`\\node[anchor=south west, font=\\scriptsize\\bfseries, text=TutMuted, fill=white, fill opacity=0.85, text opacity=1, inner sep=1.5pt] at (axis cs:${labelX.toFixed(4)},${hl.value}) {${escapeTexPlotText(hl.label)}};`);
+      const nearTop = (bounds.yMax - hl.value) / ySpan < 0.18;
+      const anchorOpt = nearTop ? "anchor=north west, yshift=-3pt" : "anchor=south west, yshift=3pt";
+      const labelX = bounds.xMin + xSpan * 0.04;
+      lines.push(`\\node[${anchorOpt}, font=\\scriptsize\\bfseries, text=TutMuted, fill=white, fill opacity=0.95, text opacity=1, inner sep=1.8pt, rounded corners=1.5pt] at (axis cs:${labelX.toFixed(4)},${hl.value}) {${escapeTexPlotText(hl.label)}};`);
     }
   }
 
@@ -1307,12 +1471,13 @@ export function renderPlotToPgfplotsTex(
       const forget = segIdx > 0 || !curve.label ? ", forget plot" : "";
       lines.push(`\\addplot[${col}, line width=1.45pt${dashOpt}${forget}] coordinates { ${coords} };`);
       if (segIdx === 0 && curve.label) {
-        lines.push(`\\addlegendentry{${escapeTexPlotText(curve.label)}}`);
+        lines.push(`\\addlegendentry{${escapeTexPlotText(curve.label, { preferFullMath: true })}}`);
       }
     });
   });
 
-  // Key labeled points
+  // Key labeled points with edge- and asymptote-aware anchor nudging so labels stay crisp and inside bounds
+  const verticalAsymptotes = (spec.verticalLines || []).map(v => v.value).filter(Number.isFinite);
   for (const pt of spec.points || []) {
     if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
     if (pt.x < bounds.xMin || pt.x > bounds.xMax || pt.y < bounds.yMin || pt.y > bounds.yMax) continue;
@@ -1322,8 +1487,9 @@ export function renderPlotToPgfplotsTex(
         : "only marks, mark=*, mark size=2.2pt, mark options={fill=TutInk, draw=white, line width=0.6pt}";
     lines.push(`\\addplot[${markOpts}, forget plot] coordinates { (${pt.x.toFixed(4)},${pt.y.toFixed(4)}) };`);
     if (pt.label) {
+      const resolvedAnchor = resolvePgfPointAnchor(pt, bounds, xSpan, ySpan, verticalAsymptotes);
       lines.push(
-        `\\node[${pgfAnchor(pt.anchor)}, font=\\scriptsize\\bfseries, text=TutInk, fill=white, fill opacity=0.88, text opacity=1, inner sep=1.5pt] at (axis cs:${pt.x.toFixed(4)},${pt.y.toFixed(4)}) {${escapeTexPlotText(pt.label)}};`,
+        `\\node[${pgfAnchor(resolvedAnchor)}, font=\\scriptsize\\bfseries, text=TutInk, fill=white, fill opacity=0.93, text opacity=1, inner sep=1.6pt, rounded corners=1.5pt] at (axis cs:${pt.x.toFixed(4)},${pt.y.toFixed(4)}) {${escapeTexPlotText(pt.label)}};`,
       );
     }
   }
@@ -1332,10 +1498,46 @@ export function renderPlotToPgfplotsTex(
   lines.push("\\end{tikzpicture}");
   if (spec.caption || spec.outOfWindowNote) {
     const captionBits = [spec.caption, spec.outOfWindowNote].filter(Boolean).join(" ");
-    lines.push(`\\par\\vspace{2pt}{\\footnotesize\\color{TutMuted}${escapeTexPlotText(captionBits)}}`);
+    lines.push(`\\par\\vspace{3pt}{\\footnotesize\\color{TutMuted}${escapeTexPlotText(captionBits)}}`);
   }
+  lines.push("\\end{minipage}");
   lines.push("\\end{center}");
   return lines.join("\n");
+}
+
+function resolvePgfPointAnchor(
+  pt: TutorialPlotPoint,
+  bounds: { xMin: number; xMax: number; yMin: number; yMax: number },
+  xSpan: number,
+  ySpan: number,
+  verticalAsymptotes: number[],
+): PlotLabelAnchor {
+  let anchor: PlotLabelAnchor = pt.anchor || "above_right";
+  const relX = (pt.x - bounds.xMin) / xSpan;
+  const relY = (pt.y - bounds.yMin) / ySpan;
+
+  // Flip away from plot frame edges so labels never crowd or clip against axes
+  if (relY < 0.16 && anchor.includes("below")) {
+    anchor = anchor.replace("below", "above") as PlotLabelAnchor;
+  } else if (relY > 0.86 && anchor.includes("above")) {
+    anchor = anchor.replace("above", "below") as PlotLabelAnchor;
+  }
+  if (relX > 0.82 && anchor.includes("right")) {
+    anchor = anchor.replace("right", "left") as PlotLabelAnchor;
+  } else if (relX < 0.18 && anchor.includes("left")) {
+    anchor = anchor.replace("left", "right") as PlotLabelAnchor;
+  }
+
+  // Nudge away from an immediately adjacent vertical asymptote (e.g. (4/3, 0) right of VA x = 1)
+  for (const va of verticalAsymptotes) {
+    const dx = (pt.x - va) / xSpan;
+    if (dx > 0 && dx < 0.10 && (anchor === "left" || anchor === "above_left" || anchor === "below_left" || anchor === "above")) {
+      anchor = relY > 0.7 ? "below_right" : "above_right";
+    } else if (dx < 0 && dx > -0.10 && (anchor === "right" || anchor === "above_right" || anchor === "below_right" || anchor === "above")) {
+      anchor = relY > 0.7 ? "below_left" : "above_left";
+    }
+  }
+  return anchor;
 }
 
 function renderNumberLinePgfTex(spec: TutorialPlotSpec, xMin: number, xMax: number): string {
@@ -1344,6 +1546,7 @@ function renderNumberLinePgfTex(spec: TutorialPlotSpec, xMin: number, xMax: numb
   const mapX = (x: number) => Number(((x - xMin) * scale).toFixed(3));
   const lines: string[] = [
     "\\begin{center}",
+    "\\begin{minipage}{\\linewidth}\\centering",
     `{\\small\\bfseries\\color{TutInk}${escapeTexPlotText(spec.title)}}\\par\\vspace{4pt}`,
     "\\begin{tikzpicture}",
     `\\draw[<->, TutInk, line width=0.9pt] (-0.45,0) -- (11.95,0);`,
@@ -1383,8 +1586,9 @@ function renderNumberLinePgfTex(spec: TutorialPlotSpec, xMin: number, xMax: numb
 
   lines.push("\\end{tikzpicture}");
   if (spec.caption) {
-    lines.push(`\\par\\vspace{2pt}{\\footnotesize\\color{TutMuted}${escapeTexPlotText(spec.caption)}}`);
+    lines.push(`\\par\\vspace{3pt}{\\footnotesize\\color{TutMuted}${escapeTexPlotText(spec.caption)}}`);
   }
+  lines.push("\\end{minipage}");
   lines.push("\\end{center}");
   return lines.join("\n");
 }
@@ -1962,6 +2166,7 @@ function formatSafeProseFragment(text: string): string {
         .replace(/(-)?\boo\b/g, (_m, neg) => (neg ? "−∞" : "∞"))
         .replace(/&gt;=/g, "≥")
         .replace(/&lt;=/g, "≤")
+        .replace(/\b(\d)x(\d)\b/g, "$1 × $2")
         .replace(/\blog_\{([^}]+)\}/g, (_m, base: string) => {
           const sub = toUnicodeSub(base.trim());
           return sub ? `log${sub}` : `log_(${base.trim()})`;
@@ -2104,6 +2309,32 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     ],
   });
   assert.ok(piecewiseSvg.includes('y="24"') && piecewiseSvg.includes('y="44.0"'), "SVG title row and legend rows must occupy distinct y coordinates");
+
+  // Regression tests from 33-page XeLaTeX PDF QA:
+  const escapedPlotTex = renderPlotToPgfplotsTex({
+    kind: "coordinate",
+    title: "Part (b): $y = \\left(\\dfrac{1}{4}\\right)^x$",
+    caption: "Hyperbola shifted from y = \\dfrac{1}{x} on [-3, 3] \\times [-1, 6].",
+    outOfWindowNote: "Point (16, 2) lies outside $[-1, 6] \\times [-3, 3]$.",
+    xMin: -3,
+    xMax: 3,
+    yMin: -1,
+    yMax: 6,
+    curves: [{ expr: "(1/4)^x", label: "y = (1/4)^x" }, { expr: "-x + 3", label: "y = -x + 3" }],
+    verticalLines: [{ value: 1, label: "VA x = 1", style: "dashed" }],
+    points: [
+      { x: 1.3333, y: 0, label: "(4/3, 0)", anchor: "above" },
+      { x: -1, y: -0.9, label: "(-1, -0.9)", anchor: "below" },
+    ],
+  });
+  assert.ok(!escapedPlotTex.includes("\\textbackslash\\{"), "Plot TeX must never double-escape backslashes into \\textbackslash\\{");
+  assert.ok(!escapedPlotTex.includes("\\{}times") && !escapedPlotTex.includes("\\{}dfrac"), "Bare LaTeX commands in plot titles/captions must render as math, never \\{} literals");
+  assert.ok(escapedPlotTex.includes("\\begin{minipage}{\\linewidth}\\centering") && escapedPlotTex.includes("\\end{minipage}"), "PGFPlots figure and caption must stay atomic inside a minipage");
+  assert.ok(escapedPlotTex.includes("\\addlegendentry{$y = -x + 3$}"), "Curve equation legends must render in math mode for proper minus signs");
+  assert.ok(escapedPlotTex.includes("xshift=4pt"), "Vertical asymptote label must offset away from the dashed line");
+
+  const bareLogPlotTex = escapeTexPlotText("Part (c): y = \\log_{1/4}(x) on [-1, 6] \\times [-3, 3]");
+  assert.ok(bareLogPlotTex.includes("$y = \\log_{1/4}(x)$") && bareLogPlotTex.includes("$\\times$") && !bareLogPlotTex.includes("\\textbackslash"), "Bare \\log and \\times in plot text must convert cleanly to math mode");
 
   console.log("tutorial-math self-check ✓");
 }
