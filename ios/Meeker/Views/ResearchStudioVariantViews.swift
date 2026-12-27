@@ -191,6 +191,7 @@ struct InfographicVariantGalleryView: View {
     @State private var pendingDeleteVariant: InfographicVariant?
     @State private var isDeletingVariant = false
     @State private var previousVariantIds: [String] = []
+    @State private var qaInspectVariant: InfographicVariant?
 
     private var activeVariant: InfographicVariant? {
         if let activeVariantId,
@@ -227,13 +228,21 @@ struct InfographicVariantGalleryView: View {
                     }
                 )
 
-                if let caption = active.caption?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !caption.isEmpty {
-                    Text(caption)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .center, spacing: 8) {
+                    if let caption = active.caption?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !caption.isEmpty {
+                        Text(caption)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                    if let qa = active.qa {
+                        VisualQaPillBadge(qa: qa) {
+                            qaInspectVariant = active
+                        }
+                    }
                 }
 
                 activeVariantActions(for: active)
@@ -286,6 +295,19 @@ struct InfographicVariantGalleryView: View {
             }
         } message: {
             Text("This removes the rendered style variant from your report gallery.")
+        }
+        .sheet(item: $qaInspectVariant) { variant in
+            if let qa = variant.qa {
+                VisualQaInspectorSheet(
+                    title: variant.title,
+                    subtitle: "\(variant.visualTheme.name) · \(variant.orientation.ratioText) 4K Infographic",
+                    qa: qa,
+                    polishActionLabel: "Refine & Re-polish Infographic",
+                    onPolish: { _ in
+                        onRefine(variant)
+                    }
+                )
+            }
         }
     }
 
@@ -1616,6 +1638,12 @@ struct SlidesThemeAndVariantsBar: View {
     let onOpenThemePicker: () -> Void
     let onRenderNewStyledDeck: (_ themeId: String) -> Void
 
+    @State private var qaInspectVariant: SlidesVariant?
+
+    private var latestQaVariant: SlidesVariant? {
+        variants.last(where: { $0.qa != nil })
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             VisualThemeSwatchChip(
@@ -1634,9 +1662,15 @@ struct SlidesThemeAndVariantsBar: View {
                             .tracking(0.8)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text("Tap to open")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
+                        if let qaVar = latestQaVariant, let qa = qaVar.qa {
+                            VisualQaPillBadge(qa: qa, compact: true) {
+                                qaInspectVariant = qaVar
+                            }
+                        } else {
+                            Text("Tap to open")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
                     }
 
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -1683,6 +1717,15 @@ struct SlidesThemeAndVariantsBar: View {
                 }
             }
         }
+        .sheet(item: $qaInspectVariant) { variant in
+            if let qa = variant.qa {
+                VisualQaInspectorSheet(
+                    title: variant.title,
+                    subtitle: "\(variant.visualTheme.name)\(variant.slideCount.map { " · \($0) slides" } ?? "") · PaperViz & SVG Chart QA",
+                    qa: qa
+                )
+            }
+        }
     }
 
     @ViewBuilder
@@ -1701,6 +1744,14 @@ struct SlidesThemeAndVariantsBar: View {
                     .padding(.vertical, 1.5)
                     .background(Color.primary.opacity(0.07), in: Capsule())
                     .foregroundStyle(.secondary)
+            }
+            if let qa = variant.qa {
+                Text("QA \(qa.score)")
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background((qa.needsPolish ? Color.orange : MeekerTheme.sage).opacity(0.16), in: Capsule())
+                    .foregroundStyle(qa.needsPolish ? Color.orange : MeekerTheme.sage)
             }
             Image(systemName: "arrow.up.right")
                 .font(.caption2.weight(.bold))

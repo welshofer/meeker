@@ -36,6 +36,7 @@ import type {
   VideoNarrationFormat,
   VideoProductionMode,
   VideoVariant,
+  VisualQaSummary,
   WhitePaperMetric,
   WhitePaperReport,
   WhitePaperVideoStatus,
@@ -89,6 +90,11 @@ import {
   type GoogleImageGenOptions,
 } from "./whitepaper";
 import { cleanRgbaPngBuffer, encodeOpaqueJpegBuffer } from "./parallax-studio";
+import {
+  aggregateVisualQaSummaries,
+  buildVisualQaSummaryFromPipeline,
+  runPaperVizPipeline,
+} from "./paperviz-engine";
 import {
   extractPcmFromWav,
   hydrateFallbackWhitePaperReport,
@@ -2871,11 +2877,13 @@ async function generateVideoArtworkImage(
   ai: GoogleGenAI,
   prompt: string,
   aspectRatio: "4:3" | "16:9" | "9:16" | "3:4",
+  referenceImage?: { data: Buffer; mimeType: string },
 ): Promise<{ data: Buffer; mimeType: string; model: string }> {
+  const refOpts = referenceImage ? { referenceImages: [referenceImage] } : undefined;
   // For standard ratios supported by generateImageWithGoogleModel, use the shared helper with Diagram -> Image fallback
   if (aspectRatio !== "9:16") {
     try {
-      return await generateImageWithGoogleModel(ai, prompt, WHITEPAPER_DIAGRAM_MODEL, aspectRatio);
+      return await generateImageWithGoogleModel(ai, prompt, WHITEPAPER_DIAGRAM_MODEL, aspectRatio, "2K", refOpts);
     } catch (err: any) {
       if (WHITEPAPER_DIAGRAM_MODEL === WHITEPAPER_IMAGE_MODEL) {
         throw err;
@@ -2884,7 +2892,7 @@ async function generateVideoArtworkImage(
         `[video-studio] Diagram model (${WHITEPAPER_DIAGRAM_MODEL}) failed for ${aspectRatio}, falling back to ${WHITEPAPER_IMAGE_MODEL}:`,
         String(err?.message || err).slice(0, 160),
       );
-      return await generateImageWithGoogleModel(ai, prompt, WHITEPAPER_IMAGE_MODEL, aspectRatio);
+      return await generateImageWithGoogleModel(ai, prompt, WHITEPAPER_IMAGE_MODEL, aspectRatio, "2K", refOpts);
     }
   }
 
@@ -2895,10 +2903,16 @@ async function generateVideoArtworkImage(
   for (const model of models) {
     for (const ratio of ["9:16", "3:4"] as const) {
       try {
+        const contents: any = referenceImage
+          ? [
+              { inlineData: { mimeType: referenceImage.mimeType || "image/png", data: referenceImage.data.toString("base64") } },
+              { text: prompt },
+            ]
+          : prompt;
         const res = await withRetry(
           () => ai.models.generateContent({
             model,
-            contents: prompt,
+            contents,
             config: {
               responseModalities: ["IMAGE"],
               imageConfig: {
@@ -2925,6 +2939,53 @@ async function generateVideoArtworkImage(
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error("Failed to generate portrait 9:16 keyframe artwork");
+}
+
+async function generateCriticizedVideoArtworkImage(opts: {
+  ai: GoogleGenAI;
+  prompt: string;
+  title: string;
+  aspectRatio: "4:3" | "16:9" | "9:16" | "3:4";
+  palette?: VideoPalette;
+  isKeyframe?: boolean;
+}): Promise<{ data: Buffer; mimeType: string; model: string; qa: VisualQaSummary }> {
+  const { ai, prompt, title, aspectRatio, palette, isKeyframe } = opts;
+  const pvAspect: "16:9" | "4:3" | "3:4" | "3:2" | "1:1" =
+    aspectRatio === "9:16" ? "3:4" : aspectRatio;
+  const pv = await runPaperVizPipeline({
+    ai,
+    title,
+    communicativeIntent: isKeyframe
+      ? `Cinematic opening video keyframe depicting "${title}" with strong focal subject and crisp lighting`
+      : `Editorial scene illustration depicting "${title}"`,
+    draftPrompt: prompt,
+    palette: {
+      canvasHex: palette?.canvasBgHex || "#0F172A",
+      inkHex: palette?.inkHex || "#F8FAFC",
+      accentHex: palette?.accentHex || "#D97706",
+      secondaryHex: palette?.secondaryHex || "#0891B2",
+      isDark: palette?.isDark ?? true,
+      styleName: palette?.themeName || "Editorial Video",
+    },
+    surfaceRule: isKeyframe
+      ? "Full-bleed cinematic keyframe with coherent anatomy, crisp lighting, clean depth, and ZERO baked-in text, letters, captions, borders, or watermarks."
+      : "Clean borderless editorial visual filling the frame with strong subject clarity and ZERO garbled text, stray letters, or watermarks.",
+    aspectRatio: pvAspect,
+    mode: "cover",
+    runPlanner: false,
+    runStylist: false,
+    maxCriticRounds: 2,
+    earlyStopScore: 85,
+    fastModel: WHITEPAPER_FAST_MODEL,
+    renderImage: async ({ prompt: renderPrompt, referenceImage }) =>
+      generateVideoArtworkImage(ai, renderPrompt, aspectRatio, referenceImage),
+  });
+  return {
+    data: pv.data,
+    mimeType: pv.mimeType,
+    model: pv.model,
+    qa: buildVisualQaSummaryFromPipeline(pv, "paperviz"),
+  };
 }
 
 export interface ParallaxScenePlanesResult {
@@ -4891,6 +4952,7 @@ async function runVideoPipeline(opts: {
     const renderResult = await STUDIO_RENDER_SEMAPHORE.withPermit(async () => {
       reg.touch();
       if (isSuperseded()) return null;
+      const videoQaEntries: VisualQaSummary[] = [];
 
       if (explainerStoryboard) {
         const storyboard = explainerStoryboard;
@@ -4989,7 +5051,14 @@ async function runVideoPipeline(opts: {
                 const scene = storyboard.scenes[idx];
                 if (!scene.imagePrompt) return;
                 try {
-                  const img = await generateVideoArtworkImage(ai, scene.imagePrompt, artworkAspect);
+                  const img = await generateCriticizedVideoArtworkImage({
+                    ai,
+                    prompt: scene.imagePrompt,
+                    title: scene.headline || scene.id,
+                    aspectRatio: artworkAspect,
+                    palette,
+                  });
+                  videoQaEntries.push(img.qa);
                   const ext = img.mimeType.includes("jpeg") || img.mimeType.includes("jpg") ? "jpg" : "png";
                   const filePath = path.join(tmpDir, `${scene.id}_art.${ext}`);
                   await fs.writeFile(filePath, img.data);
@@ -5023,7 +5092,14 @@ async function runVideoPipeline(opts: {
               batch.map(async scene => {
                 if (!scene.hasArtworkWindow || !scene.imagePrompt) return null;
                 try {
-                  const img = await generateVideoArtworkImage(ai, scene.imagePrompt, artworkAspect);
+                  const img = await generateCriticizedVideoArtworkImage({
+                    ai,
+                    prompt: scene.imagePrompt,
+                    title: scene.headline || scene.id,
+                    aspectRatio: artworkAspect,
+                    palette,
+                  });
+                  videoQaEntries.push(img.qa);
                   const ext = img.mimeType.includes("jpeg") || img.mimeType.includes("jpg") ? "jpg" : "png";
                   const filePath = path.join(tmpDir, `${scene.id}_art.${ext}`);
                   await fs.writeFile(filePath, img.data);
@@ -5208,12 +5284,20 @@ async function runVideoPipeline(opts: {
           return null;
         }
 
-        // 1. Generate 3 Nano Banana 3 starting keyframes (16:9 or 9:16) in parallel
+        // 1. Generate 3 Nano Banana 3 starting keyframes (16:9 or 9:16) with PaperViz Vision Critic before Veo animation
         const keyframeAspect: "16:9" | "9:16" = aspectRatio === "portrait" ? "9:16" : "16:9";
         const keyframeBySegId = new Map<string, { data: Buffer; mimeType: string; filePath: string }>();
         await Promise.all(
           veoSegments.map(async seg => {
-            const img = await generateVideoArtworkImage(ai, seg.keyframePrompt || seg.headline, keyframeAspect);
+            const img = await generateCriticizedVideoArtworkImage({
+              ai,
+              prompt: seg.keyframePrompt || seg.headline,
+              title: seg.headline || seg.id,
+              aspectRatio: keyframeAspect,
+              palette,
+              isKeyframe: true,
+            });
+            videoQaEntries.push(img.qa);
             const ext = img.mimeType.includes("jpeg") || img.mimeType.includes("jpg") ? "jpg" : "png";
             const filePath = path.join(tmpDir, `${seg.id}_keyframe.${ext}`);
             await fs.writeFile(filePath, img.data);
@@ -5475,11 +5559,18 @@ async function runVideoPipeline(opts: {
         probeDurationSec(finalMp4Path),
       ]);
       await fs.unlink(finalMp4Path).catch(() => {});
-      return { mp4Bytes, thumbBytes, finalDurationSec, chapters, vttContent };
+      return {
+        mp4Bytes,
+        thumbBytes,
+        finalDurationSec,
+        chapters,
+        vttContent,
+        qaSummary: aggregateVisualQaSummaries(videoQaEntries, "paperviz"),
+      };
     });
 
     if (!renderResult || isSuperseded()) return;
-    const { mp4Bytes, thumbBytes, finalDurationSec, chapters, vttContent } = renderResult;
+    const { mp4Bytes, thumbBytes, finalDurationSec, chapters, vttContent, qaSummary: videoQa } = renderResult;
     const durationSeconds = Math.max(1, Math.round(finalDurationSec));
     const slug = slugifyTitle(videoTitle || current.title || "video").slice(0, 44);
     const mp4FileName = `${slug}-${mode}-${theme.id}-${aspectRatio}.mp4`;
@@ -5562,6 +5653,7 @@ async function runVideoPipeline(opts: {
       sceneCount,
       ...(chapters.length > 0 ? { chapters } : {}),
       ...(driveUrl ? { driveUrl } : {}),
+      ...(videoQa ? { qa: videoQa } : {}),
       createdAt: completedAt,
     };
 

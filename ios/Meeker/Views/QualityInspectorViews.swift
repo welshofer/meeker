@@ -1,0 +1,700 @@
+import SwiftUI
+import MeekerCore
+
+// MARK: - Quality Telemetry Badges & Inspectors (Feature #5 & #4b)
+
+struct VisualQaPillBadge: View {
+    let qa: VisualQaSummary
+    var compact: Bool = false
+    var onTap: (() -> Void)? = nil
+
+    private var tint: Color {
+        if qa.score >= 88 { return MeekerTheme.sage }
+        if qa.score >= 78 { return TutorialStudioPalette.teal }
+        return Color.orange
+    }
+
+    private var iconName: String {
+        qa.needsPolish ? "wand.and.stars" : "checkmark.seal.fill"
+    }
+
+    private var text: String {
+        if compact {
+            return "QA \(qa.score)"
+        }
+        return qa.needsPolish ? "Polish \(qa.score)/100" : "PaperViz \(qa.score)"
+    }
+
+    var body: some View {
+        let pill = HStack(spacing: 4) {
+            Image(systemName: iconName)
+                .font(.caption2.weight(.bold))
+            Text(text)
+                .font(.caption2.monospacedDigit().weight(.bold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, compact ? 6.5 : 8)
+        .padding(.vertical, compact ? 2.5 : 3.5)
+        .background(tint.opacity(0.13), in: Capsule())
+        .overlay(
+            Capsule()
+                .stroke(tint.opacity(qa.needsPolish ? 0.45 : 0.22), lineWidth: 0.75)
+        )
+
+        if let onTap {
+            Button {
+                MeekerHaptics.lightTap()
+                onTap()
+            } label: {
+                pill
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Inspect visual quality score \(qa.score) out of 100")
+        } else {
+            pill
+        }
+    }
+}
+
+struct MathVerificationPillBadge: View {
+    let mathQa: TutorialMathVerificationSummary?
+    let verifiedFallback: Bool
+    var onTap: (() -> Void)? = nil
+
+    private var isVerified: Bool {
+        mathQa?.verified ?? verifiedFallback
+    }
+
+    private var labelText: String {
+        if let mathQa, mathQa.verified {
+            return mathQa.shortBadgeLabel
+        }
+        return "Verified"
+    }
+
+    var body: some View {
+        if isVerified {
+            let pill = HStack(spacing: 4) {
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.caption2.weight(.bold))
+                Text(labelText)
+                    .font(.caption2.monospacedDigit().weight(.bold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(TutorialStudioPalette.teal)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(TutorialStudioPalette.teal.opacity(0.13), in: Capsule())
+
+            if let onTap {
+                Button {
+                    MeekerHaptics.lightTap()
+                    onTap()
+                } label: {
+                    pill
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Inspect math verification summary")
+            } else {
+                pill
+            }
+        }
+    }
+}
+
+// MARK: - Reusable 4-Dimension PaperViz Rubric Card
+
+struct VisualQaRubricCard: View {
+    let title: String
+    let qa: VisualQaSummary
+    var compact: Bool = false
+
+    private var scoreTint: Color {
+        if qa.score >= 88 { return MeekerTheme.sage }
+        if qa.score >= 78 { return TutorialStudioPalette.teal }
+        return Color.orange
+    }
+
+    private var roundsLabel: String {
+        if let count = qa.auditedCount, count > 1 {
+            return "\(count) visuals · up to \(qa.rounds) \(qa.rounds == 1 ? "round" : "rounds")"
+        }
+        return qa.rounds <= 1 ? "Passed Round 1" : "\(qa.rounds) Critic rounds"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: compact ? 8 : 12) {
+            HStack(alignment: .center, spacing: 10) {
+                ZStack {
+                    Circle()
+                        .stroke(scoreTint.opacity(0.2), lineWidth: compact ? 4 : 5)
+                    Circle()
+                        .trim(from: 0, to: CGFloat(max(0, min(100, qa.score))) / 100.0)
+                        .stroke(scoreTint, style: StrokeStyle(lineWidth: compact ? 4 : 5, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                    Text("\(qa.score)")
+                        .font(compact ? .caption.monospacedDigit().bold() : .subheadline.monospacedDigit().bold())
+                        .foregroundStyle(scoreTint)
+                }
+                .frame(width: compact ? 38 : 48, height: compact ? 38 : 48)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(compact ? .caption.weight(.bold) : .subheadline.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    HStack(spacing: 6) {
+                        Text(qa.tierLabel)
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(scoreTint)
+                        Text("· \(roundsLabel)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let arch = qa.archetypeDisplayName {
+                        Text("Archetype: \(arch)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 4)
+            }
+
+            if let rubric = qa.rubric {
+                VStack(spacing: compact ? 5 : 7) {
+                    rubricRow(label: "Faithfulness", score: rubric.faithfulness, tint: scoreTint)
+                    rubricRow(label: "Readability", score: rubric.readability, tint: scoreTint)
+                    rubricRow(label: "Layout & Space", score: rubric.layout, tint: scoreTint)
+                    rubricRow(label: "Aesthetics", score: rubric.aesthetics, tint: scoreTint)
+                }
+            }
+
+            if let defects = qa.defects, !defects.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("CRITIC NOTES")
+                        .font(.caption2.weight(.bold))
+                        .tracking(0.6)
+                        .foregroundStyle(.secondary)
+                    ForEach(Array(defects.prefix(4).enumerated()), id: \.offset) { _, note in
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "info.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .padding(.top, 2)
+                            Text(note)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(compact ? 12 : 14)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(scoreTint.opacity(qa.needsPolish ? 0.35 : 0.14), lineWidth: 1)
+        )
+    }
+
+    private func rubricRow(label: String, score: Int, tint: Color) -> some View {
+        let clamped = max(0, min(25, score))
+        let ratio = CGFloat(clamped) / 25.0
+        let barColor: Color = clamped >= 22 ? MeekerTheme.sage : (clamped >= 18 ? tint : .orange)
+        return HStack(spacing: 8) {
+            Text(label)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 96, alignment: .leading)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.08))
+                    Capsule()
+                        .fill(barColor)
+                        .frame(width: max(4, geo.size.width * ratio))
+                }
+            }
+            .frame(height: 6)
+            Text("\(clamped)/25")
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundStyle(.primary.opacity(0.8))
+                .frame(width: 34, alignment: .trailing)
+        }
+    }
+}
+
+// MARK: - Generic Visual QA Inspector Sheet (Infographics, Slides, Video, Parallax)
+
+struct VisualQaInspectorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let title: String
+    let subtitle: String?
+    let qa: VisualQaSummary
+    var polishActionLabel: String? = nil
+    var onPolish: ((String?) async -> Void)? = nil
+
+    @State private var customDirection = ""
+    @State private var isPolishing = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    VisualQaRubricCard(title: title, qa: qa)
+
+                    if let onPolish {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Re-polish with PaperViz Critic")
+                                .font(.subheadline.weight(.bold))
+                            Text("Optionally guide the Stylist & Vision Critic (e.g., larger labels, cleaner whitespace, simpler icons).")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField("Optional visual direction…", text: $customDirection, axis: .vertical)
+                                .lineLimit(2...4)
+                                .padding(10)
+                                .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                            Button {
+                                isPolishing = true
+                                let dir = customDirection.trimmingCharacters(in: .whitespacesAndNewlines)
+                                Task {
+                                    await onPolish(dir.isEmpty ? nil : dir)
+                                    isPolishing = false
+                                    dismiss()
+                                }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    if isPolishing {
+                                        ProgressView().tint(.white)
+                                    } else {
+                                        Image(systemName: "wand.and.stars")
+                                    }
+                                    Text(isPolishing ? "Polishing Visual…" : (polishActionLabel ?? "Re-polish Visual"))
+                                        .font(.subheadline.weight(.bold))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(qa.needsPolish ? Color.orange : TutorialStudioPalette.teal, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isPolishing)
+                        }
+                        .padding(14)
+                        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                }
+                .padding(16)
+            }
+            .background(MeekerTheme.groupedBackground)
+            .navigationTitle("PaperViz Quality Report")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+// MARK: - Tutorial Quality & Diagram Polish Inspector (Features #4b & #5)
+
+struct TutorialQualityInspectorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let variant: TutorialVariant
+    let outline: TutorialGuideOutline?
+    let onRegenerateDiagram: (_ diagram: TutorialDiagramQaEntry, _ direction: String?) async throws -> Void
+
+    @State private var activePolishDiagramId: String?
+    @State private var polishDirectionText: String = ""
+    @State private var regeneratingDiagramId: String?
+    @State private var errorMessage: String?
+
+    private var effectiveMathQa: TutorialMathVerificationSummary? {
+        outline?.mathQa ?? variant.mathQa
+    }
+
+    private var effectiveVisualQa: VisualQaSummary? {
+        outline?.visualQa ?? variant.visualQa
+    }
+
+    private var diagrams: [TutorialDiagramQaEntry] {
+        outline?.diagrams ?? []
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    mathVerificationCard
+
+                    if let visualQa = effectiveVisualQa {
+                        VisualQaRubricCard(title: "Overall Tutorial Visual QA", qa: visualQa)
+                    }
+
+                    if !diagrams.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("CONCEPTUAL DIAGRAMS (\(diagrams.count))")
+                                .font(.caption2.weight(.bold))
+                                .tracking(0.8)
+                                .foregroundStyle(.secondary)
+
+                            ForEach(diagrams) { diag in
+                                diagramCard(diag)
+                            }
+                        }
+                    }
+
+                    if let errorMessage, !errorMessage.isEmpty {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+                .padding(16)
+            }
+            .background(MeekerTheme.groupedBackground)
+            .navigationTitle("Verification & Quality")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private var mathVerificationCard: some View {
+        let verified = effectiveMathQa?.verified ?? variant.verifiedMath
+        let tint: Color = verified ? MeekerTheme.sage : .secondary
+        let engineLabel: String = {
+            if let mq = effectiveMathQa {
+                if mq.codeExecutionUsed || mq.engine == "python_sympy" {
+                    return "Python / SymPy Symbolic Engine"
+                }
+                if mq.engine == "algebraic_review" {
+                    return "Structured Academic Verification"
+                }
+            }
+            return verified ? "Independent Verification" : "Standard Authoring"
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: verified ? "checkmark.seal.fill" : "doc.text.magnifyingglass")
+                    .font(.title3)
+                    .foregroundStyle(tint)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verified ? "Solutions Verified" : "Verification Status")
+                        .font(.subheadline.weight(.bold))
+                    Text(engineLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let mq = effectiveMathQa, mq.totalProblemCount > 0 {
+                    Text("\(mq.verifiedProblemCount)/\(mq.totalProblemCount)")
+                        .font(.subheadline.monospacedDigit().bold())
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(tint.opacity(0.12), in: Capsule())
+                }
+            }
+
+            if let summary = effectiveMathQa?.summary, !summary.isEmpty {
+                Text(summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(tint.opacity(0.22), lineWidth: 1)
+        )
+    }
+
+    private func diagramCard(_ diag: TutorialDiagramQaEntry) -> some View {
+        let isExpanded = activePolishDiagramId == diag.id
+        let isBusy = regeneratingDiagramId == diag.id
+        return VStack(alignment: .leading, spacing: 10) {
+            VisualQaRubricCard(
+                title: "\(diag.problemNumberLabel) · \(diag.title)",
+                qa: diag.qa,
+                compact: true
+            )
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("Optional direction (e.g. larger labels, clearer arrows)…", text: $polishDirectionText, axis: .vertical)
+                        .lineLimit(2...3)
+                        .padding(9)
+                        .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                    HStack(spacing: 8) {
+                        Button("Cancel") {
+                            activePolishDiagramId = nil
+                            polishDirectionText = ""
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+
+                        Spacer()
+
+                        Button {
+                            regeneratingDiagramId = diag.id
+                            errorMessage = nil
+                            let dir = polishDirectionText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            Task {
+                                do {
+                                    try await onRegenerateDiagram(diag, dir.isEmpty ? nil : dir)
+                                    activePolishDiagramId = nil
+                                    polishDirectionText = ""
+                                } catch {
+                                    errorMessage = error.localizedDescription
+                                }
+                                regeneratingDiagramId = nil
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isBusy {
+                                    ProgressView().controlSize(.mini).tint(.white)
+                                } else {
+                                    Image(systemName: "wand.and.stars")
+                                }
+                                Text(isBusy ? "Redrawing & Re-typesetting…" : "Run PaperViz Redraw")
+                                    .font(.caption.weight(.bold))
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(TutorialStudioPalette.teal, in: Capsule())
+                            .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBusy)
+                    }
+                }
+                .padding(.horizontal, 4)
+            } else {
+                Button {
+                    MeekerHaptics.lightTap()
+                    activePolishDiagramId = diag.id
+                    polishDirectionText = ""
+                } label: {
+                    Label(
+                        diag.qa.needsPolish ? "Re-polish Diagram (Recommended)" : "Redraw / Polish Diagram",
+                        systemImage: "wand.and.stars"
+                    )
+                    .font(.caption.weight(.bold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(
+                        (diag.qa.needsPolish ? Color.orange : TutorialStudioPalette.teal).opacity(0.14),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .foregroundStyle(diag.qa.needsPolish ? Color.orange : TutorialStudioPalette.teal)
+                }
+                .buttonStyle(.plain)
+                .disabled(regeneratingDiagramId != nil)
+            }
+        }
+    }
+}
+
+// MARK: - Spaced-Repetition Weak-Spot Drill Sheet (Feature #3)
+
+struct TutorialWeakSpotDrillSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let subjectName: String
+    let pool: TutorialWeakSpotPoolSummary
+    let defaultLearnerName: String?
+    let defaultCoachingMode: TutorialCoachingMode
+    let onLaunch: (
+        _ scope: TutorialWeakSpotDrillScope,
+        _ maxProblems: Int,
+        _ difficulty: TutorialPracticeDifficulty,
+        _ learnerName: String?,
+        _ coachingMode: TutorialCoachingMode
+    ) async -> Void
+
+    @State private var scope: TutorialWeakSpotDrillScope
+    @State private var maxProblems: Int = 6
+    @State private var difficulty: TutorialPracticeDifficulty = .same
+    @State private var learnerName: String
+    @State private var coachingMode: TutorialCoachingMode
+    @State private var isLaunching = false
+
+    init(
+        subjectName: String,
+        pool: TutorialWeakSpotPoolSummary,
+        defaultLearnerName: String?,
+        defaultCoachingMode: TutorialCoachingMode,
+        onLaunch: @escaping (
+            TutorialWeakSpotDrillScope,
+            Int,
+            TutorialPracticeDifficulty,
+            String?,
+            TutorialCoachingMode
+        ) async -> Void
+    ) {
+        self.subjectName = subjectName
+        self.pool = pool
+        self.defaultLearnerName = defaultLearnerName
+        self.defaultCoachingMode = defaultCoachingMode
+        self.onLaunch = onLaunch
+        let initialScope: TutorialWeakSpotDrillScope =
+            pool.variantWeakCount > 0
+                ? (pool.projectWeakCount > pool.variantWeakCount ? .project : .variant)
+                : (pool.projectWeakCount > 0 ? .project : .subject)
+        _scope = State(initialValue: initialScope)
+        _learnerName = State(initialValue: defaultLearnerName ?? "")
+        _coachingMode = State(initialValue: defaultCoachingMode)
+    }
+
+    private func count(for candidateScope: TutorialWeakSpotDrillScope) -> Int {
+        switch candidateScope {
+        case .variant: return pool.variantWeakCount
+        case .project: return pool.projectWeakCount
+        case .subject: return pool.subjectWeakCount
+        }
+    }
+
+    private var activePoolCount: Int {
+        count(for: scope)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color.orange.opacity(0.14))
+                                .frame(width: 44, height: 44)
+                            Image(systemName: "flame.fill")
+                                .font(.title3)
+                                .foregroundStyle(.orange)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Spaced-Repetition Mini-Exam")
+                                .font(.subheadline.weight(.bold))
+                            Text("Prioritizes Stuck items first and surfaces older Revisit topics using a forgetting-curve order — with fresh SymPy-verified numbers and a clean student worksheet.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("Weak-Spot Pool") {
+                    Picker("Source Scope", selection: $scope) {
+                        Text("This Tutorial (\(pool.variantWeakCount))").tag(TutorialWeakSpotDrillScope.variant)
+                        Text("This Project (\(pool.projectWeakCount))").tag(TutorialWeakSpotDrillScope.project)
+                        Text("All \(subjectName) Tutorials (\(pool.subjectWeakCount))").tag(TutorialWeakSpotDrillScope.subject)
+                    }
+                    .pickerStyle(.inline)
+
+                    if activePoolCount == 0 {
+                        Label(
+                            "No Stuck or Revisit items in this scope yet. Flag tricky problems in Problems & Mastery first.",
+                            systemImage: "info.circle"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    }
+                }
+
+                Section("Drill Length & Difficulty") {
+                    Picker("Target Session", selection: $maxProblems) {
+                        Text("Quick 10 min (up to 4)").tag(4)
+                        Text("Focused 15 min (up to 6)").tag(6)
+                        Text("Deep 25 min (up to 8)").tag(8)
+                    }
+                    .pickerStyle(.segmented)
+
+                    Picker("Difficulty", selection: $difficulty) {
+                        ForEach(TutorialPracticeDifficulty.allCases) { item in
+                            Text(item.label).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Section("Coaching Options") {
+                    Picker("Mode", selection: $coachingMode) {
+                        ForEach(TutorialCoachingMode.allCases) { item in
+                            Text(item.displayName).tag(item)
+                        }
+                    }
+                    TextField("Learner Name (optional)", text: $learnerName)
+                        .textInputAutocapitalization(.words)
+                        .autocorrectionDisabled()
+                }
+
+                Section {
+                    Button {
+                        isLaunching = true
+                        let trimmed = learnerName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Task {
+                            await onLaunch(
+                                scope,
+                                maxProblems,
+                                difficulty,
+                                trimmed.isEmpty ? nil : trimmed,
+                                coachingMode
+                            )
+                            isLaunching = false
+                            dismiss()
+                        }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if isLaunching {
+                                ProgressView().tint(.white)
+                            } else {
+                                Image(systemName: "flame.fill")
+                            }
+                            Text(isLaunching
+                                ? "Launching Weak-Spot Drill…"
+                                : "Build \(min(maxProblems, max(1, activePoolCount)))-Problem Weak-Spot Drill")
+                                .font(.headline)
+                            Spacer()
+                        }
+                    }
+                    .listRowBackground(activePoolCount > 0 ? Color.orange : Color.secondary.opacity(0.35))
+                    .foregroundStyle(.white)
+                    .disabled(isLaunching || activePoolCount == 0)
+                }
+            }
+            .navigationTitle("Drill Weak Spots")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.large])
+    }
+}

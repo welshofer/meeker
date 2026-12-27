@@ -44,7 +44,10 @@ import { emitDecisionTelemetry, gradeResearchSourcesWithDecisions, isDecisionsAp
 import { notifyUserJobCompletePush } from "./push-notifications";
 import { emitUserSyncEvent } from "./sync-events";
 import { synthesizeSpeechWav } from "./tts";
-import { runPaperVizPipeline } from "./paperviz-engine";
+import {
+  buildVisualQaSummaryFromPipeline,
+  runPaperVizPipeline,
+} from "./paperviz-engine";
 import { registerStudioJob, STUDIO_RENDER_SEMAPHORE, withRetry } from "../utils/resilience";
 
 export const WHITEPAPER_FAST_MODEL = process.env.GEMINI_MODEL || "gemini-4-hydrogen";
@@ -2555,6 +2558,7 @@ export async function materializeVisualAsset(
   try {
     let generated: { data: Buffer; mimeType: string; model: string };
     let finalPrompt = effectivePrompt;
+    let qaSummary: WhitePaperAsset["qa"] | undefined;
 
     if (brief.kind === "cover") {
       generated = await generateImageWithGoogleModel(
@@ -2636,6 +2640,7 @@ export async function materializeVisualAsset(
         model: paperViz.model,
       };
       finalPrompt = paperViz.styledPrompt;
+      qaSummary = buildVisualQaSummaryFromPipeline(paperViz, "paperviz");
     }
 
     const ext = generated.mimeType.includes("jpeg") || generated.mimeType.includes("jpg") ? "jpg"
@@ -2656,6 +2661,7 @@ export async function materializeVisualAsset(
         prompt: finalPrompt,
         model: generated.model,
         byteSize: generated.data.length,
+        ...(qaSummary ? { qa: qaSummary } : {}),
         createdAt: now,
       },
       blob: { assetId: brief.id, fileName, mimeType: generated.mimeType, data: generated.data },
@@ -3225,19 +3231,58 @@ export async function regenerateSingleWhitePaperAsset(opts: {
   const existing = report.assets[idx];
 
   const ai = createGenAIClient();
+  const cleanDirection = direction?.trim();
   const basePrompt = existing.prompt
     || `Publication-grade editorial ${existing.kind} titled "${existing.title}" for a white paper on "${report.title}". ${styleArtDirection(report.style)}`;
-  const prompt = direction?.trim()
-    ? `${basePrompt}\n\nAdditional art direction from editor: ${direction.trim()}`
+  const prompt = cleanDirection
+    ? `${basePrompt}\n\nAdditional art direction from editor: ${cleanDirection}`
     : `${basePrompt}\n\nProduce a fresh, crisp, visually distinct editorial take with high legibility.`;
 
   const preferred = existing.kind === "diagram" ? WHITEPAPER_DIAGRAM_MODEL : WHITEPAPER_IMAGE_MODEL;
   const regenAspect: GoogleImageAspectRatio = existing.kind === "cover" ? "16:9" : "3:2";
-  const generated = await generateImageWithGoogleModel(ai, prompt, preferred, regenAspect, "2K", {
-    thinkingLevel: "HIGH",
+  const theme = resolveVisualTheme(undefined, report.style);
+  const surfaceRule = existing.kind === "cover"
+    ? "Full-bleed 16:9 editorial cover artwork with strong focal composition and ZERO baked-in text, letters, numbers, or watermarks."
+    : "Pure seamless #FFFFFF paper background with zero outer card borders, crisp high-contrast typography, and generous whitespace.";
+
+  const paperViz = await runPaperVizPipeline({
+    ai,
+    title: existing.title,
+    communicativeIntent: cleanDirection
+      ? `${existing.caption || existing.title}. Editor direction: ${cleanDirection}`
+      : (existing.caption || existing.title),
+    draftPrompt: prompt,
+    palette: {
+      canvasHex: "#FFFFFF",
+      surfaceHex: theme.surfaceBgHex,
+      inkHex: theme.inkHex,
+      accentHex: theme.accentHex,
+      secondaryHex: theme.secondaryHex,
+      mutedHex: theme.mutedInkHex,
+      isDark: false,
+      styleName: theme.name,
+    },
+    surfaceRule,
+    aspectRatio: regenAspect,
+    mode: existing.kind === "cover"
+      ? "cover"
+      : existing.kind === "infographic"
+        ? "infographic"
+        : "diagram",
+    runPlanner: false,
+    runStylist: existing.kind !== "cover",
+    maxCriticRounds: 2,
+    earlyStopScore: 88,
+    fastModel: WHITEPAPER_FAST_MODEL,
+    renderImage: async ({ prompt: renderPrompt, referenceImage }) =>
+      generateImageWithGoogleModel(ai, renderPrompt, preferred, regenAspect, "2K", {
+        thinkingLevel: "HIGH",
+        ...(referenceImage ? { referenceImages: [referenceImage] } : {}),
+      }),
   });
-  const ext = generated.mimeType.includes("jpeg") || generated.mimeType.includes("jpg") ? "jpg"
-    : generated.mimeType.includes("webp") ? "webp" : "png";
+
+  const ext = paperViz.mimeType.includes("jpeg") || paperViz.mimeType.includes("jpg") ? "jpg"
+    : paperViz.mimeType.includes("webp") ? "webp" : "png";
   const oldFileName = existing.fileName;
   const newFileName = existing.id === "cover"
     ? `cover.${ext}`
@@ -3246,17 +3291,18 @@ export async function regenerateSingleWhitePaperAsset(opts: {
   await store.saveWhitePaperAssetBlob(userId, reportId, {
     assetId: existing.id,
     fileName: newFileName,
-    mimeType: generated.mimeType,
-    data: generated.data,
+    mimeType: paperViz.mimeType,
+    data: paperViz.data,
   });
 
   const nextAsset: WhitePaperAsset = {
     ...existing,
     fileName: newFileName,
-    mimeType: generated.mimeType,
-    prompt,
-    model: generated.model,
-    byteSize: generated.data.length,
+    mimeType: paperViz.mimeType,
+    prompt: paperViz.styledPrompt,
+    model: paperViz.model,
+    byteSize: paperViz.data.length,
+    qa: buildVisualQaSummaryFromPipeline(paperViz, "paperviz"),
     createdAt: new Date().toISOString(),
   };
 

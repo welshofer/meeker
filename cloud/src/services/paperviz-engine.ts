@@ -21,6 +21,7 @@ import { promisify } from "node:util";
 import { ThinkingLevel, type GoogleGenAI } from "@google/genai";
 import { cleanJsonString } from "../utils/server-utils";
 import { withRetry } from "../utils/resilience";
+import type { VisualQaSummary } from "../types";
 
 const execFileAsync = promisify(execFile);
 const RSVG_CONVERT_BIN = process.env.RSVG_CONVERT_PATH || "rsvg-convert";
@@ -864,7 +865,145 @@ export async function runPaperVizPipeline(opts: {
   };
 }
 
-// ---- 7. Optional Deterministic SVG Plot Raster Vision QA -------------------
+// ---- 7. QA Telemetry Summaries & Deterministic SVG Plot Vision QA ----------
+
+export function buildVisualQaSummaryFromPipeline(
+  result: PaperVizPipelineResult,
+  engine = "paperviz",
+): VisualQaSummary {
+  const bestCritique = result.critiqueHistory.reduce<PaperVizCriticResult | undefined>(
+    (best, cur) => (!best || cur.score >= best.score ? cur : best),
+    undefined,
+  );
+  const defects = (bestCritique?.defects || []).filter(Boolean).slice(0, 6);
+  return {
+    score: Math.max(0, Math.min(100, Math.round(result.finalScore))),
+    passed: result.passedCritic,
+    rounds: Math.max(1, result.roundsExecuted),
+    archetypeId: result.archetypeId,
+    ...(bestCritique?.rubric ? { rubric: { ...bestCritique.rubric } } : {}),
+    ...(defects.length > 0 ? { defects } : {}),
+    engine,
+    auditedCount: 1,
+    lowScoreCount: result.finalScore < 85 ? 1 : 0,
+    auditedAt: new Date().toISOString(),
+  };
+}
+
+export function buildVisualQaSummaryFromCritique(
+  critique: PaperVizCriticResult,
+  opts?: { rounds?: number; archetypeId?: string; engine?: string },
+): VisualQaSummary {
+  const defects = (critique.defects || []).filter(Boolean).slice(0, 6);
+  return {
+    score: Math.max(0, Math.min(100, Math.round(critique.score))),
+    passed: critique.pass,
+    rounds: Math.max(1, opts?.rounds ?? 1),
+    ...(opts?.archetypeId ? { archetypeId: opts.archetypeId } : {}),
+    rubric: { ...critique.rubric },
+    ...(defects.length > 0 ? { defects } : {}),
+    engine: opts?.engine || "paperviz",
+    auditedCount: 1,
+    lowScoreCount: critique.score < 85 ? 1 : 0,
+    auditedAt: new Date().toISOString(),
+  };
+}
+
+export function aggregateVisualQaSummaries(
+  items: Array<VisualQaSummary | null | undefined>,
+  engine = "paperviz",
+): VisualQaSummary | undefined {
+  const valid = items.filter((item): item is VisualQaSummary => Boolean(item && Number.isFinite(item.score)));
+  if (valid.length === 0) return undefined;
+  const totalAudited = valid.reduce((sum, item) => sum + Math.max(1, item.auditedCount ?? 1), 0);
+  const weightedScore = valid.reduce((sum, item) => sum + item.score * Math.max(1, item.auditedCount ?? 1), 0);
+  const avgScore = Math.max(0, Math.min(100, Math.round(weightedScore / totalAudited)));
+  const maxRounds = valid.reduce((max, item) => Math.max(max, Math.max(1, item.rounds || 1)), 1);
+  const lowScoreCount = valid.reduce(
+    (sum, item) => sum + (item.lowScoreCount !== undefined ? item.lowScoreCount : (item.score < 85 ? 1 : 0)),
+    0,
+  );
+
+  const rubricItems = valid.filter(item => Boolean(item.rubric));
+  const rubric = rubricItems.length > 0
+    ? {
+        faithfulness: Math.round(rubricItems.reduce((s, i) => s + (i.rubric?.faithfulness ?? 0), 0) / rubricItems.length),
+        readability: Math.round(rubricItems.reduce((s, i) => s + (i.rubric?.readability ?? 0), 0) / rubricItems.length),
+        layout: Math.round(rubricItems.reduce((s, i) => s + (i.rubric?.layout ?? 0), 0) / rubricItems.length),
+        aesthetics: Math.round(rubricItems.reduce((s, i) => s + (i.rubric?.aesthetics ?? 0), 0) / rubricItems.length),
+      }
+    : undefined;
+
+  const defectSet = new Set<string>();
+  for (const item of valid) {
+    for (const d of item.defects || []) {
+      const clean = d.trim();
+      if (clean && defectSet.size < 6) defectSet.add(clean);
+    }
+  }
+  const defects = Array.from(defectSet);
+  const primaryArchetype = valid.length === 1 ? valid[0].archetypeId : undefined;
+
+  return {
+    score: avgScore,
+    passed: avgScore >= 82 && lowScoreCount === 0,
+    rounds: maxRounds,
+    ...(primaryArchetype ? { archetypeId: primaryArchetype } : {}),
+    ...(rubric ? { rubric } : {}),
+    ...(defects.length > 0 ? { defects } : {}),
+    engine,
+    auditedCount: totalAudited,
+    lowScoreCount,
+    auditedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Deterministic SVG layout recovery when Vision QA flags edge clipping or crowded/overlapping labels.
+ * Expands the SVG viewBox padding cleanly with a matching backdrop rect and injects subtle halo
+ * styling on dense `<text>` annotations so text stays razor-sharp over curves and grid lines.
+ */
+export function recoverSvgMarginsAndTypography(
+  svg: string,
+  defects: string[],
+  backdropHex = "#FFFFFF",
+): string {
+  if (!svg || !svg.includes("<svg")) return svg;
+  const defectText = defects.join(" ").toLowerCase();
+  const hasClipping = /clip|cut\s*off|truncat|edge|margin|border|outside|overflow|cropped/.test(defectText);
+  const hasOverlap = /overlap|crowd|collid|cramp|dense|clutter|legib|readab|touch/.test(defectText);
+  let out = svg;
+
+  // Always expand outer breathing margin slightly on recovery (more generously when clipping is flagged)
+  const vbMatch = out.match(/viewBox="(\s*-?[\d.]+)\s+(-?[\d.]+)\s+([\d.]+)\s+([\d.]+)\s*"/i);
+  if (vbMatch) {
+    const vx = Number(vbMatch[1]);
+    const vy = Number(vbMatch[2]);
+    const vw = Number(vbMatch[3]);
+    const vh = Number(vbMatch[4]);
+    if (Number.isFinite(vx) && Number.isFinite(vy) && vw > 40 && vh > 40) {
+      const padX = Math.round(vw * (hasClipping ? 0.055 : 0.03));
+      const padY = Math.round(vh * (hasClipping ? 0.065 : 0.035));
+      const nextVx = vx - padX;
+      const nextVy = vy - padY;
+      const nextVw = vw + padX * 2;
+      const nextVh = vh + padY * 2;
+      out = out.replace(vbMatch[0], `viewBox="${nextVx} ${nextVy} ${nextVw} ${nextVh}"`);
+      const safeBg = /^#[0-9a-fA-F]{6}$/.test(backdropHex) ? backdropHex : "#FFFFFF";
+      const bgRect = `<rect x="${nextVx}" y="${nextVy}" width="${nextVw}" height="${nextVh}" fill="${safeBg}" data-pvqa-pad="1"/>`;
+      out = out.replace(/(<svg\b[^>]*>)/i, `$1${bgRect}`);
+    }
+  }
+
+  // Inject crisp text-halo CSS when overlap/legibility issues are flagged
+  if (hasOverlap && !out.includes("data-pvqa-halo")) {
+    const safeHalo = /^#[0-9a-fA-F]{6}$/.test(backdropHex) ? backdropHex : "#FFFFFF";
+    const styleBlock = `<style data-pvqa-halo="1">text{paint-order:stroke fill;stroke:${safeHalo};stroke-width:2.4px;stroke-linejoin:round;}</style>`;
+    out = out.replace(/(<svg\b[^>]*>)/i, `$1${styleBlock}`);
+  }
+
+  return out;
+}
 
 export async function rasterizeSvgForVisionQA(svg: string, widthPx = 960): Promise<Buffer | null> {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "meeker-pvqa-"));
@@ -897,10 +1036,78 @@ export async function auditDeterministicPlotSvg(opts: {
     imageMimeType: "image/png",
     title: opts.title,
     communicativeIntent: opts.communicativeIntent,
-    surfaceRule: "Crisp white coordinate grid with zero overlapping point labels, axis labels, or clipped legends.",
+    surfaceRule: "Crisp coordinate grid or publication chart with zero overlapping point labels, axis labels, or clipped legends.",
     mode: "tutorial_diagram",
     model: opts.model || process.env.GEMINI_MODEL || "gemini-4-hydrogen",
   });
+}
+
+export async function auditAndRecoverPlotSvg(opts: {
+  ai: GoogleGenAI;
+  svg: string;
+  title: string;
+  communicativeIntent: string;
+  backdropHex?: string;
+  passThreshold?: number;
+  model?: string;
+}): Promise<{ svg: string; qa?: VisualQaSummary; recovered: boolean }> {
+  const threshold = opts.passThreshold ?? 82;
+  try {
+    const firstCritique = await auditDeterministicPlotSvg({
+      ai: opts.ai,
+      svg: opts.svg,
+      title: opts.title,
+      communicativeIntent: opts.communicativeIntent,
+      model: opts.model,
+    });
+    if (!firstCritique) {
+      return { svg: opts.svg, recovered: false };
+    }
+    if (firstCritique.score >= threshold) {
+      return {
+        svg: opts.svg,
+        qa: buildVisualQaSummaryFromCritique(firstCritique, { rounds: 1, engine: "svg_vision_qa" }),
+        recovered: false,
+      };
+    }
+
+    const recoveredSvg = recoverSvgMarginsAndTypography(
+      opts.svg,
+      firstCritique.defects || [],
+      opts.backdropHex || "#FFFFFF",
+    );
+    if (recoveredSvg === opts.svg) {
+      return {
+        svg: opts.svg,
+        qa: buildVisualQaSummaryFromCritique(firstCritique, { rounds: 1, engine: "svg_vision_qa" }),
+        recovered: false,
+      };
+    }
+
+    const secondCritique = await auditDeterministicPlotSvg({
+      ai: opts.ai,
+      svg: recoveredSvg,
+      title: opts.title,
+      communicativeIntent: opts.communicativeIntent,
+      model: opts.model,
+    });
+    if (secondCritique && secondCritique.score >= firstCritique.score) {
+      return {
+        svg: recoveredSvg,
+        qa: buildVisualQaSummaryFromCritique(secondCritique, { rounds: 2, engine: "svg_vision_qa" }),
+        recovered: true,
+      };
+    }
+
+    return {
+      svg: recoveredSvg,
+      qa: buildVisualQaSummaryFromCritique(firstCritique, { rounds: 2, engine: "svg_vision_qa" }),
+      recovered: true,
+    };
+  } catch (err: any) {
+    console.warn(`[paperviz-engine] SVG Vision QA skipped for "${opts.title}":`, String(err?.message || err).slice(0, 140));
+    return { svg: opts.svg, recovered: false };
+  }
 }
 
 // ---- 8. Offline Self-Check -------------------------------------------------
@@ -1003,6 +1210,24 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     });
     assert.equal(regressionRes.data.toString("utf8"), "tcp-r1", "Pipeline must never regress to a lower-scoring round");
     assert.equal(regressionRes.finalScore, 84);
+
+    // 5. QA summary & aggregation helpers + deterministic SVG margin/halo recovery
+    const qaEarly = buildVisualQaSummaryFromPipeline(earlyRes);
+    assert.equal(qaEarly.score, 94);
+    assert.equal(qaEarly.passed, true);
+    assert.equal(qaEarly.lowScoreCount, 0);
+    const qaReg = buildVisualQaSummaryFromPipeline(regressionRes);
+    assert.equal(qaReg.score, 84);
+    assert.equal(qaReg.lowScoreCount, 1);
+    const agg = aggregateVisualQaSummaries([qaEarly, qaReg]);
+    assert.ok(agg && agg.score === 89 && agg.auditedCount === 2 && agg.lowScoreCount === 1);
+    assert.ok(agg.rubric && agg.rubric.faithfulness === 23);
+
+    const sampleSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360"><text x="10" y="20">y = 2x</text></svg>`;
+    const recoveredSvg = recoverSvgMarginsAndTypography(sampleSvg, ["Clipped axis label on right edge", "Overlapping point labels"], "#FFFFFF");
+    assert.ok(recoveredSvg.includes("data-pvqa-pad=\"1\""), "Recovery must pad viewBox when clipping is reported");
+    assert.ok(recoveredSvg.includes("data-pvqa-halo=\"1\""), "Recovery must inject text halo when overlap is reported");
+    assert.ok(!recoveredSvg.includes('viewBox="0 0 640 360"'), "viewBox must expand symmetrically on recovery");
 
     console.log("paperviz-engine self-check ✓");
   })().catch(err => {

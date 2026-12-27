@@ -67,7 +67,13 @@ import {
   WHITEPAPER_IMAGE_MODEL,
 } from "./whitepaper";
 import { hydrateFallbackWhitePaperReport, rasterizeSvgToPng, type FallbackWhitePaperSeed } from "./whitepaper-extras";
-import { runPaperVizPipeline } from "./paperviz-engine";
+import {
+  aggregateVisualQaSummaries,
+  auditAndRecoverPlotSvg,
+  buildVisualQaSummaryFromPipeline,
+  runPaperVizPipeline,
+} from "./paperviz-engine";
+import type { VisualQaSummary } from "../types";
 import { cleanRgbaPngBuffer, inspectPngAlpha } from "./parallax-studio";
 import {
   gdriveEnsureFolder,
@@ -3027,12 +3033,13 @@ async function materializeSlideImages(opts: {
   theme?: SlideTheme;
   publicBaseUrl: string;
   onVisualProgress?: (done: number, total: number, label: string) => Promise<void>;
-}): Promise<{ imagesBySlideId: Map<string, MaterializedSlideImage>; createdTokens: string[]; createdAssetIds: string[] }> {
+}): Promise<{ imagesBySlideId: Map<string, MaterializedSlideImage>; createdTokens: string[]; createdAssetIds: string[]; qaSummary?: VisualQaSummary }> {
   const { ai, store, userId, report, storyboard, style, brandKit, visualTheme, publicBaseUrl, onVisualProgress } = opts;
   const visualSlides = storyboard.slides.filter(s => Boolean(s.visual));
   const imagesBySlideId = new Map<string, MaterializedSlideImage>();
   const createdTokens: string[] = [];
   const createdAssetIds: string[] = [];
+  const qaSummaries: VisualQaSummary[] = [];
   if (!visualSlides.length) return { imagesBySlideId, createdTokens, createdAssetIds };
 
   const runNonce = crypto.randomBytes(4).toString("hex");
@@ -3072,7 +3079,7 @@ async function materializeSlideImages(opts: {
         // Path A: On-demand bespoke vector SVG chart -> 2400px theme-matched borderless PNG
         // Omit redundant Google Slides caption/source band because the SVG chart already renders its own title, subtitle, and source footer!
         if (directive.source === "render_chart" && directive.chartSpec) {
-          const svgStr = renderPublicationChartSVG(
+          let svgStr = renderPublicationChartSVG(
             { ...directive.chartSpec, sourceNote: directive.chartSpec.sourceNote || sourceNote },
             style,
             {
@@ -3083,6 +3090,17 @@ async function materializeSlideImages(opts: {
               slide: slideChartOptions(theme, slide.title, slide.layout === "full_visual_showcase"),
             },
           );
+          const svgQa = await auditAndRecoverPlotSvg({
+            ai,
+            svg: svgStr,
+            title: directive.chartSpec.title || slide.title,
+            communicativeIntent: `${slide.title}${slide.subtitle ? ` — ${slide.subtitle}` : ""}`,
+            backdropHex: theme.canvasBgHex,
+            passThreshold: 82,
+            model: WHITEPAPER_FAST_MODEL,
+          });
+          svgStr = svgQa.svg;
+          if (svgQa.qa) qaSummaries.push(svgQa.qa);
           const png = await rasterizeSvgToPng(Buffer.from(svgStr, "utf8"), 2400);
           if (png && png.length > 500) {
             finalData = png;
@@ -3223,6 +3241,7 @@ async function materializeSlideImages(opts: {
                 ),
             });
             gen = { data: pvCutout.data, mimeType: pvCutout.mimeType };
+            qaSummaries.push(buildVisualQaSummaryFromPipeline(pvCutout, "paperviz"));
 
             try {
               const targetDims = getCutoutTargetDims(aspectRatio);
@@ -3293,6 +3312,7 @@ async function materializeSlideImages(opts: {
               },
             });
             gen = { data: pvRendered.data, mimeType: pvRendered.mimeType };
+            qaSummaries.push(buildVisualQaSummaryFromPipeline(pvRendered, "paperviz"));
           }
 
           const ext = preserveAlpha
@@ -3378,7 +3398,8 @@ async function materializeSlideImages(opts: {
     Array.from({ length: Math.min(MAX_VISUAL_CONCURRENCY, visualSlides.length) }, () => worker()),
   );
 
-  return { imagesBySlideId, createdTokens, createdAssetIds };
+  const qaSummary = aggregateVisualQaSummaries(qaSummaries, "paperviz");
+  return { imagesBySlideId, createdTokens, createdAssetIds, qaSummary };
 }
 
 // ---- 6. Stage 3: Pixel-Exact Native Google Slides API v1 Layout Renderer ---
@@ -4852,6 +4873,7 @@ export function buildNextSlidesVariants(opts: {
   deckMode: SlideDeckMode;
   slideCount?: number;
   narrativeArcName?: string;
+  qa?: VisualQaSummary;
   createdAt: string;
 }): SlidesVariant[] {
   const { latest, priorMeta } = opts;
@@ -4897,6 +4919,7 @@ export function buildNextSlidesVariants(opts: {
     deckMode: opts.deckMode,
     ...(opts.slideCount !== undefined ? { slideCount: opts.slideCount } : {}),
     ...(opts.narrativeArcName ? { narrativeArcName: opts.narrativeArcName } : {}),
+    ...(opts.qa ? { qa: opts.qa } : {}),
     createdAt: opts.createdAt,
   };
 
@@ -5515,7 +5538,7 @@ async function runGoogleSlidesPipeline(opts: {
     ) {
       return;
     }
-    const { imagesBySlideId, createdTokens, createdAssetIds } = await materializeSlideImages({
+    const { imagesBySlideId, createdTokens, createdAssetIds, qaSummary: slidesVisualQa } = await materializeSlideImages({
       ai,
       store,
       userId,
@@ -5741,6 +5764,7 @@ async function runGoogleSlidesPipeline(opts: {
       deckMode,
       slideCount: totalSlides,
       narrativeArcName: storyboard.narrativeArcName,
+      ...(slidesVisualQa ? { qa: slidesVisualQa } : {}),
       createdAt: now,
     });
     await checkpoint(

@@ -18,6 +18,7 @@ import type {
   ParallaxStorySceneMeta,
   ParallaxStoryVariant,
   ReportStyle,
+  VisualQaSummary,
   WhitePaperParallaxStoryStatus,
   WhitePaperReport,
 } from "../types";
@@ -35,6 +36,11 @@ import {
   WHITEPAPER_FAST_MODEL,
   WHITEPAPER_IMAGE_MODEL,
 } from "./whitepaper";
+import {
+  aggregateVisualQaSummaries,
+  buildVisualQaSummaryFromPipeline,
+  runPaperVizPipeline,
+} from "./paperviz-engine";
 import {
   getVisualThemeById,
   normalizeVisualThemeId,
@@ -991,25 +997,55 @@ async function runParallaxStoryPipeline(opts: {
         return null;
       }
 
-      // 2a. Generate opaque z-scene plates with 2-way bounded concurrency
+      // 2a. Generate opaque z-scene plates with 2-way bounded concurrency + PaperViz Vision Critic
       let platesDone = 0;
+      const storyQaEntries: VisualQaSummary[] = [];
       const renderedPlates = await runWithConcurrency(plan.scenes, 2, async (scene) => {
         if (isSuperseded()) return null;
         reg.touch();
-        const rawPlate = await withRetry(
-          () => generateImageWithGoogleModel(
-            ai,
-            scene.scenePrompt,
-            WHITEPAPER_IMAGE_MODEL,
-            "16:9",
-            "2K",
-            { background: "OPAQUE", outputMimeType: "image/png" },
-          ),
-          { maxAttempts: 2, baseDelayMs: 1200, label: `parallax-scene-${scene.index}` },
-        );
+        const pvPlate = await runPaperVizPipeline({
+          ai,
+          title: scene.title,
+          communicativeIntent: `${scene.kicker}: ${scene.title} — ${scene.body.slice(0, 180)}`,
+          draftPrompt: scene.scenePrompt,
+          palette: {
+            canvasHex: theme.canvasBgHex,
+            surfaceHex: theme.surfaceBgHex,
+            inkHex: theme.inkHex,
+            accentHex: scene.accentHex || theme.accentHex,
+            secondaryHex: theme.secondaryHex,
+            isDark: scene.inkTone === "light",
+            styleName: theme.name,
+          },
+          surfaceRule: "Full-bleed 16:9 cinematic backdrop plate with clean atmospheric negative space for foreground overlay and ZERO baked-in text, letters, numbers, borders, or watermarks.",
+          aspectRatio: "16:9",
+          mode: "cover",
+          runPlanner: false,
+          runStylist: false,
+          maxCriticRounds: 2,
+          earlyStopScore: 85,
+          fastModel: WHITEPAPER_FAST_MODEL,
+          renderImage: async ({ prompt, referenceImage }) =>
+            withRetry(
+              () => generateImageWithGoogleModel(
+                ai,
+                prompt,
+                WHITEPAPER_IMAGE_MODEL,
+                "16:9",
+                "2K",
+                {
+                  background: "OPAQUE",
+                  outputMimeType: "image/png",
+                  ...(referenceImage ? { referenceImages: [referenceImage] } : {}),
+                },
+              ),
+              { maxAttempts: 2, baseDelayMs: 1200, label: `parallax-scene-${scene.index}` },
+            ),
+        });
+        storyQaEntries.push(buildVisualQaSummaryFromPipeline(pvPlate, "paperviz"));
 
         const sceneAssetId = `pstory-${variantId}-s${scene.index}-scene`;
-        const jpegBuf = await encodeOpaqueJpegBuffer(rawPlate.data, {
+        const jpegBuf = await encodeOpaqueJpegBuffer(pvPlate.data, {
           width: 1920,
           height: 1080,
           quality: 3,
@@ -1025,15 +1061,15 @@ async function runParallaxStoryPipeline(opts: {
         const pct = 24 + Math.round((platesDone / plan.scenes.length) * 28);
         await checkpoint(
           "rendering",
-          `Rendered scene plate ${platesDone}/${plan.scenes.length}...`,
+          `Rendered & QA-checked scene plate ${platesDone}/${plan.scenes.length}...`,
           pct,
         );
 
         return {
           scene,
           sceneAssetId,
-          refData: rawPlate.data,
-          refMimeType: rawPlate.mimeType || "image/png",
+          refData: pvPlate.data,
+          refMimeType: pvPlate.mimeType || "image/png",
         };
       });
 
@@ -1051,21 +1087,66 @@ async function runParallaxStoryPipeline(opts: {
           layerPrompt: string,
         ): Promise<string | undefined> => {
           try {
-            const generated = await withRetry(
-              () => generateImageWithGoogleModel(
-                ai,
-                layerPrompt,
-                WHITEPAPER_IMAGE_MODEL,
-                "16:9",
-                "2K",
-                {
-                  background: "TRANSPARENT",
-                  outputMimeType: "image/png",
-                  referenceImages: [{ data: plate.refData, mimeType: plate.refMimeType }],
-                },
-              ),
-              { maxAttempts: 2, baseDelayMs: 1200, label: `parallax-${layerRole}-${plate.scene.index}` },
-            );
+            const generated = layerRole === "near"
+              ? await (async () => {
+                  const pvCutout = await runPaperVizPipeline({
+                    ai,
+                    title: `${plate.scene.title} (${layerRole} cutout)`,
+                    communicativeIntent: `Isolated foreground subject cutout for "${plate.scene.title}" floating over a 2.5D parallax backdrop`,
+                    draftPrompt: layerPrompt,
+                    palette: {
+                      canvasHex: theme.canvasBgHex,
+                      inkHex: theme.inkHex,
+                      accentHex: plate.scene.accentHex || theme.accentHex,
+                      secondaryHex: theme.secondaryHex,
+                      isDark: plate.scene.inkTone === "light",
+                      styleName: theme.name,
+                    },
+                    surfaceRule: "Isolated crisp silhouette on a pure transparent alpha background with zero rectangular border, zero floor shadow, and ZERO text, letters, numbers, or watermarks.",
+                    aspectRatio: "16:9",
+                    mode: "cover",
+                    runPlanner: false,
+                    runStylist: false,
+                    maxCriticRounds: 2,
+                    earlyStopScore: 84,
+                    fastModel: WHITEPAPER_FAST_MODEL,
+                    renderImage: async ({ prompt, referenceImage }) =>
+                      withRetry(
+                        () => generateImageWithGoogleModel(
+                          ai,
+                          prompt,
+                          WHITEPAPER_IMAGE_MODEL,
+                          "16:9",
+                          "2K",
+                          {
+                            background: "TRANSPARENT",
+                            outputMimeType: "image/png",
+                            referenceImages: referenceImage
+                              ? [{ data: plate.refData, mimeType: plate.refMimeType }, referenceImage]
+                              : [{ data: plate.refData, mimeType: plate.refMimeType }],
+                          },
+                        ),
+                        { maxAttempts: 2, baseDelayMs: 1200, label: `parallax-${layerRole}-${plate.scene.index}` },
+                      ),
+                  });
+                  storyQaEntries.push(buildVisualQaSummaryFromPipeline(pvCutout, "paperviz"));
+                  return { data: pvCutout.data, mimeType: pvCutout.mimeType };
+                })()
+              : await withRetry(
+                  () => generateImageWithGoogleModel(
+                    ai,
+                    layerPrompt,
+                    WHITEPAPER_IMAGE_MODEL,
+                    "16:9",
+                    "2K",
+                    {
+                      background: "TRANSPARENT",
+                      outputMimeType: "image/png",
+                      referenceImages: [{ data: plate.refData, mimeType: plate.refMimeType }],
+                    },
+                  ),
+                  { maxAttempts: 2, baseDelayMs: 1200, label: `parallax-${layerRole}-${plate.scene.index}` },
+                );
 
             const cleaned = await cleanRgbaPngBuffer(generated.data, {
               width: 1920,
@@ -1131,16 +1212,17 @@ async function runParallaxStoryPipeline(opts: {
         );
       }
 
-      return finalScenes;
+      return { scenes: finalScenes, qa: aggregateVisualQaSummaries(storyQaEntries, "paperviz") };
     });
 
-    if (!builtScenes || builtScenes.length === 0 || isSuperseded()) return;
+    if (!builtScenes || builtScenes.scenes.length === 0 || isSuperseded()) return;
+    const { scenes: renderedStoryScenes, qa: storyQa } = builtScenes;
 
     // Stage 4: Persist variant, evict oldest variants beyond cap (6), notify user
     const latestBeforeComplete = (await store.getWhitePaperReport(userId, current.id)) || current;
     const completedAt = new Date().toISOString();
-    const layerCount = builtScenes.reduce((sum, s) => sum + s.planeCount, 0);
-    const thumbnailAssetId = builtScenes[0]?.sceneAssetId;
+    const layerCount = renderedStoryScenes.reduce((sum, s) => sum + s.planeCount, 0);
+    const thumbnailAssetId = renderedStoryScenes[0]?.sceneAssetId;
 
     const newVariant: ParallaxStoryVariant = {
       id: variantId,
@@ -1149,10 +1231,11 @@ async function runParallaxStoryPipeline(opts: {
       style,
       visualThemeId: theme.id,
       visualThemeName: theme.name,
-      sceneCount: builtScenes.length,
+      sceneCount: renderedStoryScenes.length,
       layerCount,
-      scenes: builtScenes,
+      scenes: renderedStoryScenes,
       ...(thumbnailAssetId ? { thumbnailAssetId } : {}),
+      ...(storyQa ? { qa: storyQa } : {}),
       createdAt: completedAt,
     };
 
@@ -1166,7 +1249,7 @@ async function runParallaxStoryPipeline(opts: {
       );
     }
 
-    const readyStage = `${theme.shortName} 2.5D story ready (${builtScenes.length} scenes · ${layerCount} depth planes)`;
+    const readyStage = `${theme.shortName} 2.5D story ready (${renderedStoryScenes.length} scenes · ${layerCount} depth planes)`;
     await checkpoint("completed", readyStage, 100, {
       parallaxStoryTitle: newVariant.title,
       parallaxStorySceneCount: newVariant.sceneCount,
@@ -1178,7 +1261,7 @@ async function runParallaxStoryPipeline(opts: {
     });
 
     console.log(
-      `[parallax-studio] Completed 2.5D story for ${current.id}: variant=${variantId}, theme=${theme.id}, scenes=${builtScenes.length}, planes=${layerCount}`,
+      `[parallax-studio] Completed 2.5D story for ${current.id}: variant=${variantId}, theme=${theme.id}, scenes=${renderedStoryScenes.length}, planes=${layerCount}`,
     );
 
     emitAdkEvent(
@@ -1188,7 +1271,7 @@ async function runParallaxStoryPipeline(opts: {
         content: {
           role: "model",
           parts: [{
-            text: `Created ${theme.name} 2.5D Parallax Story "${newVariant.title}" (${builtScenes.length} scenes, ${layerCount} depth planes)`,
+            text: `Created ${theme.name} 2.5D Parallax Story "${newVariant.title}" (${renderedStoryScenes.length} scenes, ${layerCount} depth planes)`,
           }],
         },
         actions: createEventActions({
@@ -1197,7 +1280,7 @@ async function runParallaxStoryPipeline(opts: {
             variantId,
             visualThemeId: theme.id,
             visualThemeName: theme.name,
-            sceneCount: builtScenes.length,
+            sceneCount: renderedStoryScenes.length,
             layerCount,
             variantCount: nextVariants.length,
           },
@@ -1209,7 +1292,7 @@ async function runParallaxStoryPipeline(opts: {
     void notifyUserJobCompletePush(store, userId, {
       title: "2.5D Parallax Story Ready",
       subtitle: newVariant.title.slice(0, 100),
-      body: `${theme.name} · ${builtScenes.length} scenes across ${layerCount} interactive depth planes.`,
+      body: `${theme.name} · ${renderedStoryScenes.length} scenes across ${layerCount} interactive depth planes.`,
       deepLink: `meeker://research?id=${encodeURIComponent(current.actionItemId || current.id)}`,
       threadId: "meeker-parallax-story",
       category: "MEEKER_PARALLAX_STORY",

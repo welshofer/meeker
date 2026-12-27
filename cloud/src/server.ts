@@ -166,9 +166,11 @@ import {
   exportTutorialPdfToGoogleDrive,
   generatePracticeTwinTutorial,
   generateTutorialForReport,
+  generateWeakSpotsDrillTutorial,
   getAllowedTutorialAssetIds,
   getTutorialGuideOutline,
   getTutorialVariant,
+  regenerateTutorialDiagram,
   renderStoredTutorialHtml,
   retypesetTutorialVariant,
   updateTutorialProblemProgress,
@@ -3170,6 +3172,84 @@ api.post("/research/reports/:reportId/tutorial/practice", aiRateLimit, asyncHand
     });
   } catch (error: any) {
     const msg = String(error?.message || "Could not start Practice Twin generation");
+    const status = /not found|not been generated/i.test(msg) ? 404 : 500;
+    res.status(status).json({ error: msg });
+  }
+}));
+
+const WeakSpotDrillSchema = z.object({
+  variantId: z.string().max(64).optional(),
+  scope: z.enum(["variant", "project", "subject"]).optional(),
+  maxProblems: z.number().int().min(2).max(12).optional(),
+  difficulty: z.enum(["same", "step_up"]).optional(),
+  learnerName: z.string().max(64).optional(),
+  coachingMode: z.enum(["tutor", "self_study"]).optional(),
+});
+
+api.post("/research/reports/:reportId/tutorial/drill-weak-spots", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(WeakSpotDrillSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const out = await generateWeakSpotsDrillTutorial({
+      store,
+      userId,
+      reportId,
+      variantId: data.variantId,
+      scope: data.scope,
+      maxProblems: data.maxProblems,
+      difficulty: data.difficulty,
+      learnerName: data.learnerName,
+      coachingMode: data.coachingMode,
+      googleAccessToken: googleAccessToken && googleAccessToken !== "sandbox" ? googleAccessToken : undefined,
+    });
+    res.status(202).json({
+      ok: true,
+      report: out.report,
+      status: out.status,
+      variantId: out.variantId,
+      selectedCount: out.selectedCount,
+    });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not start Weak-Spot Drill generation");
+    const status = /not found|not been generated/i.test(msg)
+      ? 404
+      : /no revisit or stuck/i.test(msg)
+        ? 400
+        : 500;
+    res.status(status).json({ error: msg });
+  }
+}));
+
+const RegenerateTutorialDiagramSchema = z.object({
+  variantId: z.string().max(64).optional(),
+  direction: z.string().max(600).optional(),
+});
+
+api.post("/research/reports/:reportId/tutorial/diagrams/:diagramId/regenerate", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(RegenerateTutorialDiagramSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const diagramId = safeSeg(req.params.diagramId, "diag");
+  try {
+    const out = await regenerateTutorialDiagram({
+      store,
+      userId,
+      reportId,
+      variantId: data.variantId,
+      diagramId,
+      direction: data.direction,
+    });
+    res.status(200).json({
+      ok: true,
+      report: out.report,
+      variant: out.variant,
+      diagram: out.diagram,
+    });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not regenerate tutorial diagram");
     const status = /not found|not been generated/i.test(msg) ? 404 : 500;
     res.status(status).json({ error: msg });
   }

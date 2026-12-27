@@ -1042,6 +1042,7 @@ public struct ParallaxStoryVariant: Codable, Identifiable, Sendable, Hashable {
     public let layerCount: Int
     public let scenes: [ParallaxStorySceneMeta]
     public let thumbnailAssetId: String?
+    public let qa: VisualQaSummary?
     public let createdAt: String
 
     public init(
@@ -1055,6 +1056,7 @@ public struct ParallaxStoryVariant: Codable, Identifiable, Sendable, Hashable {
         layerCount: Int,
         scenes: [ParallaxStorySceneMeta] = [],
         thumbnailAssetId: String? = nil,
+        qa: VisualQaSummary? = nil,
         createdAt: String = DateFormatting.isoString()
     ) {
         self.id = id
@@ -1067,12 +1069,13 @@ public struct ParallaxStoryVariant: Codable, Identifiable, Sendable, Hashable {
         self.layerCount = layerCount
         self.scenes = scenes
         self.thumbnailAssetId = thumbnailAssetId
+        self.qa = qa
         self.createdAt = createdAt
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, title, subtitle, style, visualThemeId, visualThemeName
-        case sceneCount, layerCount, scenes, thumbnailAssetId, createdAt
+        case sceneCount, layerCount, scenes, thumbnailAssetId, qa, createdAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -1126,6 +1129,7 @@ public struct ParallaxStoryVariant: Codable, Identifiable, Sendable, Hashable {
         }
 
         self.thumbnailAssetId = try? c.decodeIfPresent(String.self, forKey: .thumbnailAssetId)
+        self.qa = try? c.decodeIfPresent(VisualQaSummary.self, forKey: .qa)
         let rawCreated = (try? c.decodeIfPresent(String.self, forKey: .createdAt))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if let rawCreated, !rawCreated.isEmpty {
@@ -1321,6 +1325,160 @@ public enum TutorialCoachMode: String, Codable, CaseIterable, Identifiable, Send
     }
 }
 
+public struct VisualQaRubric: Codable, Sendable, Hashable {
+    public let faithfulness: Int
+    public let readability: Int
+    public let layout: Int
+    public let aesthetics: Int
+
+    public init(faithfulness: Int, readability: Int, layout: Int, aesthetics: Int) {
+        self.faithfulness = faithfulness
+        self.readability = readability
+        self.layout = layout
+        self.aesthetics = aesthetics
+    }
+}
+
+public struct VisualQaSummary: Codable, Sendable, Hashable {
+    public let score: Int
+    public let passed: Bool
+    public let rounds: Int
+    public let archetypeId: String?
+    public let rubric: VisualQaRubric?
+    public let defects: [String]?
+    public let engine: String?
+    public let auditedCount: Int?
+    public let lowScoreCount: Int?
+    public let auditedAt: String?
+
+    public init(
+        score: Int,
+        passed: Bool,
+        rounds: Int = 1,
+        archetypeId: String? = nil,
+        rubric: VisualQaRubric? = nil,
+        defects: [String]? = nil,
+        engine: String? = "paperviz",
+        auditedCount: Int? = nil,
+        lowScoreCount: Int? = nil,
+        auditedAt: String? = nil
+    ) {
+        self.score = score
+        self.passed = passed
+        self.rounds = rounds
+        self.archetypeId = archetypeId
+        self.rubric = rubric
+        self.defects = defects
+        self.engine = engine
+        self.auditedCount = auditedCount
+        self.lowScoreCount = lowScoreCount
+        self.auditedAt = auditedAt
+    }
+
+    public var needsPolish: Bool {
+        score < 85 || (lowScoreCount ?? 0) > 0
+    }
+
+    public var tierLabel: String {
+        if score >= 90 { return "Publication Ready" }
+        if score >= 82 { return "Verified" }
+        return "Polish Suggested"
+    }
+
+    public var archetypeDisplayName: String? {
+        guard let raw = archetypeId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return raw
+            .split(separator: "_")
+            .map { $0.capitalized }
+            .joined(separator: " ")
+    }
+}
+
+public struct TutorialMathVerificationSummary: Codable, Sendable, Hashable {
+    public let verified: Bool
+    public let engine: String
+    public let verifiedProblemCount: Int
+    public let totalProblemCount: Int
+    public let codeExecutionUsed: Bool
+    public let summary: String?
+
+    public init(
+        verified: Bool,
+        engine: String = "python_sympy",
+        verifiedProblemCount: Int,
+        totalProblemCount: Int,
+        codeExecutionUsed: Bool = false,
+        summary: String? = nil
+    ) {
+        self.verified = verified
+        self.engine = engine
+        self.verifiedProblemCount = verifiedProblemCount
+        self.totalProblemCount = totalProblemCount
+        self.codeExecutionUsed = codeExecutionUsed
+        self.summary = summary
+    }
+
+    public var shortBadgeLabel: String {
+        let prefix = codeExecutionUsed || engine == "python_sympy" ? "SymPy" : "Verified"
+        if totalProblemCount > 0 {
+            return "\(prefix) \(verifiedProblemCount)/\(totalProblemCount)"
+        }
+        return prefix
+    }
+}
+
+public struct TutorialDiagramQaEntry: Codable, Identifiable, Sendable, Hashable {
+    public let problemId: String
+    public let problemNumberLabel: String
+    public let diagramId: String
+    public let assetId: String?
+    public let title: String
+    public let archetypeId: String?
+    public let qa: VisualQaSummary
+
+    public var id: String { "\(problemId)::\(diagramId)" }
+}
+
+public struct TutorialWeakSpotPoolSummary: Codable, Sendable, Hashable {
+    public let variantWeakCount: Int
+    public let projectWeakCount: Int
+    public let subjectWeakCount: Int
+    public let stuckCount: Int
+    public let revisitCount: Int
+
+    public init(
+        variantWeakCount: Int = 0,
+        projectWeakCount: Int = 0,
+        subjectWeakCount: Int = 0,
+        stuckCount: Int = 0,
+        revisitCount: Int = 0
+    ) {
+        self.variantWeakCount = variantWeakCount
+        self.projectWeakCount = projectWeakCount
+        self.subjectWeakCount = subjectWeakCount
+        self.stuckCount = stuckCount
+        self.revisitCount = revisitCount
+    }
+}
+
+public enum TutorialWeakSpotDrillScope: String, Codable, CaseIterable, Identifiable, Sendable {
+    case variant
+    case project
+    case subject
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .variant: return "This Tutorial"
+        case .project: return "This Project"
+        case .subject: return "All Subject Tutorials"
+        }
+    }
+}
+
 public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
     public let id: String
     public let title: String
@@ -1335,6 +1493,8 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
     public let plotCount: Int
     public let pageCount: Int?
     public let verifiedMath: Bool
+    public let mathQa: TutorialMathVerificationSummary?
+    public let visualQa: VisualQaSummary?
     public let pdfEngine: String
     public let pdfAssetId: String?
     public let worksheetPdfAssetId: String?
@@ -1349,6 +1509,8 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
     public let byteSize: Int?
     public let problemProgress: [String: TutorialProblemProgressEntry]?
     public let isPracticeSet: Bool?
+    public let isWeakSpotDrill: Bool?
+    public let drillSourceSummary: String?
     public let sourceVariantId: String?
     public let createdAt: String
 
@@ -1366,6 +1528,8 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
         plotCount: Int = 0,
         pageCount: Int? = nil,
         verifiedMath: Bool = false,
+        mathQa: TutorialMathVerificationSummary? = nil,
+        visualQa: VisualQaSummary? = nil,
         pdfEngine: String = "xelatex",
         pdfAssetId: String? = nil,
         worksheetPdfAssetId: String? = nil,
@@ -1380,6 +1544,8 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
         byteSize: Int? = nil,
         problemProgress: [String: TutorialProblemProgressEntry]? = nil,
         isPracticeSet: Bool? = nil,
+        isWeakSpotDrill: Bool? = nil,
+        drillSourceSummary: String? = nil,
         sourceVariantId: String? = nil,
         createdAt: String = DateFormatting.isoString()
     ) {
@@ -1396,6 +1562,8 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
         self.plotCount = plotCount
         self.pageCount = pageCount
         self.verifiedMath = verifiedMath
+        self.mathQa = mathQa
+        self.visualQa = visualQa
         self.pdfEngine = pdfEngine
         self.pdfAssetId = pdfAssetId
         self.worksheetPdfAssetId = worksheetPdfAssetId
@@ -1410,6 +1578,8 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
         self.byteSize = byteSize
         self.problemProgress = problemProgress
         self.isPracticeSet = isPracticeSet
+        self.isWeakSpotDrill = isWeakSpotDrill
+        self.drillSourceSummary = drillSourceSummary
         self.sourceVariantId = sourceVariantId
         self.createdAt = createdAt
     }
@@ -1417,10 +1587,10 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
     private enum CodingKeys: String, CodingKey {
         case id, title, subtitle, learnerName, subject, coachingMode
         case style, visualThemeId, visualThemeName
-        case problemCount, plotCount, pageCount, verifiedMath, pdfEngine
+        case problemCount, plotCount, pageCount, verifiedMath, mathQa, visualQa, pdfEngine
         case pdfAssetId, worksheetPdfAssetId, worksheetTexAssetId, worksheetPageCount, worksheetDriveUrl
         case htmlAssetId, texAssetId, jsonAssetId, thumbnailAssetId
-        case driveUrl, byteSize, problemProgress, isPracticeSet, sourceVariantId, createdAt
+        case driveUrl, byteSize, problemProgress, isPracticeSet, isWeakSpotDrill, drillSourceSummary, sourceVariantId, createdAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -1445,6 +1615,8 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
         self.plotCount = max(0, (try? c.decodeIfPresent(Int.self, forKey: .plotCount)) ?? 0)
         self.pageCount = try? c.decodeIfPresent(Int.self, forKey: .pageCount)
         self.verifiedMath = (try? c.decodeIfPresent(Bool.self, forKey: .verifiedMath)) ?? false
+        self.mathQa = try? c.decodeIfPresent(TutorialMathVerificationSummary.self, forKey: .mathQa)
+        self.visualQa = try? c.decodeIfPresent(VisualQaSummary.self, forKey: .visualQa)
         self.pdfEngine = (try? c.decodeIfPresent(String.self, forKey: .pdfEngine)) ?? "html"
         self.pdfAssetId = try? c.decodeIfPresent(String.self, forKey: .pdfAssetId)
         self.worksheetPdfAssetId = try? c.decodeIfPresent(String.self, forKey: .worksheetPdfAssetId)
@@ -1459,6 +1631,8 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
         self.byteSize = try? c.decodeIfPresent(Int.self, forKey: .byteSize)
         self.problemProgress = try? c.decodeIfPresent([String: TutorialProblemProgressEntry].self, forKey: .problemProgress)
         self.isPracticeSet = try? c.decodeIfPresent(Bool.self, forKey: .isPracticeSet)
+        self.isWeakSpotDrill = try? c.decodeIfPresent(Bool.self, forKey: .isWeakSpotDrill)
+        self.drillSourceSummary = try? c.decodeIfPresent(String.self, forKey: .drillSourceSummary)
         self.sourceVariantId = try? c.decodeIfPresent(String.self, forKey: .sourceVariantId)
         let rawCreated = (try? c.decodeIfPresent(String.self, forKey: .createdAt))?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.createdAt = (rawCreated?.isEmpty == false) ? rawCreated! : DateFormatting.isoString()
@@ -1567,9 +1741,28 @@ public struct TutorialGuideOutline: Codable, Sendable, Hashable {
     public let learnerName: String?
     public let coachingMode: String
     public let verifiedMath: Bool
+    public let mathQa: TutorialMathVerificationSummary?
+    public let visualQa: VisualQaSummary?
+    public var diagrams: [TutorialDiagramQaEntry]?
+    public let weakSpotPool: TutorialWeakSpotPoolSummary?
     public let isPracticeSet: Bool?
+    public let isWeakSpotDrill: Bool?
+    public let drillSourceSummary: String?
     public var problems: [TutorialGuideProblemOutline]
     public var summary: TutorialGuideProgressSummary
+}
+
+public struct TutorialWeakSpotDrillResponse: Codable, Sendable {
+    public let report: WhitePaperReport
+    public let status: String
+    public let variantId: String?
+    public let selectedCount: Int?
+}
+
+public struct TutorialDiagramRegenerateResponse: Codable, Sendable {
+    public let report: WhitePaperReport
+    public let variant: TutorialVariant
+    public let diagram: TutorialDiagramQaEntry
 }
 
 public struct TutorialGuideOutlineResponse: Codable, Sendable {
@@ -2293,6 +2486,7 @@ public struct WhitePaperAsset: Codable, Hashable, Sendable, Identifiable {
     public var prompt: String?
     public var model: String?
     public var byteSize: Int?
+    public var qa: VisualQaSummary?
     public var createdAt: String
 
     public init(
@@ -2309,6 +2503,7 @@ public struct WhitePaperAsset: Codable, Hashable, Sendable, Identifiable {
         prompt: String? = nil,
         model: String? = nil,
         byteSize: Int? = nil,
+        qa: VisualQaSummary? = nil,
         createdAt: String = DateFormatting.isoString()
     ) {
         self.id = id
@@ -2324,6 +2519,7 @@ public struct WhitePaperAsset: Codable, Hashable, Sendable, Identifiable {
         self.prompt = prompt
         self.model = model
         self.byteSize = byteSize
+        self.qa = qa
         self.createdAt = createdAt
     }
 
@@ -2342,6 +2538,7 @@ public struct InfographicVariant: Codable, Hashable, Sendable, Identifiable {
     public var title: String
     public var caption: String?
     public var driveUrl: String?
+    public var qa: VisualQaSummary?
     public var createdAt: String
 
     public init(
@@ -2354,6 +2551,7 @@ public struct InfographicVariant: Codable, Hashable, Sendable, Identifiable {
         title: String,
         caption: String? = nil,
         driveUrl: String? = nil,
+        qa: VisualQaSummary? = nil,
         createdAt: String = DateFormatting.isoString()
     ) {
         self.id = id
@@ -2365,11 +2563,12 @@ public struct InfographicVariant: Codable, Hashable, Sendable, Identifiable {
         self.title = title
         self.caption = caption
         self.driveUrl = driveUrl
+        self.qa = qa
         self.createdAt = createdAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, assetId, orientation, style, visualThemeId, visualThemeName, title, caption, driveUrl, createdAt
+        case id, assetId, orientation, style, visualThemeId, visualThemeName, title, caption, driveUrl, qa, createdAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -2396,6 +2595,7 @@ public struct InfographicVariant: Codable, Hashable, Sendable, Identifiable {
         self.title = (rawTitle?.isEmpty == false) ? rawTitle! : "Infographic"
         self.caption = try? c.decodeIfPresent(String.self, forKey: .caption)
         self.driveUrl = try? c.decodeIfPresent(String.self, forKey: .driveUrl)
+        self.qa = try? c.decodeIfPresent(VisualQaSummary.self, forKey: .qa)
         self.createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? DateFormatting.isoString()
     }
 
@@ -2416,6 +2616,7 @@ public struct SlidesVariant: Codable, Hashable, Sendable, Identifiable {
     public var deckMode: SlideDeckMode
     public var slideCount: Int?
     public var narrativeArcName: String?
+    public var qa: VisualQaSummary?
     public var createdAt: String
 
     public init(
@@ -2430,6 +2631,7 @@ public struct SlidesVariant: Codable, Hashable, Sendable, Identifiable {
         deckMode: SlideDeckMode = .strategy,
         slideCount: Int? = nil,
         narrativeArcName: String? = nil,
+        qa: VisualQaSummary? = nil,
         createdAt: String = DateFormatting.isoString()
     ) {
         self.id = id
@@ -2443,11 +2645,12 @@ public struct SlidesVariant: Codable, Hashable, Sendable, Identifiable {
         self.deckMode = deckMode
         self.slideCount = slideCount
         self.narrativeArcName = narrativeArcName
+        self.qa = qa
         self.createdAt = createdAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, slidesId, slidesUrl, folderUrl, title, style, visualThemeId, visualThemeName, deckMode, slideCount, narrativeArcName, createdAt
+        case id, slidesId, slidesUrl, folderUrl, title, style, visualThemeId, visualThemeName, deckMode, slideCount, narrativeArcName, qa, createdAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -2475,6 +2678,7 @@ public struct SlidesVariant: Codable, Hashable, Sendable, Identifiable {
         self.deckMode = (try? c.decodeIfPresent(SlideDeckMode.self, forKey: .deckMode)) ?? .strategy
         self.slideCount = try? c.decodeIfPresent(Int.self, forKey: .slideCount)
         self.narrativeArcName = try? c.decodeIfPresent(String.self, forKey: .narrativeArcName)
+        self.qa = try? c.decodeIfPresent(VisualQaSummary.self, forKey: .qa)
         self.createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? DateFormatting.isoString()
     }
 
@@ -2790,6 +2994,7 @@ public struct VideoVariant: Codable, Hashable, Sendable, Identifiable {
     public var sceneCount: Int?
     public var chapters: [VideoChapter]?
     public var driveUrl: String?
+    public var qa: VisualQaSummary?
     public var createdAt: String
 
     public init(
@@ -2810,6 +3015,7 @@ public struct VideoVariant: Codable, Hashable, Sendable, Identifiable {
         sceneCount: Int? = nil,
         chapters: [VideoChapter]? = nil,
         driveUrl: String? = nil,
+        qa: VisualQaSummary? = nil,
         createdAt: String = DateFormatting.isoString()
     ) {
         self.id = id
@@ -2829,12 +3035,13 @@ public struct VideoVariant: Codable, Hashable, Sendable, Identifiable {
         self.sceneCount = sceneCount
         self.chapters = chapters
         self.driveUrl = driveUrl
+        self.qa = qa
         self.createdAt = createdAt
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, assetId, thumbnailAssetId, vttAssetId, mode, aspectRatio, narrationFormat, burnCaptions
-        case style, visualThemeId, visualThemeName, title, durationSeconds, byteSize, sceneCount, chapters, driveUrl, createdAt
+        case style, visualThemeId, visualThemeName, title, durationSeconds, byteSize, sceneCount, chapters, driveUrl, qa, createdAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -2875,6 +3082,7 @@ public struct VideoVariant: Codable, Hashable, Sendable, Identifiable {
         self.sceneCount = try? c.decodeIfPresent(Int.self, forKey: .sceneCount)
         self.chapters = try? c.decodeIfPresent([VideoChapter].self, forKey: .chapters)
         self.driveUrl = try? c.decodeIfPresent(String.self, forKey: .driveUrl)
+        self.qa = try? c.decodeIfPresent(VisualQaSummary.self, forKey: .qa)
         self.createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? DateFormatting.isoString()
     }
 

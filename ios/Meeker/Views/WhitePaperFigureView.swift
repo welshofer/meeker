@@ -188,6 +188,9 @@ struct WhitePaperFigureView: View {
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(MeekerTheme.amber)
                 Spacer()
+                if let qa = asset.qa {
+                    VisualQaPillBadge(qa: qa, compact: true)
+                }
                 if let badge = modelBadge {
                     Text(badge)
                         .font(.caption2.weight(.semibold))
@@ -491,6 +494,10 @@ struct WhitePaperFigureLightboxSheet: View {
                         }
                     }
 
+                    if let qa = asset.qa {
+                        VisualQaRubricCard(title: "PaperViz Critic QA", qa: qa, compact: true)
+                    }
+
                     HStack(spacing: 10) {
                         if let payload {
                             Button {
@@ -510,15 +517,21 @@ struct WhitePaperFigureLightboxSheet: View {
                         }
 
                         if onRegenerate != nil && !asset.isSVG {
+                            let highlightPolish = asset.qa?.needsPolish == true
                             Button {
                                 withAnimation(reduceMotion ? nil : .snappy) { showRegenerateBox.toggle() }
                             } label: {
-                                Label(isRegenerating ? "Regenerating..." : "Regenerate Visual", systemImage: "wand.and.stars")
+                                Label(
+                                    isRegenerating
+                                        ? "Polishing with PaperViz..."
+                                        : (highlightPolish ? "Re-polish Visual (PaperViz)" : "Polish / Redraw Visual"),
+                                    systemImage: "wand.and.stars"
+                                )
                                     .font(.caption.weight(.bold))
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 11)
-                                    .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    .foregroundStyle(MeekerTheme.onAccent)
+                                    .background(highlightPolish ? Color.orange : MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .foregroundStyle(highlightPolish ? .white : MeekerTheme.onAccent)
                                     .higTouchTarget(minWidth: nil)
                             }
                             .buttonStyle(.plain)

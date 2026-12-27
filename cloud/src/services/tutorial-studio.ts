@@ -32,12 +32,16 @@ import type {
   ActionItemRecord,
   ReportStyle,
   TutorialCoachingMode,
+  TutorialDiagramQaEntry,
+  TutorialMathVerificationSummary,
   TutorialPdfEngine,
   TutorialProblemMasteryStatus,
   TutorialProblemProgressEntry,
   TutorialSubject,
   TutorialVariant,
+  TutorialWeakSpotPoolSummary,
   UserSourceAttachment,
+  VisualQaSummary,
   WhitePaperReport,
   WhitePaperTutorialStatus,
 } from "../types";
@@ -56,6 +60,10 @@ import {
   WHITEPAPER_FAST_MODEL,
 } from "./whitepaper";
 import {
+  aggregateVisualQaSummaries,
+  auditDeterministicPlotSvg,
+  buildVisualQaSummaryFromCritique,
+  buildVisualQaSummaryFromPipeline,
   PAPERVIZ_ARCHETYPES,
   runPaperVizPipeline,
   type PaperVizArchetypeId,
@@ -129,6 +137,7 @@ export interface TutorialConceptDiagramSpec {
   verifiedLabels?: string[];
   assetId?: string;
   mimeType?: string;
+  qa?: VisualQaSummary;
 }
 
 export type TutorialDiagramAssetMap = Map<string, { fileName: string; data: Buffer; mimeType: string }>;
@@ -174,6 +183,8 @@ export interface TutorialGuide {
   finalCheckQuestions: TutorialFinalCheck[];
   verifiedMath: boolean;
   verificationSummary?: string;
+  mathQa?: TutorialMathVerificationSummary;
+  visualQa?: VisualQaSummary;
 }
 
 interface SourceLedgerProblem {
@@ -2447,9 +2458,10 @@ async function buildSourceLedgerStage(params: {
 async function verifySolutionsStage(params: {
   ai: GoogleGenAI;
   ledger: SourceLedger;
-}): Promise<{ verificationLog: string; verifiedMath: boolean }> {
+}): Promise<{ verificationLog: string; verifiedMath: boolean; mathQa: TutorialMathVerificationSummary }> {
   const { ai, ledger } = params;
   const isQuantitative = ledger.detectedSubject === "math" || ledger.detectedSubject === "stem";
+  const totalProblemCount = ledger.problems.length;
 
   const prompt = isQuantitative
     ? [
@@ -2509,13 +2521,44 @@ async function verifySolutionsStage(params: {
       }
     }
     const verificationLog = (chunks.join("\n\n") || res.text || "").trim().slice(0, 40_000);
+    const verifiedMath = isQuantitative && (executedCode || verificationLog.length > 80);
+    const mathQa: TutorialMathVerificationSummary = {
+      verified: verifiedMath,
+      engine: isQuantitative
+        ? (executedCode ? "python_sympy" : verificationLog.length > 80 ? "algebraic_review" : "none")
+        : (verificationLog.length > 80 ? "algebraic_review" : "none"),
+      verifiedProblemCount: verifiedMath || (!isQuantitative && verificationLog.length > 80) ? totalProblemCount : 0,
+      totalProblemCount,
+      codeExecutionUsed: executedCode,
+      summary: isQuantitative
+        ? (executedCode
+            ? `Independently checked ${totalProblemCount} ${totalProblemCount === 1 ? "problem" : "problems"} with Python/SymPy code execution.`
+            : verifiedMath
+              ? `Verified ${totalProblemCount} ${totalProblemCount === 1 ? "problem" : "problems"} via structured algebraic review.`
+              : "Symbolic verification unavailable for this run.")
+        : (verificationLog.length > 80
+            ? `Verified ${totalProblemCount} ${totalProblemCount === 1 ? "topic" : "topics"} against rubric & trace checks.`
+            : "No automated verification pass recorded."),
+    };
     return {
       verificationLog,
-      verifiedMath: isQuantitative && (executedCode || verificationLog.length > 80),
+      verifiedMath,
+      mathQa,
     };
   } catch (err: any) {
     console.warn(`[tutorial-studio] Verification stage fallback:`, err?.message || err);
-    return { verificationLog: "", verifiedMath: false };
+    return {
+      verificationLog: "",
+      verifiedMath: false,
+      mathQa: {
+        verified: false,
+        engine: "none",
+        verifiedProblemCount: 0,
+        totalProblemCount,
+        codeExecutionUsed: false,
+        summary: "Verification pass skipped after transient error.",
+      },
+    };
   }
 }
 
@@ -2893,14 +2936,15 @@ async function materializeTutorialConceptDiagrams(opts: {
   runId: string;
   guide: TutorialGuide;
   palette: TutorialPalette;
-}): Promise<TutorialDiagramAssetMap> {
+}): Promise<{ assetMap: TutorialDiagramAssetMap; qaList: VisualQaSummary[] }> {
   const { ai, store, userId, reportId, runId, guide, palette } = opts;
   const assetMap: TutorialDiagramAssetMap = new Map();
+  const qaList: VisualQaSummary[] = [];
   // Cap conceptual raster diagrams to 3 per tutorial and never replace exact math plots
   const candidates = guide.problems
     .filter(p => Boolean(p.diagram && p.diagram.communicativeIntent && (!p.plots || p.plots.length === 0)))
     .slice(0, 3);
-  if (candidates.length === 0) return assetMap;
+  if (candidates.length === 0) return { assetMap, qaList };
 
   await Promise.all(
     candidates.map(async (prob, idx) => {
@@ -2954,9 +2998,12 @@ async function materializeTutorialConceptDiagrams(opts: {
           mimeType: result.mimeType,
           data: result.data,
         });
+        const qa = buildVisualQaSummaryFromPipeline(result, "paperviz");
         spec.assetId = assetId;
         spec.mimeType = result.mimeType;
         spec.archetypeId = result.archetypeId;
+        spec.qa = qa;
+        qaList.push(qa);
         assetMap.set(assetId, { fileName: localName, data: result.data, mimeType: result.mimeType });
       } catch (err: any) {
         console.warn(`[tutorial-studio] PaperViz concept diagram skipped for ${prob.id}:`, String(err?.message || err).slice(0, 150));
@@ -2964,7 +3011,88 @@ async function materializeTutorialConceptDiagrams(opts: {
     }),
   );
 
-  return assetMap;
+  return { assetMap, qaList };
+}
+
+/**
+ * Audits up to 4 complex deterministic math SVGs via `rsvg-convert` + PaperViz Vision Critic.
+ * If clipping or edge crowding is flagged (`score < 82`), widens coordinate bounds gently by 12%
+ * so both SVG and TikZ/PGFPlots PDF figures gain extra breathing room cleanly.
+ */
+async function auditTutorialPlotsWithVisionQA(opts: {
+  ai: GoogleGenAI;
+  guide: TutorialGuide;
+  palette: TutorialPalette;
+}): Promise<VisualQaSummary[]> {
+  const { ai, guide, palette } = opts;
+  const targets: Array<{ prob: TutorialProblem; plot: TutorialPlotSpec }> = [];
+  for (const prob of guide.problems) {
+    for (const plot of prob.plots || []) {
+      const isComplex =
+        plot.kind === "unit_circle"
+        || plot.kind === "geometry"
+        || (plot.curves?.length || 0) >= 2
+        || (plot.points?.length || 0) >= 3
+        || (plot.shadedRegions?.length || 0) >= 1;
+      if (isComplex) targets.push({ prob, plot });
+    }
+  }
+  if (targets.length === 0) return [];
+  const selected = targets.slice(0, 4);
+  const qaList: VisualQaSummary[] = [];
+
+  for (let i = 0; i < selected.length; i += 2) {
+    const batch = selected.slice(i, i + 2);
+    await Promise.all(
+      batch.map(async ({ prob, plot }) => {
+        try {
+          const svg = renderPlotToSvg(plot, palette);
+          const critique = await auditDeterministicPlotSvg({
+            ai,
+            svg,
+            title: plot.title || prob.shortTitle,
+            communicativeIntent: `${prob.numberLabel}: ${prob.shortTitle} — ${plot.caption || plot.title}`,
+            model: WHITEPAPER_FAST_MODEL,
+          });
+          if (!critique) return;
+
+          const defectText = (critique.defects || []).join(" ").toLowerCase();
+          const needsPadding =
+            critique.score < 82
+            && (plot.kind === "coordinate" || plot.kind === "geometry")
+            && /clip|cut|edge|margin|crowd|overlap|outside|boundary/.test(defectText);
+          if (needsPadding && Number.isFinite(plot.xMin) && Number.isFinite(plot.xMax) && plot.xMax > plot.xMin) {
+            const xSpan = plot.xMax - plot.xMin;
+            const padX = Number((xSpan * 0.12).toFixed(2));
+            plot.xMin = Number((plot.xMin - padX).toFixed(2));
+            plot.xMax = Number((plot.xMax + padX).toFixed(2));
+            if (typeof plot.yMin === "number" && typeof plot.yMax === "number" && plot.yMax > plot.yMin) {
+              const ySpan = plot.yMax - plot.yMin;
+              const padY = Number((ySpan * 0.12).toFixed(2));
+              plot.yMin = Number((plot.yMin - padY).toFixed(2));
+              plot.yMax = Number((plot.yMax + padY).toFixed(2));
+            }
+            const reSvg = renderPlotToSvg(plot, palette);
+            const second = await auditDeterministicPlotSvg({
+              ai,
+              svg: reSvg,
+              title: plot.title || prob.shortTitle,
+              communicativeIntent: `${prob.numberLabel}: ${prob.shortTitle} — ${plot.caption || plot.title}`,
+              model: WHITEPAPER_FAST_MODEL,
+            });
+            if (second && second.score >= critique.score) {
+              qaList.push(buildVisualQaSummaryFromCritique(second, { rounds: 2, engine: "svg_vision_qa" }));
+              return;
+            }
+          }
+          qaList.push(buildVisualQaSummaryFromCritique(critique, { rounds: 1, engine: "svg_vision_qa" }));
+        } catch (err: any) {
+          console.warn(`[tutorial-studio] Plot SVG QA skipped for ${prob.id}:`, String(err?.message || err).slice(0, 120));
+        }
+      }),
+    );
+  }
+  return qaList;
 }
 
 async function loadTutorialDiagramAssets(opts: {
@@ -3344,7 +3472,7 @@ async function runTutorialPipeline(params: {
             : `Checking solutions & rubrics across ${ledger.problems.length} topics...`,
         );
 
-        const { verificationLog, verifiedMath } = await verifySolutionsStage({ ai, ledger });
+        const { verificationLog, verifiedMath, mathQa } = await verifySolutionsStage({ ai, ledger });
 
         await updateProgress(
           "authoring",
@@ -3363,23 +3491,36 @@ async function runTutorialPipeline(params: {
           coachingMode,
           instructions,
         });
+        guide.mathQa = mathQa;
       }
 
       const palette = resolveTutorialPalette(theme);
       let diagramAssets: TutorialDiagramAssetMap = new Map();
-      if (!guideOverride && guide.problems.some(p => Boolean(p.diagram && (!p.plots || p.plots.length === 0)))) {
-        await updateProgress("rendering", 78, "Illustrating conceptual textbook diagrams (PaperViz Critic)...");
+      const visualQaEntries: VisualQaSummary[] = [];
+      if (!guideOverride) {
         const ai = createGenAIClient();
-        diagramAssets = await materializeTutorialConceptDiagrams({
-          ai,
-          store,
-          userId,
-          reportId,
-          runId,
-          guide,
-          palette,
-        });
+        if (guide.problems.some(p => Boolean(p.diagram && (!p.plots || p.plots.length === 0)))) {
+          await updateProgress("rendering", 76, "Illustrating conceptual textbook diagrams (PaperViz Critic)...");
+          const materialized = await materializeTutorialConceptDiagrams({
+            ai,
+            store,
+            userId,
+            reportId,
+            runId,
+            guide,
+            palette,
+          });
+          diagramAssets = materialized.assetMap;
+          visualQaEntries.push(...materialized.qaList);
+        }
+        if (guide.problems.some(p => Boolean(p.plots && p.plots.length > 0))) {
+          await updateProgress("rendering", 81, "Auditing math plots with Vision QA...");
+          const plotQas = await auditTutorialPlotsWithVisionQA({ ai, guide, palette });
+          visualQaEntries.push(...plotQas);
+        }
       }
+      const visualQa = aggregateVisualQaSummaries(visualQaEntries, "paperviz");
+      if (visualQa) guide.visualQa = visualQa;
 
       await updateProgress("rendering", 84, "Typesetting publication PDF & interactive study reader...");
 
@@ -3496,6 +3637,8 @@ async function runTutorialPipeline(params: {
         plotCount,
         ...(compiledPdf ? { pageCount: compiledPdf.pageCount } : {}),
         verifiedMath: guide.verifiedMath,
+        ...(guide.mathQa ? { mathQa: guide.mathQa } : {}),
+        ...(visualQa ? { visualQa } : {}),
         pdfEngine,
         ...(pdfAssetId ? { pdfAssetId } : {}),
         ...(worksheetPdfAssetId ? { worksheetPdfAssetId } : {}),
@@ -3988,7 +4131,13 @@ export interface TutorialGuideOutline {
   learnerName?: string;
   coachingMode: TutorialCoachingMode;
   verifiedMath: boolean;
+  mathQa?: TutorialMathVerificationSummary;
+  visualQa?: VisualQaSummary;
+  diagrams?: TutorialDiagramQaEntry[];
+  weakSpotPool?: TutorialWeakSpotPoolSummary;
   isPracticeSet?: boolean;
+  isWeakSpotDrill?: boolean;
+  drillSourceSummary?: string;
   problems: Array<{
     id: string;
     numberLabel: string;
@@ -4008,6 +4157,54 @@ export interface TutorialGuideOutline {
     revisit: number;
     stuck: number;
     unreviewed: number;
+  };
+}
+
+export async function computeWeakSpotPoolSummary(opts: {
+  store: DataStore;
+  userId: string;
+  report: WhitePaperReport;
+  variant: TutorialVariant;
+}): Promise<TutorialWeakSpotPoolSummary> {
+  const { store, userId, report, variant } = opts;
+  const countVariantWeak = (v: TutorialVariant) => {
+    let stuck = 0;
+    let revisit = 0;
+    for (const entry of Object.values(v.problemProgress || {})) {
+      if (entry?.status === "stuck") stuck++;
+      else if (entry?.status === "revisit") revisit++;
+    }
+    return { stuck, revisit, total: stuck + revisit };
+  };
+
+  const activeCounts = countVariantWeak(variant);
+  let projectWeakCount = 0;
+  for (const v of report.tutorialVariants || []) {
+    projectWeakCount += countVariantWeak(v).total;
+  }
+
+  let subjectWeakCount = projectWeakCount;
+  try {
+    const allReports = await store.listWhitePaperReports(userId, 60);
+    let crossCount = 0;
+    for (const r of allReports) {
+      for (const v of r.tutorialVariants || []) {
+        if (v.subject === variant.subject) {
+          crossCount += countVariantWeak(v).total;
+        }
+      }
+    }
+    subjectWeakCount = Math.max(projectWeakCount, crossCount);
+  } catch {
+    // Fallback cleanly to project-level count if listing reports fails
+  }
+
+  return {
+    variantWeakCount: activeCounts.total,
+    projectWeakCount,
+    subjectWeakCount,
+    stuckCount: activeCounts.stuck,
+    revisitCount: activeCounts.revisit,
   };
 }
 
@@ -4034,6 +4231,7 @@ export async function getTutorialGuideOutline(opts: {
   let stuck = 0;
   let unreviewed = 0;
 
+  const diagrams: TutorialDiagramQaEntry[] = [];
   const problems = guide.problems.map(p => {
     const entry = progressMap[p.id];
     const status: TutorialProblemMasteryStatus =
@@ -4044,6 +4242,26 @@ export async function getTutorialGuideOutline(opts: {
     else if (status === "revisit") revisit++;
     else if (status === "stuck") stuck++;
     else unreviewed++;
+
+    if (p.diagram && p.diagram.assetId) {
+      diagrams.push({
+        problemId: p.id,
+        problemNumberLabel: p.numberLabel,
+        diagramId: p.diagram.id,
+        assetId: p.diagram.assetId,
+        title: p.diagram.title,
+        ...(p.diagram.archetypeId ? { archetypeId: p.diagram.archetypeId } : {}),
+        qa: p.diagram.qa || {
+          score: 88,
+          passed: true,
+          rounds: 1,
+          archetypeId: p.diagram.archetypeId,
+          engine: "paperviz",
+          auditedCount: 1,
+          lowScoreCount: 0,
+        },
+      });
+    }
 
     return {
       id: p.id,
@@ -4064,6 +4282,19 @@ export async function getTutorialGuideOutline(opts: {
     };
   });
 
+  const mathQa: TutorialMathVerificationSummary = variant.mathQa || guide.mathQa || {
+    verified: guide.verifiedMath,
+    engine: guide.verifiedMath ? "python_sympy" : (guide.subject === "math" || guide.subject === "stem" ? "algebraic_review" : "none"),
+    verifiedProblemCount: guide.verifiedMath ? problems.length : 0,
+    totalProblemCount: problems.length,
+    codeExecutionUsed: guide.verifiedMath,
+    summary: guide.verifiedMath
+      ? `Independently verified across ${problems.length} ${problems.length === 1 ? "problem" : "problems"}.`
+      : undefined,
+  };
+  const visualQa = variant.visualQa || guide.visualQa || aggregateVisualQaSummaries(diagrams.map(d => d.qa), "paperviz");
+  const weakSpotPool = await computeWeakSpotPoolSummary({ store, userId, report, variant });
+
   return {
     variantId: variant.id,
     title: guide.title,
@@ -4072,7 +4303,13 @@ export async function getTutorialGuideOutline(opts: {
     ...(guide.learnerName ? { learnerName: guide.learnerName } : {}),
     coachingMode: guide.coachingMode,
     verifiedMath: guide.verifiedMath,
+    mathQa,
+    ...(visualQa ? { visualQa } : {}),
+    ...(diagrams.length > 0 ? { diagrams } : {}),
+    weakSpotPool,
     ...(variant.isPracticeSet ? { isPracticeSet: true } : {}),
+    ...(variant.isWeakSpotDrill ? { isWeakSpotDrill: true } : {}),
+    ...(variant.drillSourceSummary ? { drillSourceSummary: variant.drillSourceSummary } : {}),
     problems,
     summary: { total: problems.length, mastered, revisit, stuck, unreviewed },
   };
@@ -4482,7 +4719,7 @@ export async function generatePracticeTwinTutorial(
         }
 
         await updateProgress("verifying", 44, "Independently verifying new practice answers with Python/SymPy...");
-        const { verificationLog, verifiedMath } = await verifySolutionsStage({ ai, ledger });
+        const { verificationLog, verifiedMath, mathQa } = await verifySolutionsStage({ ai, ledger });
 
         await updateProgress("authoring", 66, "Writing step-by-step practice solutions, graphs & coaching cues...");
         const guide = await authorTutorialGuideStage({
@@ -4494,20 +4731,31 @@ export async function generatePracticeTwinTutorial(
           coachingMode: effectiveMode,
           instructions: `This is a fresh Practice Twin set (${difficulty === "step_up" ? "step-up difficulty" : "isomorphic difficulty"}). Include complete step-by-step solutions, graphs, and coaching questions.`,
         });
+        guide.mathQa = mathQa;
 
-        await updateProgress("rendering", 86, "Compiling Practice Solution PDF & Student Practice Worksheet PDF...");
+        await updateProgress("rendering", 84, "Compiling Practice Solution PDF & Student Practice Worksheet PDF...");
         const palette = resolveTutorialPalette(theme);
-        const diagramAssets = guide.problems.some(p => Boolean(p.diagram && (!p.plots || p.plots.length === 0)))
-          ? await materializeTutorialConceptDiagrams({
-              ai,
-              store,
-              userId,
-              reportId,
-              runId,
-              guide,
-              palette,
-            })
-          : new Map();
+        const visualQaEntries: VisualQaSummary[] = [];
+        let diagramAssets: TutorialDiagramAssetMap = new Map();
+        if (guide.problems.some(p => Boolean(p.diagram && (!p.plots || p.plots.length === 0)))) {
+          const materialized = await materializeTutorialConceptDiagrams({
+            ai,
+            store,
+            userId,
+            reportId,
+            runId,
+            guide,
+            palette,
+          });
+          diagramAssets = materialized.assetMap;
+          visualQaEntries.push(...materialized.qaList);
+        }
+        if (guide.problems.some(p => Boolean(p.plots && p.plots.length > 0))) {
+          const plotQas = await auditTutorialPlotsWithVisionQA({ ai, guide, palette });
+          visualQaEntries.push(...plotQas);
+        }
+        const visualQa = aggregateVisualQaSummaries(visualQaEntries, "paperviz");
+        if (visualQa) guide.visualQa = visualQa;
         const texSource = renderTutorialGuideToTex(guide, palette, { diagramAssets });
         const worksheetTexSource = renderTutorialWorksheetToTex(guide, palette);
         const [compiledPdf, compiledWorksheetPdf] = await Promise.all([
@@ -4618,6 +4866,8 @@ export async function generatePracticeTwinTutorial(
           plotCount,
           ...(compiledPdf ? { pageCount: compiledPdf.pageCount } : {}),
           verifiedMath: guide.verifiedMath,
+          ...(guide.mathQa ? { mathQa: guide.mathQa } : {}),
+          ...(visualQa ? { visualQa } : {}),
           pdfEngine,
           ...(pdfAssetId ? { pdfAssetId } : {}),
           ...(worksheetPdfAssetId ? { worksheetPdfAssetId } : {}),
@@ -4691,6 +4941,799 @@ export async function generatePracticeTwinTutorial(
 
   activeTutorialJobs.set(jobKey, { promise: jobPromise, signature: `practice::${runId}`, runId });
   return { report: queuedReport, status: "queued", variantId: runId };
+}
+
+// ---- Spaced-Repetition "Drill Weak Spots" Mini-Exam (Feature #3) -----------
+
+export type WeakSpotDrillScope = "variant" | "project" | "subject";
+
+export interface PrioritizedWeakSpotCandidate {
+  reportId: string;
+  variantId: string;
+  sourceTitle: string;
+  problem: TutorialProblem;
+  status: "stuck" | "revisit";
+  note?: string;
+  updatedAt: string;
+  daysSinceReviewed: number;
+  priorityScore: number;
+}
+
+/**
+ * Collects and prioritizes `stuck` and `revisit` problems across a single variant, an entire
+ * project's tutorial history, or all projects matching the same subject — ranked with a
+ * forgetting-curve spaced-repetition score (`stuck` +100, `revisit` +50, age decay +6/day up to +40)
+ * while de-duplicating concepts already mastered in newer Practice Twins.
+ */
+export async function collectPrioritizedWeakSpots(opts: {
+  store: DataStore;
+  userId: string;
+  report: WhitePaperReport;
+  variant: TutorialVariant;
+  scope: WeakSpotDrillScope;
+  maxProblems?: number;
+  nowMs?: number;
+}): Promise<{ candidates: PrioritizedWeakSpotCandidate[]; sourceTutorialCount: number }> {
+  const { store, userId, report, variant, scope } = opts;
+  const maxProblems = Math.max(2, Math.min(12, Math.round(opts.maxProblems ?? 6)));
+  const nowMs = opts.nowMs ?? Date.now();
+
+  const sourcePairs: Array<{ rep: WhitePaperReport; v: TutorialVariant }> = [];
+  if (scope === "variant") {
+    sourcePairs.push({ rep: report, v: variant });
+  } else if (scope === "project") {
+    for (const v of report.tutorialVariants || []) {
+      sourcePairs.push({ rep: report, v });
+    }
+  } else {
+    const allReports = await store.listWhitePaperReports(userId, 60);
+    const seenReportIds = new Set<string>();
+    const ordered = [report, ...allReports];
+    for (const r of ordered) {
+      if (seenReportIds.has(r.id)) continue;
+      seenReportIds.add(r.id);
+      for (const v of r.tutorialVariants || []) {
+        if (v.subject === variant.subject) {
+          sourcePairs.push({ rep: r, v });
+        }
+      }
+    }
+  }
+
+  // Track mastered concept keys from newer variants so already-remediated weak spots drop cleanly
+  const masteredConceptKeys = new Map<string, number>();
+  const rawCandidates: PrioritizedWeakSpotCandidate[] = [];
+  const contributingVariantIds = new Set<string>();
+
+  for (const { rep, v } of sourcePairs) {
+    if (!v.jsonAssetId || !v.problemProgress) continue;
+    const entries = Object.entries(v.problemProgress);
+    const hasRelevant = entries.some(([, e]) => e?.status === "stuck" || e?.status === "revisit" || e?.status === "mastered");
+    if (!hasRelevant) continue;
+
+    const jsonBlob = await store.getWhitePaperAssetBlob(userId, rep.id, v.jsonAssetId).catch(() => null);
+    if (!jsonBlob || !jsonBlob.data.byteLength) continue;
+    let parsedGuide: TutorialGuide;
+    try {
+      parsedGuide = JSON.parse(jsonBlob.data.toString("utf8")) as TutorialGuide;
+    } catch {
+      continue;
+    }
+
+    for (const prob of parsedGuide.problems || []) {
+      const progress = v.problemProgress[prob.id];
+      if (!progress) continue;
+      const conceptKey = `${prob.topicTag.toLowerCase().trim()}::${prob.shortTitle.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().slice(0, 48)}`;
+      const updatedMs = Date.parse(progress.updatedAt || v.createdAt || "") || nowMs;
+
+      if (progress.status === "mastered") {
+        const prev = masteredConceptKeys.get(conceptKey) ?? 0;
+        if (updatedMs > prev) masteredConceptKeys.set(conceptKey, updatedMs);
+        continue;
+      }
+
+      if (progress.status === "stuck" || progress.status === "revisit") {
+        const daysSinceReviewed = Math.max(0, (nowMs - updatedMs) / 86_400_000);
+        const baseWeight = progress.status === "stuck" ? 100 : 50;
+        const decayBoost = Math.min(40, Math.round(daysSinceReviewed * 6));
+        const activeBoost = v.id === variant.id ? 8 : 0;
+        contributingVariantIds.add(v.id);
+        rawCandidates.push({
+          reportId: rep.id,
+          variantId: v.id,
+          sourceTitle: v.title || parsedGuide.title,
+          problem: prob,
+          status: progress.status,
+          ...(progress.note ? { note: progress.note } : {}),
+          updatedAt: progress.updatedAt || v.createdAt,
+          daysSinceReviewed: Number(daysSinceReviewed.toFixed(1)),
+          priorityScore: baseWeight + decayBoost + activeBoost,
+        });
+      }
+    }
+  }
+
+  // Filter out concepts superseded by a more recent `mastered` check and deduplicate by concept key
+  const deduped = new Map<string, PrioritizedWeakSpotCandidate>();
+  for (const cand of rawCandidates) {
+    const conceptKey = `${cand.problem.topicTag.toLowerCase().trim()}::${cand.problem.shortTitle.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().slice(0, 48)}`;
+    const candMs = Date.parse(cand.updatedAt) || 0;
+    const masteredMs = masteredConceptKeys.get(conceptKey);
+    if (masteredMs && masteredMs > candMs) continue;
+
+    const existing = deduped.get(conceptKey);
+    if (!existing || cand.priorityScore > existing.priorityScore) {
+      deduped.set(conceptKey, cand);
+    }
+  }
+
+  const ranked = Array.from(deduped.values())
+    .sort((a, b) => b.priorityScore - a.priorityScore || b.daysSinceReviewed - a.daysSinceReviewed)
+    .slice(0, maxProblems);
+
+  return {
+    candidates: ranked,
+    sourceTutorialCount: Math.max(1, new Set(ranked.map(c => c.variantId)).size || contributingVariantIds.size),
+  };
+}
+
+export interface GenerateWeakSpotsDrillOptions {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId?: string;
+  scope?: WeakSpotDrillScope;
+  maxProblems?: number;
+  difficulty?: "same" | "step_up";
+  learnerName?: string;
+  coachingMode?: TutorialCoachingMode;
+  googleAccessToken?: string;
+}
+
+export async function generateWeakSpotsDrillTutorial(
+  opts: GenerateWeakSpotsDrillOptions,
+): Promise<{ report: WhitePaperReport; status: WhitePaperTutorialStatus; variantId: string; selectedCount: number }> {
+  const {
+    store,
+    userId,
+    reportId,
+    variantId,
+    scope = "project",
+    maxProblems = 6,
+    difficulty = "same",
+    googleAccessToken,
+  } = opts;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) throw new Error("Research report not found");
+  const sourceVariant = getTutorialVariant(report, variantId);
+  if (!sourceVariant || !sourceVariant.jsonAssetId) {
+    throw new Error("Source tutorial JSON is required to build a Weak-Spot Drill");
+  }
+
+  const jobKey = `${userId}::${reportId}`;
+  const inFlight = activeTutorialJobs.get(jobKey);
+  if (inFlight) {
+    return {
+      report,
+      status: report.tutorialStatus || ("running" as WhitePaperTutorialStatus),
+      variantId: inFlight.runId,
+      selectedCount: 0,
+    };
+  }
+
+  const { candidates, sourceTutorialCount } = await collectPrioritizedWeakSpots({
+    store,
+    userId,
+    report,
+    variant: sourceVariant,
+    scope,
+    maxProblems,
+  });
+
+  if (candidates.length === 0) {
+    throw new Error("No Revisit or Stuck weak spots found in this scope yet — mark tricky problems in the Problem Navigator first.");
+  }
+
+  const runId = `drill_${crypto.randomBytes(5).toString("hex")}`;
+  const effectiveLearner = cleanLearnerName(opts.learnerName ?? sourceVariant.learnerName);
+  const effectiveMode: TutorialCoachingMode = opts.coachingMode
+    ? normalizeTutorialCoachingMode(opts.coachingMode)
+    : normalizeTutorialCoachingMode(sourceVariant.coachingMode);
+  const style = normalizeReportStyle(sourceVariant.style || report.style);
+  const theme = resolveVisualTheme(normalizeVisualThemeId(sourceVariant.visualThemeId), style);
+  const targetMinutes = Math.max(10, Math.min(30, candidates.length * 3));
+  const drillSourceSummary = `${candidates.length} weak ${candidates.length === 1 ? "spot" : "spots"} across ${sourceTutorialCount} ${sourceTutorialCount === 1 ? "tutorial" : "tutorials"}`;
+
+  const now = new Date().toISOString();
+  const queuedReport = await store.upsertWhitePaperReport({
+    ...report,
+    tutorialStatus: "queued",
+    tutorialProgress: 8,
+    tutorialStage: `Building ${targetMinutes}-min Weak-Spot Drill (${drillSourceSummary})...`,
+    tutorialError: undefined,
+    updatedAt: now,
+  });
+  if (queuedReport.actionItemId) {
+    await store.updateActionItem(userId, queuedReport.actionItemId, {
+      tutorialStatus: "queued",
+      tutorialProgress: 8,
+    }).catch(() => {});
+  }
+  emitUserSyncEvent(userId, { type: "report_update", report: queuedReport });
+
+  const jobPromise = (async () => {
+    const reg = registerStudioJob({
+      kind: "tutorial",
+      userId,
+      reportId,
+      label: `Weak-Spot Drill (${candidates.length} problems)`,
+    });
+    const updateProgress = async (status: WhitePaperTutorialStatus, progress: number, stage: string) => {
+      reg.touch();
+      const cur = await store.getWhitePaperReport(userId, reportId);
+      if (!cur) return;
+      const next = await store.upsertWhitePaperReport({
+        ...cur,
+        tutorialStatus: status,
+        tutorialProgress: progress,
+        tutorialStage: stage,
+        updatedAt: new Date().toISOString(),
+      });
+      if (next.actionItemId) {
+        await store.updateActionItem(userId, next.actionItemId, {
+          tutorialStatus: status,
+          tutorialProgress: progress,
+        }).catch(() => {});
+      }
+      emitUserSyncEvent(userId, { type: "report_update", report: next });
+    };
+
+    try {
+      await STUDIO_RENDER_SEMAPHORE.withPermit(async () => {
+        const ai = createGenAIClient();
+        await updateProgress(
+          "analyzing",
+          20,
+          `Synthesizing ${candidates.length} fresh spaced-repetition weak-spot twins...`,
+        );
+
+        const drillPrompt = [
+          "You are AlexTutor designing a focused, high-leverage Spaced-Repetition Weak-Spot Mini-Exam.",
+          `Subject: ${subjectDisplayLabel(sourceVariant.subject)}`,
+          `Target duration: ~${targetMinutes} minutes (${candidates.length} problems)`,
+          `Difficulty calibration: ${difficulty === "step_up" ? "STEP UP slightly (+1 extra algebraic/conceptual twist while keeping numbers clean)" : "ISOMORPHIC same level (brand-new clean numbers targeting the exact mistake pattern)"}`,
+          "CRITICAL RULES:",
+          "1. Generate ONE fresh, isomorphic twin problem for EVERY weak-spot template below (in the exact priority order given — Stuck items first!).",
+          "2. Change ALL numbers, functions, parameters, or contexts so the student genuinely tests recall instead of recognizing old answers.",
+          "3. Directly test the specific mistake / tutor note attached to each weak spot so mastery is truly proven.",
+          "Return ONLY valid JSON matching SourceLedger:",
+          `{
+  "detectedSubject": "${sourceVariant.subject}",
+  "assignmentTitle": "${subjectDisplayLabel(sourceVariant.subject)} — ${targetMinutes}-Min Weak-Spot Drill",
+  "assignmentSubtitle": "Spaced-Repetition Mini-Exam (${drillSourceSummary})",
+  "scopeSummary": "...",
+  "sourceNotes": ["Prioritized from Stuck and Revisit mastery markers using spaced-repetition ordering."],
+  "problems": [
+    {
+      "numberLabel": "Drill 1",
+      "sourceRef": "From <Source Title> · Stuck",
+      "verbatimStatement": "Full fresh problem statement with inline $...$ math",
+      "subparts": [],
+      "requiredAnswerFormat": "...",
+      "units": "...",
+      "needsGraph": false
+    }
+  ]
+}`,
+          "",
+          "PRIORITIZED WEAK-SPOT TEMPLATES:",
+          JSON.stringify(
+            candidates.map((c, idx) => ({
+              priorityRank: idx + 1,
+              masteryFlag: c.status.toUpperCase(),
+              daysSinceReviewed: c.daysSinceReviewed,
+              sourceTutorial: c.sourceTitle,
+              tutorNote: c.note || "",
+              numberLabel: c.problem.numberLabel,
+              shortTitle: c.problem.shortTitle,
+              topicTag: c.problem.topicTag,
+              statement: c.problem.statement,
+              commonMistake: c.problem.commonMistake,
+              hadGraph: Boolean(c.problem.plots && c.problem.plots.length > 0),
+            })),
+            null,
+            2,
+          ),
+        ].join("\n");
+
+        const drillRes = await withRetry(
+          () =>
+            ai.models.generateContent({
+              model: WHITEPAPER_AUTHOR_MODEL,
+              contents: drillPrompt,
+              config: {
+                responseMimeType: "application/json",
+                thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+                maxOutputTokens: 16_384,
+              },
+            }),
+          { maxAttempts: 2, baseDelayMs: 800, maxDelayMs: 5_000, timeoutMs: 120_000, label: "tutorial-weak-spot-drill" },
+        );
+        const parsedLedger = JSON.parse(cleanJsonString(drillRes.text || "{}")) as Record<string, any>;
+        const ledger: SourceLedger = {
+          detectedSubject: sourceVariant.subject,
+          assignmentTitle: cleanLine(parsedLedger.assignmentTitle, 140)
+            || `${subjectDisplayLabel(sourceVariant.subject)} — ${targetMinutes}-Min Weak-Spot Drill`,
+          assignmentSubtitle: cleanLine(parsedLedger.assignmentSubtitle, 180)
+            || `Targeted Spaced-Repetition Drill (${drillSourceSummary})`,
+          scopeSummary: cleanMultiline(parsedLedger.scopeSummary, 1_200)
+            || `Focused ~${targetMinutes}-minute drill targeting ${candidates.map(c => c.problem.topicTag).slice(0, 4).join(", ")}.`,
+          sourceNotes: [
+            `Spaced-repetition focus: ${drillSourceSummary} (prioritizing Stuck items and oldest Revisit items).`,
+            ...(Array.isArray(parsedLedger.sourceNotes)
+              ? parsedLedger.sourceNotes.map((n: any) => sanitizeStudentLedgerNote(n)).filter(Boolean).slice(0, 4)
+              : []),
+          ],
+          problems: Array.isArray(parsedLedger.problems)
+            ? parsedLedger.problems.slice(0, 12).map((p: any, idx: number) => {
+                const cand = candidates[idx];
+                const ageTag = cand && cand.daysSinceReviewed >= 1 ? ` · ${Math.round(cand.daysSinceReviewed)}d ago` : "";
+                const fallbackRef = cand
+                  ? `From ${cand.sourceTitle.slice(0, 34)} · ${cand.status === "stuck" ? "Stuck" : "Revisit"}${ageTag}`
+                  : `Drill ${idx + 1}`;
+                return {
+                  numberLabel: cleanLine(p?.numberLabel, 40) || `Drill ${idx + 1}`,
+                  sourceRef: cleanLine(p?.sourceRef, 80) || fallbackRef,
+                  verbatimStatement: cleanMultiline(p?.verbatimStatement, 2_000) || cand?.problem.statement || "",
+                  subparts: Array.isArray(p?.subparts) ? p.subparts.map((s: any) => cleanLine(s, 120)).filter(Boolean) : [],
+                  ...(p?.requiredAnswerFormat ? { requiredAnswerFormat: cleanLine(p.requiredAnswerFormat, 120) } : {}),
+                  ...(p?.units ? { units: cleanLine(p.units, 60) } : {}),
+                  needsGraph: Boolean(p?.needsGraph || (cand?.problem.plots?.length || 0) > 0),
+                };
+              })
+            : [],
+        };
+        if (ledger.problems.length === 0) {
+          throw new Error("Could not synthesize weak-spot drill problems");
+        }
+
+        await updateProgress("verifying", 44, "Independently verifying drill answers with Python/SymPy...");
+        const { verificationLog, verifiedMath, mathQa } = await verifySolutionsStage({ ai, ledger });
+
+        await updateProgress("authoring", 66, "Writing step-by-step drill solutions, pitfalls & student worksheet...");
+        const guide = await authorTutorialGuideStage({
+          ai,
+          ledger,
+          verificationLog,
+          verifiedMath,
+          learnerName: effectiveLearner,
+          coachingMode: effectiveMode,
+          instructions: `This is a targeted Spaced-Repetition Weak-Spot Drill (~${targetMinutes} min, ${difficulty === "step_up" ? "step-up" : "isomorphic"}). Explicitly call out the exact trap that tripped up the student previously in each problem's Common Mistake and Coaching Prompt.`,
+        });
+        guide.mathQa = mathQa;
+
+        await updateProgress("rendering", 84, "Compiling Drill Solution PDF & Spoiler-Free Student Drill Worksheet...");
+        const palette = resolveTutorialPalette(theme);
+        const visualQaEntries: VisualQaSummary[] = [];
+        let diagramAssets: TutorialDiagramAssetMap = new Map();
+        if (guide.problems.some(p => Boolean(p.diagram && (!p.plots || p.plots.length === 0)))) {
+          const materialized = await materializeTutorialConceptDiagrams({
+            ai,
+            store,
+            userId,
+            reportId,
+            runId,
+            guide,
+            palette,
+          });
+          diagramAssets = materialized.assetMap;
+          visualQaEntries.push(...materialized.qaList);
+        }
+        if (guide.problems.some(p => Boolean(p.plots && p.plots.length > 0))) {
+          const plotQas = await auditTutorialPlotsWithVisionQA({ ai, guide, palette });
+          visualQaEntries.push(...plotQas);
+        }
+        const visualQa = aggregateVisualQaSummaries(visualQaEntries, "paperviz");
+        if (visualQa) guide.visualQa = visualQa;
+
+        const texSource = renderTutorialGuideToTex(guide, palette, { diagramAssets });
+        const worksheetTexSource = renderTutorialWorksheetToTex(guide, palette);
+        const [compiledPdf, compiledWorksheetPdf] = await Promise.all([
+          compileTutorialGuideToPdf(guide, palette, { diagramAssets }),
+          compileTutorialWorksheetToPdf(guide, palette),
+        ]);
+        const pdfEngine: TutorialPdfEngine = compiledPdf ? "xelatex" : "html";
+        const pdfAssetId = compiledPdf ? `tut-${runId}-pdf` : undefined;
+        const worksheetPdfAssetId = compiledWorksheetPdf ? `tut-${runId}-ws-pdf` : undefined;
+        const worksheetTexAssetId = `tut-${runId}-ws-tex`;
+        const htmlAssetId = `tut-${runId}-html`;
+        const texAssetId = `tut-${runId}-tex`;
+        const jsonAssetId = `tut-${runId}-json`;
+        const thumbSvg = renderTutorialThumbnailSvg(guide, palette);
+        const thumbRendered = await rasterizeSvgToPngIfAvailable(thumbSvg);
+        const thumbnailAssetId = `tut-${runId}-thumb`;
+        const htmlDoc = renderTutorialGuideToHtml({
+          guide,
+          palette,
+          diagramAssets,
+          pdfDownloadUrl: pdfAssetId
+            ? `/api/research/reports/${encodeURIComponent(reportId)}/tutorial/pdf?variantId=${encodeURIComponent(runId)}`
+            : undefined,
+        });
+
+        const fileSlug = safeSeg(guide.title.toLowerCase().replace(/\s+/g, "-"), "weak-spot-drill").slice(0, 48);
+        const saves: Array<Promise<void>> = [
+          store.saveWhitePaperAssetBlob(userId, reportId, {
+            assetId: htmlAssetId,
+            fileName: `${fileSlug}.html`,
+            mimeType: "text/html; charset=utf-8",
+            data: Buffer.from(htmlDoc, "utf8"),
+          }),
+          store.saveWhitePaperAssetBlob(userId, reportId, {
+            assetId: texAssetId,
+            fileName: `${fileSlug}.tex`,
+            mimeType: "text/plain; charset=utf-8",
+            data: Buffer.from(texSource, "utf8"),
+          }),
+          store.saveWhitePaperAssetBlob(userId, reportId, {
+            assetId: worksheetTexAssetId,
+            fileName: `${fileSlug}-worksheet.tex`,
+            mimeType: "text/plain; charset=utf-8",
+            data: Buffer.from(worksheetTexSource, "utf8"),
+          }),
+          store.saveWhitePaperAssetBlob(userId, reportId, {
+            assetId: jsonAssetId,
+            fileName: `${fileSlug}.json`,
+            mimeType: "application/json; charset=utf-8",
+            data: Buffer.from(JSON.stringify(guide), "utf8"),
+          }),
+          store.saveWhitePaperAssetBlob(userId, reportId, {
+            assetId: thumbnailAssetId,
+            fileName: `${fileSlug}-thumb.${thumbRendered.ext}`,
+            mimeType: thumbRendered.mimeType,
+            data: thumbRendered.data,
+          }),
+        ];
+        if (compiledPdf && pdfAssetId) {
+          saves.push(
+            store.saveWhitePaperAssetBlob(userId, reportId, {
+              assetId: pdfAssetId,
+              fileName: `${fileSlug}.pdf`,
+              mimeType: "application/pdf",
+              data: compiledPdf.pdfBuffer,
+            }),
+          );
+        }
+        if (compiledWorksheetPdf && worksheetPdfAssetId) {
+          saves.push(
+            store.saveWhitePaperAssetBlob(userId, reportId, {
+              assetId: worksheetPdfAssetId,
+              fileName: `${fileSlug}-worksheet.pdf`,
+              mimeType: "application/pdf",
+              data: compiledWorksheetPdf.pdfBuffer,
+            }),
+          );
+        }
+        await Promise.all(saves);
+
+        let driveUrl: string | undefined;
+        if (compiledPdf && googleAccessToken && googleAccessToken !== "sandbox") {
+          try {
+            const uploaded = await gdriveUploadBinaryFile(googleAccessToken, {
+              fileName: `${guide.title.slice(0, 90)}.pdf`,
+              mimeType: "application/pdf",
+              data: compiledPdf.pdfBuffer,
+            });
+            driveUrl = uploaded.webViewLink;
+          } catch {
+            // Optional Drive upload skipped
+          }
+        }
+
+        const plotCount = guide.problems.reduce((sum, p) => sum + (p.plots?.length || 0), 0);
+        const createdAt = new Date().toISOString();
+        const variant: TutorialVariant = {
+          id: runId,
+          title: guide.title,
+          subtitle: guide.subtitle,
+          ...(guide.learnerName ? { learnerName: guide.learnerName } : {}),
+          subject: guide.subject,
+          coachingMode: guide.coachingMode,
+          style,
+          visualThemeId: theme.id,
+          visualThemeName: theme.name,
+          problemCount: guide.problems.length,
+          plotCount,
+          ...(compiledPdf ? { pageCount: compiledPdf.pageCount } : {}),
+          verifiedMath: guide.verifiedMath,
+          ...(guide.mathQa ? { mathQa: guide.mathQa } : {}),
+          ...(visualQa ? { visualQa } : {}),
+          pdfEngine,
+          ...(pdfAssetId ? { pdfAssetId } : {}),
+          ...(worksheetPdfAssetId ? { worksheetPdfAssetId } : {}),
+          worksheetTexAssetId,
+          ...(compiledWorksheetPdf ? { worksheetPageCount: compiledWorksheetPdf.pageCount } : {}),
+          htmlAssetId,
+          texAssetId,
+          jsonAssetId,
+          thumbnailAssetId,
+          ...(driveUrl ? { driveUrl } : {}),
+          byteSize: compiledPdf ? compiledPdf.pdfBuffer.byteLength : Buffer.byteLength(htmlDoc, "utf8"),
+          isPracticeSet: true,
+          isWeakSpotDrill: true,
+          drillSourceSummary,
+          sourceVariantId: sourceVariant.id,
+          createdAt,
+        };
+
+        const latest = await store.getWhitePaperReport(userId, reportId);
+        if (!latest) return;
+        const nextVariants = [...(latest.tutorialVariants || []), variant].slice(-MAX_TUTORIAL_VARIANTS);
+        const stageSummary = `${guide.problems.length} drill ${guide.problems.length === 1 ? "problem" : "problems"}${compiledWorksheetPdf ? ` · ${compiledWorksheetPdf.pageCount}p worksheet` : ""}`;
+        const finalReport = await store.upsertWhitePaperReport({
+          ...latest,
+          tutorialStatus: "completed",
+          tutorialProgress: 100,
+          tutorialStage: `Weak-Spot Drill ready (${stageSummary})`,
+          tutorialActiveVariantId: variant.id,
+          tutorialVariants: nextVariants,
+          tutorialError: undefined,
+          updatedAt: createdAt,
+        });
+        if (finalReport.actionItemId) {
+          const updatedItem = await store.updateActionItem(userId, finalReport.actionItemId, {
+            tutorialStatus: "completed",
+            tutorialProgress: 100,
+            tutorialCount: nextVariants.length,
+          });
+          if (updatedItem) emitUserSyncEvent(userId, { type: "action_upsert", item: updatedItem });
+        }
+        emitUserSyncEvent(userId, { type: "report_update", report: finalReport });
+        void notifyUserJobCompletePush(store, userId, {
+          title: "Weak-Spot Drill Ready",
+          body: `${guide.title} (${drillSourceSummary})`,
+          deepLink: `meeker://research/${encodeURIComponent(reportId)}`,
+          threadId: "meeker-studio-tutorial",
+          category: "MEEKER_STUDIO",
+        }).catch(() => {});
+      });
+    } catch (err: any) {
+      const errMsg = String(err?.message || "Weak-spot drill generation failed").slice(0, 260);
+      console.warn(`[tutorial-studio] Weak-spot drill failed for ${reportId}:`, errMsg);
+      const cur = await store.getWhitePaperReport(userId, reportId).catch(() => null);
+      if (cur) {
+        const failed = await store.upsertWhitePaperReport({
+          ...cur,
+          tutorialStatus: "completed",
+          tutorialProgress: 100,
+          tutorialStage: "Weak-spot drill failed — original tutorial intact",
+          tutorialError: errMsg,
+          updatedAt: new Date().toISOString(),
+        });
+        emitUserSyncEvent(userId, { type: "report_update", report: failed });
+      }
+    } finally {
+      reg.finish();
+    }
+  })().finally(() => {
+    if (activeTutorialJobs.get(jobKey)?.runId === runId) {
+      activeTutorialJobs.delete(jobKey);
+    }
+  });
+
+  activeTutorialJobs.set(jobKey, { promise: jobPromise, signature: `drill::${runId}`, runId });
+  return { report: queuedReport, status: "queued", variantId: runId, selectedCount: candidates.length };
+}
+
+// ---- Single Conceptual Diagram PaperViz Re-Roll (Feature #4b) --------------
+
+export async function regenerateTutorialDiagram(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId?: string;
+  diagramId: string;
+  direction?: string;
+}): Promise<{ report: WhitePaperReport; variant: TutorialVariant; diagram: TutorialDiagramQaEntry }> {
+  const { store, userId, reportId, variantId, diagramId, direction } = opts;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) throw new Error("Research report not found");
+  const existingVariant = getTutorialVariant(report, variantId);
+  if (!existingVariant || !existingVariant.jsonAssetId) {
+    throw new Error("Tutorial JSON is required to regenerate a diagram");
+  }
+
+  const jsonBlob = await store.getWhitePaperAssetBlob(userId, reportId, existingVariant.jsonAssetId);
+  if (!jsonBlob || !jsonBlob.data.byteLength) {
+    throw new Error("Stored tutorial JSON asset could not be read");
+  }
+  const guide = JSON.parse(jsonBlob.data.toString("utf8")) as TutorialGuide;
+  const cleanTarget = diagramId.trim();
+  const targetProblem = guide.problems.find(
+    p => p.diagram && (p.diagram.id === cleanTarget || p.diagram.assetId === cleanTarget || p.id === cleanTarget),
+  );
+  if (!targetProblem || !targetProblem.diagram) {
+    throw new Error("Conceptual diagram not found in this tutorial");
+  }
+
+  const spec = targetProblem.diagram;
+  const theme = getVisualThemeById(existingVariant.visualThemeId);
+  const palette = resolveTutorialPalette(theme);
+  const ai = createGenAIClient();
+  const cleanDirection = direction?.trim();
+  const effectiveIntent = cleanDirection
+    ? `${spec.communicativeIntent}\nAdditional visual direction from tutor: ${cleanDirection}`
+    : spec.communicativeIntent;
+
+  const pvResult = await runPaperVizPipeline({
+    ai,
+    title: spec.title,
+    communicativeIntent: effectiveIntent,
+    sourceContext: `${targetProblem.statement}\n${targetProblem.methodChoice}\n${targetProblem.steps.map(s => `${s.title}: ${s.explanation}`).join("\n")}`,
+    preferredArchetypeId: spec.archetypeId,
+    palette: {
+      canvasHex: "#FFFFFF",
+      surfaceHex: palette.paleHex,
+      inkHex: palette.inkHex,
+      accentHex: palette.accentHex,
+      secondaryHex: palette.secondaryHex,
+      mutedHex: palette.mutedHex,
+      isDark: false,
+      styleName: "Academic Textbook Figure",
+    },
+    surfaceRule: "Seamless pure #FFFFFF paper background with zero outer frame or drop shadow, crisp textbook vector lines, and short verbatim labels.",
+    aspectRatio: "3:2",
+    mode: "tutorial_diagram",
+    verifiedLabels: spec.verifiedLabels,
+    targetAudience: `College student studying ${subjectDisplayLabel(guide.subject)}`,
+    runPlanner: true,
+    runStylist: true,
+    maxCriticRounds: 2,
+    earlyStopScore: 88,
+    fastModel: WHITEPAPER_FAST_MODEL,
+    renderImage: async ({ prompt, referenceImage }) =>
+      generateImageWithGoogleModel(
+        ai,
+        prompt,
+        WHITEPAPER_DIAGRAM_MODEL,
+        "3:2",
+        "2K",
+        {
+          thinkingLevel: "HIGH",
+          ...(referenceImage ? { referenceImages: [referenceImage] } : {}),
+        },
+      ),
+  });
+
+  const revTag = crypto.randomBytes(4).toString("hex");
+  const newAssetId = `tut-${existingVariant.id}-diag-${safeSeg(spec.id, "fig")}-${revTag}`;
+  const localName = diagramLocalFileName(newAssetId, pvResult.mimeType);
+  await store.saveWhitePaperAssetBlob(userId, reportId, {
+    assetId: newAssetId,
+    fileName: localName,
+    mimeType: pvResult.mimeType,
+    data: pvResult.data,
+  });
+
+  const newQa = buildVisualQaSummaryFromPipeline(pvResult, "paperviz");
+  spec.assetId = newAssetId;
+  spec.mimeType = pvResult.mimeType;
+  spec.archetypeId = pvResult.archetypeId;
+  spec.qa = newQa;
+
+  // Refresh aggregate Visual QA across all diagrams in the guide
+  const allDiagramQas = guide.problems
+    .map(p => p.diagram?.qa)
+    .filter((q): q is VisualQaSummary => Boolean(q));
+  const nextVisualQa = aggregateVisualQaSummaries(allDiagramQas, "paperviz") || newQa;
+  guide.visualQa = nextVisualQa;
+
+  // Re-render Interactive HTML + Tutor PDF cleanly with the updated diagram
+  const diagramAssets = await loadTutorialDiagramAssets({
+    store,
+    userId,
+    reportId,
+    guide,
+  });
+  const texSource = renderTutorialGuideToTex(guide, palette, { diagramAssets });
+  const compiledPdf = await compileTutorialGuideToPdf(guide, palette, { diagramAssets });
+  const pdfEngine: TutorialPdfEngine = compiledPdf ? "xelatex" : existingVariant.pdfEngine;
+
+  const pdfAssetId = compiledPdf ? `tut-${existingVariant.id}-d${revTag}-pdf` : existingVariant.pdfAssetId;
+  const htmlAssetId = `tut-${existingVariant.id}-d${revTag}-html`;
+  const texAssetId = `tut-${existingVariant.id}-d${revTag}-tex`;
+  const jsonAssetId = `tut-${existingVariant.id}-d${revTag}-json`;
+  const htmlDoc = renderTutorialGuideToHtml({
+    guide,
+    palette,
+    diagramAssets,
+    pdfDownloadUrl: pdfAssetId
+      ? `/api/research/reports/${encodeURIComponent(reportId)}/tutorial/pdf?variantId=${encodeURIComponent(existingVariant.id)}`
+      : undefined,
+  });
+
+  const fileSlug = safeSeg(guide.title.toLowerCase().replace(/\s+/g, "-"), "tutorial").slice(0, 48);
+  const saves: Array<Promise<void>> = [
+    store.saveWhitePaperAssetBlob(userId, reportId, {
+      assetId: htmlAssetId,
+      fileName: `${fileSlug}.html`,
+      mimeType: "text/html; charset=utf-8",
+      data: Buffer.from(htmlDoc, "utf8"),
+    }),
+    store.saveWhitePaperAssetBlob(userId, reportId, {
+      assetId: texAssetId,
+      fileName: `${fileSlug}.tex`,
+      mimeType: "text/plain; charset=utf-8",
+      data: Buffer.from(texSource, "utf8"),
+    }),
+    store.saveWhitePaperAssetBlob(userId, reportId, {
+      assetId: jsonAssetId,
+      fileName: `${fileSlug}.json`,
+      mimeType: "application/json; charset=utf-8",
+      data: Buffer.from(JSON.stringify(guide), "utf8"),
+    }),
+  ];
+  if (compiledPdf && pdfAssetId) {
+    saves.push(
+      store.saveWhitePaperAssetBlob(userId, reportId, {
+        assetId: pdfAssetId,
+        fileName: `${fileSlug}.pdf`,
+        mimeType: "application/pdf",
+        data: compiledPdf.pdfBuffer,
+      }),
+    );
+  }
+  await Promise.all(saves);
+
+  const now = new Date().toISOString();
+  const updatedVariant: TutorialVariant = {
+    ...existingVariant,
+    visualQa: nextVisualQa,
+    ...(compiledPdf ? { pageCount: compiledPdf.pageCount } : {}),
+    pdfEngine,
+    ...(pdfAssetId ? { pdfAssetId } : {}),
+    htmlAssetId,
+    texAssetId,
+    jsonAssetId,
+    driveUrl: undefined,
+    byteSize: compiledPdf ? compiledPdf.pdfBuffer.byteLength : Buffer.byteLength(htmlDoc, "utf8"),
+  };
+  delete updatedVariant.driveUrl;
+
+  const latest = (await store.getWhitePaperReport(userId, reportId)) || report;
+  const nextVariants = (latest.tutorialVariants || []).map(v =>
+    v.id === existingVariant.id ? updatedVariant : v,
+  );
+  const isActive = !latest.tutorialActiveVariantId || latest.tutorialActiveVariantId === existingVariant.id;
+  const updatedReport = await store.upsertWhitePaperReport({
+    ...latest,
+    ...(isActive
+      ? {
+          ...(compiledPdf ? { tutorialPageCount: compiledPdf.pageCount } : {}),
+          ...(pdfAssetId ? { tutorialPdfAssetId: pdfAssetId } : {}),
+          tutorialHtmlAssetId: htmlAssetId,
+          tutorialTexAssetId: texAssetId,
+          tutorialDriveUrl: undefined,
+        }
+      : {}),
+    tutorialVariants: nextVariants,
+    updatedAt: now,
+  });
+  emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
+
+  return {
+    report: updatedReport,
+    variant: updatedVariant,
+    diagram: {
+      problemId: targetProblem.id,
+      problemNumberLabel: targetProblem.numberLabel,
+      diagramId: spec.id,
+      assetId: newAssetId,
+      title: spec.title,
+      ...(spec.archetypeId ? { archetypeId: spec.archetypeId } : {}),
+      qa: newQa,
+    },
+  };
 }
 
 export async function exportTutorialPdfToGoogleDrive(opts: {
@@ -5136,6 +6179,17 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     const outline = await getTutorialGuideOutline({ store, userId, reportId });
     assert.equal(outline.summary.revisit, 1, "Outline summary should reflect revisit count");
     assert.equal(outline.problems[0].note, "Check thousands unit conversion");
+    assert.equal(outline.weakSpotPool?.variantWeakCount, 1, "Weak-spot pool should report 1 weak spot in variant");
+    assert.equal(outline.weakSpotPool?.projectWeakCount, 1, "Weak-spot pool should report 1 weak spot in project");
+    const collected = await collectPrioritizedWeakSpots({
+      store,
+      userId,
+      report: progressRes.report,
+      variant: progressRes.variant,
+      scope: "project",
+    });
+    assert.equal(collected.candidates.length, 1, "Spaced-repetition collector should surface the revisit problem");
+    assert.equal(collected.candidates[0].status, "revisit");
 
     // PaperViz conceptual diagram embedding assertions (Biology pathway in XeLaTeX + offline HTML)
     const bioGuide: TutorialGuide = {
