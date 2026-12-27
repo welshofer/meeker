@@ -5664,11 +5664,12 @@ struct MeekerCoreTests {
         #expect(WhitePaperLengthPreset.comprehensive.displayName == "Comprehensive")
         #expect(WhitePaperLengthPreset.comprehensive.detailLabel == "~3.5K–4.5K words")
 
-        // PeerArtifactKind (all 8 equal peer studio artifact types)
+        // PeerArtifactKind (all 9 equal peer studio artifact types)
         #expect(PeerArtifactKind.allCases == [
-            .whitePaper, .video, .parallaxStory, .audio, .infographic, .slides, .googleDoc, .googleSheet,
+            .whitePaper, .tutorial, .video, .parallaxStory, .audio, .infographic, .slides, .googleDoc, .googleSheet,
         ])
         #expect(PeerArtifactKind.whitePaper.displayName == "White Paper")
+        #expect(PeerArtifactKind.tutorial.displayName == "Tutorial")
         #expect(PeerArtifactKind.video.displayName == "Video")
         #expect(PeerArtifactKind.parallaxStory.displayName == "2.5D Story")
         #expect(PeerArtifactKind.audio.displayName == "Audio")
@@ -6099,6 +6100,25 @@ struct MeekerCoreTests {
             videoVariants: [video],
             parallaxStoryStatus: "completed",
             parallaxStoryVariants: [story],
+            tutorialStatus: "completed",
+            tutorialVariants: [
+                TutorialVariant(
+                    id: "tut_v1",
+                    title: "Quantum Circuits Walkthrough",
+                    learnerName: "Alexander",
+                    subject: "math",
+                    coachingMode: "tutor",
+                    problemCount: 6,
+                    plotCount: 3,
+                    pageCount: 12,
+                    verifiedMath: true,
+                    pdfEngine: "xelatex",
+                    pdfAssetId: "tut-tut_v1-pdf",
+                    htmlAssetId: "tut-tut_v1-html",
+                    thumbnailAssetId: "tut-tut_v1-thumb",
+                    createdAt: "2026-12-15T07:30:00Z"
+                )
+            ],
             fullAudioStatus: .completed,
             fullAudioAssetId: "aud_1",
             fullAudioDurationSeconds: 425,
@@ -6110,7 +6130,7 @@ struct MeekerCoreTests {
         )
 
         let artifacts = richReport.unifiedArtifacts()
-        #expect(artifacts.count == 9) // 2 whitepapers + 7 other peer kinds
+        #expect(artifacts.count == 10) // 2 whitepapers + 8 other peer kinds
         #expect(Set(artifacts.map(\.kind)) == Set(PeerArtifactKind.allCases))
 
         // Verify strict newest-first order including fractional second ordering (12:00:00.500Z > 12:00:00Z)
@@ -6124,6 +6144,7 @@ struct MeekerCoreTests {
             "sl_v1",      // 10:00:00Z
             "doc_v1",     // 09:00:00Z
             "wpv_1",      // 08:00:00Z
+            "tut_v1",     // 07:30:00Z
         ])
 
         // Check deterministic IDs and key fields
@@ -6161,6 +6182,16 @@ struct MeekerCoreTests {
         #expect(artifacts[7].id == "wp_all8::google_doc::doc_v1")
         #expect(artifacts[7].externalURL == "https://docs.google.com/document/d/gdoc_1")
         #expect(artifacts[7].badge == "Doc")
+
+        #expect(artifacts[9].id == "wp_all8::tutorial::tut_v1")
+        #expect(artifacts[9].thumbnailAssetId == "tut-tut_v1-thumb")
+        #expect(artifacts[9].badge == "12p PDF")
+        #expect(artifacts[9].subtitle.contains("For Alexander"))
+
+        // Verify Tutorial voice/text routing & batch page limit
+        #expect(ProjectFormat("Alex, tutor these for me").target == .tutorial)
+        #expect(ProjectFormat("Create a tutorial from these trigonometry problems").target == .tutorial)
+        #expect(PageDocument.limit == 25)
 
         // Legacy fallback without variant arrays still aggregates completed legacy artifacts and ignores in-progress/failed ones
         let legacyReport = WhitePaperReport(

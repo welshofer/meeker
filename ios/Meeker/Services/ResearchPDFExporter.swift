@@ -60,6 +60,29 @@ enum ResearchPDFExporter {
         return try await writeTemporaryExportOffMainActor(pdfData, filename: prepared.filename)
     }
 
+    /// Renders a pre-built self-contained HTML5 document (such as a Tutorial Guide with native
+    /// MathML Core and vector SVG coordinate plots) to a US Letter vector PDF on-device.
+    static func exportRawHTMLToPDF(
+        html: String,
+        documentTitle: String,
+        headerLabel: String = "Meeker Tutorial Guide"
+    ) async throws -> URL {
+        guard !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ExportError.emptyContent
+        }
+        let pdfData = try await renderWebKitHTMLToPDFData(
+            html: html,
+            documentTitle: documentTitle,
+            headerLabel: headerLabel
+        )
+        let slug = documentTitle
+            .lowercased()
+            .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let filename = "\(slug.isEmpty ? "tutorial" : String(slug.prefix(48))).pdf"
+        return try await writeTemporaryExportOffMainActor(pdfData, filename: filename)
+    }
+
     static func writeBundleZip(data: Data, title: String) async throws -> URL {
         guard !data.isEmpty else { throw ExportError.emptyContent }
         let filename = ResearchPDFDocumentBuilder.suggestedBundleZipFilename(for: title)

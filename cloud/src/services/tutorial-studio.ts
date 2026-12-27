@@ -1,0 +1,2851 @@
+// Meeker Tutorial Studio — AlexTutor-grade multimodal step-by-step tutorial & study guide engine.
+//
+// 6-Stage Architecture:
+//   1. Pixel-First Source Ingestion: reads raw attached image/PDF blobs (up to 25 files) directly
+//      with multimodal vision (falling back to report text/markdown when no binary files exist).
+//   2. Independent Verification: runs Gemini Code Execution (sandboxed Python/SymPy/NumPy) for
+//      math & quantitative STEM to verify equations, domains, intervals, units, and coordinates
+//      before authoring prose; runs rubric/trace verification for coding & humanities.
+//   3. Structured Verified IR (TutorialGuide JSON): Overview, Vocabulary, Topic Toolkit, Source
+//      Ledger, per-problem worked derivations (zero skipped steps), Check, Exact & Plain-Text
+//      Entry Answers, Ask <Learner> / Listen for coaching boxes, Common Mistakes, Plot Specs,
+//      Quick Answer Key, and Final Understanding Check.
+//   4. Publication-Grade XeLaTeX Compiler: deterministically emits US Letter XeLaTeX (.tex) with
+//      amsmath, unicode-math, tcolorbox, pgfplots, hyperref/bookmark, and clickable \pageref*
+//      page numbers, compiled via 3-pass `xelatex -no-shell-escape` with log preflight.
+//   5. Interactive Side-by-Side HTML Reader: compiles the exact same IR into zero-external-JS
+//      HTML5 with native MathML Core, deterministic vector coordinate-plane SVGs, and interactive
+//      Hide-Answers / Step-by-Step / Coaching toggles for iOS/iPad/Mac & `/r/:token/tutorial`.
+//   6. Persistence, Google Drive PDF Export, Sync Events & Completion Push Notifications.
+//
+// Self-check: tsx src/services/tutorial-studio.ts
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { ThinkingLevel, type GoogleGenAI } from "@google/genai";
+import type {
+  ActionItemRecord,
+  ReportStyle,
+  TutorialCoachingMode,
+  TutorialPdfEngine,
+  TutorialSubject,
+  TutorialVariant,
+  UserSourceAttachment,
+  WhitePaperReport,
+  WhitePaperTutorialStatus,
+} from "../types";
+import type { DataStore } from "./firebase";
+import { cleanJsonString, safeSeg } from "../utils/server-utils";
+import {
+  registerStudioJob,
+  STUDIO_RENDER_SEMAPHORE,
+  withRetry,
+} from "../utils/resilience";
+import {
+  createGenAIClient,
+  WHITEPAPER_AUTHOR_MODEL,
+  WHITEPAPER_FAST_MODEL,
+} from "./whitepaper";
+import {
+  getVisualThemeById,
+  normalizeVisualThemeId,
+  resolveVisualTheme,
+  type VisualThemeDefinition,
+} from "./visual-themes";
+import { normalizeReportStyle } from "./report-html";
+import {
+  ALEX_TUTOR_PALETTE,
+  renderLatexToMathML,
+  renderMathProseToHtml,
+  renderPlotToPgfplotsTex,
+  renderPlotToSvg,
+  type TutorialPalette,
+  type TutorialPlotSpec,
+} from "./tutorial-math";
+import { gdriveCreateFolder, gdriveUploadBinaryFile } from "./workspace-tools";
+import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
+import { emitUserSyncEvent } from "./sync-events";
+import { notifyUserJobCompletePush } from "./push-notifications";
+
+const execFileAsync = promisify(execFile);
+
+const XELATEX_BIN = process.env.XELATEX_PATH || "xelatex";
+const RSVG_CONVERT_BIN = process.env.RSVG_CONVERT_PATH || "rsvg-convert";
+const MAX_TUTORIAL_VARIANTS = 8;
+const MAX_MULTIMODAL_SOURCES = 25;
+const XELATEX_PASS_TIMEOUT_MS = 60_000;
+
+const activeTutorialJobs = new Map<string, { promise: Promise<void>; signature: string; runId: string }>();
+
+// ---- 1. Verified Structured Tutorial IR ------------------------------------
+
+export interface TutorialVocabItem {
+  term: string;
+  meaning: string;
+}
+
+export interface TutorialToolkitItem {
+  name: string;
+  formulaLatex?: string;
+  whenToUse: string;
+}
+
+export interface TutorialStep {
+  stepNumber: number;
+  title: string;
+  explanation: string;
+  mathLatex?: string;
+  codeSnippet?: string;
+}
+
+export interface TutorialTable {
+  caption?: string;
+  headers: string[];
+  rows: string[][];
+}
+
+export interface TutorialProblem {
+  id: string;
+  numberLabel: string;
+  shortTitle: string;
+  topicTag: string;
+  sourceRef?: string;
+  statement: string;
+  methodChoice: string;
+  steps: TutorialStep[];
+  checkWork: string;
+  exactAnswerLatex?: string;
+  exactAnswerText: string;
+  entrySyntax?: string;
+  coachingPrompt: string;
+  listenFor: string;
+  commonMistake: string;
+  plots?: TutorialPlotSpec[];
+  table?: TutorialTable;
+  unreadableWarning?: string;
+}
+
+export interface TutorialFinalCheck {
+  question: string;
+  expectedInsight: string;
+}
+
+export interface TutorialGuide {
+  title: string;
+  subtitle: string;
+  subject: Exclude<TutorialSubject, "auto">;
+  learnerName?: string;
+  coachingMode: TutorialCoachingMode;
+  scopeSummary: string;
+  sourceLedgerNotes: string[];
+  vocabulary: TutorialVocabItem[];
+  toolkit: TutorialToolkitItem[];
+  problems: TutorialProblem[];
+  finalCheckQuestions: TutorialFinalCheck[];
+  verifiedMath: boolean;
+  verificationSummary?: string;
+}
+
+interface SourceLedgerProblem {
+  numberLabel: string;
+  sourceRef: string;
+  verbatimStatement: string;
+  subparts: string[];
+  requiredAnswerFormat?: string;
+  units?: string;
+  needsGraph: boolean;
+  unreadableWarning?: string;
+}
+
+interface SourceLedger {
+  detectedSubject: Exclude<TutorialSubject, "auto">;
+  assignmentTitle: string;
+  assignmentSubtitle: string;
+  scopeSummary: string;
+  sourceNotes: string[];
+  problems: SourceLedgerProblem[];
+}
+
+export interface XeLaTeXCompileResult {
+  pdfBuffer: Buffer;
+  pageCount: number;
+  warnings: string[];
+  usedFallbackSanitizer: boolean;
+}
+
+// ---- 2. Palette, Helpers & Variant Lookup ----------------------------------
+
+export function briefTutorialReportIdForItem(actionItemId: string): string {
+  return `wp_tut_${safeSeg(actionItemId, "item")}`.slice(0, 64);
+}
+
+export function normalizeTutorialSubject(raw?: string | null): TutorialSubject {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (clean === "math" || clean === "mathematics" || clean === "algebra" || clean === "calculus" || clean === "trigonometry") {
+    return "math";
+  }
+  if (clean === "stem" || clean === "physics" || clean === "chemistry" || clean === "biology" || clean === "economics") {
+    return "stem";
+  }
+  if (clean === "coding" || clean === "cs" || clean === "programming" || clean === "computer_science") {
+    return "coding";
+  }
+  if (clean === "humanities" || clean === "history" || clean === "literature" || clean === "writing" || clean === "english") {
+    return "humanities";
+  }
+  return "auto";
+}
+
+export function normalizeTutorialCoachingMode(raw?: string | null): TutorialCoachingMode {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (clean === "self_study" || clean === "self-study" || clean === "self" || clean === "student") {
+    return "self_study";
+  }
+  return "tutor";
+}
+
+export function cleanLearnerName(raw?: string | null): string | undefined {
+  const cleaned = String(raw || "")
+    .replace(/[\u0000-\u001F\u007F<>`]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 48);
+  return cleaned || undefined;
+}
+
+export function resolveTutorialPalette(theme?: VisualThemeDefinition | null): TutorialPalette {
+  if (!theme || theme.isDark) {
+    return ALEX_TUTOR_PALETTE;
+  }
+  // Keep print paper crisp white while honoring the user's selected light Meeker palette
+  return {
+    inkHex: /^#[0-9a-fA-F]{6}$/.test(theme.inkHex) ? theme.inkHex : ALEX_TUTOR_PALETTE.inkHex,
+    accentHex: /^#[0-9a-fA-F]{6}$/.test(theme.accentHex) ? theme.accentHex : ALEX_TUTOR_PALETTE.accentHex,
+    secondaryHex: /^#[0-9a-fA-F]{6}$/.test(theme.secondaryHex) ? theme.secondaryHex : ALEX_TUTOR_PALETTE.secondaryHex,
+    paleHex: /^#[0-9a-fA-F]{6}$/.test(theme.surfaceBgHex) ? theme.surfaceBgHex : ALEX_TUTOR_PALETTE.paleHex,
+    borderHex: ALEX_TUTOR_PALETTE.borderHex,
+    canvasHex: "#FFFFFF",
+    mutedHex: /^#[0-9a-fA-F]{6}$/.test(theme.mutedInkHex) ? theme.mutedInkHex : ALEX_TUTOR_PALETTE.mutedHex,
+  };
+}
+
+export function getTutorialVariant(
+  report: WhitePaperReport,
+  variantId?: string,
+): TutorialVariant | undefined {
+  const variants = Array.isArray(report.tutorialVariants) ? report.tutorialVariants : [];
+  if (variants.length === 0) return undefined;
+  const trimmed = variantId?.trim();
+  if (trimmed) {
+    const exact = variants.find(v => v.id === trimmed);
+    if (exact) return exact;
+  }
+  if (report.tutorialActiveVariantId) {
+    const active = variants.find(v => v.id === report.tutorialActiveVariantId);
+    if (active) return active;
+  }
+  return variants[variants.length - 1];
+}
+
+export function getAllowedTutorialAssetIds(variant: TutorialVariant): string[] {
+  return [
+    variant.pdfAssetId,
+    variant.htmlAssetId,
+    variant.texAssetId,
+    variant.jsonAssetId,
+    variant.thumbnailAssetId,
+  ].filter((x): x is string => Boolean(x && x.trim()));
+}
+
+function escapeHtml(raw: string): string {
+  return String(raw || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function cleanLine(raw: unknown, maxLen: number): string {
+  return String(raw ?? "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen);
+}
+
+function cleanMultiline(raw: unknown, maxLen: number): string {
+  return String(raw ?? "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+    .replace(/\r\n?/g, "\n")
+    .trim()
+    .slice(0, maxLen);
+}
+
+function subjectDisplayLabel(subject: Exclude<TutorialSubject, "auto">): string {
+  switch (subject) {
+    case "math": return "Mathematics";
+    case "stem": return "STEM & Quantitative";
+    case "coding": return "Computer Science & Coding";
+    case "humanities": return "Humanities & Analytical Study";
+  }
+}
+
+// ---- 3. Hardened TeX Sanitizer & Deterministic XeLaTeX Compiler ------------
+
+// Disallow dangerous TeX file/shell/macro-redefinition primitives inside math spans.
+const DISALLOWED_TEX_MATH_CMD_RE =
+  /\\(?:input|include|openin|openout|read|write|immediate|special|catcode|def|edef|gdef|xdef|let|csname|endcsname|usepackage|documentclass|directlua|ShellEscape|loop|repeat|everypar|output|shipout|newwrite|newread)\b/gi;
+
+function sanitizeLatexMathFragment(raw: string): string {
+  let s = String(raw || "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ")
+    .replace(/^\s*(?:\$\$|\\\[|\\\(|\$)/, "")
+    .replace(/(?:\$\$|\\\]|\\\)|\$)\s*$/, "")
+    .replace(DISALLOWED_TEX_MATH_CMD_RE, "")
+    .replace(/−/g, "-")
+    .replace(/×/g, "\\times ")
+    .replace(/÷/g, "\\div ")
+    .replace(/±/g, "\\pm ")
+    .replace(/≤/g, "\\le ")
+    .replace(/≥/g, "\\ge ")
+    .replace(/≠/g, "\\ne ")
+    .replace(/≈/g, "\\approx ")
+    .replace(/∞/g, "\\infty ")
+    .replace(/π/g, "\\pi ")
+    .replace(/θ/g, "\\theta ")
+    .replace(/α/g, "\\alpha ")
+    .replace(/β/g, "\\beta ")
+    .replace(/γ/g, "\\gamma ")
+    .replace(/Δ/g, "\\Delta ")
+    .replace(/→/g, "\\to ")
+    .replace(/⇒/g, "\\Rightarrow ")
+    .replace(/⇔/g, "\\iff ")
+    .replace(/∪/g, "\\cup ")
+    .replace(/∩/g, "\\cap ")
+    .replace(/∈/g, "\\in ")
+    .replace(/∅/g, "\\emptyset ")
+    .replace(/·/g, "\\cdot ")
+    .replace(/°/g, "^\\circ ")
+    .replace(/ℝ/g, "\\mathbb{R}")
+    .replace(/ℤ/g, "\\mathbb{Z}")
+    .replace(/ℕ/g, "\\mathbb{N}")
+    .trim();
+
+  // Balance curly braces so a single unmatched `{` or `}` never halts XeLaTeX compilation
+  let depth = 0;
+  let balanced = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "\\" && i + 1 < s.length) {
+      balanced += ch + s[i + 1];
+      i++;
+      continue;
+    }
+    if (ch === "{") {
+      depth++;
+      balanced += ch;
+    } else if (ch === "}") {
+      if (depth > 0) {
+        depth--;
+        balanced += ch;
+      }
+    } else {
+      balanced += ch;
+    }
+  }
+  if (depth > 0) {
+    balanced += "}".repeat(depth);
+  }
+  s = balanced;
+
+  // Balance \left / \right counts
+  const leftCount = (s.match(/\\left(?![a-zA-Z])/g) || []).length;
+  const rightCount = (s.match(/\\right(?![a-zA-Z])/g) || []).length;
+  if (leftCount !== rightCount) {
+    s = s.replace(/\\left(?![a-zA-Z])/g, "").replace(/\\right(?![a-zA-Z])/g, "");
+  }
+
+  return s;
+}
+
+function escapePlainTexText(raw: string): string {
+  return String(raw || "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ")
+    .replace(/\\/g, "\\textbackslash{}")
+    .replace(/([#$%&_{}])/g, "\\$1")
+    .replace(/\^/g, "\\textasciicircum{}")
+    .replace(/~/g, "\\textasciitilde{}")
+    .replace(/−/g, "-")
+    .replace(/–/g, "--")
+    .replace(/—/g, "---")
+    .replace(/“/g, "``")
+    .replace(/”/g, "''")
+    .replace(/‘/g, "`")
+    .replace(/’/g, "'")
+    .replace(/…/g, "\\ldots{}")
+    .replace(/≤/g, "$\\le$")
+    .replace(/≥/g, "$\\ge$")
+    .replace(/≠/g, "$\\ne$")
+    .replace(/±/g, "$\\pm$")
+    .replace(/×/g, "$\\times$")
+    .replace(/÷/g, "$\\div$")
+    .replace(/≈/g, "$\\approx$")
+    .replace(/∞/g, "$\\infty$")
+    .replace(/π/g, "$\\pi$")
+    .replace(/θ/g, "$\\theta$")
+    .replace(/→/g, "$\\to$")
+    .replace(/⇒/g, "$\\Rightarrow$")
+    .replace(/∪/g, "$\\cup$")
+    .replace(/∩/g, "$\\cap$")
+    .replace(/°/g, "$^\\circ$");
+}
+
+/**
+ * Escapes mixed prose containing inline/display LaTeX ($...$, $$...$$, \(...\), \[...\]) and
+ * lightweight markdown (**bold**, `code`) into strictly injection-safe XeLaTeX.
+ */
+export function renderMixedProseToTex(raw: string, opts?: { plainFallbackMath?: boolean }): string {
+  const input = String(raw || "").trim();
+  if (!input) return "";
+
+  const pattern = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|(?<!\\)\$((?:\\\$|[^$\n])+?)(?<!\\)\$/g;
+  let out = "";
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = pattern.exec(input)) !== null) {
+    if (match.index > lastIndex) {
+      out += formatProseChunkToTex(input.slice(lastIndex, match.index));
+    }
+    const displayTex = match[1] ?? match[2];
+    const inlineTex = match[3] ?? match[4];
+    if (displayTex !== undefined) {
+      const clean = sanitizeLatexMathFragment(displayTex);
+      if (clean) {
+        out += opts?.plainFallbackMath
+          ? `\n\\begin{center}\\texttt{${escapePlainTexText(clean)}}\\end{center}\n`
+          : `\n\\[\n${clean}\n\\]\n`;
+      }
+    } else if (inlineTex !== undefined) {
+      const clean = sanitizeLatexMathFragment(inlineTex);
+      if (clean) {
+        out += opts?.plainFallbackMath
+          ? `\\texttt{${escapePlainTexText(clean)}}`
+          : `$${clean}$`;
+      }
+    }
+    lastIndex = pattern.lastIndex;
+  }
+
+  if (lastIndex < input.length) {
+    out += formatProseChunkToTex(input.slice(lastIndex));
+  }
+  return out;
+}
+
+function formatProseChunkToTex(chunk: string): string {
+  // Handle inline `code` and **bold** safely before escaping plain text
+  const parts = chunk.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/g);
+  return parts
+    .map(part => {
+      if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
+        return `\\texttt{${escapePlainTexText(part.slice(1, -1))}}`;
+      }
+      if (part.startsWith("**") && part.endsWith("**") && part.length >= 4) {
+        return `\\textbf{${escapePlainTexText(part.slice(2, -2))}}`;
+      }
+      return escapePlainTexText(part).replace(/\n{2,}/g, "\n\n").replace(/\n/g, "\\\\\n");
+    })
+    .join("");
+}
+
+function hexToTexRgb(hex: string): string {
+  const clean = hex.replace(/^#/, "").trim();
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return "213743";
+  return clean.toUpperCase();
+}
+
+function renderDisplayMathBlockTex(rawLatex: string, plainFallback = false): string {
+  const clean = sanitizeLatexMathFragment(rawLatex);
+  if (!clean) return "";
+  if (plainFallback) {
+    return `\\begin{center}\\texttt{${escapePlainTexText(clean)}}\\end{center}`;
+  }
+  // If the author provided an explicit align/cases/matrix environment, wrap cleanly
+  if (/\\begin\{(?:align\*?|aligned|gather\*?|eqnarray\*?)\}/.test(clean)) {
+    const inner = clean
+      .replace(/\\begin\{align\*?\}/g, "\\begin{aligned}")
+      .replace(/\\end\{align\*?\}/g, "\\end{aligned}");
+    return `\\[\n${inner}\n\\]`;
+  }
+  if (clean.includes("\\\\")) {
+    return `\\[\n\\begin{aligned}\n${clean}\n\\end{aligned}\n\\]`;
+  }
+  return `\\[\n${clean}\n\\]`;
+}
+
+export function renderTutorialGuideToTex(
+  guide: TutorialGuide,
+  palette: TutorialPalette = ALEX_TUTOR_PALETTE,
+  opts?: { plainFallbackMath?: boolean },
+): string {
+  const plainMath = Boolean(opts?.plainFallbackMath);
+  const learner = guide.learnerName;
+  const isTutorMode = guide.coachingMode === "tutor";
+  const askHeading = isTutorMode
+    ? (learner ? `Ask ${learner}` : "Ask the Student")
+    : "Pause \\& Try";
+  const listenHeading = isTutorMode ? "Listen for" : "Self-Check";
+
+  const tex: string[] = [
+    "% Generated deterministically by Meeker Tutorial Studio",
+    "\\documentclass[11pt,letterpaper]{article}",
+    "\\usepackage[margin=0.82in,top=0.88in,bottom=0.88in]{geometry}",
+    "\\usepackage{fontspec}",
+    "\\usepackage{amsmath,amssymb,mathtools}",
+    "\\usepackage{xcolor}",
+    "\\usepackage{booktabs,tabularx,longtable,array}",
+    "\\usepackage{enumitem}",
+    "\\usepackage{titlesec}",
+    "\\usepackage{fancyhdr}",
+    "\\usepackage{lastpage}",
+    "\\usepackage[most]{tcolorbox}",
+    "\\usepackage{pgfplots}",
+    "\\pgfplotsset{compat=1.18}",
+    "\\usepackage{hyperref}",
+    "\\usepackage{bookmark}",
+    "",
+    "% Clean OpenType font stack with guaranteed Debian/macOS fallbacks",
+    "\\IfFontExistsTF{TeX Gyre Pagella}{\\setmainfont{TeX Gyre Pagella}}{\\IfFontExistsTF{Liberation Serif}{\\setmainfont{Liberation Serif}}{\\setmainfont{DejaVu Serif}}}",
+    "\\IfFontExistsTF{TeX Gyre Heros}{\\setsansfont{TeX Gyre Heros}}{\\IfFontExistsTF{Liberation Sans}{\\setsansfont{Liberation Sans}}{\\setmainfont{DejaVu Sans}}}",
+    "\\IfFontExistsTF{TeX Gyre Cursor}{\\setmonofont[Scale=0.88]{TeX Gyre Cursor}}{\\IfFontExistsTF{Liberation Mono}{\\setmonofont[Scale=0.88]{Liberation Mono}}{\\setmonofont[Scale=0.86]{DejaVu Sans Mono}}}",
+    "",
+    "% Palette",
+    `\\definecolor{TutInk}{HTML}{${hexToTexRgb(palette.inkHex)}}`,
+    `\\definecolor{TutAccent}{HTML}{${hexToTexRgb(palette.accentHex)}}`,
+    `\\definecolor{TutSecondary}{HTML}{${hexToTexRgb(palette.secondaryHex)}}`,
+    `\\definecolor{TutPale}{HTML}{${hexToTexRgb(palette.paleHex)}}`,
+    `\\definecolor{TutBorder}{HTML}{${hexToTexRgb(palette.borderHex)}}`,
+    `\\definecolor{TutMuted}{HTML}{${hexToTexRgb(palette.mutedHex)}}`,
+    "\\definecolor{TutCurveThree}{HTML}{4F46E5}",
+    "\\definecolor{TutWarnBg}{HTML}{FEF7EE}",
+    "\\definecolor{TutWarnBorder}{HTML}{D97706}",
+    "\\definecolor{TutCoachBg}{HTML}{F0F7F7}",
+    "",
+    "\\hypersetup{",
+    "  colorlinks=true,",
+    "  linkcolor=TutAccent,",
+    "  urlcolor=TutAccent,",
+    `  pdftitle={${escapePlainTexText(guide.title)}},`,
+    "  pdfauthor={Meeker Tutorial Studio}",
+    "}",
+    "",
+    "\\setlength{\\parindent}{0pt}",
+    "\\setlength{\\parskip}{5.5pt}",
+    "\\setlist{leftmargin=1.4em,itemsep=3pt,topsep=3pt}",
+    "",
+    "% Running header & footer",
+    "\\pagestyle{fancy}",
+    "\\fancyhf{}",
+    `\\lhead{\\sffamily\\scriptsize\\color{TutMuted}${escapePlainTexText(guide.title.slice(0, 68))}}`,
+    `\\rhead{\\sffamily\\scriptsize\\color{TutAccent}${escapePlainTexText(subjectDisplayLabel(guide.subject))}${learner ? ` \\textperiodcentered\\ ${escapePlainTexText(learner)}` : ""}}`,
+    "\\lfoot{\\sffamily\\scriptsize\\color{TutMuted}Meeker Tutorial Guide}",
+    "\\rfoot{\\sffamily\\scriptsize\\color{TutMuted}Page \\thepage\\ / \\pageref*{LastPage}}",
+    "\\renewcommand{\\headrulewidth}{0.4pt}",
+    "\\renewcommand{\\footrulewidth}{0.4pt}",
+    "\\renewcommand{\\headrule}{\\hbox to\\headwidth{\\color{TutBorder}\\leaders\\hrule height \\headrulewidth\\hfill}}",
+    "\\renewcommand{\\footrule}{\\hbox to\\headwidth{\\color{TutBorder}\\leaders\\hrule height \\footrulewidth\\hfill}}",
+    "",
+    "% Section styling",
+    "\\titleformat{\\section}{\\sffamily\\Large\\bfseries\\color{TutInk}}{}{0pt}{}[\\vspace{2pt}{\\color{TutAccent}\\titlerule[1.1pt]}]",
+    "\\titleformat{\\subsection}{\\sffamily\\large\\bfseries\\color{TutAccent}}{}{0pt}{}",
+    "\\titlespacing*{\\section}{0pt}{14pt}{6pt}",
+    "\\titlespacing*{\\subsection}{0pt}{10pt}{4pt}",
+    "",
+    "% Pedagogical tcolorbox callout system (breakable across pages, zero clipped boxes)",
+    "\\newtcolorbox{SourceBox}[1][Problem as Given]{breakable, enhanced, colback=TutPale, colframe=TutAccent, coltitle=white, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=3pt, boxrule=0.7pt, left=9pt, right=9pt, top=6pt, bottom=6pt}",
+    "\\newtcolorbox{AnswerBox}[1][Verified Answer]{breakable, enhanced, colback=white, colframe=TutInk, coltitle=white, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=3pt, boxrule=1.0pt, left=9pt, right=9pt, top=6pt, bottom=6pt}",
+    "\\newtcolorbox{CoachingBox}[1][Coaching Prompt]{breakable, enhanced, colback=TutCoachBg, colframe=TutAccent, borderline west={3pt}{0pt}{TutAccent}, boxrule=0.4pt, coltitle=TutInk, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=2pt, left=10pt, right=9pt, top=6pt, bottom=6pt}",
+    "\\newtcolorbox{MistakeBox}[1][Common Mistake to Watch For]{breakable, enhanced, colback=TutWarnBg, colframe=TutWarnBorder, borderline west={3pt}{0pt}{TutWarnBorder}, boxrule=0.4pt, coltitle=TutInk, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=2pt, left=10pt, right=9pt, top=6pt, bottom=6pt}",
+    "\\newtcolorbox{ToolkitBox}[1][The Tools You Will Use]{breakable, enhanced, colback=TutPale!60, colframe=TutBorder, coltitle=TutInk, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=3pt, boxrule=0.7pt, left=9pt, right=9pt, top=6pt, bottom=6pt}",
+    "",
+    "\\begin{document}",
+    "\\thispagestyle{empty}",
+    "",
+    "% Title Banner",
+    "\\begin{tcolorbox}[colback=TutInk, colframe=TutInk, arc=4pt, left=14pt, right=14pt, top=14pt, bottom=14pt]",
+    `{\\sffamily\\scriptsize\\bfseries\\color{TutPale}\\MakeUppercase{${escapePlainTexText(subjectDisplayLabel(guide.subject))} \\quad\\textperiodcentered\\quad ${isTutorMode ? "SIDE-BY-SIDE TUTOR GUIDE" : "SELF-STUDY WALKTHROUGH"}${learner ? ` \\quad\\textperiodcentered\\quad FOR ${escapePlainTexText(learner.toUpperCase())}` : ""}}}\\par\\vspace{5pt}`,
+    `{\\sffamily\\huge\\bfseries\\color{white}${escapePlainTexText(guide.title)}}\\par\\vspace{4pt}`,
+    `{\\sffamily\\normalsize\\color{TutPale}${escapePlainTexText(guide.subtitle)}}\\par\\vspace{8pt}`,
+    `{\\sffamily\\footnotesize\\color{TutPale}${guide.problems.length} worked ${guide.problems.length === 1 ? "problem" : "problems"}${guide.verifiedMath ? " \\quad\\textperiodcentered\\quad Independently verified with symbolic computation" : ""}}`,
+    "\\end{tcolorbox}",
+    "\\vspace{6pt}",
+    "",
+    "\\section*{Overview \\& Study Scope}",
+    renderMixedProseToTex(guide.scopeSummary, { plainFallbackMath: plainMath }),
+  ];
+
+  if (guide.sourceLedgerNotes.length > 0) {
+    tex.push("\\begin{itemize}");
+    for (const note of guide.sourceLedgerNotes) {
+      tex.push(`  \\item ${renderMixedProseToTex(note, { plainFallbackMath: plainMath })}`);
+    }
+    tex.push("\\end{itemize}");
+  }
+
+  // Plain-language vocabulary table
+  if (guide.vocabulary.length > 0) {
+    tex.push("\\subsection*{Key Terms in Plain Language}");
+    tex.push("\\renewcommand{\\arraystretch}{1.28}");
+    tex.push("\\begin{tabularx}{\\linewidth}{@{} >{\\sffamily\\bfseries\\color{TutInk}}p{0.28\\linewidth} X @{}}");
+    tex.push("\\toprule");
+    tex.push("\\textbf{Term} & \\textbf{What It Means Here} \\\\");
+    tex.push("\\midrule");
+    for (const v of guide.vocabulary) {
+      tex.push(`${escapePlainTexText(v.term)} & ${renderMixedProseToTex(v.meaning, { plainFallbackMath: plainMath })} \\\\`);
+    }
+    tex.push("\\bottomrule");
+    tex.push("\\end{tabularx}");
+    tex.push("\\vspace{6pt}");
+  }
+
+  // Formula / Method Toolkit
+  if (guide.toolkit.length > 0) {
+    tex.push("\\begin{ToolkitBox}[The Tools You Will Use]");
+    tex.push("\\begin{itemize}");
+    for (const tool of guide.toolkit) {
+      const formulaPart = tool.formulaLatex
+        ? plainMath
+          ? ` — \\texttt{${escapePlainTexText(sanitizeLatexMathFragment(tool.formulaLatex))}}`
+          : ` — $${sanitizeLatexMathFragment(tool.formulaLatex)}$`
+        : "";
+      tex.push(
+        `  \\item \\textbf{${escapePlainTexText(tool.name)}}${formulaPart}: ${renderMixedProseToTex(tool.whenToUse, { plainFallbackMath: plainMath })}`,
+      );
+    }
+    tex.push("\\end{itemize}");
+    tex.push("\\end{ToolkitBox}");
+  }
+
+  // Clickable Problem Locator with automatic \pageref* page numbers!
+  if (guide.problems.length > 0) {
+    tex.push("\\section*{Problem Locator}");
+    tex.push("\\renewcommand{\\arraystretch}{1.24}");
+    tex.push("\\begin{longtable}{@{} >{\\sffamily\\bfseries\\color{TutAccent}}p{0.18\\linewidth} p{0.46\\linewidth} p{0.22\\linewidth} >{\\raggedleft\\arraybackslash}p{0.09\\linewidth} @{}}");
+    tex.push("\\toprule");
+    tex.push("\\textbf{Problem} & \\textbf{Focus} & \\textbf{Topic} & \\textbf{Page} \\\\");
+    tex.push("\\midrule\\endhead");
+    for (const p of guide.problems) {
+      const lbl = `prob:${safeSeg(p.id, "p")}`;
+      tex.push(
+        `\\hyperref[${lbl}]{${escapePlainTexText(p.numberLabel)}} & ${escapePlainTexText(p.shortTitle)} & {\\small\\color{TutMuted}${escapePlainTexText(p.topicTag)}} & \\hyperref[${lbl}]{p.~\\pageref*{${lbl}}} \\\\`,
+      );
+    }
+    tex.push("\\bottomrule");
+    tex.push("\\end{longtable}");
+  }
+
+  // Worked Problems
+  for (const prob of guide.problems) {
+    const lbl = `prob:${safeSeg(prob.id, "p")}`;
+    tex.push("\\clearpage");
+    tex.push(`\\phantomsection\\label{${lbl}}`);
+    tex.push(`\\section*{${escapePlainTexText(prob.numberLabel)}: ${escapePlainTexText(prob.shortTitle)}}`);
+    tex.push(`\\addcontentsline{toc}{section}{${escapePlainTexText(`${prob.numberLabel}: ${prob.shortTitle}`)}}`);
+
+    const sourceHeader = prob.sourceRef
+      ? `Problem as Given (${escapePlainTexText(prob.sourceRef)})`
+      : "Problem as Given";
+    tex.push(`\\begin{SourceBox}[${sourceHeader}]`);
+    tex.push(renderMixedProseToTex(prob.statement, { plainFallbackMath: plainMath }));
+    if (prob.unreadableWarning) {
+      tex.push(`\\par\\vspace{4pt}{\\footnotesize\\bfseries\\color{TutSecondary}Source visibility note: ${escapePlainTexText(prob.unreadableWarning)}}`);
+    }
+    tex.push("\\end{SourceBox}");
+
+    if (prob.methodChoice) {
+      tex.push("\\subsection*{What We Need \\& Why This Method}");
+      tex.push(renderMixedProseToTex(prob.methodChoice, { plainFallbackMath: plainMath }));
+    }
+
+    tex.push("\\subsection*{Step-by-Step Solution}");
+    for (const step of prob.steps) {
+      tex.push(`\\par\\vspace{4pt}\\textbf{\\sffamily\\color{TutInk}Step ${step.stepNumber} — ${renderMixedProseToTex(step.title, { plainFallbackMath: plainMath })}}`);
+      tex.push(`\\par ${renderMixedProseToTex(step.explanation, { plainFallbackMath: plainMath })}`);
+      if (step.mathLatex) {
+        tex.push(renderDisplayMathBlockTex(step.mathLatex, plainMath));
+      }
+      if (step.codeSnippet) {
+        tex.push("\\begin{tcolorbox}[colback=TutPale!45, colframe=TutBorder, boxrule=0.5pt, arc=2pt, left=8pt, right=8pt, top=5pt, bottom=5pt]");
+        tex.push(`{\\ttfamily\\footnotesize ${escapePlainTexText(step.codeSnippet).replace(/\n/g, "\\\\\n")}}`);
+        tex.push("\\end{tcolorbox}");
+      }
+    }
+
+    // Optional structured data / sign / trace table
+    if (prob.table && prob.table.headers.length > 0 && prob.table.rows.length > 0) {
+      const cols = Math.min(6, prob.table.headers.length);
+      const colSpec = Array.from({ length: cols }, () => "l").join(" ");
+      tex.push("\\begin{center}");
+      if (prob.table.caption) {
+        tex.push(`{\\small\\bfseries\\color{TutInk}${escapePlainTexText(prob.table.caption)}}\\par\\vspace{3pt}`);
+      }
+      tex.push(`\\begin{tabular}{@{} ${colSpec} @{}}`);
+      tex.push("\\toprule");
+      tex.push(`${prob.table.headers.slice(0, cols).map(h => `\\textbf{${escapePlainTexText(h)}}`).join(" & ")} \\\\`);
+      tex.push("\\midrule");
+      for (const row of prob.table.rows) {
+        const padded = Array.from({ length: cols }, (_, idx) => renderMixedProseToTex(row[idx] ?? "", { plainFallbackMath: plainMath }));
+        tex.push(`${padded.join(" & ")} \\\\`);
+      }
+      tex.push("\\bottomrule");
+      tex.push("\\end{tabular}");
+      tex.push("\\end{center}");
+    }
+
+    // Exact pgfplots coordinate-plane figures
+    for (const plot of prob.plots || []) {
+      tex.push(renderPlotToPgfplotsTex(plot));
+    }
+
+    if (prob.checkWork) {
+      tex.push("\\subsection*{Check the Result}");
+      tex.push(renderMixedProseToTex(prob.checkWork, { plainFallbackMath: plainMath }));
+    }
+
+    // Final Answer box
+    tex.push("\\begin{AnswerBox}[Answer \\& What to Enter]");
+    if (prob.exactAnswerLatex) {
+      tex.push(renderDisplayMathBlockTex(prob.exactAnswerLatex, plainMath));
+    }
+    if (prob.exactAnswerText) {
+      tex.push(renderMixedProseToTex(prob.exactAnswerText, { plainFallbackMath: plainMath }));
+    }
+    if (prob.entrySyntax) {
+      tex.push(`\\par\\vspace{4pt}{\\small\\sffamily\\bfseries\\color{TutMuted}Homework entry syntax: }\\texttt{${escapePlainTexText(prob.entrySyntax)}}`);
+    }
+    tex.push("\\end{AnswerBox}");
+
+    // Coaching Box
+    tex.push(`\\begin{CoachingBox}[${askHeading}]`);
+    tex.push(renderMixedProseToTex(prob.coachingPrompt, { plainFallbackMath: plainMath }));
+    if (prob.listenFor) {
+      tex.push(`\\par\\vspace{4pt}\\textbf{\\sffamily\\color{TutAccent}${listenHeading}: }${renderMixedProseToTex(prob.listenFor, { plainFallbackMath: plainMath })}`);
+    }
+    tex.push("\\end{CoachingBox}");
+
+    // Common Mistake Box
+    if (prob.commonMistake) {
+      tex.push("\\begin{MistakeBox}[Common Mistake to Watch For]");
+      tex.push(renderMixedProseToTex(prob.commonMistake, { plainFallbackMath: plainMath }));
+      tex.push("\\end{MistakeBox}");
+    }
+  }
+
+  // Quick Answer Key with exact clickable page cross-references
+  if (guide.problems.length > 0) {
+    tex.push("\\clearpage");
+    tex.push("\\section*{Quick Answer Key}");
+    tex.push("\\addcontentsline{toc}{section}{Quick Answer Key}");
+    tex.push("\\renewcommand{\\arraystretch}{1.32}");
+    tex.push("\\begin{longtable}{@{} >{\\sffamily\\bfseries\\color{TutAccent}}p{0.15\\linewidth} p{0.44\\linewidth} p{0.28\\linewidth} >{\\raggedleft\\arraybackslash}p{0.08\\linewidth} @{}}");
+    tex.push("\\toprule");
+    tex.push("\\textbf{Problem} & \\textbf{Exact Answer} & \\textbf{Plain-Text Entry} & \\textbf{Page} \\\\");
+    tex.push("\\midrule\\endhead");
+    for (const p of guide.problems) {
+      const lbl = `prob:${safeSeg(p.id, "p")}`;
+      const ansCell = p.exactAnswerLatex
+        ? (plainMath
+            ? `\\texttt{${escapePlainTexText(sanitizeLatexMathFragment(p.exactAnswerLatex))}}`
+            : `$\\displaystyle ${sanitizeLatexMathFragment(p.exactAnswerLatex)}$`)
+        : renderMixedProseToTex(p.exactAnswerText, { plainFallbackMath: plainMath });
+      const entryCell = p.entrySyntax
+        ? `{\\ttfamily\\footnotesize ${escapePlainTexText(p.entrySyntax)}}`
+        : "{\\footnotesize\\color{TutMuted}—}";
+      tex.push(
+        `\\hyperref[${lbl}]{${escapePlainTexText(p.numberLabel)}} & ${ansCell} & ${entryCell} & \\hyperref[${lbl}]{p.~\\pageref*{${lbl}}} \\\\`,
+      );
+    }
+    tex.push("\\bottomrule");
+    tex.push("\\end{longtable}");
+  }
+
+  // Final Understanding Check
+  if (guide.finalCheckQuestions.length > 0) {
+    tex.push("\\section*{Final Understanding Check}");
+    tex.push("\\addcontentsline{toc}{section}{Final Understanding Check}");
+    tex.push("\\begin{enumerate}");
+    for (const fc of guide.finalCheckQuestions) {
+      tex.push(`  \\item \\textbf{${renderMixedProseToTex(fc.question, { plainFallbackMath: plainMath })}}`);
+      tex.push(`  \\par{\\small\\color{TutMuted}\\textbf{Target insight: }${renderMixedProseToTex(fc.expectedInsight, { plainFallbackMath: plainMath })}}`);
+    }
+    tex.push("\\end{enumerate}");
+  }
+
+  tex.push("\\end{document}");
+  return tex.join("\n");
+}
+
+let cachedXeLaTeXAvailable: boolean | null = null;
+
+export async function isXeLaTeXAvailable(): Promise<boolean> {
+  if (cachedXeLaTeXAvailable !== null) return cachedXeLaTeXAvailable;
+  try {
+    await execFileAsync(XELATEX_BIN, ["--version"], { timeout: 5_000 });
+    cachedXeLaTeXAvailable = true;
+  } catch {
+    cachedXeLaTeXAvailable = false;
+  }
+  return cachedXeLaTeXAvailable;
+}
+
+function parseXeLaTeXLog(logText: string): { pageCount: number; warnings: string[] } {
+  const pageMatch = logText.match(/Output written on .*?\((\d+)\s+pages?/i);
+  const pageCount = pageMatch ? Math.max(1, Number(pageMatch[1])) : 1;
+  const warnings: string[] = [];
+  if (/Missing character:/i.test(logText)) {
+    warnings.push("Missing character glyph reported by XeLaTeX");
+  }
+  if (/There were undefined references/i.test(logText)) {
+    warnings.push("Undefined cross-reference reported after final pass");
+  }
+  const overfullMatches = logText.match(/Overfull \\[hv]box/g) || [];
+  if (overfullMatches.length > 0) {
+    warnings.push(`${overfullMatches.length} overfull box warning(s)`);
+  }
+  return { pageCount, warnings };
+}
+
+async function runXeLaTeXPasses(texSource: string): Promise<{ pdfBuffer: Buffer; pageCount: number; warnings: string[] }> {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "meeker-tut-tex-"));
+  const texPath = path.join(tmpDir, "tutorial.tex");
+  const pdfPath = path.join(tmpDir, "tutorial.pdf");
+  const logPath = path.join(tmpDir, "tutorial.log");
+  try {
+    await fs.writeFile(texPath, texSource, "utf8");
+    const env = {
+      ...process.env,
+      openout_any: "p",
+      openin_any: "p",
+      TEXMFVAR: path.join(tmpDir, "texmf-var"),
+    };
+    const args = [
+      "-no-shell-escape",
+      "-interaction=nonstopmode",
+      "-halt-on-error",
+      `-output-directory=${tmpDir}`,
+      texPath,
+    ];
+    // 3 passes settle TOC bookmarks, \pageref* Problem Locator / Quick Key page numbers, and LastPage
+    for (let pass = 1; pass <= 3; pass++) {
+      await execFileAsync(XELATEX_BIN, args, {
+        cwd: tmpDir,
+        env,
+        timeout: XELATEX_PASS_TIMEOUT_MS,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+    }
+    const [pdfBuffer, logText] = await Promise.all([
+      fs.readFile(pdfPath),
+      fs.readFile(logPath, "utf8").catch(() => ""),
+    ]);
+    if (pdfBuffer.byteLength < 100 || pdfBuffer.subarray(0, 5).toString("ascii") !== "%PDF-") {
+      throw new Error("XeLaTeX output is not a valid PDF document");
+    }
+    const { pageCount, warnings } = parseXeLaTeXLog(logText);
+    return { pdfBuffer, pageCount, warnings };
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+export async function compileTutorialGuideToPdf(
+  guide: TutorialGuide,
+  palette: TutorialPalette,
+): Promise<XeLaTeXCompileResult | null> {
+  if (!(await isXeLaTeXAvailable())) {
+    return null;
+  }
+  const primaryTex = renderTutorialGuideToTex(guide, palette, { plainFallbackMath: false });
+  try {
+    const res = await runXeLaTeXPasses(primaryTex);
+    return { ...res, usedFallbackSanitizer: false };
+  } catch (err: any) {
+    console.warn(`[tutorial-studio] Primary XeLaTeX compile failed; retrying with fallback math sanitizer:`, err?.message || err);
+    try {
+      const fallbackTex = renderTutorialGuideToTex(guide, palette, { plainFallbackMath: true });
+      const res = await runXeLaTeXPasses(fallbackTex);
+      return { ...res, usedFallbackSanitizer: true };
+    } catch (fallbackErr: any) {
+      console.warn(`[tutorial-studio] Fallback XeLaTeX compile also failed:`, fallbackErr?.message || fallbackErr);
+      return null;
+    }
+  }
+}
+
+// ---- 4. Interactive Side-by-Side HTML5 + MathML + SVG Renderer -------------
+
+export function renderTutorialGuideToHtml(opts: {
+  guide: TutorialGuide;
+  palette?: TutorialPalette;
+  cspNonce?: string;
+  pdfDownloadUrl?: string;
+  embeddedIOS?: boolean;
+}): string {
+  const { guide, cspNonce, pdfDownloadUrl, embeddedIOS } = opts;
+  const palette = opts.palette || ALEX_TUTOR_PALETTE;
+  const isTutorMode = guide.coachingMode === "tutor";
+  const askLabel = isTutorMode
+    ? (guide.learnerName ? `Ask ${guide.learnerName}` : "Ask the Student")
+    : "Pause & Try";
+  const listenLabel = isTutorMode ? "Listen for" : "Self-Check";
+
+  const vocabHtml = guide.vocabulary.length > 0
+    ? `<section class="tut-card">
+        <h2 class="tut-h2">Key Terms in Plain Language</h2>
+        <div class="tut-table-wrap">
+          <table class="tut-table">
+            <thead><tr><th>Term</th><th>What It Means Here</th></tr></thead>
+            <tbody>
+              ${guide.vocabulary.map(v => `<tr><td class="tut-term">${escapeHtml(v.term)}</td><td>${renderMathProseToHtml(v.meaning)}</td></tr>`).join("")}
+            </tbody>
+          </table>
+        </div>
+      </section>`
+    : "";
+
+  const toolkitHtml = guide.toolkit.length > 0
+    ? `<section class="tut-card tut-toolkit">
+        <h2 class="tut-h2">The Tools You Will Use</h2>
+        <ul class="tut-tool-list">
+          ${guide.toolkit.map(t => `
+            <li>
+              <strong>${escapeHtml(t.name)}</strong>${t.formulaLatex ? `<span class="tut-tool-formula">${renderLatexToMathML(t.formulaLatex, false)}</span>` : ""}
+              <div class="tut-tool-desc">${renderMathProseToHtml(t.whenToUse)}</div>
+            </li>`).join("")}
+        </ul>
+      </section>`
+    : "";
+
+  const locatorHtml = guide.problems.length > 0
+    ? `<section class="tut-card">
+        <h2 class="tut-h2">Problem Locator</h2>
+        <div class="tut-locator-grid">
+          ${guide.problems.map(p => `
+            <a class="tut-locator-pill" href="#prob-${escapeHtml(safeSeg(p.id, "p"))}">
+              <span class="tut-loc-num">${escapeHtml(p.numberLabel)}</span>
+              <span class="tut-loc-title">${escapeHtml(p.shortTitle)}</span>
+              <span class="tut-loc-topic">${escapeHtml(p.topicTag)}</span>
+            </a>`).join("")}
+        </div>
+      </section>`
+    : "";
+
+  const problemsHtml = guide.problems
+    .map(p => {
+      const anchor = `prob-${safeSeg(p.id, "p")}`;
+      const stepsHtml = p.steps
+        .map((st, idx) => `
+          <div class="tut-step${idx > 0 ? " tut-step-collapsible" : ""}" data-step-index="${idx}">
+            <div class="tut-step-head">
+              <span class="tut-step-badge">Step ${st.stepNumber}</span>
+              <span class="tut-step-title">${renderMathProseToHtml(st.title)}</span>
+            </div>
+            <div class="tut-step-body">
+              <p>${renderMathProseToHtml(st.explanation)}</p>
+              ${st.mathLatex ? `<div class="tut-math-display">${renderLatexToMathML(st.mathLatex, true)}</div>` : ""}
+              ${st.codeSnippet ? `<pre class="tut-code-block"><code>${escapeHtml(st.codeSnippet)}</code></pre>` : ""}
+            </div>
+          </div>`)
+        .join("");
+
+      const tableHtml = p.table && p.table.headers.length > 0 && p.table.rows.length > 0
+        ? `<div class="tut-table-wrap tut-prob-table">
+            ${p.table.caption ? `<div class="tut-table-cap">${escapeHtml(p.table.caption)}</div>` : ""}
+            <table class="tut-table">
+              <thead><tr>${p.table.headers.map(h => `<th>${escapeHtml(h)}</th>`).join("")}</tr></thead>
+              <tbody>
+                ${p.table.rows.map(row => `<tr>${row.map(cell => `<td>${renderMathProseToHtml(cell)}</td>`).join("")}</tr>`).join("")}
+              </tbody>
+            </table>
+          </div>`
+        : "";
+
+      const plotsHtml = (p.plots || [])
+        .map(plot => `
+          <figure class="tut-figure">
+            ${renderPlotToSvg(plot, palette)}
+            ${plot.caption || plot.outOfWindowNote
+              ? `<figcaption>${escapeHtml([plot.caption, plot.outOfWindowNote].filter(Boolean).join(" "))}</figcaption>`
+              : ""}
+          </figure>`)
+        .join("");
+
+      return `
+        <article class="tut-problem" id="${escapeHtml(anchor)}" data-problem-id="${escapeHtml(anchor)}">
+          <header class="tut-prob-header">
+            <div class="tut-prob-kicker">${escapeHtml(p.numberLabel)} · ${escapeHtml(p.topicTag)}${p.sourceRef ? ` · ${escapeHtml(p.sourceRef)}` : ""}</div>
+            <h2 class="tut-prob-title">${escapeHtml(p.shortTitle)}</h2>
+          </header>
+
+          <div class="tut-box tut-box-source">
+            <div class="tut-box-label">Problem as Given</div>
+            <div class="tut-box-content">${renderMathProseToHtml(p.statement)}</div>
+            ${p.unreadableWarning ? `<div class="tut-warn-inline">Source visibility note: ${escapeHtml(p.unreadableWarning)}</div>` : ""}
+          </div>
+
+          ${p.methodChoice ? `
+            <div class="tut-subsection">
+              <h3>What We Need &amp; Why This Method</h3>
+              <p>${renderMathProseToHtml(p.methodChoice)}</p>
+            </div>` : ""}
+
+          <div class="tut-steps-container">
+            <div class="tut-steps-bar">
+              <h3>Step-by-Step Solution</h3>
+              ${p.steps.length > 1 ? `<button type="button" class="tut-mini-btn tut-reveal-next-btn" data-action="reveal-next">Reveal Next Step</button>` : ""}
+            </div>
+            ${stepsHtml}
+          </div>
+
+          ${tableHtml}
+          ${plotsHtml}
+
+          ${p.checkWork ? `
+            <div class="tut-subsection tut-check-work">
+              <h3>Check the Result</h3>
+              <p>${renderMathProseToHtml(p.checkWork)}</p>
+            </div>` : ""}
+
+          <div class="tut-box tut-box-answer tut-spoiler" tabindex="0" role="button" aria-label="Toggle answer visibility">
+            <div class="tut-box-label">Answer &amp; What to Enter <span class="tut-spoiler-hint">(tap to peek)</span></div>
+            <div class="tut-spoiler-body">
+              ${p.exactAnswerLatex ? `<div class="tut-math-display">${renderLatexToMathML(p.exactAnswerLatex, true)}</div>` : ""}
+              ${p.exactAnswerText ? `<div class="tut-answer-prose">${renderMathProseToHtml(p.exactAnswerText)}</div>` : ""}
+              ${p.entrySyntax ? `<div class="tut-entry-syntax"><span>Homework entry:</span> <code>${escapeHtml(p.entrySyntax)}</code></div>` : ""}
+            </div>
+          </div>
+
+          <div class="tut-box tut-box-coach">
+            <div class="tut-box-label">${escapeHtml(askLabel)}</div>
+            <div class="tut-box-content">${renderMathProseToHtml(p.coachingPrompt)}</div>
+            ${p.listenFor ? `<div class="tut-listen-for"><strong>${escapeHtml(listenLabel)}:</strong> ${renderMathProseToHtml(p.listenFor)}</div>` : ""}
+          </div>
+
+          ${p.commonMistake ? `
+            <div class="tut-box tut-box-mistake">
+              <div class="tut-box-label">Common Mistake to Watch For</div>
+              <div class="tut-box-content">${renderMathProseToHtml(p.commonMistake)}</div>
+            </div>` : ""}
+        </article>`;
+    })
+    .join("");
+
+  const quickKeyHtml = guide.problems.length > 0
+    ? `<section class="tut-card tut-quick-key" id="quick-answer-key">
+        <h2 class="tut-h2">Quick Answer Key</h2>
+        <div class="tut-table-wrap">
+          <table class="tut-table">
+            <thead><tr><th>Problem</th><th>Exact Answer</th><th>Homework Entry</th></tr></thead>
+            <tbody>
+              ${guide.problems.map(p => `
+                <tr>
+                  <td><a class="tut-key-link" href="#prob-${escapeHtml(safeSeg(p.id, "p"))}">${escapeHtml(p.numberLabel)}</a></td>
+                  <td class="tut-spoiler-cell">${p.exactAnswerLatex ? renderLatexToMathML(p.exactAnswerLatex, false) : renderMathProseToHtml(p.exactAnswerText)}</td>
+                  <td class="tut-spoiler-cell">${p.entrySyntax ? `<code class="tut-code">${escapeHtml(p.entrySyntax)}</code>` : "—"}</td>
+                </tr>`).join("")}
+            </tbody>
+          </table>
+        </div>
+      </section>`
+    : "";
+
+  const finalCheckHtml = guide.finalCheckQuestions.length > 0
+    ? `<section class="tut-card">
+        <h2 class="tut-h2">Final Understanding Check</h2>
+        <ol class="tut-final-list">
+          ${guide.finalCheckQuestions.map(fc => `
+            <li>
+              <div class="tut-fc-q">${renderMathProseToHtml(fc.question)}</div>
+              <details class="tut-fc-ans">
+                <summary>Target insight</summary>
+                <div>${renderMathProseToHtml(fc.expectedInsight)}</div>
+              </details>
+            </li>`).join("")}
+        </ol>
+      </section>`
+    : "";
+
+  const nonceAttr = cspNonce ? ` nonce="${escapeHtml(cspNonce)}"` : "";
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
+<title>${escapeHtml(guide.title)}</title>
+<style>
+  :root {
+    --ink: ${palette.inkHex};
+    --accent: ${palette.accentHex};
+    --secondary: ${palette.secondaryHex};
+    --pale: ${palette.paleHex};
+    --border: ${palette.borderHex};
+    --canvas: ${palette.canvasHex};
+    --muted: ${palette.mutedHex};
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: #F4F7F7;
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", sans-serif;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+  .tut-shell {
+    max-width: 820px;
+    margin: 0 auto;
+    padding: ${embeddedIOS ? "14px 14px 56px" : "24px 18px 64px"};
+  }
+  .tut-hero {
+    background: var(--ink);
+    color: #fff;
+    border-radius: 16px;
+    padding: 24px 26px;
+    margin-bottom: 16px;
+  }
+  .tut-hero-kicker {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #BCE0E2;
+    margin-bottom: 8px;
+  }
+  .tut-hero h1 {
+    margin: 0 0 6px;
+    font-size: clamp(22px, 3.6vw, 30px);
+    line-height: 1.2;
+    font-weight: 750;
+  }
+  .tut-hero-sub {
+    margin: 0 0 12px;
+    color: #DCECEC;
+    font-size: 15px;
+  }
+  .tut-hero-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 12px;
+    color: #D0E7E8;
+  }
+  .tut-badge {
+    background: rgba(255,255,255,0.12);
+    border: 1px solid rgba(255,255,255,0.2);
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-weight: 600;
+  }
+  .tut-toolbar {
+    position: sticky;
+    top: 8px;
+    z-index: 20;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    background: rgba(255,255,255,0.94);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 10px 12px;
+    margin-bottom: 18px;
+    box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
+  }
+  .tut-btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: #fff;
+    color: var(--ink);
+    border-radius: 999px;
+    padding: 6px 12px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+  }
+  .tut-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .tut-btn[aria-pressed="true"] {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .tut-btn-primary {
+    background: var(--ink);
+    border-color: var(--ink);
+    color: #fff;
+    margin-left: auto;
+  }
+  .tut-btn-primary:hover { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .tut-card, .tut-problem {
+    background: var(--canvas);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 20px 22px;
+    margin-bottom: 18px;
+    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.03);
+  }
+  .tut-h2 {
+    margin: 0 0 12px;
+    font-size: 18px;
+    color: var(--ink);
+    border-bottom: 2px solid var(--pale);
+    padding-bottom: 6px;
+  }
+  .tut-prob-header { margin-bottom: 14px; }
+  .tut-prob-kicker {
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--accent);
+    margin-bottom: 3px;
+  }
+  .tut-prob-title { margin: 0; font-size: 21px; line-height: 1.25; color: var(--ink); }
+  .tut-box {
+    border-radius: 12px;
+    padding: 13px 16px;
+    margin: 12px 0;
+  }
+  .tut-box-label {
+    font-size: 11.5px;
+    font-weight: 750;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    margin-bottom: 6px;
+    color: var(--accent);
+  }
+  .tut-box-source { background: var(--pale); border: 1px solid var(--border); }
+  .tut-box-answer { background: #fff; border: 2px solid var(--ink); }
+  .tut-box-answer .tut-box-label { color: var(--ink); }
+  .tut-box-coach { background: #F0F7F7; border: 1px solid var(--border); border-left: 4px solid var(--accent); }
+  .tut-box-mistake { background: #FEF7EE; border: 1px solid #F3D5A8; border-left: 4px solid var(--secondary); }
+  .tut-box-mistake .tut-box-label { color: var(--secondary); }
+  .tut-listen-for { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); font-size: 14px; }
+  .tut-warn-inline { margin-top: 8px; font-size: 12.5px; font-weight: 600; color: var(--secondary); }
+  .tut-subsection { margin: 14px 0; }
+  .tut-subsection h3, .tut-steps-bar h3 {
+    margin: 0 0 6px;
+    font-size: 14.5px;
+    font-weight: 750;
+    color: var(--accent);
+  }
+  .tut-steps-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin: 14px 0 8px;
+  }
+  .tut-mini-btn {
+    display: none;
+    border: 1px solid var(--accent);
+    background: var(--pale);
+    color: var(--accent);
+    border-radius: 999px;
+    padding: 4px 11px;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .tut-step {
+    border-left: 2.5px solid var(--pale);
+    padding: 4px 0 6px 14px;
+    margin: 10px 0;
+  }
+  .tut-step-head {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    margin-bottom: 4px;
+  }
+  .tut-step-badge {
+    background: var(--ink);
+    color: #fff;
+    border-radius: 6px;
+    padding: 1px 7px;
+    font-size: 11px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+  .tut-step-title { font-weight: 700; font-size: 15px; color: var(--ink); }
+  .tut-step-body p { margin: 4px 0; }
+  .tut-math-display, .tut-math-block {
+    margin: 10px 0;
+    padding: 10px 14px;
+    background: #FAFDFD;
+    border: 1px solid #E2ECEC;
+    border-radius: 10px;
+    overflow-x: auto;
+    text-align: center;
+    font-size: 1.08em;
+  }
+  .tut-math-inline math { font-size: 1.03em; }
+  .tut-code, code {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 0.9em;
+    background: #F1F5F9;
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .tut-code-block {
+    background: #0F172A;
+    color: #E2E8F0;
+    border-radius: 10px;
+    padding: 12px 14px;
+    overflow-x: auto;
+    font-size: 13px;
+  }
+  .tut-code-block code { background: transparent; color: inherit; padding: 0; }
+  .tut-entry-syntax {
+    margin-top: 8px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .tut-figure { margin: 16px 0; text-align: center; }
+  .tut-figure figcaption {
+    margin-top: 6px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .tut-table-wrap { overflow-x: auto; margin: 10px 0; }
+  .tut-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  .tut-table th {
+    text-align: left;
+    background: var(--pale);
+    color: var(--ink);
+    font-weight: 700;
+    padding: 8px 10px;
+    border-bottom: 1.5px solid var(--border);
+  }
+  .tut-table td {
+    padding: 8px 10px;
+    border-bottom: 1px solid #E5EFEF;
+    vertical-align: top;
+  }
+  .tut-term { font-weight: 700; color: var(--ink); white-space: nowrap; }
+  .tut-tool-list { margin: 0; padding-left: 18px; }
+  .tut-tool-list li { margin-bottom: 9px; }
+  .tut-tool-formula { margin-left: 8px; display: inline-block; }
+  .tut-tool-desc { font-size: 14px; color: var(--muted); }
+  .tut-locator-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 10px;
+  }
+  .tut-locator-pill {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--pale);
+    border: 1px solid var(--border);
+    text-decoration: none;
+    color: var(--ink);
+  }
+  .tut-locator-pill:hover { border-color: var(--accent); }
+  .tut-loc-num { font-size: 12px; font-weight: 800; color: var(--accent); }
+  .tut-loc-title { font-size: 13.5px; font-weight: 650; }
+  .tut-loc-topic { font-size: 11.5px; color: var(--muted); }
+  .tut-key-link { color: var(--accent); font-weight: 700; text-decoration: none; }
+  .tut-final-list { padding-left: 20px; margin: 0; }
+  .tut-final-list li { margin-bottom: 12px; }
+  .tut-fc-q { font-weight: 650; margin-bottom: 4px; }
+  .tut-fc-ans summary { cursor: pointer; font-size: 13px; font-weight: 650; color: var(--accent); }
+  .tut-fc-ans div { margin-top: 6px; font-size: 14px; color: var(--muted); }
+  .tut-spoiler-hint { display: none; font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--muted); }
+
+  /* Interactive Tutoring Modes */
+  body.hide-answers .tut-spoiler:not(.revealed) .tut-spoiler-body,
+  body.hide-answers .tut-quick-key:not(.revealed) .tut-spoiler-cell {
+    filter: blur(8px);
+    user-select: none;
+    opacity: 0.35;
+    transition: filter 0.2s, opacity 0.2s;
+  }
+  body.hide-answers .tut-spoiler:not(.revealed) { cursor: pointer; }
+  body.hide-answers .tut-spoiler:not(.revealed) .tut-spoiler-hint { display: inline; }
+  body.hide-coaching .tut-box-coach { display: none; }
+  body.step-mode .tut-step-collapsible:not(.step-shown) { display: none; }
+  body.step-mode .tut-mini-btn { display: inline-flex; }
+
+  @media print {
+    @page { size: letter portrait; margin: 0.7in; }
+    body { background: #fff; }
+    .tut-shell { max-width: none; padding: 0; }
+    .tut-toolbar, .tut-mini-btn { display: none !important; }
+    .tut-problem { page-break-before: always; border: none; box-shadow: none; padding: 4px 0; }
+    .tut-card { border-color: #CBD5E1; box-shadow: none; }
+    .tut-box, .tut-figure, .tut-step { break-inside: avoid; }
+    body.hide-answers .tut-spoiler-body, body.hide-answers .tut-spoiler-cell { filter: none !important; opacity: 1 !important; }
+    body.step-mode .tut-step-collapsible { display: block !important; }
+    body.hide-coaching .tut-box-coach { display: block !important; }
+  }
+</style>
+</head>
+<body>
+<main class="tut-shell">
+  <header class="tut-hero">
+    <div class="tut-hero-kicker">${escapeHtml(subjectDisplayLabel(guide.subject))} · ${isTutorMode ? "Side-by-Side Tutor Guide" : "Self-Study Walkthrough"}${guide.learnerName ? ` · For ${escapeHtml(guide.learnerName)}` : ""}</div>
+    <h1>${escapeHtml(guide.title)}</h1>
+    <p class="tut-hero-sub">${escapeHtml(guide.subtitle)}</p>
+    <div class="tut-hero-meta">
+      <span class="tut-badge">${guide.problems.length} ${guide.problems.length === 1 ? "Problem" : "Problems"}</span>
+      ${guide.verifiedMath ? `<span class="tut-badge">Symbolically Verified</span>` : ""}
+    </div>
+  </header>
+
+  <div class="tut-toolbar" role="toolbar" aria-label="Tutoring controls">
+    <button type="button" class="tut-btn" id="btn-hide-answers" aria-pressed="false">Hide Answers</button>
+    <button type="button" class="tut-btn" id="btn-step-mode" aria-pressed="false">Step-by-Step Mode</button>
+    <button type="button" class="tut-btn" id="btn-toggle-coach" aria-pressed="true">${escapeHtml(isTutorMode ? "Coaching Cues" : "Hints")}</button>
+    <a class="tut-btn" href="#quick-answer-key">Answer Key</a>
+    ${pdfDownloadUrl ? `<a class="tut-btn tut-btn-primary" href="${escapeHtml(pdfDownloadUrl)}" target="_blank" rel="noopener">Download PDF</a>` : ""}
+  </div>
+
+  <section class="tut-card">
+    <h2 class="tut-h2">Overview &amp; Study Scope</h2>
+    <p>${renderMathProseToHtml(guide.scopeSummary)}</p>
+    ${guide.sourceLedgerNotes.length > 0 ? `<ul>${guide.sourceLedgerNotes.map(n => `<li>${renderMathProseToHtml(n)}</li>`).join("")}</ul>` : ""}
+  </section>
+
+  ${vocabHtml}
+  ${toolkitHtml}
+  ${locatorHtml}
+  ${problemsHtml}
+  ${quickKeyHtml}
+  ${finalCheckHtml}
+</main>
+<script${nonceAttr}>
+(function(){
+  var body = document.body;
+  var hideBtn = document.getElementById("btn-hide-answers");
+  var stepBtn = document.getElementById("btn-step-mode");
+  var coachBtn = document.getElementById("btn-toggle-coach");
+
+  if (hideBtn) {
+    hideBtn.addEventListener("click", function() {
+      var active = body.classList.toggle("hide-answers");
+      hideBtn.setAttribute("aria-pressed", String(active));
+      hideBtn.textContent = active ? "Reveal All Answers" : "Hide Answers";
+      if (!active) {
+        document.querySelectorAll(".tut-spoiler.revealed, .tut-quick-key.revealed").forEach(function(el){ el.classList.remove("revealed"); });
+      }
+    });
+  }
+  if (stepBtn) {
+    stepBtn.addEventListener("click", function() {
+      var active = body.classList.toggle("step-mode");
+      stepBtn.setAttribute("aria-pressed", String(active));
+      if (!active) {
+        document.querySelectorAll(".tut-step-collapsible").forEach(function(el){ el.classList.remove("step-shown"); });
+      }
+    });
+  }
+  if (coachBtn) {
+    coachBtn.addEventListener("click", function() {
+      var hidden = body.classList.toggle("hide-coaching");
+      coachBtn.setAttribute("aria-pressed", String(!hidden));
+    });
+  }
+  document.querySelectorAll(".tut-spoiler").forEach(function(box) {
+    box.addEventListener("click", function() {
+      if (body.classList.contains("hide-answers")) {
+        box.classList.toggle("revealed");
+      }
+    });
+  });
+  document.querySelectorAll("[data-action='reveal-next']").forEach(function(btn) {
+    btn.addEventListener("click", function() {
+      var container = btn.closest(".tut-steps-container");
+      if (!container) return;
+      var nextHidden = container.querySelector(".tut-step-collapsible:not(.step-shown)");
+      if (nextHidden) {
+        nextHidden.classList.add("step-shown");
+      }
+      if (!container.querySelector(".tut-step-collapsible:not(.step-shown)")) {
+        btn.textContent = "All Steps Shown";
+      }
+    });
+  });
+})();
+</script>
+</body>
+</html>`;
+}
+
+// ---- 5. Crisp Cover Thumbnail Generator ------------------------------------
+
+export function renderTutorialThumbnailSvg(
+  guide: TutorialGuide,
+  palette: TutorialPalette = ALEX_TUTOR_PALETTE,
+): string {
+  const titleLines = wrapTextLines(guide.title, 28, 3);
+  const subtitle = wrapTextLines(guide.subtitle, 42, 2).join(" ");
+  const badge = `${subjectDisplayLabel(guide.subject).toUpperCase()} · ${guide.problems.length} ${guide.problems.length === 1 ? "PROBLEM" : "PROBLEMS"}`;
+  const learnerTag = guide.learnerName
+    ? `${guide.coachingMode === "tutor" ? "Tutoring" : "Study Guide"} · ${guide.learnerName}`
+    : (guide.coachingMode === "tutor" ? "Side-by-Side Tutor Guide" : "Self-Study Walkthrough");
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500" width="800" height="500">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="${palette.inkHex}"/>
+      <stop offset="100%" stop-color="${palette.accentHex}"/>
+    </linearGradient>
+  </defs>
+  <rect width="800" height="500" fill="url(#bg)"/>
+  <!-- Subtle coordinate-grid watermark on right -->
+  <g opacity="0.14" stroke="#FFFFFF" stroke-width="1">
+    <line x1="460" y1="60" x2="760" y2="60"/>
+    <line x1="460" y1="130" x2="760" y2="130"/>
+    <line x1="460" y1="200" x2="760" y2="200"/>
+    <line x1="460" y1="270" x2="760" y2="270"/>
+    <line x1="460" y1="340" x2="760" y2="340"/>
+    <line x1="520" y1="40" x2="520" y2="370"/>
+    <line x1="590" y1="40" x2="590" y2="370"/>
+    <line x1="660" y1="40" x2="660" y2="370"/>
+    <line x1="730" y1="40" x2="730" y2="370"/>
+  </g>
+  <path d="M 480 330 Q 615 45 750 330" fill="none" stroke="#BCE6E8" stroke-width="4" opacity="0.55"/>
+  <circle cx="615" cy="187" r="7" fill="#FFFFFF" opacity="0.85"/>
+  <line x1="615" y1="60" x2="615" y2="355" stroke="#FFFFFF" stroke-width="1.5" stroke-dasharray="6,5" opacity="0.45"/>
+
+  <rect x="44" y="42" width="330" height="32" rx="16" fill="rgba(255,255,255,0.16)"/>
+  <text x="60" y="63" font-family="-apple-system,BlinkMacSystemFont,'DejaVu Sans',sans-serif" font-size="13" font-weight="700" fill="#E6F6F7" letter-spacing="1">${escapeHtml(badge.slice(0, 38))}</text>
+
+  ${titleLines.map((line, i) => `<text x="44" y="${138 + i * 50}" font-family="-apple-system,BlinkMacSystemFont,'DejaVu Sans',sans-serif" font-size="40" font-weight="800" fill="#FFFFFF">${escapeHtml(line)}</text>`).join("\n  ")}
+
+  <text x="44" y="${164 + titleLines.length * 50}" font-family="-apple-system,BlinkMacSystemFont,'DejaVu Sans',sans-serif" font-size="19" fill="#D5ECEE">${escapeHtml(subtitle.slice(0, 62))}</text>
+
+  <rect x="44" y="416" width="712" height="1" fill="rgba(255,255,255,0.22)"/>
+  <text x="44" y="454" font-family="-apple-system,BlinkMacSystemFont,'DejaVu Sans',sans-serif" font-size="16" font-weight="600" fill="#E6F6F7">${escapeHtml(learnerTag)}</text>
+  <text x="756" y="454" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'DejaVu Sans',sans-serif" font-size="15" font-weight="700" fill="#BCE6E8">${guide.verifiedMath ? "Verified Step-by-Step PDF" : "Step-by-Step Guide"}</text>
+</svg>`;
+}
+
+function wrapTextLines(raw: string, maxChars: number, maxLines: number): string[] {
+  const words = String(raw || "").trim().split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+  let cur = "";
+  for (const w of words) {
+    const next = cur ? `${cur} ${w}` : w;
+    if (next.length > maxChars && cur) {
+      lines.push(cur);
+      cur = w;
+      if (lines.length >= maxLines - 1) break;
+    } else {
+      cur = next;
+    }
+  }
+  if (cur && lines.length < maxLines) lines.push(cur);
+  if (lines.length === 0) lines.push("Tutorial Guide");
+  return lines;
+}
+
+async function rasterizeSvgToPngIfAvailable(svg: string): Promise<{ data: Buffer; mimeType: string; ext: string }> {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "meeker-tut-thumb-"));
+  const svgPath = path.join(tmpDir, "thumb.svg");
+  const pngPath = path.join(tmpDir, "thumb.png");
+  try {
+    await fs.writeFile(svgPath, svg, "utf8");
+    await execFileAsync(RSVG_CONVERT_BIN, ["-w", "800", "-h", "500", "-o", pngPath, svgPath], { timeout: 10_000 });
+    const data = await fs.readFile(pngPath);
+    if (data.byteLength > 200) {
+      return { data, mimeType: "image/png", ext: "png" };
+    }
+  } catch {
+    // Fallback cleanly to SVG
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+  return { data: Buffer.from(svg, "utf8"), mimeType: "image/svg+xml", ext: "svg" };
+}
+
+// ---- 6. Multimodal LLM Stages (Source Ledger -> Verification -> Authoring) -
+
+async function loadBinaryUserSources(
+  store: DataStore,
+  userId: string,
+  report: WhitePaperReport,
+): Promise<Array<{ source: UserSourceAttachment; mimeType: string; base64: string }>> {
+  const sources = (report.userSources || [])
+    .filter(s => (s.kind === "image" || s.kind === "pdf") && s.blobAssetId)
+    .slice(0, MAX_MULTIMODAL_SOURCES);
+
+  const loaded: Array<{ source: UserSourceAttachment; mimeType: string; base64: string }> = [];
+  for (const src of sources) {
+    try {
+      const blob = await store.getWhitePaperAssetBlob(userId, report.id, src.blobAssetId!);
+      if (blob && blob.data.byteLength > 0) {
+        loaded.push({
+          source: src,
+          mimeType: blob.mimeType || src.mimeType || (src.kind === "pdf" ? "application/pdf" : "image/jpeg"),
+          base64: blob.data.toString("base64"),
+        });
+      }
+    } catch (err: any) {
+      console.warn(`[tutorial-studio] Could not load source blob ${src.blobAssetId}:`, err?.message || err);
+    }
+  }
+  return loaded;
+}
+
+function buildTextContextForTutorial(report: WhitePaperReport, instructions?: string): string {
+  const parts: string[] = [
+    `Project Title: ${report.title}`,
+    report.subtitle ? `Subtitle: ${report.subtitle}` : "",
+    report.query ? `User Request / Topic: ${report.query}` : "",
+    instructions ? `Specific Tutorial Instructions: ${instructions}` : "",
+  ].filter(Boolean);
+
+  if (report.userSources && report.userSources.length > 0) {
+    parts.push("\nAttached User Sources Summary:");
+    for (const src of report.userSources.slice(0, MAX_MULTIMODAL_SOURCES)) {
+      parts.push(`- [${src.kind.toUpperCase()}] ${src.title}${src.fileName ? ` (${src.fileName})` : ""}: ${src.summary}`);
+      if (src.extractedExcerpt) {
+        parts.push(src.extractedExcerpt.slice(0, 4_000));
+      }
+    }
+  } else if (report.markdown) {
+    parts.push("\nResearch Brief Content:\n" + report.markdown.slice(0, 22_000));
+  }
+  return parts.join("\n").slice(0, 36_000);
+}
+
+async function buildSourceLedgerStage(params: {
+  ai: GoogleGenAI;
+  report: WhitePaperReport;
+  binarySources: Array<{ source: UserSourceAttachment; mimeType: string; base64: string }>;
+  requestedSubject: TutorialSubject;
+  instructions?: string;
+}): Promise<SourceLedger> {
+  const { ai, report, binarySources, requestedSubject, instructions } = params;
+  const textContext = buildTextContextForTutorial(report, instructions);
+
+  const systemInstruction = [
+    "You are AlexTutor's pixel-first Source Ledger analyst inside Meeker.",
+    "Inspect EVERY provided image/PDF page directly from its pixels (never guess missing numbers or rely lazily on summaries).",
+    "Deduplicate overlapping screenshots, stitch multi-page/scrolled continuations of the same problem together, and preserve exact equations, exponents, radical scopes, signs, units, and online-homework answer-box instructions.",
+    "If any text or figure in an image is cropped, blurry, or unreadable, state that explicitly in unreadableWarning instead of inventing values.",
+    "If the input is a study topic or prose notes rather than numbered homework problems, organize the material into 3 to 6 concrete worked examples / mastery problems covering every key concept.",
+    `Requested subject hint: ${requestedSubject}. Classify detectedSubject as one of: "math", "stem", "coding", "humanities".`,
+    "Return ONLY valid JSON matching:",
+    `{
+  "detectedSubject": "math" | "stem" | "coding" | "humanities",
+  "assignmentTitle": "Clear descriptive tutorial title (<= 90 chars)",
+  "assignmentSubtitle": "Scope & topic subtitle (<= 130 chars)",
+  "scopeSummary": "2-3 sentence overview of what this assignment/topic covers and the study sequence",
+  "sourceNotes": ["Deduplication, continuation, unit, or coverage ledger notes"],
+  "problems": [
+    {
+      "numberLabel": "Problem 1",
+      "sourceRef": "Image 1 (homework-1.png)",
+      "verbatimStatement": "Exact problem statement using clean LaTeX $...$ for math",
+      "subparts": ["(a) ...", "(b) ..."],
+      "requiredAnswerFormat": "Exact radical / fraction / interval notation / units if specified",
+      "units": "e.g., thousands of dollars, radians, meters/sec",
+      "needsGraph": true,
+      "unreadableWarning": ""
+    }
+  ]
+}`,
+  ].join("\n");
+
+  const parts: Array<{ inlineData: { data: string; mimeType: string } } | { text: string }> = [];
+  binarySources.forEach((item, idx) => {
+    parts.push({
+      text: `--- Source File ${idx + 1}: "${item.source.fileName || item.source.title}" (${item.mimeType}) ---`,
+    });
+    parts.push({
+      inlineData: { data: item.base64, mimeType: item.mimeType },
+    });
+  });
+  parts.push({
+    text: `${systemInstruction}\n\nADDITIONAL CONTEXT:\n${textContext}`,
+  });
+
+  const modelOrder = Array.from(new Set([WHITEPAPER_AUTHOR_MODEL, WHITEPAPER_FAST_MODEL]));
+  let lastErr: unknown;
+  for (const model of modelOrder) {
+    try {
+      const res = await withRetry(
+        () =>
+          ai.models.generateContent({
+            model,
+            contents: [{ role: "user", parts }],
+            config: {
+              responseMimeType: "application/json",
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+              maxOutputTokens: 32_768,
+            },
+          }),
+        { maxAttempts: 2, baseDelayMs: 800, maxDelayMs: 5_000, timeoutMs: 120_000, label: `tutorial-ledger-${model}` },
+      );
+      const parsed = JSON.parse(cleanJsonString(res.text || "{}")) as Partial<SourceLedger>;
+      const detected = requestedSubject !== "auto"
+        ? requestedSubject
+        : (["math", "stem", "coding", "humanities"].includes(String(parsed.detectedSubject))
+            ? (parsed.detectedSubject as Exclude<TutorialSubject, "auto">)
+            : "math");
+      const problems: SourceLedgerProblem[] = Array.isArray(parsed.problems) && parsed.problems.length > 0
+        ? parsed.problems.slice(0, 30).map((p: any, idx: number) => ({
+            numberLabel: cleanLine(p?.numberLabel, 40) || `Problem ${idx + 1}`,
+            sourceRef: cleanLine(p?.sourceRef, 80) || (binarySources.length > 0 ? "Uploaded assignment" : report.title),
+            verbatimStatement: cleanMultiline(p?.verbatimStatement, 2_400) || `Worked example ${idx + 1}`,
+            subparts: Array.isArray(p?.subparts) ? p.subparts.map((s: any) => cleanLine(s, 300)).filter(Boolean).slice(0, 10) : [],
+            requiredAnswerFormat: cleanLine(p?.requiredAnswerFormat, 240) || undefined,
+            units: cleanLine(p?.units, 120) || undefined,
+            needsGraph: Boolean(p?.needsGraph),
+            unreadableWarning: cleanLine(p?.unreadableWarning, 240) || undefined,
+          }))
+        : [
+            {
+              numberLabel: "Problem 1",
+              sourceRef: report.title,
+              verbatimStatement: report.query || report.title,
+              subparts: [],
+              needsGraph: false,
+            },
+          ];
+
+      return {
+        detectedSubject: detected,
+        assignmentTitle: cleanLine(parsed.assignmentTitle, 110) || `${report.title} — Tutorial Guide`,
+        assignmentSubtitle: cleanLine(parsed.assignmentSubtitle, 160) || "Step-by-step worked solutions and study walkthrough",
+        scopeSummary: cleanMultiline(parsed.scopeSummary, 1_200) || report.abstract || report.title,
+        sourceNotes: Array.isArray(parsed.sourceNotes)
+          ? parsed.sourceNotes.map(n => cleanLine(n, 260)).filter(Boolean).slice(0, 8)
+          : [],
+        problems,
+      };
+    } catch (err) {
+      lastErr = err;
+      console.warn(`[tutorial-studio] Source Ledger pass failed on ${model}:`, (err as any)?.message || err);
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("Could not build tutorial source ledger");
+}
+
+async function verifySolutionsStage(params: {
+  ai: GoogleGenAI;
+  ledger: SourceLedger;
+}): Promise<{ verificationLog: string; verifiedMath: boolean }> {
+  const { ai, ledger } = params;
+  const isQuantitative = ledger.detectedSubject === "math" || ledger.detectedSubject === "stem";
+
+  const prompt = isQuantitative
+    ? [
+        "You are an independent symbolic mathematics and STEM verification engine.",
+        "Use the Python code execution tool (with sympy / math / numpy as available) to SOLVE and INDEPENDENTLY VERIFY every problem and subpart in the Source Ledger below.",
+        "Mandatory checks for EVERY problem:",
+        "1. Solve symbolically (exact fractions, radicals, trig values, intervals) AND compute decimal approximations.",
+        "2. Substitute solutions back into the ORIGINAL untransformed equation/inequality and check domain restrictions (zero denominators, negative radicands, extraneous roots, log domains).",
+        "3. Watch for classic traps: dividing away a variable root (like x=0), nonmonic factoring, difference quotients keeping h != 0, sqrt(x^2) = |x|, scaled model units vs actual units, strict (<, >) vs inclusive (<=, >=) endpoints.",
+        "4. For any problem where needsGraph is true (or graphing clarifies the concept), compute EXACT verified numerical coordinates for vertices, x/y-intercepts, local extrema, asymptotes, intersection points, and choose a clean plotting window [xMin, xMax] x [yMin, yMax]. Explicitly note if any key intercept lies outside a zoomed window.",
+        "5. Output a concise, structured Verification Dossier listing each Problem Number -> Verified Exact Answer -> Plain-Text Homework Entry Syntax -> Substitution Check -> Exact Plot Coordinates (if applicable).",
+        "",
+        "SOURCE LEDGER:",
+        JSON.stringify(ledger, null, 2),
+      ].join("\n")
+    : [
+        `You are an expert ${subjectDisplayLabel(ledger.detectedSubject)} academic verifier.`,
+        "For every problem/question in the Source Ledger below, independently verify:",
+        ledger.detectedSubject === "coding"
+          ? "- Exact algorithm logic, step-by-step variable trace tables, time/space complexity, boundary/edge cases, and bug-free reference code."
+          : "- Primary evidence, conceptual accuracy, thesis/argument structure, rubric coverage, and common misconceptions.",
+        "Output a concise Verification Dossier keyed by Problem Number.",
+        "",
+        "SOURCE LEDGER:",
+        JSON.stringify(ledger, null, 2),
+      ].join("\n");
+
+  try {
+    const res = await withRetry(
+      () =>
+        ai.models.generateContent({
+          model: WHITEPAPER_AUTHOR_MODEL,
+          contents: prompt,
+          config: {
+            ...(isQuantitative ? { tools: [{ codeExecution: {} }] } : {}),
+            thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+            maxOutputTokens: 32_768,
+          },
+        }),
+      { maxAttempts: 2, baseDelayMs: 900, maxDelayMs: 6_000, timeoutMs: 180_000, label: "tutorial-verify" },
+    );
+
+    // Collect both text and any codeExecutionResult parts so the author gets exact verified numbers
+    const parts = (res.candidates?.[0]?.content?.parts || []) as Array<Record<string, any>>;
+    const chunks: string[] = [];
+    let executedCode = false;
+    for (const part of parts) {
+      if (typeof part.text === "string" && part.text.trim()) {
+        chunks.push(part.text.trim());
+      }
+      if (part.executableCode) {
+        executedCode = true;
+      }
+      if (part.codeExecutionResult?.output) {
+        executedCode = true;
+        chunks.push(`[Python Verification Output]\n${String(part.codeExecutionResult.output).slice(0, 3_000)}`);
+      }
+    }
+    const verificationLog = (chunks.join("\n\n") || res.text || "").trim().slice(0, 40_000);
+    return {
+      verificationLog,
+      verifiedMath: isQuantitative && (executedCode || verificationLog.length > 80),
+    };
+  } catch (err: any) {
+    console.warn(`[tutorial-studio] Verification stage fallback:`, err?.message || err);
+    return { verificationLog: "", verifiedMath: false };
+  }
+}
+
+async function authorTutorialGuideStage(params: {
+  ai: GoogleGenAI;
+  ledger: SourceLedger;
+  verificationLog: string;
+  verifiedMath: boolean;
+  learnerName?: string;
+  coachingMode: TutorialCoachingMode;
+  instructions?: string;
+}): Promise<TutorialGuide> {
+  const { ai, ledger, verificationLog, verifiedMath, learnerName, coachingMode, instructions } = params;
+  const isTutor = coachingMode === "tutor";
+  const learnerRef = learnerName || "the student";
+
+  const prompt = [
+    "You are AlexTutor, a master college-level tutor authoring a crystal-clear, publication-grade Tutorial Guide JSON.",
+    `Subject: ${subjectDisplayLabel(ledger.detectedSubject)}`,
+    `Mode: ${isTutor ? `Side-by-Side Parent/Tutor Guide (coaching ${learnerRef})` : `Self-Study Guide${learnerName ? ` for ${learnerName}` : ""}`}`,
+    instructions ? `User custom instructions: ${instructions}` : "",
+    "",
+    "STRICT PEDAGOGICAL & QUALITY RULES:",
+    "1. Cover EVERY problem and subpart in the Source Ledger. Never skip, merge silently, or drop a problem.",
+    "2. Trust the Verification Dossier for every numerical value, exact radical/fraction, domain, unit conversion, and coordinate.",
+    "3. Show EVERY intermediate algebraic or logical move as its own numbered step — NEVER jump from setup to final answer.",
+    "4. Explain WHY each move works in calm, plain English beside clean LaTeX math (use $...$ inline inside prose, and raw LaTeX without outer $$ in `mathLatex` / `exactAnswerLatex` / `formulaLatex`).",
+    "5. Use true stacked fractions (\\dfrac{a}{b}), scoped radicals (\\sqrt{...}), and clear aligned steps — never ugly inline slash fractions in display math.",
+    "6. For `plots`, ONLY emit plots when a graph, coordinate plane, or number line genuinely illuminates the problem (quadratics, parabolas, trig functions, rational asymptotes, inequalities, systems, kinematics, supply/demand). Every curve `expr` MUST be pure safe math syntax in variable `x` (e.g. `-2*(x - 45)^2 + 25`, `2*sin(2*x)`, `1/(x - 2)`, `sqrt(x + 3)`) using `*`, `/`, `^`, `pi`, `sin`, `cos`, `tan`, `sqrt`, `abs`, `ln`, `exp` — NO LaTeX backslashes inside `plot.curves[].expr`! Use `piTicksX: true` for trigonometry plots. Include verified labeled `points` (vertices, intercepts, open holes) and `verticalLines`/`horizontalLines` (axes of symmetry, asymptotes). If an intercept lies outside a zoomed window, explain it in `outOfWindowNote`.",
+    `7. Every problem MUST include \`coachingPrompt\` (${isTutor ? `a Socratic question to ask ${learnerRef} aloud before showing the answer` : "a 'Pause & Try' self-check question"}) and \`listenFor\` (${isTutor ? "what conceptual understanding to listen for in their explanation" : "what to confirm before moving on"}) plus \`commonMistake\`.`,
+    "8. Include `vocabulary` (3–6 plain-language terms), `toolkit` (3–6 reusable formulas/methods), and `finalCheckQuestions` (3–5 capstone synthesis questions).",
+    "",
+    "Return ONLY valid JSON matching this exact shape:",
+    `{
+  "title": "...",
+  "subtitle": "...",
+  "scopeSummary": "...",
+  "sourceLedgerNotes": ["..."],
+  "vocabulary": [{"term": "...", "meaning": "..."}],
+  "toolkit": [{"name": "...", "formulaLatex": "x = \\\\dfrac{-b \\\\pm \\\\sqrt{b^2-4ac}}{2a}", "whenToUse": "..."}],
+  "problems": [
+    {
+      "id": "p1",
+      "numberLabel": "Problem 1",
+      "shortTitle": "Concise descriptive topic title",
+      "topicTag": "Short topic chip",
+      "sourceRef": "Image 1",
+      "statement": "Full problem as given with inline $...$ math",
+      "methodChoice": "What we need and why this strategy is cleanest",
+      "steps": [
+        {
+          "stepNumber": 1,
+          "title": "Action-oriented step heading",
+          "explanation": "Plain-English explanation of this exact move",
+          "mathLatex": "optional raw LaTeX display math (no outer $$)",
+          "codeSnippet": "optional code snippet for coding subjects"
+        }
+      ],
+      "checkWork": "Independent verification / substitution / unit sanity check",
+      "exactAnswerLatex": "optional exact LaTeX answer (no outer $$)",
+      "exactAnswerText": "Clear complete answer in plain words with units",
+      "entrySyntax": "plain-text online homework entry syntax if applicable",
+      "coachingPrompt": "...",
+      "listenFor": "...",
+      "commonMistake": "...",
+      "unreadableWarning": "",
+      "table": {"caption": "...", "headers": ["..."], "rows": [["..."]]},
+      "plots": [
+        {
+          "kind": "coordinate",
+          "title": "...",
+          "caption": "...",
+          "outOfWindowNote": "...",
+          "xLabel": "x",
+          "yLabel": "y",
+          "xMin": -5,
+          "xMax": 5,
+          "yMin": -5,
+          "yMax": 5,
+          "piTicksX": false,
+          "curves": [{"expr": "x^2 - 4", "label": "f(x) = x^2 - 4"}],
+          "verticalLines": [{"value": 0, "label": "x = 0", "style": "dashed"}],
+          "horizontalLines": [],
+          "points": [{"x": 0, "y": -4, "label": "Vertex (0, -4)", "style": "solid", "anchor": "below"}]
+        }
+      ]
+    }
+  ],
+  "finalCheckQuestions": [{"question": "...", "expectedInsight": "..."}]
+}`,
+    "",
+    "SOURCE LEDGER:",
+    JSON.stringify(ledger, null, 2),
+    "",
+    verificationLog ? `INDEPENDENT VERIFICATION DOSSIER:\n${verificationLog}` : "",
+  ].filter(Boolean).join("\n");
+
+  const modelOrder = Array.from(new Set([WHITEPAPER_AUTHOR_MODEL, WHITEPAPER_FAST_MODEL]));
+  let lastErr: unknown;
+  for (const model of modelOrder) {
+    try {
+      const res = await withRetry(
+        () =>
+          ai.models.generateContent({
+            model,
+            contents: prompt,
+            config: {
+              responseMimeType: "application/json",
+              thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+              maxOutputTokens: 65_536,
+            },
+          }),
+        { maxAttempts: 2, baseDelayMs: 900, maxDelayMs: 6_000, timeoutMs: 180_000, label: `tutorial-author-${model}` },
+      );
+      const raw = JSON.parse(cleanJsonString(res.text || "{}")) as Record<string, any>;
+      return normalizeTutorialGuide(raw, ledger, { learnerName, coachingMode, verifiedMath });
+    } catch (err) {
+      lastErr = err;
+      console.warn(`[tutorial-studio] Author pass failed on ${model}:`, (err as any)?.message || err);
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("Could not author tutorial guide");
+}
+
+function sanitizePlotSpec(raw: any, idx: number): TutorialPlotSpec | null {
+  if (!raw || typeof raw !== "object") return null;
+  const kind: "coordinate" | "number_line" = raw.kind === "number_line" ? "number_line" : "coordinate";
+  const xMin = Number(raw.xMin);
+  const xMax = Number(raw.xMax);
+  if (!Number.isFinite(xMin) || !Number.isFinite(xMax) || xMax <= xMin) return null;
+
+  const curves = Array.isArray(raw.curves)
+    ? raw.curves
+        .filter((c: any) => c && typeof c.expr === "string" && c.expr.trim().length > 0)
+        .slice(0, 5)
+        .map((c: any) => ({
+          expr: cleanLine(c.expr, 240),
+          ...(c.label ? { label: cleanLine(c.label, 80) } : {}),
+          ...(Number.isFinite(Number(c.domainMin)) ? { domainMin: Number(c.domainMin) } : {}),
+          ...(Number.isFinite(Number(c.domainMax)) ? { domainMax: Number(c.domainMax) } : {}),
+          ...(c.style === "dashed" || c.style === "dotted" ? { style: c.style } : {}),
+          ...(c.shade === "to_axis" || c.shade === "above" || c.shade === "below" ? { shade: c.shade } : {}),
+          ...(Number.isFinite(Number(c.shadeMin)) ? { shadeMin: Number(c.shadeMin) } : {}),
+          ...(Number.isFinite(Number(c.shadeMax)) ? { shadeMax: Number(c.shadeMax) } : {}),
+        }))
+    : undefined;
+
+  const verticalLines = Array.isArray(raw.verticalLines)
+    ? raw.verticalLines
+        .filter((v: any) => v && Number.isFinite(Number(v.value)))
+        .slice(0, 6)
+        .map((v: any) => ({
+          value: Number(v.value),
+          ...(v.label ? { label: cleanLine(v.label, 60) } : {}),
+          ...(v.style === "solid" || v.style === "dotted" ? { style: v.style } : { style: "dashed" as const }),
+        }))
+    : undefined;
+
+  const horizontalLines = Array.isArray(raw.horizontalLines)
+    ? raw.horizontalLines
+        .filter((h: any) => h && Number.isFinite(Number(h.value)))
+        .slice(0, 6)
+        .map((h: any) => ({
+          value: Number(h.value),
+          ...(h.label ? { label: cleanLine(h.label, 60) } : {}),
+          ...(h.style === "solid" || h.style === "dotted" ? { style: h.style } : { style: "dashed" as const }),
+        }))
+    : undefined;
+
+  const points = Array.isArray(raw.points)
+    ? raw.points
+        .filter((pt: any) => pt && Number.isFinite(Number(pt.x)) && (kind === "number_line" || Number.isFinite(Number(pt.y))))
+        .slice(0, 12)
+        .map((pt: any) => ({
+          x: Number(pt.x),
+          y: Number.isFinite(Number(pt.y)) ? Number(pt.y) : 0,
+          ...(pt.label ? { label: cleanLine(pt.label, 60) } : {}),
+          style: pt.style === "open" ? ("open" as const) : ("solid" as const),
+          ...(typeof pt.anchor === "string" ? { anchor: pt.anchor } : {}),
+        }))
+    : undefined;
+
+  const intervals = Array.isArray(raw.intervals)
+    ? raw.intervals.slice(0, 6).map((iv: any) => ({
+        from: iv?.from === null || iv?.from === undefined || iv?.from === "" ? null : (Number.isFinite(Number(iv.from)) ? Number(iv.from) : null),
+        to: iv?.to === null || iv?.to === undefined || iv?.to === "" ? null : (Number.isFinite(Number(iv.to)) ? Number(iv.to) : null),
+        fromClosed: Boolean(iv?.fromClosed),
+        toClosed: Boolean(iv?.toClosed),
+        ...(iv?.label ? { label: cleanLine(iv.label, 60) } : {}),
+      }))
+    : undefined;
+
+  if (kind === "coordinate" && (!curves || curves.length === 0) && (!points || points.length === 0)) {
+    return null;
+  }
+  if (kind === "number_line" && (!intervals || intervals.length === 0) && (!points || points.length === 0)) {
+    return null;
+  }
+
+  return {
+    id: cleanLine(raw.id, 40) || `plot_${idx + 1}`,
+    kind,
+    title: cleanLine(raw.title, 120) || `Graph ${idx + 1}`,
+    ...(raw.caption ? { caption: cleanLine(raw.caption, 280) } : {}),
+    ...(raw.outOfWindowNote ? { outOfWindowNote: cleanLine(raw.outOfWindowNote, 240) } : {}),
+    ...(raw.xLabel ? { xLabel: cleanLine(raw.xLabel, 60) } : {}),
+    ...(raw.yLabel ? { yLabel: cleanLine(raw.yLabel, 60) } : {}),
+    xMin,
+    xMax,
+    ...(Number.isFinite(Number(raw.yMin)) ? { yMin: Number(raw.yMin) } : {}),
+    ...(Number.isFinite(Number(raw.yMax)) ? { yMax: Number(raw.yMax) } : {}),
+    piTicksX: Boolean(raw.piTicksX),
+    ...(curves && curves.length > 0 ? { curves } : {}),
+    ...(verticalLines && verticalLines.length > 0 ? { verticalLines } : {}),
+    ...(horizontalLines && horizontalLines.length > 0 ? { horizontalLines } : {}),
+    ...(points && points.length > 0 ? { points } : {}),
+    ...(intervals && intervals.length > 0 ? { intervals } : {}),
+  };
+}
+
+function normalizeTutorialGuide(
+  raw: Record<string, any>,
+  ledger: SourceLedger,
+  meta: { learnerName?: string; coachingMode: TutorialCoachingMode; verifiedMath: boolean },
+): TutorialGuide {
+  const problemsRaw = Array.isArray(raw.problems) ? raw.problems : [];
+  const problems: TutorialProblem[] = problemsRaw.slice(0, 30).map((p: any, idx: number) => {
+    const ledgerMatch = ledger.problems[idx];
+    const stepsRaw = Array.isArray(p?.steps) ? p.steps : [];
+    const steps: TutorialStep[] = stepsRaw.length > 0
+      ? stepsRaw.slice(0, 20).map((st: any, sIdx: number) => ({
+          stepNumber: Number.isInteger(st?.stepNumber) && st.stepNumber > 0 ? st.stepNumber : sIdx + 1,
+          title: cleanLine(st?.title, 120) || `Step ${sIdx + 1}`,
+          explanation: cleanMultiline(st?.explanation, 2_000) || "Perform the next algebraic or logical move.",
+          ...(cleanMultiline(st?.mathLatex, 1_400) ? { mathLatex: cleanMultiline(st.mathLatex, 1_400) } : {}),
+          ...(cleanMultiline(st?.codeSnippet, 2_400) ? { codeSnippet: cleanMultiline(st.codeSnippet, 2_400) } : {}),
+        }))
+      : [
+          {
+            stepNumber: 1,
+            title: "Work through the solution",
+            explanation: cleanMultiline(p?.exactAnswerText, 1_200) || "Apply the core method step by step.",
+          },
+        ];
+
+    const plots = Array.isArray(p?.plots)
+      ? p.plots.map((pl: any, plIdx: number) => sanitizePlotSpec(pl, plIdx)).filter((x: TutorialPlotSpec | null): x is TutorialPlotSpec => Boolean(x)).slice(0, 3)
+      : undefined;
+
+    let table: TutorialTable | undefined;
+    if (p?.table && Array.isArray(p.table.headers) && Array.isArray(p.table.rows)) {
+      const headers = p.table.headers.map((h: any) => cleanLine(h, 80)).filter(Boolean).slice(0, 6);
+      const rows = p.table.rows
+        .filter((r: any) => Array.isArray(r))
+        .slice(0, 16)
+        .map((r: any[]) => r.slice(0, headers.length).map(cell => cleanLine(cell, 200)));
+      if (headers.length > 0 && rows.length > 0) {
+        table = {
+          ...(p.table.caption ? { caption: cleanLine(p.table.caption, 140) } : {}),
+          headers,
+          rows,
+        };
+      }
+    }
+
+    return {
+      id: safeSeg(String(p?.id || `p${idx + 1}`), `p${idx + 1}`),
+      numberLabel: cleanLine(p?.numberLabel, 40) || ledgerMatch?.numberLabel || `Problem ${idx + 1}`,
+      shortTitle: cleanLine(p?.shortTitle, 110) || `Worked Solution ${idx + 1}`,
+      topicTag: cleanLine(p?.topicTag, 56) || subjectDisplayLabel(ledger.detectedSubject),
+      sourceRef: cleanLine(p?.sourceRef, 80) || ledgerMatch?.sourceRef,
+      statement: cleanMultiline(p?.statement, 2_400) || ledgerMatch?.verbatimStatement || "",
+      methodChoice: cleanMultiline(p?.methodChoice, 1_200) || "",
+      steps,
+      checkWork: cleanMultiline(p?.checkWork, 1_200) || "",
+      exactAnswerLatex: cleanMultiline(p?.exactAnswerLatex, 800) || undefined,
+      exactAnswerText: cleanMultiline(p?.exactAnswerText, 1_200) || "See worked steps above.",
+      entrySyntax: cleanLine(p?.entrySyntax, 240) || undefined,
+      coachingPrompt:
+        cleanMultiline(p?.coachingPrompt, 800)
+        || (meta.coachingMode === "tutor"
+          ? `Ask ${meta.learnerName || "the student"} to explain why the first move works before checking the final answer.`
+          : "Pause and try recreating the key step without looking at the solution."),
+      listenFor:
+        cleanMultiline(p?.listenFor, 800)
+        || "Look for clear reasoning about each transformation and units.",
+      commonMistake: cleanMultiline(p?.commonMistake, 800) || "",
+      ...(plots && plots.length > 0 ? { plots } : {}),
+      ...(table ? { table } : {}),
+      unreadableWarning: cleanLine(p?.unreadableWarning || ledgerMatch?.unreadableWarning, 240) || undefined,
+    };
+  });
+
+  if (problems.length === 0) {
+    throw new Error("Tutorial author produced zero worked problems");
+  }
+
+  return {
+    title: cleanLine(raw.title, 120) || ledger.assignmentTitle,
+    subtitle: cleanLine(raw.subtitle, 180) || ledger.assignmentSubtitle,
+    subject: ledger.detectedSubject,
+    ...(meta.learnerName ? { learnerName: meta.learnerName } : {}),
+    coachingMode: meta.coachingMode,
+    scopeSummary: cleanMultiline(raw.scopeSummary, 1_500) || ledger.scopeSummary,
+    sourceLedgerNotes: Array.isArray(raw.sourceLedgerNotes) && raw.sourceLedgerNotes.length > 0
+      ? raw.sourceLedgerNotes.map((n: any) => cleanLine(n, 260)).filter(Boolean).slice(0, 8)
+      : ledger.sourceNotes,
+    vocabulary: Array.isArray(raw.vocabulary)
+      ? raw.vocabulary
+          .filter((v: any) => v && v.term && v.meaning)
+          .slice(0, 10)
+          .map((v: any) => ({ term: cleanLine(v.term, 80), meaning: cleanMultiline(v.meaning, 420) }))
+      : [],
+    toolkit: Array.isArray(raw.toolkit)
+      ? raw.toolkit
+          .filter((t: any) => t && t.name && t.whenToUse)
+          .slice(0, 10)
+          .map((t: any) => ({
+            name: cleanLine(t.name, 90),
+            ...(cleanMultiline(t.formulaLatex, 400) ? { formulaLatex: cleanMultiline(t.formulaLatex, 400) } : {}),
+            whenToUse: cleanMultiline(t.whenToUse, 420),
+          }))
+      : [],
+    problems,
+    finalCheckQuestions: Array.isArray(raw.finalCheckQuestions)
+      ? raw.finalCheckQuestions
+          .filter((fc: any) => fc && fc.question)
+          .slice(0, 8)
+          .map((fc: any) => ({
+            question: cleanMultiline(fc.question, 420),
+            expectedInsight: cleanMultiline(fc.expectedInsight, 600) || "",
+          }))
+      : [],
+    verifiedMath: meta.verifiedMath,
+  };
+}
+
+// ---- 7. Background Job Orchestrator ----------------------------------------
+
+export interface GenerateTutorialOptions {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  style?: ReportStyle;
+  visualThemeId?: string;
+  learnerName?: string;
+  subject?: TutorialSubject;
+  coachingMode?: TutorialCoachingMode;
+  instructions?: string;
+  forceRegenerate?: boolean;
+  googleAccessToken?: string;
+  /** Test seam to avoid live Gemini calls in offline self-checks. */
+  guideOverride?: TutorialGuide;
+}
+
+export interface GenerateTutorialResult {
+  report: WhitePaperReport;
+  status: WhitePaperTutorialStatus;
+  variantId?: string;
+  cached?: boolean;
+}
+
+export async function generateTutorialForReport(
+  opts: GenerateTutorialOptions,
+): Promise<GenerateTutorialResult> {
+  const { store, userId, reportId } = opts;
+  const existing = await store.getWhitePaperReport(userId, reportId);
+  if (!existing) {
+    throw new Error("Research report not found");
+  }
+
+  const prefs = await store.getPreferences(userId).catch(() => null);
+  const style: ReportStyle = normalizeReportStyle(opts.style || existing.tutorialStyle || existing.style);
+  const resolvedTheme = resolveVisualTheme(
+    normalizeVisualThemeId(opts.visualThemeId || existing.tutorialThemeId || prefs?.defaultTutorialThemeId),
+    style,
+  );
+  const learnerName = cleanLearnerName(opts.learnerName ?? prefs?.defaultTutorialLearnerName);
+  const subject = normalizeTutorialSubject(opts.subject || existing.tutorialSubject);
+  const coachingMode = normalizeTutorialCoachingMode(
+    opts.coachingMode || existing.tutorialCoachingMode || prefs?.defaultTutorialCoachingMode,
+  );
+  const cleanInstructions = cleanMultiline(opts.instructions, 1_200) || undefined;
+
+  const signature = JSON.stringify({
+    theme: resolvedTheme.id,
+    learner: learnerName || "",
+    subject,
+    mode: coachingMode,
+    instr: cleanInstructions || "",
+  });
+
+  // Return cached matching variant unless forceRegenerate
+  if (!opts.forceRegenerate) {
+    const matching = (existing.tutorialVariants || []).find(
+      v =>
+        v.visualThemeId === resolvedTheme.id
+        && (v.learnerName || "") === (learnerName || "")
+        && (subject === "auto" || v.subject === subject)
+        && v.coachingMode === coachingMode
+        && !cleanInstructions,
+    );
+    if (matching) {
+      return { report: existing, status: "completed", variantId: matching.id, cached: true };
+    }
+  }
+
+  const jobKey = `${userId}:${reportId}`;
+  const inFlight = activeTutorialJobs.get(jobKey);
+  if (inFlight && inFlight.signature === signature) {
+    return { report: existing, status: existing.tutorialStatus || "queued", cached: false };
+  }
+  if (inFlight) {
+    throw new Error("Please wait until the current Tutorial finishes generating.");
+  }
+
+  const runId = `tut_${crypto.randomUUID().slice(0, 10)}`;
+  const now = new Date().toISOString();
+
+  const queuedReport = await store.upsertWhitePaperReport({
+    ...existing,
+    tutorialStatus: "queued",
+    tutorialProgress: 5,
+    tutorialStage: learnerName
+      ? `Preparing step-by-step tutorial for ${learnerName}...`
+      : "Preparing step-by-step tutorial...",
+    tutorialStyle: style,
+    tutorialThemeId: resolvedTheme.id,
+    ...(learnerName ? { tutorialLearnerName: learnerName } : {}),
+    tutorialSubject: subject,
+    tutorialCoachingMode: coachingMode,
+    tutorialError: undefined,
+    updatedAt: now,
+  });
+
+  if (queuedReport.actionItemId) {
+    await store.updateActionItem(userId, queuedReport.actionItemId, {
+      tutorialStatus: "queued",
+      tutorialProgress: 5,
+    }).catch(() => {});
+  }
+  emitUserSyncEvent(userId, { type: "report_update", report: queuedReport });
+
+  const jobPromise = runTutorialPipeline({
+    store,
+    userId,
+    reportId,
+    runId,
+    style,
+    theme: resolvedTheme,
+    learnerName,
+    subject,
+    coachingMode,
+    instructions: cleanInstructions,
+    googleAccessToken: opts.googleAccessToken,
+    guideOverride: opts.guideOverride,
+  }).finally(() => {
+    if (activeTutorialJobs.get(jobKey)?.runId === runId) {
+      activeTutorialJobs.delete(jobKey);
+    }
+  });
+
+  activeTutorialJobs.set(jobKey, { promise: jobPromise, signature, runId });
+
+  // Wait synchronously only when deterministic guideOverride is passed (for unit tests)
+  if (opts.guideOverride) {
+    await jobPromise;
+    const doneReport = (await store.getWhitePaperReport(userId, reportId)) || queuedReport;
+    return {
+      report: doneReport,
+      status: doneReport.tutorialStatus || "completed",
+      variantId: doneReport.tutorialActiveVariantId,
+      cached: false,
+    };
+  }
+
+  return { report: queuedReport, status: "queued", cached: false };
+}
+
+async function runTutorialPipeline(params: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  runId: string;
+  style: ReportStyle;
+  theme: VisualThemeDefinition;
+  learnerName?: string;
+  subject: TutorialSubject;
+  coachingMode: TutorialCoachingMode;
+  instructions?: string;
+  googleAccessToken?: string;
+  guideOverride?: TutorialGuide;
+}): Promise<void> {
+  const { store, userId, reportId, runId, style, theme, learnerName, subject, coachingMode, instructions, googleAccessToken, guideOverride } = params;
+  const reg = registerStudioJob({
+    kind: "tutorial",
+    userId,
+    reportId,
+    label: `Tutorial (${theme.shortName})`,
+  });
+
+  const updateProgress = async (
+    status: WhitePaperTutorialStatus,
+    progress: number,
+    stage: string,
+  ): Promise<WhitePaperReport | null> => {
+    reg.touch();
+    const cur = await store.getWhitePaperReport(userId, reportId);
+    if (!cur) return null;
+    const updated = await store.upsertWhitePaperReport({
+      ...cur,
+      tutorialStatus: status,
+      tutorialProgress: progress,
+      tutorialStage: stage,
+      updatedAt: new Date().toISOString(),
+    });
+    if (updated.actionItemId) {
+      await store.updateActionItem(userId, updated.actionItemId, {
+        tutorialStatus: status,
+        tutorialProgress: progress,
+      }).catch(() => {});
+    }
+    emitUserSyncEvent(userId, { type: "report_update", report: updated });
+    return updated;
+  };
+
+  try {
+    await STUDIO_RENDER_SEMAPHORE.withPermit(async () => {
+      const current = await updateProgress("analyzing", 14, "Reading source pages & building problem ledger...");
+      if (!current) throw new Error("Research report no longer exists");
+
+      let guide: TutorialGuide;
+      if (guideOverride) {
+        guide = guideOverride;
+      } else {
+        const ai = createGenAIClient();
+        const binarySources = await loadBinaryUserSources(store, userId, current);
+
+        const ledger = await buildSourceLedgerStage({
+          ai,
+          report: current,
+          binarySources,
+          requestedSubject: subject,
+          instructions,
+        });
+
+        await updateProgress(
+          "verifying",
+          38,
+          ledger.detectedSubject === "math" || ledger.detectedSubject === "stem"
+            ? `Verifying ${ledger.problems.length} ${ledger.problems.length === 1 ? "problem" : "problems"} with symbolic computation...`
+            : `Checking solutions & rubrics across ${ledger.problems.length} topics...`,
+        );
+
+        const { verificationLog, verifiedMath } = await verifySolutionsStage({ ai, ledger });
+
+        await updateProgress(
+          "authoring",
+          64,
+          learnerName
+            ? `Writing step-by-step coaching guide for ${learnerName}...`
+            : "Writing step-by-step derivations, plots & answer key...",
+        );
+
+        guide = await authorTutorialGuideStage({
+          ai,
+          ledger,
+          verificationLog,
+          verifiedMath,
+          learnerName,
+          coachingMode,
+          instructions,
+        });
+      }
+
+      await updateProgress("rendering", 84, "Typesetting publication PDF & interactive study reader...");
+
+      const palette = resolveTutorialPalette(theme);
+      const texSource = renderTutorialGuideToTex(guide, palette);
+      const compiledPdf = await compileTutorialGuideToPdf(guide, palette);
+      const pdfEngine: TutorialPdfEngine = compiledPdf ? "xelatex" : "html";
+
+      const pdfAssetId = compiledPdf ? `tut-${runId}-pdf` : undefined;
+      const htmlAssetId = `tut-${runId}-html`;
+      const texAssetId = `tut-${runId}-tex`;
+      const jsonAssetId = `tut-${runId}-json`;
+      const thumbSvg = renderTutorialThumbnailSvg(guide, palette);
+      const thumbRendered = await rasterizeSvgToPngIfAvailable(thumbSvg);
+      const thumbnailAssetId = `tut-${runId}-thumb`;
+
+      const htmlDoc = renderTutorialGuideToHtml({
+        guide,
+        palette,
+        pdfDownloadUrl: pdfAssetId
+          ? `/api/research/reports/${encodeURIComponent(reportId)}/tutorial/pdf?variantId=${encodeURIComponent(runId)}`
+          : undefined,
+      });
+
+      const fileSlug = safeSeg(guide.title.toLowerCase().replace(/\s+/g, "-"), "tutorial").slice(0, 48);
+      const saves: Array<Promise<void>> = [
+        store.saveWhitePaperAssetBlob(userId, reportId, {
+          assetId: htmlAssetId,
+          fileName: `${fileSlug}.html`,
+          mimeType: "text/html; charset=utf-8",
+          data: Buffer.from(htmlDoc, "utf8"),
+        }),
+        store.saveWhitePaperAssetBlob(userId, reportId, {
+          assetId: texAssetId,
+          fileName: `${fileSlug}.tex`,
+          mimeType: "text/plain; charset=utf-8",
+          data: Buffer.from(texSource, "utf8"),
+        }),
+        store.saveWhitePaperAssetBlob(userId, reportId, {
+          assetId: jsonAssetId,
+          fileName: `${fileSlug}.json`,
+          mimeType: "application/json; charset=utf-8",
+          data: Buffer.from(JSON.stringify(guide), "utf8"),
+        }),
+        store.saveWhitePaperAssetBlob(userId, reportId, {
+          assetId: thumbnailAssetId,
+          fileName: `${fileSlug}-thumb.${thumbRendered.ext}`,
+          mimeType: thumbRendered.mimeType,
+          data: thumbRendered.data,
+        }),
+      ];
+      if (compiledPdf && pdfAssetId) {
+        saves.push(
+          store.saveWhitePaperAssetBlob(userId, reportId, {
+            assetId: pdfAssetId,
+            fileName: `${fileSlug}.pdf`,
+            mimeType: "application/pdf",
+            data: compiledPdf.pdfBuffer,
+          }),
+        );
+      }
+      await Promise.all(saves);
+
+      // Optional automatic Google Drive PDF upload when token is available
+      let driveUrl: string | undefined;
+      if (compiledPdf && googleAccessToken && googleAccessToken !== "sandbox") {
+        try {
+          const uploaded = await gdriveUploadBinaryFile(googleAccessToken, {
+            fileName: `${guide.title.slice(0, 90)}.pdf`,
+            mimeType: "application/pdf",
+            data: compiledPdf.pdfBuffer,
+          });
+          driveUrl = uploaded.webViewLink;
+        } catch (err: any) {
+          console.warn(`[tutorial-studio] Optional Drive upload skipped:`, err?.message || err);
+        }
+      }
+
+      const plotCount = guide.problems.reduce((sum, p) => sum + (p.plots?.length || 0), 0);
+      const createdAt = new Date().toISOString();
+      const variant: TutorialVariant = {
+        id: runId,
+        title: guide.title,
+        subtitle: guide.subtitle,
+        ...(guide.learnerName ? { learnerName: guide.learnerName } : {}),
+        subject: guide.subject,
+        coachingMode: guide.coachingMode,
+        style,
+        visualThemeId: theme.id,
+        visualThemeName: theme.name,
+        problemCount: guide.problems.length,
+        plotCount,
+        ...(compiledPdf ? { pageCount: compiledPdf.pageCount } : {}),
+        verifiedMath: guide.verifiedMath,
+        pdfEngine,
+        ...(pdfAssetId ? { pdfAssetId } : {}),
+        htmlAssetId,
+        texAssetId,
+        jsonAssetId,
+        thumbnailAssetId,
+        ...(driveUrl ? { driveUrl } : {}),
+        byteSize: compiledPdf ? compiledPdf.pdfBuffer.byteLength : Buffer.byteLength(htmlDoc, "utf8"),
+        createdAt,
+      };
+
+      const latest = await store.getWhitePaperReport(userId, reportId);
+      if (!latest) return;
+      const nextVariants = [...(latest.tutorialVariants || []), variant].slice(-MAX_TUTORIAL_VARIANTS);
+      const stageSummary = [
+        `${guide.problems.length} ${guide.problems.length === 1 ? "problem" : "problems"}`,
+        plotCount > 0 ? `${plotCount} ${plotCount === 1 ? "graph" : "graphs"}` : "",
+        compiledPdf ? `${compiledPdf.pageCount}p PDF` : "Interactive guide",
+      ].filter(Boolean).join(" · ");
+
+      const finalReport = await store.upsertWhitePaperReport({
+        ...latest,
+        tutorialStatus: "completed",
+        tutorialProgress: 100,
+        tutorialStage: `Tutorial ready (${stageSummary})`,
+        tutorialStyle: style,
+        tutorialThemeId: theme.id,
+        tutorialTitle: guide.title,
+        ...(guide.learnerName ? { tutorialLearnerName: guide.learnerName } : {}),
+        tutorialSubject: guide.subject,
+        tutorialCoachingMode: guide.coachingMode,
+        tutorialProblemCount: guide.problems.length,
+        ...(compiledPdf ? { tutorialPageCount: compiledPdf.pageCount } : {}),
+        ...(pdfAssetId ? { tutorialPdfAssetId: pdfAssetId } : {}),
+        tutorialHtmlAssetId: htmlAssetId,
+        tutorialTexAssetId: texAssetId,
+        tutorialThumbnailAssetId: thumbnailAssetId,
+        ...(driveUrl ? { tutorialDriveUrl: driveUrl } : {}),
+        tutorialActiveVariantId: variant.id,
+        tutorialError: undefined,
+        tutorialVariants: nextVariants,
+        exportedTutorialAt: createdAt,
+        updatedAt: createdAt,
+      });
+
+      let updatedItem: ActionItemRecord | null = null;
+      if (finalReport.actionItemId) {
+        updatedItem = await store.updateActionItem(userId, finalReport.actionItemId, {
+          tutorialStatus: "completed",
+          tutorialProgress: 100,
+          tutorialCount: nextVariants.length,
+          tutorialProblemCount: guide.problems.length,
+          ...(driveUrl ? { tutorialDriveUrl: driveUrl } : {}),
+        });
+      }
+
+      emitUserSyncEvent(userId, { type: "report_update", report: finalReport });
+      if (updatedItem) {
+        emitUserSyncEvent(userId, { type: "action_upsert", item: updatedItem });
+      }
+      emitAdkEvent(
+        createEvent({
+          invocationId: runId,
+          author: "tutorial_studio",
+          actions: createEventActions({
+            stateDelta: {
+              tutorialReportId: reportId,
+              tutorialVariantId: variant.id,
+              tutorialProblems: guide.problems.length,
+            },
+          }),
+        }),
+      );
+      void notifyUserJobCompletePush(store, userId, {
+        title: "Tutorial Ready",
+        body: `${guide.title} (${stageSummary})`,
+        deepLink: `meeker://research/${encodeURIComponent(reportId)}`,
+        threadId: "meeker-studio-tutorial",
+        category: "MEEKER_STUDIO",
+      }).catch(() => {});
+    });
+  } catch (err: any) {
+    const errMsg = String(err?.message || "Tutorial generation failed").slice(0, 260);
+    console.warn(`[tutorial-studio] Failed for ${reportId} (user=${userId}):`, errMsg);
+    const cur = await store.getWhitePaperReport(userId, reportId).catch(() => null);
+    if (cur) {
+      const failed = await store.upsertWhitePaperReport({
+        ...cur,
+        tutorialStatus: "failed",
+        tutorialStage: "Tutorial generation failed",
+        tutorialError: errMsg,
+        updatedAt: new Date().toISOString(),
+      });
+      if (failed.actionItemId) {
+        await store.updateActionItem(userId, failed.actionItemId, {
+          tutorialStatus: "failed",
+        }).catch(() => {});
+      }
+      emitUserSyncEvent(userId, { type: "report_update", report: failed });
+    }
+    if (guideOverride) throw err;
+  } finally {
+    reg.finish();
+  }
+}
+
+// ---- 8. Render HTML dynamically with CSP nonce / Export PDF to Drive -------
+
+export async function renderStoredTutorialHtml(opts: {
+  store: DataStore;
+  userId: string;
+  report: WhitePaperReport;
+  variantId?: string;
+  cspNonce?: string;
+  pdfDownloadUrl?: string;
+  embeddedIOS?: boolean;
+}): Promise<{ html: string; variant: TutorialVariant } | null> {
+  const { store, userId, report, variantId, cspNonce, pdfDownloadUrl, embeddedIOS } = opts;
+  const variant = getTutorialVariant(report, variantId);
+  if (!variant) return null;
+
+  // Prefer re-rendering from stored JSON IR so per-request CSP nonces and PDF URLs stay exact
+  if (variant.jsonAssetId) {
+    const jsonBlob = await store.getWhitePaperAssetBlob(userId, report.id, variant.jsonAssetId);
+    if (jsonBlob && jsonBlob.data.byteLength > 0) {
+      try {
+        const guide = JSON.parse(jsonBlob.data.toString("utf8")) as TutorialGuide;
+        const theme = getVisualThemeById(variant.visualThemeId);
+        const palette = resolveTutorialPalette(theme);
+        const html = renderTutorialGuideToHtml({
+          guide,
+          palette,
+          cspNonce,
+          pdfDownloadUrl: variant.pdfAssetId ? pdfDownloadUrl : undefined,
+          embeddedIOS,
+        });
+        return { html, variant };
+      } catch (err: any) {
+        console.warn(`[tutorial-studio] Could not parse stored tutorial JSON:`, err?.message || err);
+      }
+    }
+  }
+
+  // Fallback to pre-rendered HTML blob
+  const htmlBlob = await store.getWhitePaperAssetBlob(userId, report.id, variant.htmlAssetId);
+  if (!htmlBlob) return null;
+  return { html: htmlBlob.data.toString("utf8"), variant };
+}
+
+export async function exportTutorialPdfToGoogleDrive(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId?: string;
+  googleAccessToken: string;
+}): Promise<{ driveUrl: string; fileId: string; report: WhitePaperReport }> {
+  const { store, userId, reportId, variantId, googleAccessToken } = opts;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) throw new Error("Research report not found");
+  const variant = getTutorialVariant(report, variantId);
+  if (!variant) throw new Error("Tutorial has not been generated for this project");
+
+  const assetId = variant.pdfAssetId || variant.htmlAssetId;
+  const blob = await store.getWhitePaperAssetBlob(userId, reportId, assetId);
+  if (!blob || !blob.data.byteLength) {
+    throw new Error("Tutorial file is not available for export");
+  }
+
+  const isPdf = Boolean(variant.pdfAssetId && assetId === variant.pdfAssetId);
+  let folderId: string | undefined;
+  try {
+    folderId = await gdriveCreateFolder(googleAccessToken, "Meeker Tutorials");
+  } catch {
+    // Upload to Drive root if folder creation is unavailable
+  }
+
+  const cleanTitle = (variant.title || report.title).replace(/[/\\:*?"<>|]/g, " ").trim().slice(0, 90) || "Meeker Tutorial";
+  const uploaded = await gdriveUploadBinaryFile(googleAccessToken, {
+    fileName: `${cleanTitle}.${isPdf ? "pdf" : "html"}`,
+    mimeType: isPdf ? "application/pdf" : "text/html",
+    data: blob.data,
+    folderId,
+  });
+
+  const nextVariants = (report.tutorialVariants || []).map(v =>
+    v.id === variant.id ? { ...v, driveUrl: uploaded.webViewLink } : v,
+  );
+  const updated = await store.upsertWhitePaperReport({
+    ...report,
+    tutorialDriveUrl: uploaded.webViewLink,
+    tutorialVariants: nextVariants,
+    updatedAt: new Date().toISOString(),
+  });
+  if (updated.actionItemId) {
+    await store.updateActionItem(userId, updated.actionItemId, {
+      tutorialDriveUrl: uploaded.webViewLink,
+    }).catch(() => {});
+  }
+  emitUserSyncEvent(userId, { type: "report_update", report: updated });
+  return { driveUrl: uploaded.webViewLink, fileId: uploaded.id, report: updated };
+}
+
+// ---- 9. Offline Self-Check -------------------------------------------------
+
+if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
+  (async () => {
+    const { InMemoryStore } = await import("./firebase");
+    const store = new InMemoryStore();
+    const userId = "u_tut_test";
+    const reportId = "wp_tut_demo";
+    const now = new Date().toISOString();
+
+    await store.upsertWhitePaperReport({
+      id: reportId,
+      userId,
+      actionItemId: "act_tut_1",
+      query: "College Algebra & Trigonometry Homework",
+      title: "Quadratics & Trigonometry Practice",
+      abstract: "Worked problems covering vertex optimization and sine graphs.",
+      markdown: "## Assignment\n1. Maximize $P(x) = -2(x-45)^2 + 25$.\n2. Graph $y = 2\\sin(x)$ on $[-\\pi, 2\\pi]$.",
+      sources: [],
+      assets: [],
+      style: "academic",
+      engine: "source-ingestion",
+      status: "completed",
+      stageLabel: "Complete",
+      progressPercent: 100,
+      wordCount: 24,
+      estimatedReadMinutes: 1,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const sampleGuide: TutorialGuide = {
+      title: "Quadratics & Trigonometry Practice",
+      subtitle: "Vertex Optimization, Rational Roots, and Sine Waves",
+      subject: "math",
+      learnerName: "Alexander",
+      coachingMode: "tutor",
+      scopeSummary: "This walkthrough covers quadratic profit optimization and trigonometric amplitude/period graphing with full algebraic checks.",
+      sourceLedgerNotes: ["Source ledger verified 2 complete problems with zero missing pages."],
+      vocabulary: [
+        { term: "Vertex", meaning: "The turning point $(h, k)$ where a parabola reaches its maximum or minimum." },
+        { term: "Amplitude", meaning: "Half the distance between a sine wave's peak and trough: $|A|$." },
+      ],
+      toolkit: [
+        { name: "Vertex Form", formulaLatex: "f(x) = a(x - h)^2 + k", whenToUse: "Read the turning point $(h, k)$ directly without expanding." },
+      ],
+      problems: [
+        {
+          id: "p1",
+          numberLabel: "Problem 1",
+          shortTitle: "Maximum Weekly Profit",
+          topicTag: "Quadratic Optimization",
+          sourceRef: "Screenshot 1",
+          statement: "A shop models weekly profit in thousands of dollars by $P(x) = -2(x - 45)^2 + 25$. Find the production level $x$ that maximizes profit and state the maximum profit in dollars.",
+          methodChoice: "Because $P(x)$ is already in vertex form with $a = -2 < 0$, the parabola opens downward and its vertex gives the exact global maximum.",
+          steps: [
+            {
+              stepNumber: 1,
+              title: "Identify the vertex parameters",
+              explanation: "Match $P(x) = -2(x - 45)^2 + 25$ against $a(x - h)^2 + k$ to read $a = -2$, $h = 45$, and $k = 25$.",
+              mathLatex: "a = -2 < 0, \\quad h = 45, \\quad k = 25",
+            },
+            {
+              stepNumber: 2,
+              title: "Convert model units to actual dollars",
+              explanation: "Since $P(x)$ is measured in thousands of dollars, multiply $k = 25$ by $1000$.",
+              mathLatex: "P_{\\max} = 25 \\times 1000 = \\$25{,}000",
+            },
+          ],
+          checkWork: "Evaluate $P(44) = -2(-1)^2 + 25 = 23 < 25$ and $P(46) = -2(1)^2 + 25 = 23 < 25$, confirming $x = 45$ is the unique peak.",
+          exactAnswerLatex: "x = 45 \\text{ units}, \\quad P_{\\max} = \\$25{,}000",
+          exactAnswerText: "Produce $45$ units for a maximum weekly profit of $\\$25{,}000$.",
+          entrySyntax: "45, 25000",
+          coachingPrompt: "Why does the negative sign in front of $2$ guarantee this vertex is a maximum instead of a minimum?",
+          listenFor: "He should explain that $(x-45)^2 \\ge 0$, so multiplying by $-2$ can only subtract from $25$.",
+          commonMistake: "Forgetting that $P(x)$ is in thousands of dollars and entering 25 instead of 25000.",
+          plots: [
+            {
+              kind: "coordinate",
+              title: "Profit Model P(x) = -2(x - 45)^2 + 25",
+              xLabel: "Units produced (x)",
+              yLabel: "Profit ($ thousands)",
+              xMin: 38,
+              xMax: 52,
+              yMin: -25,
+              yMax: 35,
+              curves: [{ expr: "-2*(x - 45)^2 + 25", label: "P(x)" }],
+              verticalLines: [{ value: 45, label: "x = 45", style: "dashed" }],
+              points: [{ x: 45, y: 25, label: "Vertex (45, 25)", style: "solid", anchor: "above" }],
+              outOfWindowNote: "Vertical intercept (0, -4025) lies far below this zoomed window.",
+            },
+          ],
+        },
+      ],
+      finalCheckQuestions: [
+        {
+          question: "How does changing $a = -2$ to $a = +2$ change the meaning of the vertex?",
+          expectedInsight: "The parabola would open upward, turning $(45, 25)$ into a global minimum instead of a maximum.",
+        },
+      ],
+      verifiedMath: true,
+    };
+
+    // 1. Verify TeX injection safety & structural generation
+    const hostileGuide: TutorialGuide = {
+      ...sampleGuide,
+      scopeSummary: "Check \\write18{rm -rf /} and $x + \\input{/etc/passwd} = 5$",
+    };
+    const safeTex = renderTutorialGuideToTex(hostileGuide);
+    assert.ok(!safeTex.includes("\\write18{"), "Raw TeX shell-escape commands in prose must be escaped");
+    assert.ok(!safeTex.includes("\\input{/etc/passwd}"), "Disallowed TeX file primitives in math must be stripped");
+    assert.ok(safeTex.includes("\\pageref*{prob:p1}"), "Problem locator and Quick Answer Key must use clickable pageref");
+    assert.ok(safeTex.includes("\\begin{axis}"), "Coordinate plot must render pgfplots block");
+    // Escaped currency \$ inside inline math must stay within one math span without desynchronizing subsequent math
+    const currencyTex = renderMixedProseToTex("Profit is $\\$25{,}000$ between $45 - \\frac{5\\sqrt{2}}{2}$ and $45 + \\frac{5\\sqrt{2}}{2}$.");
+    assert.ok(currencyTex.includes("$\\$25{,}000$") && currencyTex.includes("$45 - \\frac{5\\sqrt{2}}{2}$"), "Escaped currency inside inline math must not desync math delimiters");
+
+    // 2. Verify Interactive HTML + MathML + SVG generation
+    const html = renderTutorialGuideToHtml({ guide: sampleGuide, cspNonce: "nonce123" });
+    assert.ok(html.includes("<math xmlns=\"http://www.w3.org/1998/Math/MathML\""), "HTML must contain native MathML Core");
+    assert.ok(html.includes("<svg xmlns=\"http://www.w3.org/2000/svg\""), "HTML must contain deterministic coordinate SVG");
+    assert.ok(html.includes("Ask Alexander"), "Tutor mode must personalize learner name");
+    assert.ok(html.includes('nonce="nonce123"'), "Interactive toolbar script must honor CSP nonce");
+
+    // 3. End-to-end persistence & stored HTML re-rendering via MemoryStore
+    const res = await generateTutorialForReport({
+      store,
+      userId,
+      reportId,
+      learnerName: "Alexander",
+      subject: "math",
+      coachingMode: "tutor",
+      guideOverride: sampleGuide,
+    });
+    assert.equal(res.status, "completed");
+    assert.equal(res.report.tutorialVariants?.length, 1);
+    assert.equal(res.report.tutorialProblemCount, 1);
+    const variant = getTutorialVariant(res.report)!;
+    assert.ok(variant.htmlAssetId && variant.texAssetId && variant.thumbnailAssetId);
+
+    const storedHtml = await renderStoredTutorialHtml({
+      store,
+      userId,
+      report: res.report,
+      cspNonce: "freshNonce",
+      pdfDownloadUrl: "/api/pdf",
+    });
+    assert.ok(storedHtml && storedHtml.html.includes('nonce="freshNonce"'));
+
+    console.log("tutorial-studio self-check ✓");
+  })().catch(err => {
+    console.error(err);
+    process.exit(1);
+  });
+}

@@ -191,6 +191,7 @@ enum ResearchJobBannerKind: Sendable, Equatable {
     case infographic
     case video
     case parallaxStory
+    case tutorial
     case audio
 }
 
@@ -384,6 +385,7 @@ final class MeekerAppModel {
     @ObservationIgnored private var infographicPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var videoPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var parallaxStoryPollTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var tutorialPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var whitePaperVariantPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var enrichResearchPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var pollTokens: [String: UUID] = [:]
@@ -408,6 +410,11 @@ final class MeekerAppModel {
         totalCostLimit: 24 * 1024 * 1024,
         countLimit: 32,
         name: "com.meeker.parallaxstory.thumbnails"
+    )
+    @ObservationIgnored private let tutorialThumbnailCache = BoundedDataCache(
+        totalCostLimit: 12 * 1024 * 1024,
+        countLimit: 32,
+        name: "com.meeker.tutorial.thumbnails"
     )
     @ObservationIgnored private var didScheduleLaunchMediaPrune = false
     @ObservationIgnored nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
@@ -734,6 +741,7 @@ final class MeekerAppModel {
         protected.formUnion(infographicPollTasks.keys)
         protected.formUnion(videoPollTasks.keys)
         protected.formUnion(parallaxStoryPollTasks.keys)
+        protected.formUnion(tutorialPollTasks.keys)
         if let visibleItemId = MeekerNotificationManager.shared.activeVisibleResearchItemId {
             protected.insert(Self.briefSlidesReportId(for: visibleItemId))
             protected.insert(Self.briefSheetReportId(for: visibleItemId))
@@ -754,6 +762,7 @@ final class MeekerAppModel {
             || report.isGeneratingInfographic
             || report.isGeneratingVideo
             || report.isParallaxStoryRunning
+            || report.isTutorialRunning
             || report.isWhitePaperVariantRunning
             || report.isEnrichingResearch {
             protected.insert(reportId)
@@ -767,6 +776,7 @@ final class MeekerAppModel {
         videoThumbnailCache.removeAll()
         videoThumbnailCacheOrder.removeAll()
         parallaxStoryThumbnailCache.removeAll()
+        tutorialThumbnailCache.removeAll()
         whitePaperAssetPayloads.removeAll()
         whitePaperAssetPayloadOrder.removeAll()
         projectChats.trimInactiveThreads()
@@ -1266,6 +1276,13 @@ final class MeekerAppModel {
                     startPollingParallaxStory(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
             }
+            if merged.isGeneratingTutorial {
+                let targetId = merged.whitePaperId ?? Self.briefTutorialReportId(for: merged.id)
+                if tutorialPollTasks[targetId] == nil {
+                    let isStandalone = Self.isStandaloneArtifactReportId(targetId, itemId: merged.id)
+                    startPollingTutorial(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
+                }
+            }
 
         case .actionDelete(let itemId):
             lastActionsETag = nil
@@ -1403,6 +1420,23 @@ final class MeekerAppModel {
                 } else if report.parallaxStoryStatus == WhitePaperParallaxStoryStatus.failed.rawValue {
                     parallaxStoryPollTasks[report.id]?.cancel()
                     parallaxStoryPollTasks.removeValue(forKey: report.id)
+                }
+                let tutorialJustCompleted = !report.isTutorialRunning
+                    && report.tutorialStatus == WhitePaperTutorialStatus.completed.rawValue
+                    && (
+                        !prevMeta.wasCompletedTutorial
+                            || (report.tutorialActiveVariantId != nil
+                                && report.tutorialActiveVariantId != prevMeta.tutorialActiveVariantId)
+                            || (report.tutorialVariants?.count ?? 0) > prevMeta.tutorialVariantCount
+                    )
+                if tutorialJustCompleted {
+                    tutorialPollTasks[report.id]?.cancel()
+                    tutorialPollTasks.removeValue(forKey: report.id)
+                    MeekerHaptics.actionApproved()
+                    showToast("Tutorial Guide ready!")
+                } else if report.tutorialStatus == WhitePaperTutorialStatus.failed.rawValue {
+                    tutorialPollTasks[report.id]?.cancel()
+                    tutorialPollTasks.removeValue(forKey: report.id)
                 }
                 let wpVariantCount = report.whitePaperVariants?.count ?? 0
                 let wpVariantJustCompleted = !report.isWhitePaperVariantRunning
@@ -2573,6 +2607,9 @@ final class MeekerAppModel {
 
     private static func inferredDeliverableArtifact(from text: String) -> RequestedArtifactKind? {
         let lower = text.lowercased()
+        if lower.range(of: #"\b(?:tutor\s+these|create\s+(?:a\s+)?tutorial|make\s+(?:a\s+)?tutorial|study\s+guide|tutorial)\b"#, options: .regularExpression) != nil {
+            return .tutorial
+        }
         if lower.range(of: #"\b(?:google\s+slides?|slide\s*deck|make\s+(?:\d+\s+|six\s+|ten\s+)?slides\b)\b"#, options: .regularExpression) != nil {
             return .slides
         }
@@ -5098,6 +5135,9 @@ final class MeekerAppModel {
                 }
                 if report.isParallaxStoryRunning && parallaxStoryPollTasks[report.id] == nil {
                     startPollingParallaxStory(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+                }
+                if report.isTutorialRunning && tutorialPollTasks[report.id] == nil {
+                    startPollingTutorial(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
                 }
                 if report.isWhitePaperVariantRunning && whitePaperVariantPollTasks[report.id] == nil {
                     startPollingWhitePaperVariant(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
@@ -7954,6 +7994,7 @@ final class MeekerAppModel {
             || !infographicPollTasks.isEmpty
             || !videoPollTasks.isEmpty
             || !parallaxStoryPollTasks.isEmpty
+            || !tutorialPollTasks.isEmpty
     }
 
     @inline(never)
@@ -8366,6 +8407,240 @@ final class MeekerAppModel {
         return (indexURL: indexURL, bundleDir: bundleDir)
     }
 
+    // MARK: - Tutorial Studio (AlexTutor-Grade Multimodal Step-by-Step Guides)
+
+    nonisolated static func briefTutorialReportId(for actionItemId: String) -> String {
+        let safe = actionItemId.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "", options: .regularExpression)
+        return String("wp_tut_\(safe.isEmpty ? "item" : safe)".prefix(64))
+    }
+
+    @inline(never)
+    private func reportIsTutorialRunning(id: String) -> Bool {
+        guard let report = whitePaperReports[id] else { return false }
+        return report.isTutorialRunning
+    }
+
+    @inline(never)
+    private func applyTutorialReport(_ report: WhitePaperReport, itemId: String?, isStandaloneBrief: Bool) {
+        whitePaperReports[report.id] = report
+        wpCache.saveReport(report)
+        let targetItemId = itemId ?? actionItem(forReportId: report.id, fallbackActionItemId: report.actionItemId)?.id
+        guard let targetItemId,
+              let idx = actionItems.firstIndex(where: { $0.id == targetItemId }) else {
+            return
+        }
+        var updated = actionItems[idx]
+        updated.applyArtifactMetadata(from: report, isStandaloneBrief: isStandaloneBrief)
+        replaceItem(updated)
+    }
+
+    func generateTutorial(
+        for reportId: String,
+        style: String? = nil,
+        visualThemeId: String? = nil,
+        learnerName: String? = nil,
+        subject: TutorialSubject? = nil,
+        coachingMode: TutorialCoachingMode? = nil,
+        instructions: String? = nil,
+        forceRegenerate: Bool = false
+    ) async {
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+
+        let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
+        let isStandaloneBrief = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+
+        if var existing = whitePaperReports[reportId] {
+            existing.tutorialStatus = WhitePaperTutorialStatus.queued.rawValue
+            existing.tutorialProgress = 5
+            existing.tutorialStage = (learnerName?.isEmpty == false)
+                ? "Preparing step-by-step tutorial for \(learnerName!)..."
+                : "Preparing step-by-step tutorial..."
+            existing.tutorialError = nil
+            whitePaperReports[reportId] = existing
+        }
+        if let matchedItemId, let idx = actionItems.firstIndex(where: { $0.id == matchedItemId }) {
+            var optItem = actionItems[idx]
+            optItem.tutorialStatus = WhitePaperTutorialStatus.queued.rawValue
+            optItem.tutorialProgress = 5
+            replaceItem(optItem)
+        }
+
+        do {
+            let response = try await performAuthedCloudCall {
+                try await self.api.generateTutorial(
+                    reportId: reportId,
+                    style: style,
+                    visualThemeId: visualThemeId,
+                    learnerName: learnerName,
+                    subject: subject,
+                    coachingMode: coachingMode,
+                    instructions: instructions,
+                    forceRegenerate: forceRegenerate
+                )
+            }
+            applyTutorialReport(response.report, itemId: matchedItemId, isStandaloneBrief: isStandaloneBrief)
+            if response.report.isTutorialRunning {
+                startPollingTutorial(reportId: response.report.id, itemId: matchedItemId, isStandaloneBrief: isStandaloneBrief)
+                showToast("Building step-by-step Tutorial Guide...")
+            } else if response.report.hasTutorial {
+                MeekerHaptics.actionApproved()
+                showToast("Tutorial Guide ready!")
+            } else if response.report.tutorialStatus == WhitePaperTutorialStatus.failed.rawValue {
+                MeekerHaptics.warning()
+                showToast("Tutorial failed: \(response.report.tutorialError ?? "Unknown error")")
+            }
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Could not start Tutorial: \(error.localizedDescription)")
+        }
+    }
+
+    private func startPollingTutorial(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
+        let bgKey = "meeker-tutorial-\(reportId)"
+        let token = UUID()
+        tutorialPollTasks[reportId]?.cancel()
+        pollTokens[bgKey] = token
+        beginManagedBackgroundTask(key: bgKey)
+        tutorialPollTasks[reportId] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.pollTokens[bgKey] == token {
+                    self.pollTokens.removeValue(forKey: bgKey)
+                    self.tutorialPollTasks.removeValue(forKey: reportId)
+                    self.endManagedBackgroundTask(key: bgKey)
+                }
+            }
+            let deadline = Date().addingTimeInterval(1800)
+            while Date() < deadline {
+                if Task.isCancelled || self.pollTokens[bgKey] != token { return }
+                if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(3)))
+                if Task.isCancelled || self.pollTokens[bgKey] != token { return }
+                if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                do {
+                    let remote = try await self.performAuthedCloudCall {
+                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    }
+                    if Task.isCancelled || self.pollTokens[bgKey] != token { return }
+                    if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    self.applyTutorialReport(remote, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+
+                    if remote.tutorialStatus == WhitePaperTutorialStatus.completed.rawValue && !remote.isTutorialRunning {
+                        MeekerHaptics.actionApproved()
+                        self.showToast("Tutorial Guide ready!")
+                        return
+                    }
+                    if remote.tutorialStatus == WhitePaperTutorialStatus.failed.rawValue {
+                        MeekerHaptics.warning()
+                        if let itemId {
+                            MeekerNotificationManager.shared.notifyJobFailed(
+                                title: "Tutorial Failed",
+                                detail: "\(remote.title): \(remote.tutorialError ?? "Could not generate tutorial.")",
+                                itemId: itemId,
+                                enabled: self.preferences.enableCompletionNotifications
+                            )
+                        }
+                        self.showToast("Tutorial failed: \(remote.tutorialError ?? "Unknown error")")
+                        return
+                    }
+                    if !remote.isTutorialRunning && remote.hasTutorial {
+                        return
+                    }
+                } catch {
+                    // Keep polling through transient network hiccups
+                }
+            }
+        }
+    }
+
+    func loadTutorialThumbnail(reportId: String, assetId: String) async -> UIImage? {
+        let trimmed = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let sessionGen = accountSession.generation
+        let cacheKey = "\(reportId)::\(trimmed)"
+        let maxPx = ThumbnailDecodePolicy.shelfCardMaxPixelDimension
+        if let cached = tutorialThumbnailCache.data(forKey: cacheKey), !cached.isEmpty {
+            return await DecodedImageCache.shared.image(
+                namespace: "tutorial-thumb",
+                id: cacheKey,
+                data: cached,
+                maxPixelDimension: maxPx
+            )
+        }
+        await ensureFirebaseAuthSession()
+        do {
+            let data = try await performAuthedCloudCall {
+                try await self.api.downloadTutorialThumbnail(reportId: reportId, assetId: trimmed)
+            }
+            guard !data.isEmpty, accountSession.generation == sessionGen else { return nil }
+            guard let image = await DecodedImageCache.shared.image(
+                namespace: "tutorial-thumb",
+                id: cacheKey,
+                data: data,
+                maxPixelDimension: maxPx
+            ) else {
+                return nil
+            }
+            guard accountSession.generation == sessionGen else { return nil }
+            tutorialThumbnailCache.setData(data, forKey: cacheKey)
+            return image
+        } catch {
+            return nil
+        }
+    }
+
+    func prepareLocalTutorialHTML(
+        reportId: String,
+        variant: TutorialVariant,
+        forceRefresh: Bool = false
+    ) async throws -> URL {
+        if !forceRefresh,
+           let cached = ParallaxStoryCache.shared.cachedTutorialFileURL(reportId: reportId, variantId: variant.id, ext: "html") {
+            return cached
+        }
+        await ensureFirebaseAuthSession()
+        let data = try await performAuthedCloudCall {
+            try await self.api.downloadTutorialHTML(reportId: reportId, variantId: variant.id, embedded: true)
+        }
+        let variantId = variant.id
+        return try await Task.detached(priority: .userInitiated) {
+            try ParallaxStoryCache.shared.writeTutorialFile(reportId: reportId, variantId: variantId, ext: "html", data: data)
+        }.value
+    }
+
+    func prepareLocalTutorialPDF(
+        reportId: String,
+        variant: TutorialVariant,
+        forceRefresh: Bool = false
+    ) async throws -> URL {
+        if !forceRefresh,
+           let cached = ParallaxStoryCache.shared.cachedTutorialFileURL(reportId: reportId, variantId: variant.id, ext: "pdf") {
+            return cached
+        }
+        await ensureFirebaseAuthSession()
+        let data = try await performAuthedCloudCall {
+            try await self.api.downloadTutorialPDF(reportId: reportId, variantId: variant.id)
+        }
+        let variantId = variant.id
+        return try await Task.detached(priority: .userInitiated) {
+            try ParallaxStoryCache.shared.writeTutorialFile(reportId: reportId, variantId: variantId, ext: "pdf", data: data)
+        }.value
+    }
+
+    func exportTutorialToGoogleDrive(reportId: String, variantId: String? = nil) async throws -> String {
+        await ensureFirebaseAuthSession()
+        let response = try await performAuthedCloudCall {
+            try await self.api.exportTutorialToGoogleDrive(reportId: reportId, variantId: variantId)
+        }
+        let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: response.report.actionItemId)?.id
+        applyTutorialReport(response.report, itemId: matchedItemId, isStandaloneBrief: false)
+        showToast("Saved Tutorial PDF to Google Drive!")
+        return response.driveUrl
+    }
+
     // MARK: - Unified Project Knowledge, White Paper Variants & Peer-Artifact Hub (v2.8.0)
 
     private struct ReportUpdateSnapshotMeta {
@@ -8378,6 +8653,9 @@ final class MeekerAppModel {
         let wasCompletedParallax: Bool
         let parallaxActiveVariantId: String?
         let parallaxVariantCount: Int
+        let wasCompletedTutorial: Bool
+        let tutorialActiveVariantId: String?
+        let tutorialVariantCount: Int
         let wasWhitePaperVariantRunning: Bool
         let wpActiveVariantId: String?
         let wpVariantCount: Int
@@ -8397,6 +8675,9 @@ final class MeekerAppModel {
                 wasCompletedParallax: false,
                 parallaxActiveVariantId: nil,
                 parallaxVariantCount: 0,
+                wasCompletedTutorial: false,
+                tutorialActiveVariantId: nil,
+                tutorialVariantCount: 0,
                 wasWhitePaperVariantRunning: false,
                 wpActiveVariantId: nil,
                 wpVariantCount: 0,
@@ -8413,6 +8694,9 @@ final class MeekerAppModel {
             wasCompletedParallax: existing.hasParallaxStory,
             parallaxActiveVariantId: existing.parallaxStoryActiveVariantId,
             parallaxVariantCount: existing.parallaxStoryVariants?.count ?? 0,
+            wasCompletedTutorial: existing.hasTutorial,
+            tutorialActiveVariantId: existing.tutorialActiveVariantId,
+            tutorialVariantCount: existing.tutorialVariants?.count ?? 0,
             wasWhitePaperVariantRunning: existing.isWhitePaperVariantRunning,
             wpActiveVariantId: existing.whitePaperActiveVariantId,
             wpVariantCount: existing.whitePaperVariants?.count ?? 0,
@@ -8996,6 +9280,28 @@ final class MeekerAppModel {
                 }
             }
         }
+        if !presentKinds.contains(.tutorial) && item.hasCompletedTutorial {
+            let tutReportId = item.whitePaperId ?? Self.briefTutorialReportId(for: item.id)
+            if whitePaperReports.index(forKey: tutReportId) == nil {
+                let badge = item.tutorialProblemCount.map { "\($0) prob" } ?? PeerArtifactKind.tutorial.shortLabel
+                let descriptor = UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: tutReportId, kind: .tutorial, variantId: "tutorial-main"),
+                    reportId: tutReportId,
+                    actionItemId: item.id,
+                    projectTitle: item.title,
+                    kind: .tutorial,
+                    variantId: "tutorial-main",
+                    title: item.title,
+                    subtitle: PeerArtifactKind.tutorial.displayName,
+                    badge: badge,
+                    externalURL: item.tutorialDriveUrl,
+                    createdAt: item.createdAt
+                )
+                if seenIds.insert(descriptor.id).inserted {
+                    collected.append(descriptor)
+                }
+            }
+        }
         if !presentKinds.contains(.audio) && !primaryReportHydrated && item.hasCompletedFullAudio {
             let format = item.fullAudioFormat ?? .audiobook
             let badge = item.formattedFullAudioDuration ?? format.shortName
@@ -9271,6 +9577,14 @@ final class MeekerAppModel {
                 progress: report.parallaxStoryProgress
             )
         }
+        if report.isTutorialRunning {
+            return ResearchJobBannerInfo(
+                kind: .tutorial,
+                stage: report.tutorialStage ?? "Building Tutorial Guide...",
+                subtitle: "Verifying steps & compiling PDF — tap to view progress.",
+                progress: report.tutorialProgress
+            )
+        }
         if report.isGeneratingVideo {
             return ResearchJobBannerInfo(
                 kind: .video,
@@ -9348,6 +9662,14 @@ final class MeekerAppModel {
                 progress: nil
             )
         }
+        if item.isGeneratingTutorial {
+            return ResearchJobBannerInfo(
+                kind: .tutorial,
+                stage: "Building Tutorial Guide...",
+                subtitle: "Verifying steps & compiling PDF — tap to view progress.",
+                progress: item.tutorialProgress
+            )
+        }
         if item.isGeneratingVideo {
             return ResearchJobBannerInfo(
                 kind: .video,
@@ -9415,6 +9737,10 @@ final class MeekerAppModel {
                 return .parallaxStory
             }
         }
+        let tutorials = report.tutorialVariants ?? []
+        if report.tutorialThumbnailAssetId == trimmed || tutorials.contains(where: { $0.thumbnailAssetId == trimmed }) {
+            return .tutorial
+        }
         let infographics = report.infographicVariants ?? []
         if report.infographicAssetId == trimmed || infographics.contains(where: { $0.assetId == trimmed }) {
             return .infographic
@@ -9454,6 +9780,10 @@ final class MeekerAppModel {
         case .parallaxStory:
             guard !trimmedAssetId.isEmpty else { return nil }
             return await loadParallaxStoryThumbnail(reportId: reportId, assetId: trimmedAssetId)
+
+        case .tutorial:
+            guard !trimmedAssetId.isEmpty else { return nil }
+            return await loadTutorialThumbnail(reportId: reportId, assetId: trimmedAssetId)
 
         case .video:
             guard let data = try? await loadVideoThumbnailData(
@@ -10553,6 +10883,7 @@ final class MeekerAppModel {
             ("meeker-infographic-\(reportId)", { self.infographicPollTasks.removeValue(forKey: reportId)?.cancel() }),
             ("meeker-video-\(reportId)", { self.videoPollTasks.removeValue(forKey: reportId)?.cancel() }),
             ("meeker-pstory-\(reportId)", { self.parallaxStoryPollTasks.removeValue(forKey: reportId)?.cancel() }),
+            ("meeker-tutorial-\(reportId)", { self.tutorialPollTasks.removeValue(forKey: reportId)?.cancel() }),
             ("meeker-wp-variant-\(reportId)", { self.whitePaperVariantPollTasks.removeValue(forKey: reportId)?.cancel() }),
             ("meeker-enrich-\(reportId)", { self.enrichResearchPollTasks.removeValue(forKey: reportId)?.cancel() }),
         ]
@@ -11596,6 +11927,8 @@ final class MeekerAppModel {
         videoPollTasks.removeAll()
         parallaxStoryPollTasks.values.forEach { $0.cancel() }
         parallaxStoryPollTasks.removeAll()
+        tutorialPollTasks.values.forEach { $0.cancel() }
+        tutorialPollTasks.removeAll()
         whitePaperVariantPollTasks.values.forEach { $0.cancel() }
         whitePaperVariantPollTasks.removeAll()
         enrichResearchPollTasks.values.forEach { $0.cancel() }
@@ -11646,6 +11979,7 @@ final class MeekerAppModel {
         videoThumbnailCache = [:]
         videoThumbnailCacheOrder.removeAll()
         parallaxStoryThumbnailCache.removeAll()
+        tutorialThumbnailCache.removeAll()
         recentOpenedArtifactIds = []
         UserDefaults.standard.removeObject(forKey: Self.recentOpenedArtifactIdsKey)
         discardPendingRetryAudio()
@@ -12257,12 +12591,24 @@ final class MeekerAppModel {
                     startPollingParallaxStory(reportId: targetId, itemId: item.id, isStandaloneBrief: isStandalone)
                 }
             }
+            if item.isGeneratingTutorial {
+                let targetId = item.whitePaperId ?? Self.briefTutorialReportId(for: item.id)
+                if tutorialPollTasks[targetId] == nil {
+                    let isStandalone = Self.isStandaloneArtifactReportId(targetId, itemId: item.id)
+                    startPollingTutorial(reportId: targetId, itemId: item.id, isStandaloneBrief: isStandalone)
+                }
+            }
         }
         for reportId in Array(whitePaperReports.keys) {
             if parallaxStoryPollTasks[reportId] == nil && reportIsParallaxStoryRunning(id: reportId) {
                 let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
                 let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
                 startPollingParallaxStory(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
+            }
+            if tutorialPollTasks[reportId] == nil && reportIsTutorialRunning(id: reportId) {
+                let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
+                let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+                startPollingTutorial(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
             }
             if whitePaperVariantPollTasks[reportId] == nil && reportIsWhitePaperVariantRunning(id: reportId) {
                 let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id

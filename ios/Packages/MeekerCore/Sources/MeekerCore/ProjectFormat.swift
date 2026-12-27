@@ -10,12 +10,13 @@ public struct ProjectFormat: Sendable {
         (.slides, ["slides", "slide", "deck", "presentation"]),
         (.whitePaper, ["paper", "report"]), (.googleDoc, ["document", "doc"]),
         (.googleSheet, ["workbook", "spreadsheet", "sheet"]), (.infographic, ["infographic", "poster"]),
-        (.video, ["video", "film"]), (.audio, ["audio", "podcast", "audiobook"]), (.parallaxStory, ["story"])
+        (.video, ["video", "film"]), (.audio, ["audio", "podcast", "audiobook"]), (.parallaxStory, ["story"]),
+        (.tutorial, ["tutorial", "tutorials", "tutor", "walkthrough", "studyguide"])
     ]
 
     private static let creationVerbs: Set<String> = [
         "make", "create", "generate", "build", "write", "produce", "draft",
-        "turn", "design", "prepare", "add", "convert", "transform"
+        "turn", "design", "prepare", "add", "convert", "transform", "tutor"
     ]
 
     private static func firstFormat(in words: ArraySlice<String>) -> PeerArtifactKind? {

@@ -704,6 +704,11 @@ public enum ActionSyncMerger {
         if target.videoVariantCount == nil { target.videoVariantCount = fallback.videoVariantCount }
         if target.parallaxStoryStatus == nil { target.parallaxStoryStatus = fallback.parallaxStoryStatus }
         if target.parallaxStoryCount == nil { target.parallaxStoryCount = fallback.parallaxStoryCount }
+        if target.tutorialStatus == nil { target.tutorialStatus = fallback.tutorialStatus }
+        if target.tutorialProgress == nil { target.tutorialProgress = fallback.tutorialProgress }
+        if target.tutorialCount == nil { target.tutorialCount = fallback.tutorialCount }
+        if target.tutorialProblemCount == nil { target.tutorialProblemCount = fallback.tutorialProblemCount }
+        if target.tutorialDriveUrl == nil { target.tutorialDriveUrl = fallback.tutorialDriveUrl }
         if target.userSourceCount == nil { target.userSourceCount = fallback.userSourceCount }
         if target.fullAudioStatus == nil { target.fullAudioStatus = fallback.fullAudioStatus }
         if target.fullAudioProgress == nil { target.fullAudioProgress = fallback.fullAudioProgress }
@@ -803,6 +808,9 @@ public enum PreferencesSyncMerger {
         next.defaultVideoMode = remote.defaultVideoMode
         next.defaultVideoAspectRatio = remote.defaultVideoAspectRatio
         next.defaultVideoBurnCaptions = remote.defaultVideoBurnCaptions
+        next.defaultTutorialLearnerName = remote.defaultTutorialLearnerName
+        next.defaultTutorialCoachingMode = remote.defaultTutorialCoachingMode
+        next.defaultTutorialThemeId = remote.defaultTutorialThemeId
         if !remote.updatedAt.isEmpty {
             next.updatedAt = remote.updatedAt
         }

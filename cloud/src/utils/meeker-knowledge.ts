@@ -54,7 +54,10 @@ CORE CAPABILITIES:
 10. Interactive 2.5D Parallax Stories
     - Generates multi-scene, multi-plane depth-layered visual stories with native transparent foreground/midground RGBA cutouts, 60 Hz iPhone gyroscope tilt parallax, and shareable web story links.
 
-11. Audiobooks, 2-Host Podcasts and Immersive Podcasts
+11. Tutorial Studio (AlexTutor-Grade Multimodal Step-by-Step Guides)
+    - Turns up to 25 uploaded homework screenshots, multi-page PDFs, or any study topic into a verified step-by-step Tutorial Guide & publication-grade XeLaTeX US Letter PDF (with clickable Problem Locator, exact math typesetting, deterministic coordinate-plane graphs, personalized Ask & Listen-For coaching cues, Common Mistakes, and Quick Answer Key) plus an interactive side-by-side Hide-Answers / Step-by-Step tutor reader and Google Drive PDF export.
+
+12. Audiobooks, 2-Host Podcasts and Immersive Podcasts
     - In a project, choose Studio → Create → Audio → Immersive. Choose a suggestion from project sources or set the style, language, pace, music, sound effects and directions. Pick two or three voices with individual accents and personalities. Play a 30-second preview before creating the full episode. A project keeps one recording. Only creating the full episode replaces it.
     - Converts full White Papers and research briefs into multi-chapter M4A (AAC-LC) audiobooks or 2-host conversational podcasts via Gemini TTS for offline playback and streaming.
 

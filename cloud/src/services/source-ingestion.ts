@@ -18,6 +18,8 @@ import type {
   GroundingSource,
   ProjectOriginKind,
   RequestedArtifactKind,
+  TutorialCoachingMode,
+  TutorialSubject,
   UserSourceAttachment,
   UserSourceKind,
   WhitePaperMetric,
@@ -31,7 +33,19 @@ import { withRetry } from "../utils/resilience";
 import { cleanJsonString, safeSeg } from "../utils/server-utils";
 
 export const MAX_USER_SOURCE_BYTES = 18 * 1024 * 1024;
-export const MAX_SOURCES_PER_REPORT = 10;
+export const MAX_SOURCES_PER_REPORT = 25;
+
+// Transient side-channel mapping extracted binary attachments to their verified raw bytes so
+// ingestUserSourceToNewResearch / attachUserSourceToReport can persist original image/PDF blobs
+// without mutating serialized JSON or requiring a second base64 decode pass.
+const extractedBinaryBlobs = new WeakMap<
+  UserSourceAttachment,
+  { data: Buffer; mimeType: string; fileName: string }
+>();
+
+export function userSourceBlobAssetId(sourceId: string): string {
+  return `usrc_${safeSeg(sourceId, "src")}`.slice(0, 64);
+}
 
 const MAX_WEB_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_WEB_REDIRECT_HOPS = 4;
@@ -70,6 +84,9 @@ export interface IngestSourceInput {
   instructions?: string;
   autoLaunchArtifact?: SourceAutoLaunchArtifact;
   visualThemeId?: string;
+  tutorialLearnerName?: string;
+  tutorialSubject?: TutorialSubject;
+  tutorialCoachingMode?: TutorialCoachingMode;
 }
 
 function createGenAIClient(): GoogleGenAI {
@@ -1762,7 +1779,7 @@ async function extractBinarySource(input: IngestSourceInput): Promise<UserSource
   const extractedContent = (structured.extractedMarkdown || structured.summary || "").trim();
   const now = new Date().toISOString();
 
-  return {
+  const attachment: UserSourceAttachment = {
     id: `src_${crypto.randomUUID().slice(0, 12)}`,
     kind: detected.kind,
     title: cleanSingleLine(input.title, 150) || structured.title,
@@ -1776,6 +1793,15 @@ async function extractBinarySource(input: IngestSourceInput): Promise<UserSource
     byteSize: buffer.byteLength,
     addedAt: now,
   };
+  const fallbackExt = detected.kind === "pdf"
+    ? "pdf"
+    : detected.mimeType.split("/")[1]?.replace("jpeg", "jpg") || "bin";
+  extractedBinaryBlobs.set(attachment, {
+    data: buffer,
+    mimeType: detected.mimeType,
+    fileName: fileName || `${attachment.id}.${fallbackExt}`,
+  });
+  return attachment;
 }
 
 async function extractTextOrMarkdownSource(
@@ -2119,6 +2145,31 @@ async function archiveSourceMemory(store: DataStore, userId: string, source: Use
   emitUserSyncEvent(userId, { type: "session_upsert", session });
 }
 
+function resolveBinaryBlobForPersistence(
+  rawSource: UserSourceAttachment,
+  input: IngestSourceInput,
+): { data: Buffer; mimeType: string; fileName: string } | null {
+  const attached = extractedBinaryBlobs.get(rawSource);
+  if (attached && attached.data.byteLength > 0) return attached;
+  if (rawSource.kind !== "image" && rawSource.kind !== "pdf") return null;
+  if (typeof input.dataBase64 !== "string" || !input.dataBase64.trim()) return null;
+  try {
+    const { buffer, dataUrlMime } = decodeBase64Payload(input.dataBase64, MAX_USER_SOURCE_BYTES);
+    const detected = detectBinarySourceMime(buffer, input.mimeType || dataUrlMime || rawSource.mimeType);
+    if (!detected) return null;
+    const fallbackExt = detected.kind === "pdf"
+      ? "pdf"
+      : detected.mimeType.split("/")[1]?.replace("jpeg", "jpg") || "bin";
+    return {
+      data: buffer,
+      mimeType: detected.mimeType,
+      fileName: sanitizeFileName(input.fileName || rawSource.fileName) || `${rawSource.id}.${fallbackExt}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function ingestUserSourceToNewResearch(opts: {
   store: DataStore;
   userId: string;
@@ -2133,7 +2184,7 @@ export async function ingestUserSourceToNewResearch(opts: {
 }): Promise<{ item: ActionItemRecord; report: WhitePaperReport; source: UserSourceAttachment }> {
   const { store, userId, input, extractOverride } = opts;
   const rawSource = extractOverride ? await extractOverride(input) : await extractUserSource(input);
-  const source = normalizeSourceAttachment(rawSource);
+  let source = normalizeSourceAttachment(rawSource);
   const autoLaunchArtifact = opts.autoLaunchArtifact ?? input.autoLaunchArtifact;
   const visualThemeId = (opts.visualThemeId ?? input.visualThemeId)?.trim() || undefined;
 
@@ -2142,6 +2193,24 @@ export async function ingestUserSourceToNewResearch(opts: {
   const actionItemId = `act_src_${crypto.randomUUID().slice(0, 12)}`;
   const reportId = sourceReportIdForItem(actionItemId);
   const sessionId = `src_${crypto.randomUUID().slice(0, 10)}`;
+
+  // Preserve original image/PDF bytes so multimodal artifacts (especially Tutorial Studio)
+  // can inspect pixels directly rather than relying solely on lossy text summaries.
+  const binaryPayload = resolveBinaryBlobForPersistence(rawSource, input);
+  if (binaryPayload) {
+    const blobAssetId = userSourceBlobAssetId(source.id);
+    try {
+      await store.saveWhitePaperAssetBlob(userId, reportId, {
+        assetId: blobAssetId,
+        fileName: binaryPayload.fileName,
+        mimeType: binaryPayload.mimeType,
+        data: binaryPayload.data,
+      });
+      source = { ...source, blobAssetId };
+    } catch (err: any) {
+      console.warn(`[source-ingestion] Could not persist source blob ${blobAssetId}:`, err?.message || err);
+    }
+  }
 
   const markdown = buildPrimarySourceMarkdown(source, input.instructions);
   const wordCount = Math.max(1, countWords(markdown));
@@ -2299,6 +2368,20 @@ export async function ingestUserSourceToNewResearch(opts: {
             visualThemeId,
             instructions: input.instructions,
           });
+        } else if (autoLaunchArtifact === "tutorial") {
+          const { generateTutorialForReport } = await import("./tutorial-studio");
+          await generateTutorialForReport({
+            store,
+            userId,
+            reportId: report.id,
+            style: report.style,
+            visualThemeId: visualThemeId || prefs?.defaultTutorialThemeId,
+            learnerName: input.tutorialLearnerName || prefs?.defaultTutorialLearnerName,
+            subject: input.tutorialSubject,
+            coachingMode: input.tutorialCoachingMode || prefs?.defaultTutorialCoachingMode,
+            instructions: input.instructions,
+            googleAccessToken: cleanToken,
+          });
         } else if (autoLaunchArtifact === "audio") {
           const { startFullWhitePaperAudioJob } = await import("./whitepaper-extras");
           await startFullWhitePaperAudioJob({
@@ -2372,7 +2455,8 @@ export async function attachUserSourceToReport(opts: {
 
   // Run extraction outside the lock so multi-source uploads extract concurrently.
   const rawSource = extractOverride ? await extractOverride(input) : await extractUserSource(input);
-  const source = normalizeSourceAttachment(rawSource);
+  let source = normalizeSourceAttachment(rawSource);
+  const binaryPayload = resolveBinaryBlobForPersistence(rawSource, input);
 
   const { updatedReport, updatedItem } = await withReportSourceMutationLock(userId, reportId, async () => {
     const existing = await store.getWhitePaperReport(userId, reportId);
@@ -2386,6 +2470,21 @@ export async function attachUserSourceToReport(opts: {
         `Maximum of ${MAX_SOURCES_PER_REPORT} attached sources per report reached`,
         400,
       );
+    }
+
+    if (binaryPayload) {
+      const blobAssetId = userSourceBlobAssetId(source.id);
+      try {
+        await store.saveWhitePaperAssetBlob(userId, reportId, {
+          assetId: blobAssetId,
+          fileName: binaryPayload.fileName,
+          mimeType: binaryPayload.mimeType,
+          data: binaryPayload.data,
+        });
+        source = { ...source, blobAssetId };
+      } catch (err: any) {
+        console.warn(`[source-ingestion] Could not persist attached source blob ${blobAssetId}:`, err?.message || err);
+      }
     }
 
     const attachedSection = buildAttachedSourceMarkdownSection(source);
@@ -3142,7 +3241,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
               addedAt: "2026-12-15T00:11:00.000Z",
             }),
           }),
-        /Maximum of 10 attached sources/,
+        new RegExp(`Maximum of ${MAX_SOURCES_PER_REPORT} attached sources`),
       );
 
       // Verify non-blocking BYOS autoLaunchArtifact: "parallax_story"
@@ -3459,9 +3558,9 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         assert.ok(!afterLegacyDel.markdown.includes("Legacy content without marker."));
         assert.ok(afterLegacyDel.markdown.includes("Base overview text."));
 
-        // 5. Concurrent cap race: report currently has 2 userSources (src_dup_a, src_shared_2); firing 12 concurrent attaches must cap at MAX_SOURCES_PER_REPORT (10)
+        // 5. Concurrent cap race: report currently has 2 userSources (src_dup_a, src_shared_2); firing MAX_SOURCES_PER_REPORT + 2 concurrent attaches must cap at MAX_SOURCES_PER_REPORT
         const raceResults = await Promise.allSettled(
-          Array.from({ length: 12 }, (_, idx) =>
+          Array.from({ length: MAX_SOURCES_PER_REPORT + 2 }, (_, idx) =>
             attachUserSourceToReport({
               store,
               userId,

@@ -1136,6 +1136,254 @@ public struct ParallaxStoryVariant: Codable, Identifiable, Sendable, Hashable {
     }
 }
 
+public enum TutorialSubject: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case auto
+    case math
+    case stem
+    case coding
+    case humanities
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "Auto-Detect"
+        case .math: return "Mathematics"
+        case .stem: return "STEM & Quantitative"
+        case .coding: return "CS & Coding"
+        case .humanities: return "Humanities & Writing"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .auto: return "Auto"
+        case .math: return "Math"
+        case .stem: return "STEM"
+        case .coding: return "Coding"
+        case .humanities: return "Humanities"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .auto: return "sparkles"
+        case .math: return "function"
+        case .stem: return "atom"
+        case .coding: return "chevron.left.forwardslash.chevron.right"
+        case .humanities: return "books.vertical.fill"
+        }
+    }
+}
+
+public enum TutorialCoachingMode: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case tutor
+    case selfStudy = "self_study"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .tutor: return "Side-by-Side Tutor"
+        case .selfStudy: return "Self-Study"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .tutor: return "Includes Ask & Listen-For prompts for coaching alongside a student"
+        case .selfStudy: return "Includes Pause & Try hints and self-checks for solo study"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .tutor: return "person.2.fill"
+        case .selfStudy: return "person.fill.checkmark"
+        }
+    }
+}
+
+public enum WhitePaperTutorialStatus: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case queued
+    case analyzing
+    case verifying
+    case authoring
+    case rendering
+    case completed
+    case failed
+
+    public var id: String { rawValue }
+
+    public var isActive: Bool {
+        switch self {
+        case .queued, .analyzing, .verifying, .authoring, .rendering:
+            return true
+        case .completed, .failed:
+            return false
+        }
+    }
+}
+
+public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
+    public let id: String
+    public let title: String
+    public let subtitle: String?
+    public let learnerName: String?
+    public let subject: String
+    public let coachingMode: String
+    public let style: String
+    public let visualThemeId: String
+    public let visualThemeName: String
+    public let problemCount: Int
+    public let plotCount: Int
+    public let pageCount: Int?
+    public let verifiedMath: Bool
+    public let pdfEngine: String
+    public let pdfAssetId: String?
+    public let htmlAssetId: String
+    public let texAssetId: String?
+    public let jsonAssetId: String?
+    public let thumbnailAssetId: String?
+    public let driveUrl: String?
+    public let byteSize: Int?
+    public let createdAt: String
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String? = nil,
+        learnerName: String? = nil,
+        subject: String = "math",
+        coachingMode: String = "tutor",
+        style: String = ReportStyle.academic.rawValue,
+        visualThemeId: String = "academic_journal",
+        visualThemeName: String = "Academic Journal",
+        problemCount: Int = 1,
+        plotCount: Int = 0,
+        pageCount: Int? = nil,
+        verifiedMath: Bool = false,
+        pdfEngine: String = "xelatex",
+        pdfAssetId: String? = nil,
+        htmlAssetId: String = "",
+        texAssetId: String? = nil,
+        jsonAssetId: String? = nil,
+        thumbnailAssetId: String? = nil,
+        driveUrl: String? = nil,
+        byteSize: Int? = nil,
+        createdAt: String = DateFormatting.isoString()
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.learnerName = learnerName
+        self.subject = subject
+        self.coachingMode = coachingMode
+        self.style = style
+        self.visualThemeId = visualThemeId
+        self.visualThemeName = visualThemeName
+        self.problemCount = problemCount
+        self.plotCount = plotCount
+        self.pageCount = pageCount
+        self.verifiedMath = verifiedMath
+        self.pdfEngine = pdfEngine
+        self.pdfAssetId = pdfAssetId
+        self.htmlAssetId = htmlAssetId
+        self.texAssetId = texAssetId
+        self.jsonAssetId = jsonAssetId
+        self.thumbnailAssetId = thumbnailAssetId
+        self.driveUrl = driveUrl
+        self.byteSize = byteSize
+        self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, subtitle, learnerName, subject, coachingMode
+        case style, visualThemeId, visualThemeName
+        case problemCount, plotCount, pageCount, verifiedMath, pdfEngine
+        case pdfAssetId, htmlAssetId, texAssetId, jsonAssetId, thumbnailAssetId
+        case driveUrl, byteSize, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawId = (try? c.decodeIfPresent(String.self, forKey: .id))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.id = (rawId?.isEmpty == false) ? rawId! : "tut_\(UUID().uuidString.prefix(10).lowercased())"
+        let rawTitle = (try? c.decodeIfPresent(String.self, forKey: .title))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.title = (rawTitle?.isEmpty == false) ? rawTitle! : "Tutorial Guide"
+        self.subtitle = try? c.decodeIfPresent(String.self, forKey: .subtitle)
+        self.learnerName = try? c.decodeIfPresent(String.self, forKey: .learnerName)
+        self.subject = (try? c.decodeIfPresent(String.self, forKey: .subject)) ?? "math"
+        self.coachingMode = (try? c.decodeIfPresent(String.self, forKey: .coachingMode)) ?? "tutor"
+        let rawStyle = (try? c.decodeIfPresent(String.self, forKey: .style))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.style = (rawStyle?.isEmpty == false) ? rawStyle! : ReportStyle.academic.rawValue
+        let fallbackStyle = ReportStyle(rawValue: self.style) ?? .academic
+        let rawThemeId = (try? c.decodeIfPresent(String.self, forKey: .visualThemeId))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTheme = VisualThemePreset.resolve(rawThemeId, fallbackStyle: fallbackStyle)
+        self.visualThemeId = (rawThemeId?.isEmpty == false) ? rawThemeId! : resolvedTheme.id
+        let rawThemeName = (try? c.decodeIfPresent(String.self, forKey: .visualThemeName))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.visualThemeName = (rawThemeName?.isEmpty == false) ? rawThemeName! : resolvedTheme.name
+        self.problemCount = max(0, (try? c.decodeIfPresent(Int.self, forKey: .problemCount)) ?? 0)
+        self.plotCount = max(0, (try? c.decodeIfPresent(Int.self, forKey: .plotCount)) ?? 0)
+        self.pageCount = try? c.decodeIfPresent(Int.self, forKey: .pageCount)
+        self.verifiedMath = (try? c.decodeIfPresent(Bool.self, forKey: .verifiedMath)) ?? false
+        self.pdfEngine = (try? c.decodeIfPresent(String.self, forKey: .pdfEngine)) ?? "html"
+        self.pdfAssetId = try? c.decodeIfPresent(String.self, forKey: .pdfAssetId)
+        self.htmlAssetId = (try? c.decodeIfPresent(String.self, forKey: .htmlAssetId)) ?? ""
+        self.texAssetId = try? c.decodeIfPresent(String.self, forKey: .texAssetId)
+        self.jsonAssetId = try? c.decodeIfPresent(String.self, forKey: .jsonAssetId)
+        self.thumbnailAssetId = try? c.decodeIfPresent(String.self, forKey: .thumbnailAssetId)
+        self.driveUrl = try? c.decodeIfPresent(String.self, forKey: .driveUrl)
+        self.byteSize = try? c.decodeIfPresent(Int.self, forKey: .byteSize)
+        let rawCreated = (try? c.decodeIfPresent(String.self, forKey: .createdAt))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.createdAt = (rawCreated?.isEmpty == false) ? rawCreated! : DateFormatting.isoString()
+    }
+
+    public var hasCompiledPDF: Bool {
+        guard let pdf = pdfAssetId?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return !pdf.isEmpty
+    }
+
+    public var parsedSubject: TutorialSubject {
+        TutorialSubject(rawValue: subject.lowercased()) ?? .math
+    }
+
+    public var parsedCoachingMode: TutorialCoachingMode {
+        TutorialCoachingMode(rawValue: coachingMode.lowercased()) ?? .tutor
+    }
+}
+
+public struct TutorialGenerateResponse: Codable, Sendable {
+    public let report: WhitePaperReport
+    public let status: String
+    public let variantId: String?
+    public let cached: Bool?
+
+    public init(
+        report: WhitePaperReport,
+        status: String,
+        variantId: String? = nil,
+        cached: Bool? = nil
+    ) {
+        self.report = report
+        self.status = status
+        self.variantId = variantId
+        self.cached = cached
+    }
+}
+
+public struct TutorialDriveExportResponse: Codable, Sendable {
+    public let driveUrl: String
+    public let fileId: String
+    public let report: WhitePaperReport
+
+    public init(driveUrl: String, fileId: String, report: WhitePaperReport) {
+        self.driveUrl = driveUrl
+        self.fileId = fileId
+        self.report = report
+    }
+}
+
 public struct ParallaxStoryGenerateResponse: Codable, Sendable {
     public let report: WhitePaperReport
     public let status: String
@@ -1336,6 +1584,7 @@ public struct WhitePaperVariant: Codable, Identifiable, Sendable, Hashable {
 
 public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable, Identifiable {
     case whitePaper = "whitepaper"
+    case tutorial = "tutorial"
     case video = "video"
     case parallaxStory = "parallax_story"
     case audio = "audio"
@@ -1349,6 +1598,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
     public var displayName: String {
         switch self {
         case .whitePaper: return "White Paper"
+        case .tutorial: return "Tutorial"
         case .video: return "Video"
         case .parallaxStory: return "2.5D Story"
         case .audio: return "Audio"
@@ -1362,6 +1612,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
     public var shortLabel: String {
         switch self {
         case .whitePaper: return "Paper"
+        case .tutorial: return "Tutorial"
         case .video: return "Video"
         case .parallaxStory: return "2.5D Story"
         case .audio: return "Audio"
@@ -1375,6 +1626,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
     public var iconName: String {
         switch self {
         case .whitePaper: return "doc.richtext.fill"
+        case .tutorial: return "graduationcap.fill"
         case .video: return "play.rectangle.fill"
         case .parallaxStory: return "square.3.layers.3d.top.filled"
         case .audio: return "headphones"
@@ -1388,6 +1640,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
     public var summaryDescription: String {
         switch self {
         case .whitePaper: return "Long-form illustrated report with citations & themes"
+        case .tutorial: return "Step-by-step worked solutions, exact graphs & coaching PDF"
         case .video: return "Narrated explainer, 2.5D parallax, or Veo cinematic MP4"
         case .parallaxStory: return "Interactive multi-plane 2.5D scroll story"
         case .audio: return "Audiobook, two-host podcast or immersive show"
@@ -1689,6 +1942,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
     case infographic
     case video
     case parallaxStory = "parallax_story"
+    case tutorial
 
     public var id: String { rawValue }
 
@@ -1701,6 +1955,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .infographic: return "Infographic"
         case .video: return "Video Overview"
         case .parallaxStory: return "Interactive Story"
+        case .tutorial: return "Tutorial Guide"
         }
     }
 
@@ -1713,6 +1968,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .infographic: return "Infographic"
         case .video: return "Video"
         case .parallaxStory: return "Story"
+        case .tutorial: return "Tutorial"
         }
     }
 
@@ -1725,6 +1981,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .infographic: return "rectangle.3.group.fill"
         case .video: return "film.stack"
         case .parallaxStory: return "square.3.layers.3d.top.filled"
+        case .tutorial: return "graduationcap.fill"
         }
     }
 }
@@ -2134,6 +2391,7 @@ public struct UserSourceAttachment: Codable, Hashable, Sendable, Identifiable {
     public var extractedExcerpt: String
     public var wordCount: Int
     public var byteSize: Int?
+    public var blobAssetId: String?
     public var addedAt: String
 
     public init(
@@ -2148,6 +2406,7 @@ public struct UserSourceAttachment: Codable, Hashable, Sendable, Identifiable {
         extractedExcerpt: String = "",
         wordCount: Int = 0,
         byteSize: Int? = nil,
+        blobAssetId: String? = nil,
         addedAt: String = DateFormatting.isoString()
     ) {
         self.id = id
@@ -2161,11 +2420,12 @@ public struct UserSourceAttachment: Codable, Hashable, Sendable, Identifiable {
         self.extractedExcerpt = extractedExcerpt
         self.wordCount = wordCount
         self.byteSize = byteSize
+        self.blobAssetId = blobAssetId
         self.addedAt = addedAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, title, url, fileName, mimeType, summary, keyPoints, extractedExcerpt, wordCount, byteSize, addedAt
+        case id, kind, title, url, fileName, mimeType, summary, keyPoints, extractedExcerpt, wordCount, byteSize, blobAssetId, addedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -2212,6 +2472,7 @@ public struct UserSourceAttachment: Codable, Hashable, Sendable, Identifiable {
         } else {
             self.byteSize = nil
         }
+        self.blobAssetId = try? c.decodeIfPresent(String.self, forKey: .blobAssetId)
         let rawAdded = (try? c.decodeIfPresent(String.self, forKey: .addedAt))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if let rawAdded, !rawAdded.isEmpty {
@@ -2519,6 +2780,26 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var parallaxStoryError: String?
     public var parallaxStoryVariants: [ParallaxStoryVariant]?
     public var exportedParallaxStoryAt: String?
+    public var tutorialStatus: String?
+    public var tutorialProgress: Int?
+    public var tutorialStage: String?
+    public var tutorialStyle: String?
+    public var tutorialThemeId: String?
+    public var tutorialTitle: String?
+    public var tutorialLearnerName: String?
+    public var tutorialSubject: String?
+    public var tutorialCoachingMode: String?
+    public var tutorialProblemCount: Int?
+    public var tutorialPageCount: Int?
+    public var tutorialPdfAssetId: String?
+    public var tutorialHtmlAssetId: String?
+    public var tutorialTexAssetId: String?
+    public var tutorialThumbnailAssetId: String?
+    public var tutorialDriveUrl: String?
+    public var tutorialActiveVariantId: String?
+    public var tutorialError: String?
+    public var tutorialVariants: [TutorialVariant]?
+    public var exportedTutorialAt: String?
     public var shareToken: String?
     public var shareUrl: String?
     public var shareExpiresAt: String?
@@ -2655,6 +2936,26 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         parallaxStoryError: String? = nil,
         parallaxStoryVariants: [ParallaxStoryVariant]? = nil,
         exportedParallaxStoryAt: String? = nil,
+        tutorialStatus: String? = nil,
+        tutorialProgress: Int? = nil,
+        tutorialStage: String? = nil,
+        tutorialStyle: String? = nil,
+        tutorialThemeId: String? = nil,
+        tutorialTitle: String? = nil,
+        tutorialLearnerName: String? = nil,
+        tutorialSubject: String? = nil,
+        tutorialCoachingMode: String? = nil,
+        tutorialProblemCount: Int? = nil,
+        tutorialPageCount: Int? = nil,
+        tutorialPdfAssetId: String? = nil,
+        tutorialHtmlAssetId: String? = nil,
+        tutorialTexAssetId: String? = nil,
+        tutorialThumbnailAssetId: String? = nil,
+        tutorialDriveUrl: String? = nil,
+        tutorialActiveVariantId: String? = nil,
+        tutorialError: String? = nil,
+        tutorialVariants: [TutorialVariant]? = nil,
+        exportedTutorialAt: String? = nil,
         shareToken: String? = nil,
         shareUrl: String? = nil,
         shareExpiresAt: String? = nil,
@@ -2790,6 +3091,26 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.parallaxStoryError = parallaxStoryError
         self.parallaxStoryVariants = parallaxStoryVariants
         self.exportedParallaxStoryAt = exportedParallaxStoryAt
+        self.tutorialStatus = tutorialStatus
+        self.tutorialProgress = tutorialProgress
+        self.tutorialStage = tutorialStage
+        self.tutorialStyle = tutorialStyle
+        self.tutorialThemeId = tutorialThemeId
+        self.tutorialTitle = tutorialTitle
+        self.tutorialLearnerName = tutorialLearnerName
+        self.tutorialSubject = tutorialSubject
+        self.tutorialCoachingMode = tutorialCoachingMode
+        self.tutorialProblemCount = tutorialProblemCount
+        self.tutorialPageCount = tutorialPageCount
+        self.tutorialPdfAssetId = tutorialPdfAssetId
+        self.tutorialHtmlAssetId = tutorialHtmlAssetId
+        self.tutorialTexAssetId = tutorialTexAssetId
+        self.tutorialThumbnailAssetId = tutorialThumbnailAssetId
+        self.tutorialDriveUrl = tutorialDriveUrl
+        self.tutorialActiveVariantId = tutorialActiveVariantId
+        self.tutorialError = tutorialError
+        self.tutorialVariants = tutorialVariants
+        self.exportedTutorialAt = exportedTutorialAt
         self.shareToken = shareToken
         self.shareUrl = shareUrl
         self.shareExpiresAt = shareExpiresAt
@@ -2903,6 +3224,31 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var isParallaxStoryRunning: Bool {
         guard let raw = parallaxStoryStatus,
               let parsed = WhitePaperParallaxStoryStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
+    public var activeTutorialVariant: TutorialVariant? {
+        let variants = tutorialVariants ?? []
+        guard !variants.isEmpty else { return nil }
+        if let activeId = tutorialActiveVariantId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !activeId.isEmpty,
+           let matched = variants.first(where: { $0.id == activeId }) {
+            return matched
+        }
+        return variants.last
+    }
+
+    public var hasTutorial: Bool {
+        let variants = tutorialVariants ?? []
+        if !variants.isEmpty { return true }
+        return tutorialStatus == WhitePaperTutorialStatus.completed.rawValue
+    }
+
+    public var isTutorialRunning: Bool {
+        guard let raw = tutorialStatus,
+              let parsed = WhitePaperTutorialStatus(rawValue: raw) else {
             return false
         }
         return parsed.isActive
@@ -3121,13 +3467,14 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     private static func peerKindSortOrder(_ kind: PeerArtifactKind) -> Int {
         switch kind {
         case .whitePaper: return 0
-        case .video: return 1
-        case .parallaxStory: return 2
-        case .audio: return 3
-        case .infographic: return 4
-        case .slides: return 5
-        case .googleDoc: return 6
-        case .googleSheet: return 7
+        case .tutorial: return 1
+        case .video: return 2
+        case .parallaxStory: return 3
+        case .audio: return 4
+        case .infographic: return 5
+        case .slides: return 6
+        case .googleDoc: return 7
+        case .googleSheet: return 8
         }
     }
 
@@ -3178,6 +3525,47 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
                     visualThemeId: v.visualThemeId,
                     thumbnailAssetId: coverAsset?.id,
                     externalURL: nil,
+                    createdAt: v.createdAt
+                )
+            )
+        }
+
+        // 1b. Tutorial variants
+        let tutorials = tutorialVariants ?? []
+        for v in tutorials {
+            let trimmedTitle = v.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = trimmedTitle.isEmpty ? title : trimmedTitle
+            let probLabel = v.problemCount == 1 ? "1 problem" : "\(v.problemCount) problems"
+            let badge: String
+            if let pages = v.pageCount, pages > 0 {
+                badge = "\(pages)p PDF"
+            } else if v.problemCount > 0 {
+                badge = "\(v.problemCount) prob"
+            } else {
+                badge = PeerArtifactKind.tutorial.shortLabel
+            }
+            var subtitleParts: [String] = []
+            if let learner = v.learnerName?.trimmingCharacters(in: .whitespacesAndNewlines), !learner.isEmpty {
+                subtitleParts.append("For \(learner)")
+            }
+            subtitleParts.append(v.parsedSubject.shortName)
+            if v.problemCount > 0 {
+                subtitleParts.append(probLabel)
+            }
+            items.append(
+                UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .tutorial, variantId: v.id),
+                    reportId: id,
+                    actionItemId: actionItemId,
+                    projectTitle: title,
+                    kind: .tutorial,
+                    variantId: v.id,
+                    title: resolvedTitle,
+                    subtitle: subtitleParts.joined(separator: " · "),
+                    badge: badge,
+                    visualThemeId: v.visualThemeId,
+                    thumbnailAssetId: v.thumbnailAssetId,
+                    externalURL: v.driveUrl,
                     createdAt: v.createdAt
                 )
             )
@@ -3811,6 +4199,11 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var videoVariantCount: Int?
     public var parallaxStoryStatus: String?
     public var parallaxStoryCount: Int?
+    public var tutorialStatus: String?
+    public var tutorialProgress: Int?
+    public var tutorialCount: Int?
+    public var tutorialProblemCount: Int?
+    public var tutorialDriveUrl: String?
     public var userSourceCount: Int?
     public var requestedArtifact: RequestedArtifactKind?
     public var requestedSlideCount: Int?
@@ -3887,6 +4280,11 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         videoVariantCount: Int? = nil,
         parallaxStoryStatus: String? = nil,
         parallaxStoryCount: Int? = nil,
+        tutorialStatus: String? = nil,
+        tutorialProgress: Int? = nil,
+        tutorialCount: Int? = nil,
+        tutorialProblemCount: Int? = nil,
+        tutorialDriveUrl: String? = nil,
         userSourceCount: Int? = nil,
         requestedArtifact: RequestedArtifactKind? = nil,
         requestedSlideCount: Int? = nil,
@@ -3962,6 +4360,11 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         self.videoVariantCount = videoVariantCount
         self.parallaxStoryStatus = parallaxStoryStatus
         self.parallaxStoryCount = parallaxStoryCount
+        self.tutorialStatus = tutorialStatus
+        self.tutorialProgress = tutorialProgress
+        self.tutorialCount = tutorialCount
+        self.tutorialProblemCount = tutorialProblemCount
+        self.tutorialDriveUrl = tutorialDriveUrl
         self.userSourceCount = userSourceCount
         self.requestedArtifact = requestedArtifact
         self.requestedSlideCount = requestedSlideCount
@@ -4016,6 +4419,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
             || isGeneratingInfographic
             || isGeneratingVideo
             || isGeneratingParallaxStory
+            || isGeneratingTutorial
             || isGeneratingFullAudio
     }
 
@@ -4045,6 +4449,21 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var isGeneratingParallaxStory: Bool {
         guard let raw = parallaxStoryStatus,
               let parsed = WhitePaperParallaxStoryStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
+    public var hasCompletedTutorial: Bool {
+        if tutorialStatus == WhitePaperTutorialStatus.completed.rawValue {
+            return true
+        }
+        return (tutorialCount ?? 0) > 0
+    }
+
+    public var isGeneratingTutorial: Bool {
+        guard let raw = tutorialStatus,
+              let parsed = WhitePaperTutorialStatus(rawValue: raw) else {
             return false
         }
         return parsed.isActive
@@ -4105,6 +4524,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
             || hasCompletedInfographic || isGeneratingInfographic
             || hasCompletedVideo || isGeneratingVideo
             || hasCompletedParallaxStory || isGeneratingParallaxStory
+            || hasCompletedTutorial || isGeneratingTutorial
             || hasCompletedGoogleDoc
             || hasCompletedFullAudio || isGeneratingFullAudio
     }
@@ -4191,6 +4611,22 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         } else if report.hasParallaxStory && (self.parallaxStoryCount ?? 0) == 0 {
             self.parallaxStoryCount = 1
         }
+        if let tutStatus = report.tutorialStatus {
+            self.tutorialStatus = tutStatus
+            self.tutorialProgress = report.tutorialProgress
+        }
+        let tutVariants = report.tutorialVariants ?? []
+        if !tutVariants.isEmpty {
+            self.tutorialCount = tutVariants.count
+        } else if report.hasTutorial && (self.tutorialCount ?? 0) == 0 {
+            self.tutorialCount = 1
+        }
+        if let probs = report.tutorialProblemCount {
+            self.tutorialProblemCount = probs
+        }
+        if let drive = report.tutorialDriveUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !drive.isEmpty {
+            self.tutorialDriveUrl = drive
+        }
         if let srcCount = report.userSources?.count, srcCount > 0 {
             self.userSourceCount = srcCount
         }
@@ -4248,6 +4684,11 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         videoVariantCount = nil
         parallaxStoryStatus = nil
         parallaxStoryCount = nil
+        tutorialStatus = nil
+        tutorialProgress = nil
+        tutorialCount = nil
+        tutorialProblemCount = nil
+        tutorialDriveUrl = nil
         userSourceCount = nil
         fullAudioStatus = nil
         fullAudioProgress = nil
@@ -4298,6 +4739,12 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     public var parallaxStoryStatus: String?
     public var parallaxStoryCount: Int?
     public var parallaxStoryReportId: String?
+    public var tutorialStatus: String?
+    public var tutorialProgress: Int?
+    public var tutorialCount: Int?
+    public var tutorialProblemCount: Int?
+    public var tutorialDriveUrl: String?
+    public var tutorialReportId: String?
     public var googleDocUrl: String?
     public var googleDocVariantCount: Int?
     public var fullAudioStatus: WhitePaperAudioStatus?
@@ -4332,6 +4779,12 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         parallaxStoryStatus: String? = nil,
         parallaxStoryCount: Int? = nil,
         parallaxStoryReportId: String? = nil,
+        tutorialStatus: String? = nil,
+        tutorialProgress: Int? = nil,
+        tutorialCount: Int? = nil,
+        tutorialProblemCount: Int? = nil,
+        tutorialDriveUrl: String? = nil,
+        tutorialReportId: String? = nil,
         googleDocUrl: String? = nil,
         googleDocVariantCount: Int? = nil,
         fullAudioStatus: WhitePaperAudioStatus? = nil,
@@ -4365,6 +4818,12 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         self.parallaxStoryStatus = parallaxStoryStatus
         self.parallaxStoryCount = parallaxStoryCount
         self.parallaxStoryReportId = parallaxStoryReportId
+        self.tutorialStatus = tutorialStatus
+        self.tutorialProgress = tutorialProgress
+        self.tutorialCount = tutorialCount
+        self.tutorialProblemCount = tutorialProblemCount
+        self.tutorialDriveUrl = tutorialDriveUrl
+        self.tutorialReportId = tutorialReportId
         self.googleDocUrl = googleDocUrl
         self.googleDocVariantCount = googleDocVariantCount
         self.fullAudioStatus = fullAudioStatus
@@ -4451,6 +4910,21 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         return parsed.isActive
     }
 
+    public var hasCompletedTutorial: Bool {
+        if tutorialStatus == WhitePaperTutorialStatus.completed.rawValue {
+            return true
+        }
+        return (tutorialCount ?? 0) > 0
+    }
+
+    public var isGeneratingTutorial: Bool {
+        guard let raw = tutorialStatus,
+              let parsed = WhitePaperTutorialStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
     public var isGeneratingAudio: Bool {
         fullAudioStatus?.isInProgress == true
     }
@@ -4468,6 +4942,7 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
             || hasCompletedInfographic || isGeneratingInfographic
             || hasCompletedVideo || isGeneratingVideo
             || hasCompletedParallaxStory || isGeneratingParallaxStory
+            || hasCompletedTutorial || isGeneratingTutorial
             || hasCompletedDoc
             || hasCompletedAudio || isGeneratingAudio
     }
@@ -4479,6 +4954,7 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         if hasCompletedInfographic || isGeneratingInfographic { count += 1 }
         if hasCompletedVideo || isGeneratingVideo { count += 1 }
         if hasCompletedParallaxStory || isGeneratingParallaxStory { count += 1 }
+        if hasCompletedTutorial || isGeneratingTutorial { count += 1 }
         if hasCompletedDoc { count += 1 }
         if hasCompletedAudio || isGeneratingAudio { count += 1 }
         return count
@@ -4493,6 +4969,7 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         if hasCompletedInfographic || isGeneratingInfographic { tokens.append("infographic poster visual chart") }
         if hasCompletedVideo || isGeneratingVideo { tokens.append("video overview explainer cinematic mp4") }
         if hasCompletedParallaxStory || isGeneratingParallaxStory { tokens.append("parallax story 2.5d") }
+        if hasCompletedTutorial || isGeneratingTutorial { tokens.append("tutorial tutor guide math walkthrough pdf") }
         if hasCompletedDoc { tokens.append("docs doc google") }
         if hasCompletedAudio || isGeneratingAudio {
             tokens.append("audio audiobook podcast")
@@ -4730,6 +5207,37 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
             storyReportId = nil
         }
 
+        let tutStatus: String?
+        let tutProgress: Int?
+        let tutCount: Int?
+        let tutProblems: Int?
+        let tutDriveUrl: String?
+        let tutReportId: String?
+        if let primary = primaryReport,
+           primary.isTutorialRunning || primary.hasTutorial {
+            tutStatus = primary.tutorialStatus ?? (primary.hasTutorial ? WhitePaperTutorialStatus.completed.rawValue : nil)
+            tutProgress = primary.tutorialProgress
+            let variantCount = primary.tutorialVariants?.count ?? 0
+            tutCount = variantCount > 0 ? variantCount : (item.tutorialCount ?? (primary.hasTutorial ? 1 : nil))
+            tutProblems = primary.tutorialProblemCount ?? primary.activeTutorialVariant?.problemCount ?? item.tutorialProblemCount
+            tutDriveUrl = primary.tutorialDriveUrl ?? primary.activeTutorialVariant?.driveUrl ?? item.tutorialDriveUrl
+            tutReportId = primary.id
+        } else if item.isGeneratingTutorial || item.hasCompletedTutorial {
+            tutStatus = item.tutorialStatus
+            tutProgress = item.tutorialProgress
+            tutCount = item.tutorialCount
+            tutProblems = item.tutorialProblemCount
+            tutDriveUrl = item.tutorialDriveUrl
+            tutReportId = primaryReport?.id ?? item.whitePaperId
+        } else {
+            tutStatus = nil
+            tutProgress = nil
+            tutCount = nil
+            tutProblems = nil
+            tutDriveUrl = nil
+            tutReportId = nil
+        }
+
         return ResearchArtifactSummary(
             googleSlidesUrl: slidesUrl,
             googleSlidesStatus: slidesStatus,
@@ -4756,6 +5264,12 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
             parallaxStoryStatus: storyStatus,
             parallaxStoryCount: storyCount,
             parallaxStoryReportId: storyReportId,
+            tutorialStatus: tutStatus,
+            tutorialProgress: tutProgress,
+            tutorialCount: tutCount,
+            tutorialProblemCount: tutProblems,
+            tutorialDriveUrl: tutDriveUrl,
+            tutorialReportId: tutReportId,
             googleDocUrl: docUrl,
             googleDocVariantCount: docVarCount,
             fullAudioStatus: audioStatus,
@@ -5217,6 +5731,9 @@ public struct UserPreferences: Codable, Hashable, Sendable {
     public var defaultVideoMode: VideoProductionMode?
     public var defaultVideoAspectRatio: VideoAspectRatio?
     public var defaultVideoBurnCaptions: Bool?
+    public var defaultTutorialLearnerName: String?
+    public var defaultTutorialCoachingMode: TutorialCoachingMode?
+    public var defaultTutorialThemeId: String?
     public var timeZone: String
     public var updatedAt: String
 
@@ -5247,6 +5764,9 @@ public struct UserPreferences: Codable, Hashable, Sendable {
         defaultVideoMode: VideoProductionMode? = nil,
         defaultVideoAspectRatio: VideoAspectRatio? = nil,
         defaultVideoBurnCaptions: Bool? = nil,
+        defaultTutorialLearnerName: String? = nil,
+        defaultTutorialCoachingMode: TutorialCoachingMode? = nil,
+        defaultTutorialThemeId: String? = nil,
         timeZone: String = TimeZone.current.identifier,
         updatedAt: String = DateFormatting.isoString()
     ) {
@@ -5276,12 +5796,15 @@ public struct UserPreferences: Codable, Hashable, Sendable {
         self.defaultVideoMode = defaultVideoMode
         self.defaultVideoAspectRatio = defaultVideoAspectRatio
         self.defaultVideoBurnCaptions = defaultVideoBurnCaptions
+        self.defaultTutorialLearnerName = defaultTutorialLearnerName
+        self.defaultTutorialCoachingMode = defaultTutorialCoachingMode
+        self.defaultTutorialThemeId = defaultTutorialThemeId
         self.timeZone = timeZone
         self.updatedAt = updatedAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case autonomyMode, allowUncertain, enableDiarization, maxSpeakers, syncAppleCalendar, syncAppleReminders, appleRemindersDefaultListId, showAppleRemindersInToday, enableHaptics, enableCompletionNotifications, morningBriefingEnabled, morningBriefingHour, morningBriefingMinute, brandKit, voiceName, liveThinkingLevel, reportStyle, editorialVoice, defaultInfographicOrientation, defaultInfographicThemeId, defaultSlidesThemeId, defaultDocThemeId, defaultVideoThemeId, defaultVideoMode, defaultVideoAspectRatio, defaultVideoBurnCaptions, timeZone, updatedAt
+        case autonomyMode, allowUncertain, enableDiarization, maxSpeakers, syncAppleCalendar, syncAppleReminders, appleRemindersDefaultListId, showAppleRemindersInToday, enableHaptics, enableCompletionNotifications, morningBriefingEnabled, morningBriefingHour, morningBriefingMinute, brandKit, voiceName, liveThinkingLevel, reportStyle, editorialVoice, defaultInfographicOrientation, defaultInfographicThemeId, defaultSlidesThemeId, defaultDocThemeId, defaultVideoThemeId, defaultVideoMode, defaultVideoAspectRatio, defaultVideoBurnCaptions, defaultTutorialLearnerName, defaultTutorialCoachingMode, defaultTutorialThemeId, timeZone, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -5312,6 +5835,9 @@ public struct UserPreferences: Codable, Hashable, Sendable {
         self.defaultVideoMode = try? c.decodeIfPresent(VideoProductionMode.self, forKey: .defaultVideoMode)
         self.defaultVideoAspectRatio = try? c.decodeIfPresent(VideoAspectRatio.self, forKey: .defaultVideoAspectRatio)
         self.defaultVideoBurnCaptions = try c.decodeIfPresent(Bool.self, forKey: .defaultVideoBurnCaptions)
+        self.defaultTutorialLearnerName = try? c.decodeIfPresent(String.self, forKey: .defaultTutorialLearnerName)
+        self.defaultTutorialCoachingMode = try? c.decodeIfPresent(TutorialCoachingMode.self, forKey: .defaultTutorialCoachingMode)
+        self.defaultTutorialThemeId = try? c.decodeIfPresent(String.self, forKey: .defaultTutorialThemeId)
         self.timeZone = try c.decodeIfPresent(String.self, forKey: .timeZone) ?? TimeZone.current.identifier
         self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? DateFormatting.isoString()
     }

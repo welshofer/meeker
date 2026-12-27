@@ -13,6 +13,7 @@ import type {
   WhitePaperReport,
   WhitePaperSheetStatus,
   WhitePaperSlidesStatus,
+  WhitePaperTutorialStatus,
   WhitePaperVariantStatus,
   WhitePaperVideoStatus,
 } from "../types";
@@ -469,7 +470,8 @@ export type StudioJobKind =
   | "infographic"
   | "video"
   | "audio"
-  | "parallax_story";
+  | "parallax_story"
+  | "tutorial";
 
 export interface RegisteredStudioJob {
   kind: StudioJobKind;
@@ -496,6 +498,7 @@ const ALL_STUDIO_JOB_KINDS: readonly StudioJobKind[] = [
   "video",
   "audio",
   "parallax_story",
+  "tutorial",
 ];
 
 const activeStudioJobs = new Map<string, RegisteredStudioJob>();
@@ -562,6 +565,7 @@ export function activeStudioJobSummary(): {
     video: 0,
     audio: 0,
     parallax_story: 0,
+    tutorial: 0,
   };
   for (const job of activeStudioJobs.values()) {
     byKind[job.kind]++;
@@ -623,6 +627,10 @@ function isActiveParallaxStoryStatus(s?: WhitePaperParallaxStoryStatus): boolean
   return s === "queued" || s === "planning" || s === "rendering";
 }
 
+function isActiveTutorialStatus(s?: WhitePaperTutorialStatus): boolean {
+  return s === "queued" || s === "analyzing" || s === "verifying" || s === "authoring" || s === "rendering";
+}
+
 function isReportKindActive(report: WhitePaperReport, kind: StudioJobKind): boolean {
   switch (kind) {
     case "whitepaper":
@@ -643,6 +651,8 @@ function isReportKindActive(report: WhitePaperReport, kind: StudioJobKind): bool
       return isActiveAudioStatus(report.fullAudioStatus);
     case "parallax_story":
       return isActiveParallaxStoryStatus(report.parallaxStoryStatus);
+    case "tutorial":
+      return isActiveTutorialStatus(report.tutorialStatus);
   }
 }
 
@@ -666,6 +676,8 @@ function isReportKindCompleted(report: WhitePaperReport, kind: StudioJobKind): b
       return report.fullAudioStatus === "completed";
     case "parallax_story":
       return report.parallaxStoryStatus === "completed";
+    case "tutorial":
+      return report.tutorialStatus === "completed";
   }
 }
 
@@ -688,6 +700,8 @@ function isItemKindActive(item: ActionItemRecord, kind: StudioJobKind): boolean 
       return isActiveAudioStatus(item.fullAudioStatus);
     case "parallax_story":
       return isActiveParallaxStoryStatus(item.parallaxStoryStatus);
+    case "tutorial":
+      return isActiveTutorialStatus(item.tutorialStatus);
   }
 }
 
@@ -771,6 +785,14 @@ function applyFailureToReport(
         parallaxStoryError: errorMessage,
         updatedAt: nowIso,
       };
+    case "tutorial":
+      return {
+        ...report,
+        tutorialStatus: "failed",
+        tutorialStage: stageLabel,
+        tutorialError: errorMessage,
+        updatedAt: nowIso,
+      };
   }
 }
 
@@ -797,6 +819,8 @@ function buildActionItemFailurePatch(kind: StudioJobKind, errorMessage: string):
       return { fullAudioStatus: "failed" };
     case "parallax_story":
       return { parallaxStoryStatus: "failed" };
+    case "tutorial":
+      return { tutorialStatus: "failed" };
   }
 }
 
@@ -840,6 +864,11 @@ function candidateReportIdsForItemKind(item: ActionItemRecord, kind: StudioJobKi
       break;
     case "parallax_story":
       ids.push(`wp_pstory_${seg}`.slice(0, 64));
+      ids.push(`wp_${seg}`.slice(0, 64));
+      break;
+    case "tutorial":
+      ids.push(`wp_tut_${seg}`.slice(0, 64));
+      ids.push(`wp_src_${seg}`.slice(0, 64));
       ids.push(`wp_${seg}`.slice(0, 64));
       break;
   }

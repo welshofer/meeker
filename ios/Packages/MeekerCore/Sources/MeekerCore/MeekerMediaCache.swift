@@ -62,6 +62,39 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         rootDirectory.appendingPathComponent("stories", isDirectory: true)
     }
 
+    public var tutorialsRootDirectory: URL {
+        rootDirectory.appendingPathComponent("tutorials", isDirectory: true)
+    }
+
+    public func tutorialFileURL(reportId: String, variantId: String, ext: String) -> URL {
+        let safeReport = Self.sanitizeDirectorySegment(reportId, fallback: "report")
+        let safeVariant = Self.sanitizeDirectorySegment(variantId, fallback: "variant")
+        let safeExt = ext.lowercased().filter { $0.isLetter || $0.isNumber }
+        return tutorialsRootDirectory.appendingPathComponent("\(safeReport)_\(safeVariant).\(safeExt.isEmpty ? "dat" : safeExt)", isDirectory: false)
+    }
+
+    public func cachedTutorialFileURL(reportId: String, variantId: String, ext: String) -> URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        let url = tutorialFileURL(reportId: reportId, variantId: variantId, ext: ext)
+        guard Self.isNonEmptyRegularFile(at: url) else { return nil }
+        Self.touchAccessDate(at: url, date: Date())
+        return url
+    }
+
+    @discardableResult
+    public func writeTutorialFile(reportId: String, variantId: String, ext: String, data: Data) throws -> URL {
+        lock.lock()
+        defer { lock.unlock() }
+        let fm = FileManager.default
+        try fm.createDirectory(at: tutorialsRootDirectory, withIntermediateDirectories: true)
+        let url = tutorialFileURL(reportId: reportId, variantId: variantId, ext: ext)
+        try data.write(to: url, options: AppleDataProtection.cacheWriteOptions)
+        AppleDataProtection.applyProtection(to: url, excludeFromBackup: true)
+        Self.touchAccessDate(at: url, date: Date())
+        return url
+    }
+
     /// Returns the sanitized bundle directory `stories/<safeReportId>_<safeVariantId>/` under `rootDirectory`.
     public func parallaxStoryDirectory(reportId: String, variantId: String) -> URL {
         let safeReport = Self.sanitizeDirectorySegment(reportId, fallback: "report")
@@ -173,13 +206,15 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         defer { lock.unlock() }
         let fm = FileManager.default
         let storiesRoot = storiesRootDirectory
-        guard fm.fileExists(atPath: storiesRoot.path) else { return }
-        do {
-            try fm.removeItem(at: storiesRoot)
-        } catch {
-            if let entries = try? fm.contentsOfDirectory(at: storiesRoot, includingPropertiesForKeys: nil) {
-                for entry in entries {
-                    try? fm.removeItem(at: entry)
+        for dir in [storiesRoot, tutorialsRootDirectory] {
+            guard fm.fileExists(atPath: dir.path) else { continue }
+            do {
+                try fm.removeItem(at: dir)
+            } catch {
+                if let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                    for entry in entries {
+                        try? fm.removeItem(at: entry)
+                    }
                 }
             }
         }

@@ -262,7 +262,7 @@ function sanitizeDeliverableAudience(raw: unknown): string | undefined {
 export function isActionBackgroundJobActive(item: ActionItemRecord): boolean {
   return [
     item.whitePaperStatus, item.googleSlidesStatus, item.googleSheetStatus, item.infographicStatus,
-    item.videoStatus, item.parallaxStoryStatus, item.fullAudioStatus,
+    item.videoStatus, item.parallaxStoryStatus, item.tutorialStatus, item.fullAudioStatus,
   ].some(status => status && status !== "completed" && status !== "failed");
 }
 
@@ -414,6 +414,8 @@ function mergePlanIntoActionItems(
         briefParts.push(`${orient} Infographic`);
       } else if (q.requestedArtifact === "parallax_story") {
         briefParts.push("Interactive 2.5D Parallax Story");
+      } else if (q.requestedArtifact === "tutorial") {
+        briefParts.push("Step-by-Step Tutorial Guide");
       } else if (q.requestedArtifact === "whitepaper" || q.whitePaper) {
         briefParts.push("Full illustrated White Paper");
       }
@@ -639,6 +641,26 @@ const ARTIFACT_SUMMARY_FIELDS = [
   "parallaxStoryError",
   "parallaxStoryVariants",
   "exportedParallaxStoryAt",
+  "tutorialStatus",
+  "tutorialProgress",
+  "tutorialStage",
+  "tutorialStyle",
+  "tutorialThemeId",
+  "tutorialTitle",
+  "tutorialLearnerName",
+  "tutorialSubject",
+  "tutorialCoachingMode",
+  "tutorialProblemCount",
+  "tutorialPageCount",
+  "tutorialPdfAssetId",
+  "tutorialHtmlAssetId",
+  "tutorialTexAssetId",
+  "tutorialThumbnailAssetId",
+  "tutorialDriveUrl",
+  "tutorialActiveVariantId",
+  "tutorialError",
+  "tutorialVariants",
+  "exportedTutorialAt",
   "userSourceCount",
   "fullAudioStatus",
   "fullAudioProgress",
@@ -1292,6 +1314,27 @@ function briefParallaxStoryReportId(actionItemId: string): string {
   return `wp_pstory_${safeSeg(actionItemId, "item")}`.slice(0, 64);
 }
 
+function briefTutorialReportId(actionItemId: string): string {
+  return `wp_tut_${safeSeg(actionItemId, "item")}`.slice(0, 64);
+}
+
+function hasActiveOrCompletedTutorial(report?: WhitePaperReport): boolean {
+  if (!report) return false;
+  if (
+    report.tutorialStatus === "queued"
+    || report.tutorialStatus === "analyzing"
+    || report.tutorialStatus === "verifying"
+    || report.tutorialStatus === "authoring"
+    || report.tutorialStatus === "rendering"
+  ) {
+    return true;
+  }
+  return (
+    report.tutorialStatus === "completed"
+    && Boolean(report.tutorialActiveVariantId || (report.tutorialVariants && report.tutorialVariants.length > 0))
+  );
+}
+
 function hasActiveOrCompletedParallaxStory(report?: WhitePaperReport): boolean {
   if (!report) return false;
   if (
@@ -1325,6 +1368,7 @@ export function hydrateResearchArtifacts(
   const briefInfoByActionId = new Map<string, WhitePaperReport>();
   const briefVideoByActionId = new Map<string, WhitePaperReport>();
   const briefParallaxByActionId = new Map<string, WhitePaperReport>();
+  const briefTutorialByActionId = new Map<string, WhitePaperReport>();
 
   for (const r of reports) {
     byId.set(r.id, r);
@@ -1354,6 +1398,11 @@ export function hydrateResearchArtifacts(
       if (!prev || (r.updatedAt || "") > (prev.updatedAt || "")) {
         briefParallaxByActionId.set(r.actionItemId, r);
       }
+    } else if (r.id.startsWith("wp_tut_")) {
+      const prev = briefTutorialByActionId.get(r.actionItemId);
+      if (!prev || (r.updatedAt || "") > (prev.updatedAt || "")) {
+        briefTutorialByActionId.set(r.actionItemId, r);
+      }
     } else {
       const prev = primaryByActionId.get(r.actionItemId);
       if (!prev || (r.updatedAt || "") > (prev.updatedAt || "")) {
@@ -1378,8 +1427,10 @@ export function hydrateResearchArtifacts(
       ?? briefVideoByActionId.get(item.id);
     const briefParallax = byId.get(briefParallaxStoryReportId(item.id))
       ?? briefParallaxByActionId.get(item.id);
+    const briefTutorial = byId.get(briefTutorialReportId(item.id))
+      ?? briefTutorialByActionId.get(item.id);
 
-    if (!primary && !briefSlides && !briefSheet && !briefInfo && !briefVideo && !briefParallax) return item;
+    if (!primary && !briefSlides && !briefSheet && !briefInfo && !briefVideo && !briefParallax && !briefTutorial) return item;
 
     const patch: Partial<ActionItemRecord> = {};
 
@@ -1448,6 +1499,20 @@ export function hydrateResearchArtifacts(
       patch.parallaxStoryStatus = parallaxSrc.parallaxStoryStatus;
       const psCount = parallaxSrc.parallaxStoryVariants?.length || (parallaxSrc.parallaxStoryActiveVariantId ? 1 : 0);
       if (psCount > 0) patch.parallaxStoryCount = psCount;
+    }
+
+    const tutorialSrc = hasActiveOrCompletedTutorial(primary)
+      ? primary
+      : hasActiveOrCompletedTutorial(briefTutorial)
+        ? briefTutorial
+        : undefined;
+    if (tutorialSrc) {
+      patch.tutorialStatus = tutorialSrc.tutorialStatus;
+      if (tutorialSrc.tutorialProgress !== undefined) patch.tutorialProgress = tutorialSrc.tutorialProgress;
+      const tutCount = tutorialSrc.tutorialVariants?.length || (tutorialSrc.tutorialActiveVariantId ? 1 : 0);
+      if (tutCount > 0) patch.tutorialCount = tutCount;
+      if (tutorialSrc.tutorialProblemCount !== undefined) patch.tutorialProblemCount = tutorialSrc.tutorialProblemCount;
+      if (tutorialSrc.tutorialDriveUrl) patch.tutorialDriveUrl = tutorialSrc.tutorialDriveUrl;
     }
 
     if (hasActiveOrCompletedAudio(primary) && primary) {

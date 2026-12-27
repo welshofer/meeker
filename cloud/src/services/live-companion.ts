@@ -46,6 +46,13 @@ import {
   briefParallaxStoryReportIdForItem,
   generateParallaxStoryForReport,
 } from "./parallax-studio";
+import {
+  briefTutorialReportIdForItem,
+  cleanLearnerName,
+  generateTutorialForReport,
+  normalizeTutorialCoachingMode,
+  normalizeTutorialSubject,
+} from "./tutorial-studio";
 import { emitUserSyncEvent } from "./sync-events";
 import {
   createGenAIClient,
@@ -993,6 +1000,41 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
       },
     },
   },
+  {
+    name: "create_tutorial",
+    description:
+      "Create a verified, publication-grade step-by-step Tutorial Guide & PDF (with exact math derivations, coordinate-plane graphs, coaching prompts, and a Quick Answer Key) from an existing uploaded assignment/project or a brand-new study topic. Call whenever the user says 'Alex, tutor these for me', 'create a tutorial', or asks for a step-by-step study walkthrough. Runs in the background.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic: {
+          type: Type.STRING,
+          description: "Topic for a new Tutorial Guide OR title/keyword matching an existing uploaded assignment/project (or 'latest').",
+        },
+        reportId: {
+          type: Type.STRING,
+          description: "Optional exact project/report ID to turn into a Tutorial Guide.",
+        },
+        learnerName: {
+          type: Type.STRING,
+          description: "Optional student name to personalize coaching cues (e.g. 'Alexander').",
+        },
+        subject: {
+          type: Type.STRING,
+          description: "Optional subject: auto, math, stem, coding, or humanities.",
+        },
+        coachingMode: {
+          type: Type.STRING,
+          description: "Optional mode: 'tutor' (side-by-side parent/tutor cues) or 'self_study' (pause & try hints).",
+        },
+        instructions: {
+          type: Type.STRING,
+          description: "Optional specific study focus, course level, or instructions.",
+        },
+      },
+    },
+  },
 ];
 
 export interface DeviceReminderSummary {
@@ -1462,6 +1504,7 @@ export function buildLiveSystemInstruction(opts: {
     "- INFOGRAPHIC STUDIO (PORTRAIT 3:4 OR LANDSCAPE 16:9): Whenever the user asks for an infographic or visual one-page poster (portrait/vertical or landscape/widescreen), call `create_infographic` immediately with `topic_query`, `orientation`, and any `instructions`. To revise or flip an existing infographic between Portrait and Landscape, call `refine_infographic`. Confirm aloud that it's queued in Projects and safe to leave the conversation.",
     "- VIDEO STUDIO (EXPLAINER, 2.5D PARALLAX, OR CINEMATIC VEO 3.1 HYBRID): Whenever the user asks to turn a research paper into a video, make a video overview, explainer video, 3-plane 2.5D parallax depth video, or cinematic Veo video (16:9 landscape or 9:16 portrait, 2-host dialogue or single narrator, clean video with toggleable CC by default or burned-in captions), call `create_video_overview` immediately with `topic_query`, `mode` ('explainer', 'parallax', or 'cinematic'), `aspect_ratio`, `narration_format`, `visual_theme`, `burn_captions`, and any `instructions`. Confirm receipt aloud and reassure them it is rendering in the background in Projects and safe to leave the app.",
     "- 2.5D PARALLAX STORY STUDIO (INTERACTIVE MULTI-PLANE STORY): Whenever the user asks for an interactive 2.5D parallax story, depth-layered visual story, or gyroscope story from an existing report or new topic, call `create_parallax_story` immediately with `topic` (or `reportId`), optional `visualTheme`, and optional `style`. Confirm receipt aloud in 1–2 crisp sentences and reassure them it is rendering in the background in Projects so they can end the call or leave the app immediately.",
+    "- TUTORIAL STUDIO (STEP-BY-STEP TUTOR GUIDE & PDF): Whenever the user asks to tutor an assignment, says 'Alex, tutor these for me', or asks for a step-by-step tutorial or study guide (from uploaded homework/PDFs or any subject/topic), call `create_tutorial` immediately with `topic` (or `reportId`), optional `learnerName`, `subject`, `coachingMode`, and `instructions`. Confirm receipt aloud and reassure them it is verifying solutions and compiling the PDF in Projects in the background.",
     "- ITERATIVE REFINEMENT (SLIDES / SHEETS / WHITE PAPERS / INFOGRAPHICS): Whenever the user asks to tweak, improve, expand, add a slide/column/section, or change the tone of an EXISTING Google Slides deck, Google Sheet, White Paper, or Infographic (e.g. 'make slide 12 more visual', 'add a 2027 forecast column to my EV sheet', 'add a nuclear fusion section to my paper', 'switch my infographic to landscape'), call `refine_google_slides`, `refine_google_sheet`, `refine_white_paper`, or `refine_infographic` immediately! Confirm aloud that Meeker is updating it in place and it's safe to close the app.",
     opts.cameraEnabled
       ? "- CAMERA IS LIVE: The user is streaming live camera frames (math problems and equations, whiteboards, flyers, flight confirmations, receipts, notes). Whenever you see a math problem or equation, you MUST call `display_math` with `problem_latex`, line-by-line `steps`, and `result_latex` so real MathML renders on screen while you explain concisely aloud. Read dates, times, flight numbers, and action items directly from what you see, proactively mention anything ambiguous, and offer to schedule events or create tasks."
@@ -3370,6 +3413,139 @@ export async function executeLiveToolCall(
     };
   }
 
+  if (name === "create_tutorial") {
+    const rawReportId = String(args.reportId || args.report_id || "").trim();
+    const rawTopic = String(args.topic || args.topic_query || args.query || "").trim();
+    const learnerName = cleanLearnerName(
+      typeof args.learnerName === "string" ? args.learnerName
+        : typeof args.learner_name === "string" ? args.learner_name
+          : ctx.prefs.defaultTutorialLearnerName,
+    );
+    const subject = normalizeTutorialSubject(typeof args.subject === "string" ? args.subject : undefined);
+    const coachingMode = normalizeTutorialCoachingMode(
+      typeof args.coachingMode === "string" ? args.coachingMode
+        : typeof args.coaching_mode === "string" ? args.coaching_mode
+          : ctx.prefs.defaultTutorialCoachingMode,
+    );
+    const instructions = typeof args.instructions === "string" && args.instructions.trim()
+      ? args.instructions.trim().slice(0, 1_200)
+      : undefined;
+
+    let matchedReport: WhitePaperReport | null = null;
+    if (rawReportId) {
+      matchedReport = await ctx.store.getWhitePaperReport(ctx.userId, rawReportId).catch(() => null);
+    }
+    const wantLatest = !rawReportId && (
+      !rawTopic
+      || /^(latest|recent|last|these|those|this|the\s+assignment|the\s+homework|uploaded)/i.test(rawTopic)
+    );
+    if (!matchedReport && (wantLatest || rawTopic)) {
+      const reports = await ctx.store.listWhitePaperReports(ctx.userId, 25).catch(() => []);
+      const completed = reports
+        .filter(r => r.status === "completed")
+        .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+      if (wantLatest) {
+        matchedReport = completed[0] ?? null;
+      } else {
+        const needle = rawTopic.toLowerCase();
+        matchedReport = completed.find(r => `${r.title} ${r.query}`.toLowerCase().includes(needle)) ?? null;
+      }
+    }
+
+    if (matchedReport) {
+      await generateTutorialForReport({
+        store: ctx.store,
+        userId: ctx.userId,
+        reportId: matchedReport.id,
+        visualThemeId: ctx.prefs.defaultTutorialThemeId,
+        learnerName,
+        subject,
+        coachingMode,
+        instructions,
+        googleAccessToken: ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox" ? ctx.googleAccessToken : undefined,
+      });
+      return {
+        ok: true,
+        status: "queued",
+        mode: "existing_report_tutorial",
+        reportId: matchedReport.id,
+        title: matchedReport.title,
+        safeToLeave: true,
+        message: `Got it — Meeker is verifying the problems and compiling a step-by-step Tutorial Guide${learnerName ? ` for ${learnerName}` : ""} from "${matchedReport.title}" right now in Projects.`,
+      };
+    }
+
+    if (!rawTopic) {
+      return { ok: false, error: "Provide a topic or upload assignment photos/PDFs first so I can build a Tutorial Guide." };
+    }
+
+    const actionId = `act_tut_${crypto.randomUUID().slice(0, 12)}`;
+    const reportId = briefTutorialReportIdForItem(actionId);
+    const createdItem = await ctx.store.upsertActionItem({
+      id: actionId,
+      userId: ctx.userId,
+      sessionId: ctx.sessionId,
+      kind: "searchQuery",
+      title: rawTopic,
+      notes: instructions || `Step-by-step Tutorial Guide${learnerName ? ` for ${learnerName}` : ""}`,
+      status: "completed",
+      uncertain: false,
+      explicitCommand: true,
+      whitePaperId: reportId,
+      requestedArtifact: "tutorial",
+      tutorialStatus: "queued",
+      tutorialProgress: 5,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await ctx.store.upsertWhitePaperReport({
+      id: reportId,
+      userId: ctx.userId,
+      actionItemId: actionId,
+      query: rawTopic,
+      title: rawTopic,
+      abstract: instructions || `Step-by-step tutorial guide on ${rawTopic}.`,
+      markdown: `# ${rawTopic}\n\n${instructions || `Build a comprehensive step-by-step tutorial guide covering ${rawTopic}.`}`,
+      sources: [],
+      assets: [],
+      style: ctx.prefs.reportStyle || "academic",
+      engine: "tutorial-standalone",
+      status: "completed",
+      stageLabel: "Complete",
+      progressPercent: 100,
+      wordCount: 20,
+      estimatedReadMinutes: 1,
+      tutorialStatus: "queued",
+      tutorialProgress: 5,
+      tutorialStage: "Preparing step-by-step tutorial...",
+      createdAt: now,
+      updatedAt: now,
+    });
+    ctx.emitToClient({ type: "action_upsert", item: createdItem });
+    void generateTutorialForReport({
+      store: ctx.store,
+      userId: ctx.userId,
+      reportId,
+      visualThemeId: ctx.prefs.defaultTutorialThemeId,
+      learnerName,
+      subject,
+      coachingMode,
+      instructions,
+      googleAccessToken: ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox" ? ctx.googleAccessToken : undefined,
+    }).catch(err => console.warn(`[live-companion] Standalone create_tutorial failed:`, err?.message || err));
+
+    return {
+      ok: true,
+      status: "queued",
+      mode: "standalone_tutorial",
+      id: actionId,
+      reportId,
+      title: rawTopic,
+      safeToLeave: true,
+      message: `Queued your step-by-step Tutorial Guide on "${rawTopic}"${learnerName ? ` for ${learnerName}` : ""}. Meeker is verifying worked examples and compiling the PDF in Projects right now.`,
+    };
+  }
+
   if (name === "display_math") {
     const normalized = buildNormalizedMathExpression(args, now);
     if (!normalized) {
@@ -5264,12 +5440,14 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(normalizeThinkingLevel("bogus"), DEFAULT_LIVE_THINKING_LEVEL);
 
     // Verify all declared tools are NON_BLOCKING (required for gemini-4-live thinking levels).
-    assert.equal(LIVE_TOOL_DECLARATIONS.length, 25);
+    assert.equal(LIVE_TOOL_DECLARATIONS.length, 26);
     for (const fn of LIVE_TOOL_DECLARATIONS) {
       assert.equal(fn.behavior, Behavior.NON_BLOCKING, `${fn.name} must be NON_BLOCKING`);
     }
     const parallaxDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "create_parallax_story");
     assert.ok(parallaxDecl, "create_parallax_story must be declared as a Live Companion tool");
+    const tutorialDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "create_tutorial");
+    assert.ok(tutorialDecl, "create_tutorial must be declared as the 26th Live Companion tool");
     const mathDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "display_math");
     assert.ok(mathDecl, "display_math must be declared as a Live Companion tool");
     const imageDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "generate_image");

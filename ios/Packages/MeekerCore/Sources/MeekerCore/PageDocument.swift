@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 /// A local, ordered set of image pages. Originals and source metadata stay out of the PDF.
 public enum PageDocument {
-    public static let limit = 8
+    public static let limit = 25
     public static let longEdge = 1800
 
     public enum Failure: Error, Equatable {

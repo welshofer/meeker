@@ -10,13 +10,14 @@ private enum PeerArtifactPalette {
     static let audioAccent = Color(red: 0.88, green: 0.50, blue: 0.12)
 
     static let orderedKinds: [PeerArtifactKind] = [
-        .whitePaper, .slides, .googleDoc, .googleSheet,
+        .whitePaper, .tutorial, .slides, .googleDoc, .googleSheet,
         .infographic, .audio, .video, .parallaxStory
     ]
 
     static func accent(for kind: PeerArtifactKind) -> Color {
         switch kind {
         case .whitePaper: return MeekerTheme.amber
+        case .tutorial: return TutorialStudioPalette.teal
         case .video: return VideoStudioCardView.videoAccent
         case .parallaxStory: return ParallaxStoryStudioCard.parallaxAccent
         case .audio: return audioAccent
@@ -39,6 +40,8 @@ private enum PeerArtifactPalette {
         switch kind {
         case .whitePaper:
             return [Color(red: 0.19, green: 0.14, blue: 0.10), Color(red: 0.54, green: 0.31, blue: 0.09)]
+        case .tutorial:
+            return [Color(red: 0.13, green: 0.22, blue: 0.26), Color(red: 0.09, green: 0.43, blue: 0.45)]
         case .video:
             return [Color(red: 0.22, green: 0.08, blue: 0.13), Color(red: 0.58, green: 0.15, blue: 0.26)]
         case .parallaxStory:
@@ -894,6 +897,20 @@ private enum WorkspaceReportResolver {
             )
         }
 
+        if r.isTutorialRunning, seenKinds.insert("tutorial").inserted {
+            let pct = max(4, min(99, r.tutorialProgress ?? 10))
+            let stage = r.tutorialStage?.trimmingCharacters(in: .whitespacesAndNewlines)
+            jobs.append(
+                WorkspaceRunningJob(
+                    id: "\(reportId)-tutorial",
+                    kind: .tutorial,
+                    title: "Building Tutorial",
+                    stage: (stage?.isEmpty == false) ? stage! : "Verifying solutions & compiling PDF...",
+                    progress: pct
+                )
+            )
+        }
+
         if r.isGeneratingInfographic, seenKinds.insert("infographic").inserted {
             let pct = max(4, min(99, r.infographicProgress ?? 10))
             let stage = r.infographicStage?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1093,6 +1110,9 @@ private enum WorkspaceReportResolver {
         }
         if item.isGeneratingParallaxStory, seenKinds.insert("parallax").inserted {
             jobs.append(WorkspaceRunningJob(id: "\(item.id)-ps", kind: .parallaxStory, title: "Building 2.5D Story", stage: "Rendering 3-plane depth chapters...", progress: 18))
+        }
+        if item.isGeneratingTutorial, seenKinds.insert("tutorial").inserted {
+            jobs.append(WorkspaceRunningJob(id: "\(item.id)-tut", kind: .tutorial, title: "Building Tutorial", stage: "Verifying steps & compiling PDF...", progress: max(4, min(99, item.tutorialProgress ?? 12))))
         }
         if item.isGeneratingInfographic, seenKinds.insert("infographic").inserted {
             jobs.append(WorkspaceRunningJob(id: "\(item.id)-inf", kind: .infographic, title: "Designing 4K Poster", stage: "Rendering 4K Nano Banana infographic...", progress: max(4, min(99, item.infographicProgress ?? 10))))
@@ -1303,6 +1323,31 @@ private enum WorkspaceReportResolver {
     }
 
     @inline(never)
+    static func resolveTutorialPresentation(
+        for artifact: UnifiedArtifactDescriptor,
+        in model: MeekerAppModel
+    ) -> TutorialPlayerPresentation? {
+        guard let report = model.whitePaperReports[artifact.reportId] else { return nil }
+        let variants = report.tutorialVariants ?? []
+        let matched: TutorialVariant? = {
+            if let exact = variants.first(where: { $0.id == artifact.variantId }) {
+                return exact
+            }
+            if let activeId = report.tutorialActiveVariantId,
+               let active = variants.first(where: { $0.id == activeId }) {
+                return active
+            }
+            return variants.last
+        }()
+        guard let matched else { return nil }
+        return TutorialPlayerPresentation(
+            id: "\(artifact.reportId)-\(matched.id)",
+            reportId: artifact.reportId,
+            variant: matched
+        )
+    }
+
+    @inline(never)
     static func resolveAudioPlayerMeta(
         for item: ActionItem,
         preferredReportId: String?,
@@ -1399,6 +1444,8 @@ private enum WorkspaceReportResolver {
             )
         case .parallaxStory:
             return await model.loadParallaxStoryThumbnail(reportId: reportId, assetId: trimmedAsset)
+        case .tutorial:
+            return await model.loadTutorialThumbnail(reportId: reportId, assetId: trimmedAsset)
         case .infographic:
             let cacheKey = MeekerAppModel.infographicCacheKey(reportId: reportId, assetId: trimmedAsset)
             let data: Data?
@@ -1460,6 +1507,7 @@ struct ProjectWorkspaceSheet: View {
     @State private var videoPlayerArtifact: UnifiedArtifactDescriptor?
     @State private var videoRefinePresentation: VideoRefinePresentation?
     @State private var parallaxPresentation: ParallaxPlayerPresentation?
+    @State private var tutorialPresentation: TutorialPlayerPresentation?
     @State private var infographicLightboxPresentation: InfographicLightboxPresentation?
     @State private var audioPlayerPresentation: AudioPlayerPresentation?
     @State private var showImportSourceSheet = false
@@ -1510,6 +1558,7 @@ struct ProjectWorkspaceSheet: View {
             || shareFileURL != nil
             || videoPlayerPresentation != nil
             || parallaxPresentation != nil
+            || tutorialPresentation != nil
             || infographicLightboxPresentation != nil
             || pendingDeleteArtifact != nil
             || confirmWeb
@@ -1750,6 +1799,7 @@ struct ProjectWorkspaceSheet: View {
                     videoPlayerPresentation: $videoPlayerPresentation,
                     videoPlayerArtifact: $videoPlayerArtifact,
                     parallaxPresentation: $parallaxPresentation,
+                    tutorialPresentation: $tutorialPresentation,
                     parallaxPlayerShareURL: $parallaxPlayerShareURL,
                     infographicLightboxPresentation: $infographicLightboxPresentation,
                     onPresentCreator: { kind in presentArtifactCreator(initialKind: kind) },
@@ -2129,6 +2179,22 @@ struct ProjectWorkspaceSheet: View {
                     } else {
                         MeekerHaptics.warning()
                         workspaceError = "2.5D Story is still syncing — try again in a moment."
+                    }
+                }
+            }
+
+        case .tutorial:
+            guard let appModel else { return }
+            if let presentation = WorkspaceReportResolver.resolveTutorialPresentation(for: artifact, in: appModel) {
+                tutorialPresentation = presentation
+            } else {
+                Task {
+                    await appModel.loadWhitePaperReport(for: liveItem)
+                    if let loaded = WorkspaceReportResolver.resolveTutorialPresentation(for: artifact, in: appModel) {
+                        tutorialPresentation = loaded
+                    } else {
+                        MeekerHaptics.warning()
+                        workspaceError = "Tutorial Guide is still syncing — try again in a moment."
                     }
                 }
             }
@@ -2566,6 +2632,7 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
     @Binding var videoPlayerPresentation: VideoPlayerPresentation?
     @Binding var videoPlayerArtifact: UnifiedArtifactDescriptor?
     @Binding var parallaxPresentation: ParallaxPlayerPresentation?
+    @Binding var tutorialPresentation: TutorialPlayerPresentation?
     @Binding var parallaxPlayerShareURL: URL?
     @Binding var infographicLightboxPresentation: InfographicLightboxPresentation?
     private enum InfographicFollowUp: Equatable, Sendable {
@@ -2628,6 +2695,18 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
                     }
                 }
             }
+            .fullScreenCover(item: $tutorialPresentation) { presentation in
+                if let appModel {
+                    TutorialReaderSheet(
+                        reportId: presentation.reportId,
+                        variant: presentation.variant,
+                        onShareLink: {
+                            onShareParallaxStory(presentation.reportId)
+                        }
+                    )
+                    .environment(appModel)
+                }
+            }
             .fullScreenCover(item: $infographicLightboxPresentation, onDismiss: {
                 if pendingInfographicFollowUp.consume() == .renderAnotherStyle {
                     onPresentCreator(.infographic)
@@ -2667,6 +2746,7 @@ extension PeerArtifactKind {
     var projectLabel: String {
         switch self {
         case .whitePaper: "White paper"
+        case .tutorial: "Tutorial"
         case .slides: "Slides"
         case .googleDoc: "Document"
         case .googleSheet: "Spreadsheet"
@@ -2680,6 +2760,7 @@ extension PeerArtifactKind {
     var projectDescription: String {
         switch self {
         case .whitePaper: "Illustrated report with citations and PDF export"
+        case .tutorial: "Step-by-step worked solutions, exact graphs and coaching PDF"
         case .slides: "Google Slides deck with speaker notes"
         case .googleDoc: "Editable document in Google Docs"
         case .googleSheet: "Workbook with formulas in Google Sheets"
@@ -3702,6 +3783,7 @@ private struct WorkspaceArtifactsTabView: View {
         if item.videoStatus == .failed { failed.append(.video) }
         if item.infographicStatus == .failed { failed.append(.infographic) }
         if item.parallaxStoryStatus == "failed" { failed.append(.parallaxStory) }
+        if item.tutorialStatus == "failed" { failed.append(.tutorial) }
         if item.fullAudioStatus == .failed { failed.append(.audio) }
         return failed.filter { kind in !snapshot.runningJobs.contains { $0.kind == kind } }
     }
@@ -4141,6 +4223,12 @@ private struct StudioArtifactCardHeader: View {
                 Image(systemName: "gyroscope")
                     .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.86))
+                    .padding(7)
+                    .background(Color.black.opacity(0.38), in: Circle())
+            } else if kind == .tutorial {
+                Image(systemName: "graduationcap.fill")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.90))
                     .padding(7)
                     .background(Color.black.opacity(0.38), in: Circle())
             }

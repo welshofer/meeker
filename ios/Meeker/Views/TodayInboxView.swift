@@ -2252,6 +2252,8 @@ struct ProjectsView: View {
             switch primaryKind {
             case .whitePaper:
                 return [Color(red: 0.20, green: 0.14, blue: 0.09), Color(red: 0.58, green: 0.32, blue: 0.10)]
+            case .tutorial:
+                return [Color(red: 0.13, green: 0.22, blue: 0.26), Color(red: 0.09, green: 0.43, blue: 0.45)]
             case .video:
                 return [Color(red: 0.24, green: 0.08, blue: 0.14), Color(red: 0.60, green: 0.16, blue: 0.27)]
             case .parallaxStory:

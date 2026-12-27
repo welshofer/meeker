@@ -5,7 +5,10 @@ export type LiveThinkingLevel = "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
 export type ReportStyle = "editorial" | "consulting" | "academic" | "technical" | "minimalist" | "tufte";
 export type EditorialVoice = "briefer" | "operator" | "analyst" | "scholar" | "narrator";
 export type SlideDeckMode = "executive" | "strategy" | "keynote" | "technical";
-export type RequestedArtifactKind = "research" | "whitepaper" | "slides" | "sheet" | "infographic" | "video" | "parallax_story";
+export type RequestedArtifactKind = "research" | "whitepaper" | "slides" | "sheet" | "infographic" | "video" | "parallax_story" | "tutorial";
+export type TutorialSubject = "auto" | "math" | "stem" | "coding" | "humanities";
+export type TutorialCoachingMode = "tutor" | "self_study";
+export type TutorialPdfEngine = "xelatex" | "html";
 export type InfographicOrientation = "portrait" | "landscape";
 export type VideoProductionMode = "explainer" | "parallax" | "cinematic";
 export type VideoAspectRatio = "landscape" | "portrait";
@@ -51,6 +54,7 @@ export interface ReportShareLink {
   includeAudio: boolean;
   includeVideo?: boolean;
   includeParallaxStory?: boolean;
+  includeTutorial?: boolean;
   shareUrl?: string;
 }
 
@@ -68,6 +72,8 @@ export interface UserSourceAttachment {
   extractedExcerpt: string;
   wordCount: number;
   byteSize?: number;
+  /** Asset blob ID storing the original uploaded image/PDF bytes for direct multimodal vision inspection. */
+  blobAssetId?: string;
   addedAt: string;
 }
 
@@ -200,6 +206,40 @@ export type WhitePaperParallaxStoryStatus =
   | "rendering"
   | "completed"
   | "failed";
+
+export type WhitePaperTutorialStatus =
+  | "queued"
+  | "analyzing"
+  | "verifying"
+  | "authoring"
+  | "rendering"
+  | "completed"
+  | "failed";
+
+export interface TutorialVariant {
+  id: string;
+  title: string;
+  subtitle?: string;
+  learnerName?: string;
+  subject: Exclude<TutorialSubject, "auto">;
+  coachingMode: TutorialCoachingMode;
+  style: ReportStyle;
+  visualThemeId: string;
+  visualThemeName: string;
+  problemCount: number;
+  plotCount: number;
+  pageCount?: number;
+  verifiedMath: boolean;
+  pdfEngine: TutorialPdfEngine;
+  pdfAssetId?: string;
+  htmlAssetId: string;
+  texAssetId?: string;
+  jsonAssetId?: string;
+  thumbnailAssetId?: string;
+  driveUrl?: string;
+  byteSize?: number;
+  createdAt: string;
+}
 
 export interface ParallaxStorySceneMeta {
   id: string;
@@ -440,6 +480,26 @@ export interface WhitePaperReport {
   parallaxStoryError?: string;
   parallaxStoryVariants?: ParallaxStoryVariant[];
   exportedParallaxStoryAt?: string;
+  tutorialStatus?: WhitePaperTutorialStatus;
+  tutorialProgress?: number;
+  tutorialStage?: string;
+  tutorialStyle?: ReportStyle;
+  tutorialThemeId?: string;
+  tutorialTitle?: string;
+  tutorialLearnerName?: string;
+  tutorialSubject?: TutorialSubject;
+  tutorialCoachingMode?: TutorialCoachingMode;
+  tutorialProblemCount?: number;
+  tutorialPageCount?: number;
+  tutorialPdfAssetId?: string;
+  tutorialHtmlAssetId?: string;
+  tutorialTexAssetId?: string;
+  tutorialThumbnailAssetId?: string;
+  tutorialDriveUrl?: string;
+  tutorialActiveVariantId?: string;
+  tutorialError?: string;
+  tutorialVariants?: TutorialVariant[];
+  exportedTutorialAt?: string;
   shareToken?: string;
   shareUrl?: string;
   shareExpiresAt?: string;
@@ -625,6 +685,11 @@ export interface ActionItemRecord {
   videoVariantCount?: number;
   parallaxStoryStatus?: WhitePaperParallaxStoryStatus;
   parallaxStoryCount?: number;
+  tutorialStatus?: WhitePaperTutorialStatus;
+  tutorialProgress?: number;
+  tutorialCount?: number;
+  tutorialProblemCount?: number;
+  tutorialDriveUrl?: string;
   userSourceCount?: number;
   requestedArtifact?: RequestedArtifactKind;
   requestedSlideCount?: number;
@@ -723,6 +788,9 @@ export interface UserPreferences {
   defaultVideoMode?: VideoProductionMode;
   defaultVideoAspectRatio?: VideoAspectRatio;
   defaultVideoBurnCaptions?: boolean;
+  defaultTutorialLearnerName?: string;
+  defaultTutorialCoachingMode?: TutorialCoachingMode;
+  defaultTutorialThemeId?: string;
   timeZone: string;
   updatedAt: string;
 }

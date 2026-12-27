@@ -9,6 +9,7 @@ private extension PeerArtifactKind {
     var themePickerTitle: String {
         switch self {
         case .whitePaper: return "White Paper Visual Theme"
+        case .tutorial: return "Tutorial Visual Theme"
         case .video: return "Video Visual Theme"
         case .parallaxStory: return "2.5D Story Visual Theme"
         case .infographic: return "4K Poster Visual Theme"
@@ -22,6 +23,8 @@ private extension PeerArtifactKind {
         switch self {
         case .whitePaper:
             return "Choose from 21 curated editorial palettes & typography directions for this White Paper variant."
+        case .tutorial:
+            return "Choose the paper accent palette for your step-by-step Tutorial PDF and interactive reader."
         case .video:
             return "Choose from 21 curated art directions for your narrated video overview."
         case .parallaxStory:
@@ -56,6 +59,8 @@ private struct ArtifactCreatorSnapshot: Sendable {
     let defaultImmersive: ImmersivePodcastSettings?
     let defaultInfographicOrientation: InfographicOrientation
     let defaultSlidesDeckMode: SlideDeckMode
+    let defaultTutorialLearnerName: String
+    let defaultTutorialCoachingMode: TutorialCoachingMode
 
     @inline(never)
     private static func resolveArtifactCounts(from report: borrowing WhitePaperReport) -> [PeerArtifactKind: Int] {
@@ -78,10 +83,12 @@ private struct ArtifactCreatorSnapshot: Sendable {
         defaultVideoThemeId: String?,
         defaultInfographicThemeId: String?,
         defaultSlidesThemeId: String?,
-        defaultDocThemeId: String?
+        defaultDocThemeId: String?,
+        defaultTutorialThemeId: String?
     ) -> [PeerArtifactKind: String] {
         let fallbackStyle = report.style
         let wpThemeId = resolveThemeId(report.activeWhitePaperVariant?.visualThemeId, fallbackStyle: fallbackStyle)
+        let tutorialThemeId = resolveThemeId(defaultTutorialThemeId ?? report.tutorialThemeId, fallbackStyle: .academic)
         let videoThemeId = resolveThemeId(defaultVideoThemeId ?? report.videoThemeId, fallbackStyle: report.videoStyle ?? fallbackStyle)
         let parallaxThemeId = resolveThemeId(report.parallaxStoryThemeId ?? defaultInfographicThemeId ?? defaultVideoThemeId, fallbackStyle: fallbackStyle)
         let infoThemeId = resolveThemeId(defaultInfographicThemeId ?? report.infographicThemeId, fallbackStyle: report.infographicStyle ?? fallbackStyle)
@@ -89,6 +96,7 @@ private struct ArtifactCreatorSnapshot: Sendable {
         let docThemeId = resolveThemeId(defaultDocThemeId ?? report.googleDocThemeId, fallbackStyle: fallbackStyle)
         return [
             .whitePaper: wpThemeId,
+            .tutorial: tutorialThemeId,
             .video: videoThemeId,
             .parallaxStory: parallaxThemeId,
             .infographic: infoThemeId,
@@ -105,7 +113,8 @@ private struct ArtifactCreatorSnapshot: Sendable {
             defaultVideoThemeId: preferences?.defaultVideoThemeId,
             defaultInfographicThemeId: preferences?.defaultInfographicThemeId,
             defaultSlidesThemeId: preferences?.defaultSlidesThemeId,
-            defaultDocThemeId: preferences?.defaultDocThemeId
+            defaultDocThemeId: preferences?.defaultDocThemeId,
+            defaultTutorialThemeId: preferences?.defaultTutorialThemeId
         )
 
         let videoMode = report.videoMode ?? preferences?.defaultVideoMode ?? .explainer
@@ -116,6 +125,10 @@ private struct ArtifactCreatorSnapshot: Sendable {
         let podcastStyle = report.fullAudioPodcastStyle ?? .conversational
         let infoOrientation = report.infographicOrientation ?? preferences?.defaultInfographicOrientation ?? .portrait
         let slidesMode = report.googleSlidesMode ?? preferences?.brandKit?.defaultDeckMode ?? .strategy
+        let learnerName = report.tutorialLearnerName ?? preferences?.defaultTutorialLearnerName ?? ""
+        let coachingMode = report.tutorialCoachingMode.flatMap(TutorialCoachingMode.init(rawValue:))
+            ?? preferences?.defaultTutorialCoachingMode
+            ?? .tutor
 
         return ArtifactCreatorSnapshot(
             reportId: report.id,
@@ -132,7 +145,9 @@ private struct ArtifactCreatorSnapshot: Sendable {
             defaultPodcastStyle: podcastStyle,
             defaultImmersive: report.fullAudioImmersive,
             defaultInfographicOrientation: infoOrientation,
-            defaultSlidesDeckMode: slidesMode
+            defaultSlidesDeckMode: slidesMode,
+            defaultTutorialLearnerName: learnerName,
+            defaultTutorialCoachingMode: coachingMode
         )
     }
 
@@ -161,6 +176,9 @@ private struct CreatorSubmissionPayload: Sendable {
     let infographicOrientation: InfographicOrientation
     let slidesDeckMode: SlideDeckMode
     let slidesTargetCount: Int?
+    let tutorialLearnerName: String?
+    let tutorialSubject: TutorialSubject
+    let tutorialCoachingMode: TutorialCoachingMode
     let instructions: String?
 }
 
@@ -200,6 +218,10 @@ struct ArtifactCreatorSheet: View {
 
     @State private var selectedSlidesDeckMode: SlideDeckMode = .strategy
     @State private var selectedSlidesTargetCount: Int? = nil
+
+    @State private var tutorialLearnerName: String = ""
+    @State private var tutorialSubject: TutorialSubject = .auto
+    @State private var tutorialCoachingMode: TutorialCoachingMode = .tutor
 
     @State private var customInstructions: String = ""
 
@@ -334,6 +356,9 @@ struct ArtifactCreatorSheet: View {
                                 selectedInfographicOrientation: $selectedInfographicOrientation,
                                 selectedSlidesDeckMode: $selectedSlidesDeckMode,
                                 selectedSlidesTargetCount: $selectedSlidesTargetCount,
+                                tutorialLearnerName: $tutorialLearnerName,
+                                tutorialSubject: $tutorialSubject,
+                                tutorialCoachingMode: $tutorialCoachingMode,
                                 customInstructions: $customInstructions,
                                 onOpenThemePicker: {
                                     showThemePicker = true
@@ -484,6 +509,8 @@ struct ArtifactCreatorSheet: View {
         }
         selectedInfographicOrientation = snapshot.defaultInfographicOrientation
         selectedSlidesDeckMode = snapshot.defaultSlidesDeckMode
+        tutorialLearnerName = snapshot.defaultTutorialLearnerName
+        tutorialCoachingMode = snapshot.defaultTutorialCoachingMode
     }
 
     @inline(never)
@@ -491,6 +518,9 @@ struct ArtifactCreatorSheet: View {
         let trimmed = customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveInstructions = trimmed.isEmpty ? nil : trimmed
         let chosenTheme = resolvedTheme(for: selectedKind, snapshot: snapshot)
+
+        let trimmedLearner = tutorialLearnerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveLearner = trimmedLearner.isEmpty ? nil : trimmedLearner
 
         let payload = CreatorSubmissionPayload(
             kind: selectedKind,
@@ -508,6 +538,9 @@ struct ArtifactCreatorSheet: View {
             infographicOrientation: selectedInfographicOrientation,
             slidesDeckMode: selectedSlidesDeckMode,
             slidesTargetCount: selectedSlidesTargetCount,
+            tutorialLearnerName: effectiveLearner,
+            tutorialSubject: tutorialSubject,
+            tutorialCoachingMode: tutorialCoachingMode,
             instructions: effectiveInstructions
         )
 
@@ -636,6 +669,25 @@ struct ArtifactCreatorSheet: View {
                     forceRegenerate: true
                 )
 
+            case .tutorial:
+                if payload.tutorialLearnerName != model.preferences.defaultTutorialLearnerName
+                    || payload.tutorialCoachingMode != model.preferences.defaultTutorialCoachingMode {
+                    model.updatePreferences { prefs in
+                        prefs.defaultTutorialLearnerName = payload.tutorialLearnerName
+                        prefs.defaultTutorialCoachingMode = payload.tutorialCoachingMode
+                    }
+                }
+                await model.generateTutorial(
+                    for: report.id,
+                    style: ReportStyle.academic.rawValue,
+                    visualThemeId: payload.themeId,
+                    learnerName: payload.tutorialLearnerName,
+                    subject: payload.tutorialSubject,
+                    coachingMode: payload.tutorialCoachingMode,
+                    instructions: payload.instructions,
+                    forceRegenerate: true
+                )
+
             case .video:
                 let item = resolveActionItem(for: report, in: model)
                 _ = try await model.startVideo(
@@ -751,6 +803,9 @@ private struct CreatorOptionsRouterView: View {
     @Binding var selectedInfographicOrientation: InfographicOrientation
     @Binding var selectedSlidesDeckMode: SlideDeckMode
     @Binding var selectedSlidesTargetCount: Int?
+    @Binding var tutorialLearnerName: String
+    @Binding var tutorialSubject: TutorialSubject
+    @Binding var tutorialCoachingMode: TutorialCoachingMode
     @Binding var customInstructions: String
 
     let onOpenThemePicker: () -> Void
@@ -762,6 +817,15 @@ private struct CreatorOptionsRouterView: View {
                 selectedStyle: $selectedReportStyle,
                 selectedVoice: $selectedEditorialVoice,
                 selectedLength: $selectedLength,
+                instructions: $customInstructions,
+                activeTheme: activeTheme,
+                onOpenThemePicker: onOpenThemePicker
+            )
+        case .tutorial:
+            TutorialCreatorOptionsView(
+                learnerName: $tutorialLearnerName,
+                selectedSubject: $tutorialSubject,
+                selectedCoachingMode: $tutorialCoachingMode,
                 instructions: $customInstructions,
                 activeTheme: activeTheme,
                 onOpenThemePicker: onOpenThemePicker
@@ -1170,6 +1234,123 @@ private struct VideoCreatorOptionsView: View {
 }
 
 // MARK: - 3. 2.5D Parallax Story Options
+
+private struct TutorialCreatorOptionsView: View {
+    @Binding var learnerName: String
+    @Binding var selectedSubject: TutorialSubject
+    @Binding var selectedCoachingMode: TutorialCoachingMode
+    @Binding var instructions: String
+    let activeTheme: VisualThemePreset
+    let onOpenThemePicker: () -> Void
+
+    private var accent: Color { TutorialStudioPalette.teal }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Student Name (Optional)")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                TextField("e.g. Alexander", text: $learnerName)
+                    .font(.subheadline)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .stroke(Color.primary.opacity(0.1), lineWidth: 1)
+                    )
+                Text("Personalizes \"Ask <Name>\" coaching prompts & headers. Saved as your default.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(13)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Coaching Style")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                Picker("Coaching Mode", selection: $selectedCoachingMode) {
+                    ForEach(TutorialCoachingMode.allCases) { mode in
+                        Label(mode.displayName, systemImage: mode.iconName).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Text(selectedCoachingMode.subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(13)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Subject Focus")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(TutorialSubject.allCases) { subj in
+                            let selected = selectedSubject == subj
+                            Button {
+                                MeekerHaptics.lightTap()
+                                selectedSubject = subj
+                            } label: {
+                                Label(subj.shortName, systemImage: subj.iconName)
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 7)
+                                    .background(selected ? accent : MeekerTheme.groupedBackground, in: Capsule())
+                                    .foregroundStyle(selected ? .white : .primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .padding(13)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+
+            CreatorThemePickerCard(
+                theme: activeTheme,
+                accent: accent,
+                onOpenThemePicker: onOpenThemePicker
+            )
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Focus & Instructions (Optional)")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                TextField("e.g. Show every factoring step, verify vertices & include trig graphs", text: $instructions, axis: .vertical)
+                    .lineLimit(2...4)
+                    .font(.subheadline)
+                    .padding(10)
+                    .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+            .padding(13)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 8) {
+                PillBadge(
+                    "Pixel-first vision · SymPy verified · XeLaTeX PDF + Interactive Tutor",
+                    systemImage: "graduationcap.fill",
+                    color: accent
+                )
+                Text("Reads uploaded screenshots/PDFs directly, independently checks math & graphs, and compiles both a printable US Letter PDF and an interactive hide/reveal tutor reader.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(accent.opacity(0.24), lineWidth: 1)
+            )
+        }
+    }
+}
 
 private struct ParallaxStoryCreatorOptionsView: View {
     let activeTheme: VisualThemePreset
