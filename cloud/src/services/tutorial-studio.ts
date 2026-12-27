@@ -372,16 +372,41 @@ function sanitizeLatexMathFragment(raw: string): string {
     s = s.replace(/\\left(?![a-zA-Z])/g, "").replace(/\\right(?![a-zA-Z])/g, "");
   }
 
+  // Force unary minus spacing right after multi-part labels like "(c) -7" -> "(c) {-}7"
+  s = s.replace(/((?:\\text\{)?\([a-h]\)(?:\s*\})?(?:\s|\\[,;:!]|\\q?quad)*)-\s*([0-9a-zA-Z\\(])/g, "$1{-}$2");
+  // Normalize simple absolute values starting with unary minus like "|-5 - 5|" -> "\lvert -5 - 5\rvert"
+  s = s.replace(/(^|[=\s(,;+\-*/{])\|(-[^|\n\\{}]{1,32})\|/g, "$1\\lvert $2\\rvert");
+
   return s;
 }
 
 function escapePlainTexText(raw: string): string {
-  return String(raw || "")
+  let s = String(raw || "")
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ")
-    .replace(/\\/g, "\\textbackslash{}")
-    .replace(/([#$%&_{}])/g, "\\$1")
-    .replace(/\^/g, "\\textasciicircum{}")
-    .replace(/~/g, "\\textasciitilde{}")
+    // Pretty dimension notation in prose/titles (e.g. "2x2 Linear System" -> "2 × 2 Linear System")
+    .replace(/\b(\d)x(\d)\b/g, "$1×$2")
+    // Convert paired straight quotes into typographic quotes before TeX escaping (preserves contractions like don't)
+    .replace(/(^|[\s(\[{—–-])"([^"\n]+?)"(?=$|[\s.,;:!?)\]}—–-])/g, "$1“$2”")
+    .replace(/(^|[\s(\[{—–-])'([^'\n]+?)'(?=$|[\s.,;:!?)\]}—–-])/g, "$1‘$2’");
+
+  // Single-pass escaping of TeX specials so "\textbackslash{}" braces are NEVER double-escaped!
+  s = s.replace(/[\\#$%&_{}^~]/g, ch => {
+    switch (ch) {
+      case "\\": return "\\textbackslash{}";
+      case "#": return "\\#";
+      case "$": return "\\$";
+      case "%": return "\\%";
+      case "&": return "\\&";
+      case "_": return "\\_";
+      case "{": return "\\{";
+      case "}": return "\\}";
+      case "^": return "\\textasciicircum{}";
+      case "~": return "\\textasciitilde{}";
+      default: return ch;
+    }
+  });
+
+  return s
     .replace(/−/g, "-")
     .replace(/–/g, "--")
     .replace(/—/g, "---")
@@ -407,11 +432,63 @@ function escapePlainTexText(raw: string): string {
     .replace(/°/g, "$^\\circ$");
 }
 
+/** Strips noisy parenthetical filenames like "Page 2 (SampleFinalA_math22_f26.pdf)" -> "Page 2". */
+function formatSourceRefLabel(raw?: string): string {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const stripped = s
+    .replace(/\s*\([^()]*\.(?:pdf|png|jpe?g|webp|heic)\)\s*/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return stripped || s;
+}
+
+/** Keeps Overview study bullets clean and student-facing (no internal pixel-inspection meta-jargon). */
+function sanitizeStudentLedgerNote(raw: string): string {
+  let s = cleanLine(raw, 260);
+  if (!s) return "";
+  // Drop pure internal pipeline notes that only report pixel inspection of a raw filename
+  if (/(?:inspected|read|verified)\s+(?:directly\s+)?from\s+(?:page\s+)?pixels/i.test(s) && /\.[a-z0-9]{2,4}\b/i.test(s)) {
+    return "";
+  }
+  s = s
+    .replace(/\s*\((?:verified|inspected)\s+(?:directly\s+)?from\s+(?:page\s+)?pixels\)/gi, "")
+    .replace(/\b(?:verified|inspected)\s+(?:directly\s+)?from\s+(?:page\s+)?pixels\s*:\s*/gi, "")
+    .replace(/\b(?:verified|inspected)\s+(?:directly\s+)?from\s+(?:page\s+)?pixels\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (s && !/[.!?]$/.test(s)) {
+    s += ".";
+  }
+  return s;
+}
+
+/** Formats the cover banner title without hyphenation, breaking cleanly onto line 2 on "—" / ":" when long. */
+function formatHeroTitleTex(rawTitle: string): { sizeCmd: string; tex: string } {
+  const title = String(rawTitle || "").trim() || "Tutorial Guide";
+  const sepMatch = title.length > 34 ? title.match(/^(.{4,28}?)\s*(?:—|–|(:))\s+(.{12,})$/) : null;
+  if (sepMatch) {
+    const line1 = sepMatch[1].trim() + (sepMatch[2] ? ":" : "");
+    const line2 = sepMatch[3].trim();
+    const longest = Math.max(line1.length, line2.length);
+    const sizeCmd = longest > 36 ? "\\LARGE" : "\\huge";
+    return {
+      sizeCmd,
+      tex: `${escapePlainTexText(line1)}\\\\[2pt]${escapePlainTexText(line2)}`,
+    };
+  }
+  const sizeCmd = title.length > 34 ? "\\LARGE" : "\\huge";
+  return { sizeCmd, tex: escapePlainTexText(title) };
+}
+
 /**
  * Escapes mixed prose containing inline/display LaTeX ($...$, $$...$$, \(...\), \[...\]) and
- * lightweight markdown (**bold**, `code`) into strictly injection-safe XeLaTeX.
+ * lightweight markdown (**bold**, *italic*, `code`) into strictly injection-safe XeLaTeX.
  */
-export function renderMixedProseToTex(raw: string, opts?: { plainFallbackMath?: boolean }): string {
+export function renderMixedProseToTex(
+  raw: string,
+  opts?: { plainFallbackMath?: boolean; compactInlineFractions?: boolean },
+): string {
   const input = String(raw || "").trim();
   if (!input) return "";
 
@@ -434,11 +511,19 @@ export function renderMixedProseToTex(raw: string, opts?: { plainFallbackMath?: 
           : `\n\\[\n${clean}\n\\]\n`;
       }
     } else if (inlineTex !== undefined) {
-      const clean = sanitizeLatexMathFragment(inlineTex);
+      let clean = sanitizeLatexMathFragment(inlineTex);
+      if (opts?.compactInlineFractions) {
+        clean = clean.replace(/\\(?:d)?frac(?![a-zA-Z])/g, "\\tfrac");
+      }
       if (clean) {
         out += opts?.plainFallbackMath
           ? `\\texttt{${escapePlainTexText(clean)}}`
           : `$${clean}$`;
+        // Guard against missing space right after closing inline math (e.g. "$(1, 5)$instead")
+        const nextChar = input[pattern.lastIndex] || "";
+        if (/[A-Za-z]/.test(nextChar)) {
+          out += " ";
+        }
       }
     }
     lastIndex = pattern.lastIndex;
@@ -519,6 +604,56 @@ function renderDisplayMathBlockTex(rawLatex: string, plainFallback = false): str
   return `\\[\n${clean}\n\\]`;
 }
 
+/**
+ * Unwraps `\text{...}` phrases inside a math string into normal prose interspersed with `$...$`
+ * so narrow table cells (like Quick Answer Key) wrap cleanly at word boundaries instead of
+ * overflowing into the neighboring column.
+ */
+function unwrapProseTextInMathCell(cleanLatex: string): string | null {
+  if (!/\\text\{[^{}]{12,}\}/.test(cleanLatex)) return null;
+  if (/\\begin\{|\\\\/.test(cleanLatex)) return null;
+
+  const out: string[] = [];
+  let i = 0;
+  let mathBuf = "";
+  const flushMath = () => {
+    const trimmed = mathBuf.trim();
+    if (trimmed) out.push(`$${trimmed}$`);
+    mathBuf = "";
+  };
+
+  while (i < cleanLatex.length) {
+    if (cleanLatex.startsWith("\\text{", i)) {
+      let j = i + 6;
+      let depth = 1;
+      while (j < cleanLatex.length && depth > 0) {
+        if (cleanLatex[j] === "\\" && j + 1 < cleanLatex.length) {
+          j += 2;
+          continue;
+        }
+        if (cleanLatex[j] === "{") depth++;
+        else if (cleanLatex[j] === "}") depth--;
+        j++;
+      }
+      const proseText = cleanLatex.slice(i + 6, j - 1);
+      flushMath();
+      // Preserve leading/trailing space around unwrapped text (never insert space before "-axis" or punctuation)
+      const leadSpace = /^\s/.test(proseText) || (out.length > 0 && !/^[-–—,.;:!?\])']/.test(proseText)) ? " " : "";
+      const trailSpace = /\s$/.test(proseText) ? " " : "";
+      const core = proseText.trim();
+      if (core) {
+        out.push(`${leadSpace}${escapePlainTexText(core)}${trailSpace}`);
+      }
+      i = j;
+      continue;
+    }
+    mathBuf += cleanLatex[i];
+    i++;
+  }
+  flushMath();
+  return out.join("").replace(/\s{2,}/g, " ").trim();
+}
+
 function renderAnswerCellTex(rawLatex: string, plainFallback = false): string {
   const clean = sanitizeLatexMathFragment(rawLatex);
   if (!clean) return "";
@@ -527,13 +662,24 @@ function renderAnswerCellTex(rawLatex: string, plainFallback = false): string {
   }
   const splitLines = splitWideMultiPartLatex(clean, 48);
   if (splitLines) {
-    return `{\\raggedright\\small ${splitLines.map(line => `$${line}$`).join(" \\newline ")}}`;
+    return `{\\raggedright\\small ${splitLines.map(line => unwrapProseTextInMathCell(line) ?? `$${line}$`).join(" \\newline ")}}`;
   }
   if (/\\begin\{|\\\\/.test(clean)) {
     const inner = clean
-      .replace(/\\begin\{align\*?\}/g, "\\begin{aligned}")
-      .replace(/\\end\{align\*?\}/g, "\\end{aligned}");
-    return `{\\raggedright\\small $${inner}$}`;
+      .replace(/\\begin\{align\*?\}/g, "\\begin{aligned}[t]")
+      .replace(/\\begin\{aligned\}(?!\[)/g, "\\begin{aligned}[t]")
+      .replace(/\\end\{align\*?\}/g, "\\end{aligned}")
+      .replace(/\\begin\{gather\*?\}/g, "\\begin{gathered}[t]")
+      .replace(/\\begin\{gathered\}(?!\[)/g, "\\begin{gathered}[t]")
+      .replace(/\\end\{gather\*?\}/g, "\\end{gathered}");
+    const wrapped = /\\begin\{/.test(inner)
+      ? inner
+      : `\\begin{aligned}[t]${inner.split("\\\\").map(r => (r.includes("&") ? r : `&${r.trim()}`)).join(" \\\\ ")}\\end{aligned}`;
+    return `{\\raggedright\\small $${wrapped}$}`;
+  }
+  const unwrapped = unwrapProseTextInMathCell(clean);
+  if (unwrapped) {
+    return `{\\raggedright\\small ${unwrapped}}`;
   }
   return `{\\raggedright\\small $${clean}$}`;
 }
@@ -612,26 +758,31 @@ export function renderTutorialGuideToTex(
     "\\renewcommand{\\headrule}{\\hbox to\\headwidth{\\color{TutBorder}\\leaders\\hrule height \\headrulewidth\\hfill}}",
     "\\renewcommand{\\footrule}{\\hbox to\\headwidth{\\color{TutBorder}\\leaders\\hrule height \\footrulewidth\\hfill}}",
     "",
-    "% Section styling",
-    "\\titleformat{\\section}{\\sffamily\\Large\\bfseries\\color{TutInk}}{}{0pt}{}[\\vspace{2pt}{\\color{TutAccent}\\titlerule[1.1pt]}]",
-    "\\titleformat{\\subsection}{\\sffamily\\normalsize\\bfseries\\color{TutAccent}}{}{0pt}{}",
+    "% Section styling (ragged-right + no hyphenation in headings)",
+    "\\titleformat{\\section}{\\sffamily\\Large\\bfseries\\color{TutInk}\\raggedright\\hyphenpenalty=10000\\exhyphenpenalty=10000}{}{0pt}{}[\\vspace{2pt}{\\color{TutAccent}\\titlerule[1.1pt]}]",
+    "\\titleformat{\\subsection}{\\sffamily\\normalsize\\bfseries\\color{TutAccent}\\raggedright\\hyphenpenalty=10000\\exhyphenpenalty=10000}{}{0pt}{}",
     "\\titlespacing*{\\section}{0pt}{12pt}{5pt}",
     "\\titlespacing*{\\subsection}{0pt}{8pt}{3pt}",
     "",
     "% Pedagogical tcolorbox callout system (breakable across pages, compact print rhythm)",
     "\\newtcolorbox{SourceBox}[1][Problem as Given]{breakable, enhanced, colback=TutPale, colframe=TutAccent, coltitle=white, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=3pt, boxrule=0.7pt, left=8pt, right=8pt, top=5pt, bottom=5pt, before skip=6pt, after skip=6pt}",
-    "\\newtcolorbox{AnswerBox}[1][Verified Answer]{breakable, enhanced, colback=white, colframe=TutInk, coltitle=white, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=3pt, boxrule=1.0pt, left=8pt, right=8pt, top=5pt, bottom=5pt, before skip=6pt, after skip=6pt}",
-    "\\newtcolorbox{CoachingBox}[1][Coaching Prompt]{breakable, enhanced, colback=TutCoachBg, colframe=TutAccent, borderline west={3pt}{0pt}{TutAccent}, boxrule=0.4pt, coltitle=TutInk, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=2pt, left=9pt, right=8pt, top=5pt, bottom=5pt, before skip=5pt, after skip=5pt}",
-    "\\newtcolorbox{MistakeBox}[1][Common Mistake to Watch For]{breakable, enhanced, colback=TutWarnBg, colframe=TutWarnBorder, borderline west={3pt}{0pt}{TutWarnBorder}, boxrule=0.4pt, coltitle=TutInk, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=2pt, left=9pt, right=8pt, top=5pt, bottom=5pt, before skip=5pt, after skip=6pt}",
+    "\\newtcolorbox{AnswerBox}[1][Verified Answer]{enhanced, colback=white, colframe=TutInk, coltitle=white, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=3pt, boxrule=1.0pt, left=8pt, right=8pt, top=5pt, bottom=5pt, before skip=6pt, after skip=6pt}",
+    "\\newtcolorbox{AnswerBoxBreakable}[1][Verified Answer]{breakable, enhanced, colback=white, colframe=TutInk, coltitle=white, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=3pt, boxrule=1.0pt, left=8pt, right=8pt, top=5pt, bottom=5pt, before skip=6pt, after skip=6pt}",
+    "\\newtcolorbox{CoachingBox}[1][Coaching Prompt]{enhanced, colback=TutCoachBg, colframe=TutAccent, borderline west={3pt}{0pt}{TutAccent}, boxrule=0.4pt, coltitle=TutInk, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=2pt, left=9pt, right=8pt, top=5pt, bottom=5pt, before skip=5pt, after skip=5pt}",
+    "\\newtcolorbox{MistakeBox}[1][Common Mistake to Watch For]{enhanced, colback=TutWarnBg, colframe=TutWarnBorder, borderline west={3pt}{0pt}{TutWarnBorder}, boxrule=0.4pt, coltitle=TutInk, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=2pt, left=9pt, right=8pt, top=5pt, bottom=5pt, before skip=5pt, after skip=6pt}",
     "\\newtcolorbox{ToolkitBox}[1][The Tools You Will Use]{breakable, enhanced, colback=TutPale!60, colframe=TutBorder, coltitle=TutInk, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=3pt, boxrule=0.7pt, left=8pt, right=8pt, top=5pt, bottom=5pt, before skip=6pt, after skip=6pt}",
     "",
     "\\begin{document}",
     "\\thispagestyle{empty}",
     "",
-    "% Title Banner",
+    "% Title Banner (ragged-right + zero hyphenation + smart separator line break)",
     "\\begin{tcolorbox}[colback=TutInk, colframe=TutInk, arc=4pt, left=14pt, right=14pt, top=14pt, bottom=14pt]",
+    "\\raggedright\\hyphenpenalty=10000\\exhyphenpenalty=10000\\sloppy",
     `{\\sffamily\\scriptsize\\bfseries\\color{TutPale}\\MakeUppercase{${escapePlainTexText(subjectDisplayLabel(guide.subject))} \\quad\\textperiodcentered\\quad ${isTutorMode ? "SIDE-BY-SIDE TUTOR GUIDE" : "SELF-STUDY WALKTHROUGH"}${learner ? ` \\quad\\textperiodcentered\\quad FOR ${escapePlainTexText(learner.toUpperCase())}` : ""}}}\\par\\vspace{5pt}`,
-    `{\\sffamily\\huge\\bfseries\\color{white}${escapePlainTexText(guide.title)}}\\par\\vspace{4pt}`,
+    (() => {
+      const hero = formatHeroTitleTex(guide.title);
+      return `{\\sffamily${hero.sizeCmd}\\bfseries\\color{white}${hero.tex}}\\par\\vspace{5pt}`;
+    })(),
     `{\\sffamily\\normalsize\\color{TutPale}${escapePlainTexText(guide.subtitle)}}\\par\\vspace{8pt}`,
     `{\\sffamily\\footnotesize\\color{TutPale}${guide.problems.length} worked ${guide.problems.length === 1 ? "problem" : "problems"}${guide.verifiedMath ? " \\quad\\textperiodcentered\\quad Independently verified with symbolic computation" : ""}}`,
     "\\end{tcolorbox}",
@@ -649,52 +800,67 @@ export function renderTutorialGuideToTex(
     tex.push("\\end{itemize}");
   }
 
-  // Plain-language vocabulary table
+  // Plain-language vocabulary table (longtable lets Key Terms start cleanly on Page 1 & flow naturally)
   if (guide.vocabulary.length > 0) {
+    tex.push("\\vspace{4pt}\\needspace{6\\baselineskip}");
     tex.push("\\subsection*{Key Terms in Plain Language}");
     tex.push("\\renewcommand{\\arraystretch}{1.28}");
-    tex.push("\\begin{tabularx}{\\linewidth}{@{} >{\\sffamily\\bfseries\\color{TutInk}}p{0.28\\linewidth} X @{}}");
+    tex.push("\\setlength{\\LTpre}{4pt}\\setlength{\\LTpost}{8pt}");
+    tex.push("\\begin{longtable}{@{} >{\\leavevmode\\sffamily\\bfseries\\color{TutInk}\\raggedright\\arraybackslash\\hyphenpenalty=10000}p{0.27\\linewidth} >{\\raggedright\\arraybackslash}p{0.69\\linewidth} @{}}");
     tex.push("\\toprule");
-    tex.push("\\textbf{Term} & \\textbf{What It Means Here} \\\\");
-    tex.push("\\midrule");
+    tex.push("\\multicolumn{1}{@{}l}{\\sffamily\\bfseries\\color{TutInk}Term} & \\textbf{What It Means Here} \\\\");
+    tex.push("\\midrule\\endfirsthead");
+    tex.push("\\toprule");
+    tex.push("\\multicolumn{1}{@{}l}{\\sffamily\\bfseries\\color{TutInk}Term} & \\textbf{What It Means Here} \\\\");
+    tex.push("\\midrule\\endhead");
     for (const v of guide.vocabulary) {
-      tex.push(`${escapePlainTexText(v.term)} & ${renderMixedProseToTex(v.meaning, { plainFallbackMath: plainMath })} \\\\`);
+      tex.push(`${escapePlainTexText(v.term)} & ${renderMixedProseToTex(v.meaning, { plainFallbackMath: plainMath, compactInlineFractions: true })} \\\\`);
     }
     tex.push("\\bottomrule");
-    tex.push("\\end{tabularx}");
-    tex.push("\\vspace{6pt}");
+    tex.push("\\end{longtable}");
+    tex.push("\\vspace{4pt}");
   }
 
-  // Formula / Method Toolkit
+  // Formula / Method Toolkit (ragged-right + compact \tfrac so inline equations never stretch spaces)
   if (guide.toolkit.length > 0) {
     tex.push("\\begin{ToolkitBox}[The Tools You Will Use]");
+    tex.push("{\\raggedright");
     tex.push("\\begin{itemize}");
     for (const tool of guide.toolkit) {
-      const formulaPart = tool.formulaLatex
+      const compactFormula = tool.formulaLatex
+        ? sanitizeLatexMathFragment(tool.formulaLatex).replace(/\\(?:d)?frac(?![a-zA-Z])/g, "\\tfrac")
+        : "";
+      const formulaPart = compactFormula
         ? plainMath
-          ? ` — \\texttt{${escapePlainTexText(sanitizeLatexMathFragment(tool.formulaLatex))}}`
-          : ` — $${sanitizeLatexMathFragment(tool.formulaLatex)}$`
+          ? ` — \\texttt{${escapePlainTexText(compactFormula)}}`
+          : ` — $${compactFormula}$`
         : "";
       tex.push(
-        `  \\item \\textbf{${escapePlainTexText(tool.name)}}${formulaPart}: ${renderMixedProseToTex(tool.whenToUse, { plainFallbackMath: plainMath })}`,
+        `  \\item \\textbf{${escapePlainTexText(tool.name)}}${formulaPart}: ${renderMixedProseToTex(tool.whenToUse, { plainFallbackMath: plainMath, compactInlineFractions: true })}`,
       );
     }
     tex.push("\\end{itemize}");
+    tex.push("}");
     tex.push("\\end{ToolkitBox}");
   }
 
   // Clickable Problem Locator with automatic \pageref* page numbers!
   if (guide.problems.length > 0) {
+    tex.push("\\vspace{6pt}\\needspace{8\\baselineskip}");
     tex.push("\\section*{Problem Locator}");
     tex.push("\\renewcommand{\\arraystretch}{1.24}");
-    tex.push("\\begin{longtable}{@{} >{\\sffamily\\bfseries\\color{TutAccent}}p{0.18\\linewidth} p{0.46\\linewidth} p{0.22\\linewidth} >{\\raggedleft\\arraybackslash}p{0.09\\linewidth} @{}}");
+    tex.push("\\setlength{\\LTpre}{4pt}\\setlength{\\LTpost}{8pt}");
+    tex.push("\\begin{longtable}{@{} >{\\leavevmode\\sffamily\\bfseries\\color{TutAccent}\\raggedright\\arraybackslash}p{0.16\\linewidth} >{\\raggedright\\arraybackslash\\hyphenpenalty=10000\\exhyphenpenalty=10000}p{0.44\\linewidth} >{\\raggedright\\arraybackslash\\hyphenpenalty=10000\\exhyphenpenalty=10000}p{0.25\\linewidth} >{\\raggedleft\\arraybackslash}p{0.09\\linewidth} @{}}");
     tex.push("\\toprule");
-    tex.push("\\textbf{Problem} & \\textbf{Focus} & \\textbf{Topic} & \\textbf{Page} \\\\");
+    tex.push("\\multicolumn{1}{@{}l}{\\sffamily\\bfseries\\color{TutAccent}Problem} & \\textbf{Focus} & \\textbf{Topic} & \\multicolumn{1}{r@{}}{\\textbf{Page}} \\\\");
+    tex.push("\\midrule\\endfirsthead");
+    tex.push("\\toprule");
+    tex.push("\\multicolumn{1}{@{}l}{\\sffamily\\bfseries\\color{TutAccent}Problem} & \\textbf{Focus} & \\textbf{Topic} & \\multicolumn{1}{r@{}}{\\textbf{Page}} \\\\");
     tex.push("\\midrule\\endhead");
     for (const p of guide.problems) {
       const lbl = `prob:${safeSeg(p.id, "p")}`;
       tex.push(
-        `\\hyperref[${lbl}]{${escapePlainTexText(p.numberLabel)}} & ${escapePlainTexText(p.shortTitle)} & {\\small\\color{TutMuted}${escapePlainTexText(p.topicTag)}} & \\hyperref[${lbl}]{p.~\\pageref*{${lbl}}} \\\\`,
+        `\\hyperref[${lbl}]{${escapePlainTexText(p.numberLabel)}} & ${renderMixedProseToTex(p.shortTitle, { plainFallbackMath: plainMath, compactInlineFractions: true })} & {\\small\\color{TutMuted}${escapePlainTexText(p.topicTag)}} & \\hyperref[${lbl}]{p.~\\pageref*{${lbl}}} \\\\`,
       );
     }
     tex.push("\\bottomrule");
@@ -711,11 +877,12 @@ export function renderTutorialGuideToTex(
       tex.push("\\needspace{0.34\\textheight}");
     }
     tex.push(`\\phantomsection\\label{${lbl}}`);
-    tex.push(`\\section*{${escapePlainTexText(prob.numberLabel)}: ${renderMixedProseToTex(prob.shortTitle, { plainFallbackMath: plainMath })}}`);
+    tex.push(`\\section*{${escapePlainTexText(prob.numberLabel)}: ${renderMixedProseToTex(prob.shortTitle, { plainFallbackMath: plainMath, compactInlineFractions: true })}}`);
     tex.push(`\\addcontentsline{toc}{section}{${escapePlainTexText(`${prob.numberLabel}: ${prob.shortTitle}`)}}`);
 
-    const sourceHeader = prob.sourceRef
-      ? `Problem as Given (${escapePlainTexText(prob.sourceRef)})`
+    const cleanSourceRef = formatSourceRefLabel(prob.sourceRef);
+    const sourceHeader = cleanSourceRef
+      ? `Problem as Given \\textperiodcentered\\ ${escapePlainTexText(cleanSourceRef)}`
       : "Problem as Given";
     tex.push(`\\begin{SourceBox}[${sourceHeader}]`);
     tex.push(renderMixedProseToTex(prob.statement, { plainFallbackMath: plainMath }));
@@ -731,7 +898,7 @@ export function renderTutorialGuideToTex(
 
     tex.push("\\subsection*{Step-by-Step Solution}");
     for (const step of prob.steps) {
-      tex.push(`\\par\\vspace{3pt}\\needspace{4\\baselineskip}\\textbf{\\sffamily\\color{TutInk}Step ${step.stepNumber} — ${renderMixedProseToTex(step.title, { plainFallbackMath: plainMath })}}`);
+      tex.push(`\\par\\vspace{3pt}\\needspace{4\\baselineskip}{\\raggedright\\hyphenpenalty=10000\\exhyphenpenalty=10000\\textbf{\\sffamily\\color{TutInk}Step ${step.stepNumber} — ${renderMixedProseToTex(step.title, { plainFallbackMath: plainMath, compactInlineFractions: true })}}}`);
       tex.push(`\\par ${renderMixedProseToTex(step.explanation, { plainFallbackMath: plainMath })}`);
       if (step.mathLatex) {
         tex.push(renderDisplayMathBlockTex(step.mathLatex, plainMath));
@@ -743,17 +910,20 @@ export function renderTutorialGuideToTex(
       }
     }
 
-    // Optional structured data / sign / trace table
+    // Optional structured data / sign / trace table (extra row stretch for tall fractions + atomic minipage for compact tables)
     if (prob.table && prob.table.headers.length > 0 && prob.table.rows.length > 0) {
       const cols = Math.min(6, prob.table.headers.length);
       const colSpec = Array.from({ length: cols }, () => "l").join(" ");
+      const wrapAtomic = prob.table.rows.length <= 12;
       tex.push("\\begin{center}");
+      if (wrapAtomic) tex.push("\\begin{minipage}{\\linewidth}\\centering");
+      tex.push("\\renewcommand{\\arraystretch}{1.42}");
       if (prob.table.caption) {
-        tex.push(`{\\small\\bfseries\\color{TutInk}${renderMixedProseToTex(prob.table.caption, { plainFallbackMath: plainMath })}}\\par\\vspace{3pt}`);
+        tex.push(`{\\small\\bfseries\\color{TutInk}${renderMixedProseToTex(prob.table.caption, { plainFallbackMath: plainMath, compactInlineFractions: true })}}\\par\\vspace{4pt}`);
       }
       tex.push(`\\begin{tabular}{@{} ${colSpec} @{}}`);
       tex.push("\\toprule");
-      tex.push(`${prob.table.headers.slice(0, cols).map(h => `\\textbf{${renderMixedProseToTex(h, { plainFallbackMath: plainMath })}}`).join(" & ")} \\\\`);
+      tex.push(`${prob.table.headers.slice(0, cols).map(h => `\\textbf{${renderMixedProseToTex(h, { plainFallbackMath: plainMath, compactInlineFractions: true })}}`).join(" & ")} \\\\`);
       tex.push("\\midrule");
       for (const row of prob.table.rows) {
         const padded = Array.from({ length: cols }, (_, idx) => renderMixedProseToTex(row[idx] ?? "", { plainFallbackMath: plainMath }));
@@ -761,6 +931,7 @@ export function renderTutorialGuideToTex(
       }
       tex.push("\\bottomrule");
       tex.push("\\end{tabular}");
+      if (wrapAtomic) tex.push("\\end{minipage}");
       tex.push("\\end{center}");
     }
 
@@ -775,8 +946,12 @@ export function renderTutorialGuideToTex(
       tex.push(renderMixedProseToTex(prob.checkWork, { plainFallbackMath: plainMath }));
     }
 
-    // Final Answer box
-    tex.push("\\begin{AnswerBox}[Answer \\& What to Enter]");
+    // Final Answer box (stay unbreakable unless very tall so 1-line syntax never strands across pages)
+    const isLongAnswer =
+      (prob.exactAnswerLatex?.length || 0) + (prob.exactAnswerText?.length || 0) > 480
+      || (prob.exactAnswerLatex?.split(/\\\\|\([a-h]\)/).length || 0) > 6;
+    const answerEnv = isLongAnswer ? "AnswerBoxBreakable" : "AnswerBox";
+    tex.push(`\\begin{${answerEnv}}[Answer \\& What to Enter]`);
     if (prob.exactAnswerLatex) {
       tex.push(renderDisplayMathBlockTex(prob.exactAnswerLatex, plainMath));
     }
@@ -786,9 +961,9 @@ export function renderTutorialGuideToTex(
     if (prob.entrySyntax) {
       tex.push(`\\par\\vspace{4pt}{\\small\\sffamily\\bfseries\\color{TutMuted}Homework entry syntax: }\\texttt{${escapePlainTexText(prob.entrySyntax)}}`);
     }
-    tex.push("\\end{AnswerBox}");
+    tex.push(`\\end{${answerEnv}}`);
 
-    // Coaching Box
+    // Coaching Box (unbreakable so question and Listen-for never split across pages)
     tex.push(`\\begin{CoachingBox}[${askHeading}]`);
     tex.push(renderMixedProseToTex(prob.coachingPrompt, { plainFallbackMath: plainMath }));
     if (prob.listenFor) {
@@ -796,7 +971,7 @@ export function renderTutorialGuideToTex(
     }
     tex.push("\\end{CoachingBox}");
 
-    // Common Mistake Box
+    // Common Mistake Box (unbreakable)
     if (prob.commonMistake) {
       tex.push("\\begin{MistakeBox}[Common Mistake to Watch For]");
       tex.push(renderMixedProseToTex(prob.commonMistake, { plainFallbackMath: plainMath }));
@@ -804,17 +979,21 @@ export function renderTutorialGuideToTex(
     }
   });
 
-  // Quick Answer Key with exact clickable page cross-references
+  // Quick Answer Key on its own clean page with explicit \endfirsthead/\endhead (prevents ghost duplicate headers!)
   if (guide.problems.length > 0) {
-    tex.push("\\vspace{10pt}\\needspace{0.34\\textheight}");
+    tex.push("\\clearpage");
     tex.push("\\section*{Quick Answer Key}");
     tex.push("\\addcontentsline{toc}{section}{Quick Answer Key}");
-    tex.push("\\renewcommand{\\arraystretch}{1.28}");
-    tex.push("\\begin{longtable}{@{} >{\\sffamily\\bfseries\\color{TutAccent}\\raggedright\\arraybackslash}p{0.14\\linewidth} >{\\raggedright\\arraybackslash}p{0.46\\linewidth} >{\\raggedright\\arraybackslash}p{0.27\\linewidth} >{\\raggedleft\\arraybackslash}p{0.08\\linewidth} @{}}");
+    tex.push("\\renewcommand{\\arraystretch}{1.32}");
+    tex.push("\\setlength{\\LTpre}{4pt}\\setlength{\\LTpost}{8pt}");
+    tex.push("\\begin{longtable}{@{} >{\\leavevmode\\sffamily\\bfseries\\color{TutAccent}\\raggedright\\arraybackslash}p{0.14\\linewidth} >{\\raggedright\\arraybackslash}p{0.46\\linewidth} >{\\raggedright\\arraybackslash}p{0.27\\linewidth} >{\\raggedleft\\arraybackslash}p{0.08\\linewidth} @{}}");
     tex.push("\\toprule");
-    tex.push("\\textbf{Problem} & \\textbf{Exact Answer} & \\textbf{Plain-Text Entry} & \\textbf{Page} \\\\");
+    tex.push("\\multicolumn{1}{@{}l}{\\sffamily\\bfseries\\color{TutAccent}Problem} & \\textbf{Exact Answer} & \\textbf{Plain-Text Entry} & \\multicolumn{1}{r@{}}{\\textbf{Page}} \\\\");
+    tex.push("\\midrule\\endfirsthead");
+    tex.push("\\toprule");
+    tex.push("\\multicolumn{1}{@{}l}{\\sffamily\\bfseries\\color{TutAccent}Problem} & \\textbf{Exact Answer} & \\textbf{Plain-Text Entry} & \\multicolumn{1}{r@{}}{\\textbf{Page}} \\\\");
     tex.push("\\midrule\\endhead");
-    for (const p of guide.problems) {
+    guide.problems.forEach((p, idx) => {
       const lbl = `prob:${safeSeg(p.id, "p")}`;
       const ansCell = p.exactAnswerLatex
         ? renderAnswerCellTex(p.exactAnswerLatex, plainMath)
@@ -822,24 +1001,28 @@ export function renderTutorialGuideToTex(
       const entryCell = p.entrySyntax
         ? `{\\ttfamily\\scriptsize ${escapePlainTexText(p.entrySyntax)}}`
         : "{\\footnotesize\\color{TutMuted}—}";
+      const rowBreak = idx < guide.problems.length - 1 ? " \\\\[4pt]" : " \\\\";
       tex.push(
-        `\\hyperref[${lbl}]{${escapePlainTexText(p.numberLabel)}} & ${ansCell} & ${entryCell} & \\hyperref[${lbl}]{p.~\\pageref*{${lbl}}} \\\\`,
+        `\\hyperref[${lbl}]{${escapePlainTexText(p.numberLabel)}} & ${ansCell} & ${entryCell} & \\hyperref[${lbl}]{p.~\\pageref*{${lbl}}}${rowBreak}`,
       );
-    }
+    });
     tex.push("\\bottomrule");
     tex.push("\\end{longtable}");
   }
 
-  // Final Understanding Check
+  // Final Understanding Check (ragged-right + no hyphenation in bold questions + compact fractions)
   if (guide.finalCheckQuestions.length > 0) {
+    tex.push("\\vspace{6pt}\\needspace{8\\baselineskip}");
     tex.push("\\section*{Final Understanding Check}");
     tex.push("\\addcontentsline{toc}{section}{Final Understanding Check}");
+    tex.push("{\\raggedright\\hyphenpenalty=10000\\exhyphenpenalty=10000");
     tex.push("\\begin{enumerate}");
     for (const fc of guide.finalCheckQuestions) {
-      tex.push(`  \\item \\textbf{${renderMixedProseToTex(fc.question, { plainFallbackMath: plainMath })}}`);
-      tex.push(`  \\par{\\small\\color{TutMuted}\\textbf{Target insight: }${renderMixedProseToTex(fc.expectedInsight, { plainFallbackMath: plainMath })}}`);
+      tex.push(`  \\item \\textbf{${renderMixedProseToTex(fc.question, { plainFallbackMath: plainMath, compactInlineFractions: true })}}`);
+      tex.push(`  \\par\\vspace{2pt}{\\small\\color{TutMuted}\\textbf{Target insight: }${renderMixedProseToTex(fc.expectedInsight, { plainFallbackMath: plainMath, compactInlineFractions: true })}}`);
     }
     tex.push("\\end{enumerate}");
+    tex.push("}");
   }
 
   tex.push("\\end{document}");
@@ -1059,10 +1242,11 @@ export function renderTutorialGuideToHtml(opts: {
           </figure>`)
         .join("");
 
+      const cleanRefHtml = formatSourceRefLabel(p.sourceRef);
       return `
         <article class="tut-problem" id="${escapeHtml(anchor)}" data-problem-id="${escapeHtml(anchor)}">
           <header class="tut-prob-header">
-            <div class="tut-prob-kicker">${escapeHtml(p.numberLabel)} · ${escapeHtml(p.topicTag)}${p.sourceRef ? ` · ${escapeHtml(p.sourceRef)}` : ""}</div>
+            <div class="tut-prob-kicker">${escapeHtml(p.numberLabel)} · ${escapeHtml(p.topicTag)}${cleanRefHtml ? ` · ${escapeHtml(cleanRefHtml)}` : ""}</div>
             <h2 class="tut-prob-title">${renderMathProseToHtml(p.shortTitle)}</h2>
           </header>
 
@@ -1787,11 +1971,11 @@ async function buildSourceLedgerStage(params: {
   "assignmentTitle": "Clear descriptive tutorial title (<= 90 chars)",
   "assignmentSubtitle": "Scope & topic subtitle (<= 130 chars)",
   "scopeSummary": "2-3 sentence overview of what this assignment/topic covers and the study sequence",
-  "sourceNotes": ["Deduplication, continuation, unit, or coverage ledger notes"],
+  "sourceNotes": ["Concise student-facing study scope bullets (exam rules, calculator policy, point total, graphing expectations — NEVER mention internal pixel inspection or raw filenames with underscores)"],
   "problems": [
     {
       "numberLabel": "Problem 1",
-      "sourceRef": "Image 1 (homework-1.png)",
+      "sourceRef": "Page 2",
       "verbatimStatement": "Exact problem statement using clean LaTeX $...$ for math",
       "subparts": ["(a) ...", "(b) ..."],
       "requiredAnswerFormat": "Exact radical / fraction / interval notation / units if specified",
@@ -1976,12 +2160,12 @@ async function authorTutorialGuideStage(params: {
     "1. Cover EVERY problem and subpart in the Source Ledger. Never skip, merge silently, or drop a problem.",
     "2. Trust the Verification Dossier for every numerical value, exact radical/fraction, domain, unit conversion, and coordinate.",
     "3. Show EVERY intermediate algebraic or logical move as its own numbered step — NEVER jump from setup to final answer.",
-    "4. Explain WHY each move works in calm, plain English beside clean LaTeX math (use $...$ inline inside prose, step titles, table headers/cells, and captions; use raw LaTeX without outer $$ in `mathLatex` / `exactAnswerLatex` / `formulaLatex`). NEVER write raw ASCII math like `x^2`, `log_4(x)`, `log_{1/4}(x)`, `(-oo, 3]`, `>=`, `<=`, or `sqrt(x)` outside `$...$` in prose, titles, or tables (only `entrySyntax` should be plain-text homework entry syntax).",
-    "5. Use true stacked fractions (\\dfrac{a}{b}), scoped radicals (\\sqrt{...}), \\Rightarrow for implication arrows, and clear aligned steps — never ugly inline slash fractions in display math, never use `\\overline{)...}` hacks for polynomial long division (show clean aligned quotient/subtraction steps instead), and ALWAYS include spaces inside `\\text{ ... }` so words never glue to math.",
+    "4. Explain WHY each move works in calm, plain English beside clean LaTeX math (use $...$ inline inside prose, step titles, table headers/cells, and captions; use raw LaTeX without outer $$ in `mathLatex` / `exactAnswerLatex` / `formulaLatex`). NEVER write raw ASCII math like `x^2`, `log_4(x)`, `log_{1/4}(x)`, `(-oo, 3]`, `>=`, `<=`, `2x2`, or `sqrt(x)` outside `$...$` in prose, titles, or tables (only `entrySyntax` should be plain-text homework entry syntax). In sign-chart inclusion columns, write crisp words like `No (open)` or `Yes (closed)` instead of awkward doubled brackets like `No ((0)` or `Yes ([3)`.",
+    "5. Use true stacked fractions (\\dfrac{a}{b}), scoped radicals (\\sqrt{...}), \\Rightarrow for implication arrows, and clear aligned steps — never ugly inline slash fractions in display math, never use `\\overline{)...}` hacks for polynomial long division (show clean aligned quotient/subtraction steps instead), and ALWAYS include spaces inside `\\text{ ... }` and after closing inline `$...$` so words never glue to math.",
     "6. For multi-part problems with 3 or more parts (a)-(f), stack `exactAnswerLatex` across multiple lines using `\\begin{aligned}` (or `\\\\`) rather than cramming all parts onto one wide line. Keep `exactAnswerLatex` pure concise math (put full English sentences in `exactAnswerText`, NOT wrapped in `\\text{...}` inside `exactAnswerLatex`).",
-    "7. For `plots`, ONLY emit plots when a graph, coordinate plane, or number line genuinely illuminates the problem — AND when a problem asks to sketch multiple subparts (e.g., parts (a), (b), (c), and (d)), emit a separate plot for EVERY SINGLE graphing subpart (up to 8 plots per problem, NEVER drop the last subpart!). Every curve `expr` MUST be pure safe math syntax in variable `x` (e.g. `-2*(x - 45)^2 + 25`, `2*sin(2*x)`, `1/(x - 2)`, `sqrt(x + 3)`, `ln(x)/ln(4)`, `-ln(x)/ln(4)`) using `*`, `/`, `^`, `pi`, `sin`, `cos`, `tan`, `sqrt`, `abs`, `ln`, `log`, `log2`, `exp` — NO LaTeX backslashes inside `plot.curves[].expr`! Keep `curve.label` concise (e.g., `y = 2x + 9`) so legends stay tidy. Use `piTicksX: true` for trigonometry plots. Include verified labeled `points` (vertices, intercepts, open holes) and `verticalLines`/`horizontalLines` (axes of symmetry, asymptotes). If an intercept lies outside a zoomed window, explain it in `outOfWindowNote`.",
+    "7. For `plots`, ONLY emit plots when a graph, coordinate plane, or number line genuinely illuminates the problem — AND when a problem asks to sketch multiple subparts (e.g., parts (a), (b), (c), and (d)), emit a separate plot for EVERY SINGLE graphing subpart (up to 8 plots per problem, NEVER drop the last subpart!). Every curve `expr` MUST be pure safe math syntax in variable `x` (e.g. `-2*(x - 45)^2 + 25`, `2*sin(2*x)`, `1/(x - 2)`, `sqrt(x + 3)`, `ln(x)/ln(4)`, `-ln(x)/ln(4)`) using `*`, `/`, `^`, `pi`, `sin`, `cos`, `tan`, `sqrt`, `abs`, `ln`, `log`, `log2`, `exp` — NO LaTeX backslashes inside `plot.curves[].expr`! Wrap any LaTeX in `plot.title`, `plot.caption`, and `plot.outOfWindowNote` inside `$...$` cleanly (never bare `\\times` or `\\dfrac` outside `$...$`). Keep `curve.label` concise (e.g., `y = 2x + 9`) so legends stay tidy. Use `piTicksX: true` for trigonometry plots. Include verified labeled `points` (vertices, intercepts, open holes) and `verticalLines`/`horizontalLines` (axes of symmetry, asymptotes). If an intercept lies outside a zoomed window, explain it in `outOfWindowNote`.",
     `8. Every problem MUST include \`coachingPrompt\` (${isTutor ? `a Socratic question to ask ${learnerRef} aloud before showing the answer` : "a 'Pause & Try' self-check question"}) and \`listenFor\` (${isTutor ? "what conceptual understanding to listen for in their explanation" : "what to confirm before moving on"}) plus \`commonMistake\`.`,
-    "9. Include `vocabulary` (3–6 plain-language terms), `toolkit` (3–6 reusable formulas/methods), and `finalCheckQuestions` (3–5 capstone synthesis questions).",
+    "9. Include `vocabulary` (3–6 plain-language terms), `toolkit` (3–6 reusable formulas/methods), and `finalCheckQuestions` (3–5 capstone synthesis questions). Keep `sourceLedgerNotes` strictly student-facing (exam rules, calculator policy, graphing requirements) with proper punctuation — NEVER mention 'inspected from pixels' or raw PDF filenames. Keep `sourceRef` brief like `Page 2` (no parenthetical filenames).",
     "",
     "Return ONLY valid JSON matching this exact shape:",
     `{
@@ -2256,9 +2440,13 @@ function normalizeTutorialGuide(
     ...(meta.learnerName ? { learnerName: meta.learnerName } : {}),
     coachingMode: meta.coachingMode,
     scopeSummary: cleanMultiline(raw.scopeSummary, 1_500) || ledger.scopeSummary,
-    sourceLedgerNotes: Array.isArray(raw.sourceLedgerNotes) && raw.sourceLedgerNotes.length > 0
-      ? raw.sourceLedgerNotes.map((n: any) => cleanLine(n, 260)).filter(Boolean).slice(0, 8)
-      : ledger.sourceNotes,
+    sourceLedgerNotes: (Array.isArray(raw.sourceLedgerNotes) && raw.sourceLedgerNotes.length > 0
+      ? raw.sourceLedgerNotes
+      : ledger.sourceNotes
+    )
+      .map((n: any) => sanitizeStudentLedgerNote(String(n ?? "")))
+      .filter(Boolean)
+      .slice(0, 8),
     vocabulary: Array.isArray(raw.vocabulary)
       ? raw.vocabulary
           .filter((v: any) => v && v.term && v.meaning)
@@ -2928,17 +3116,42 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     // 1. Verify TeX injection safety & structural generation
     const hostileGuide: TutorialGuide = {
       ...sampleGuide,
-      title: "Math 22 Sample Final Exam A — Complete Solution Guide With Extra Words For Boundary Check",
-      scopeSummary: "Check \\write18{rm -rf /} and *decays* and $x + \\input{/etc/passwd} = 5$",
+      title: "Math 22 — Sample Final Exam A Complete Tutorial",
+      subtitle: "Linear Equations, Functions, Transformations, Polynomials, Inverses, Logs, Exponentials & Systems",
+      scopeSummary: "Check \\write18{rm -rf /} and *decays* and 'and' and $x + \\input{/etc/passwd} = 5$ and $(1, 5)$instead of 2x2.",
+      problems: [
+        {
+          ...sampleGuide.problems[0],
+          sourceRef: "Page 2 (SampleFinalA_math22_f26.pdf)",
+          shortTitle: "Solving a 2x2 Linear System",
+          exactAnswerLatex: "\\text{Shift } y = x^3 \\text{ left 3 units, then reflect across the } x\\text{-axis; key points: } (-4, 1), (-3, 0)",
+          checkWork: "Check $|-5 - 5| = 10$ and part (c) $-7$.",
+        },
+      ],
     };
     const safeTex = renderTutorialGuideToTex(hostileGuide);
     assert.ok(!safeTex.includes("\\write18{"), "Raw TeX shell-escape commands in prose must be escaped");
+    assert.ok(!safeTex.includes("\\textbackslash\\{"), "Plain text backslashes must never double-escape into \\textbackslash\\{");
     assert.ok(!safeTex.includes("\\input{/etc/passwd}"), "Disallowed TeX file primitives in math must be stripped");
     assert.ok(safeTex.includes("\\textit{decays}"), "Markdown *italic* must render to \\textit in TeX");
+    assert.ok(safeTex.includes("`and'"), "Paired straight single quotes must convert to proper TeX opening/closing quotes");
+    assert.ok(safeTex.includes("$(1, 5)$ instead"), "Missing space right after inline math must be auto-inserted");
+    assert.ok(safeTex.includes("2$\\times$2"), "2x2 dimensions must format with multiplication sign");
+    assert.ok(safeTex.includes("\\lvert -5 - 5\\rvert"), "Leading negative inside abs bars must use \\lvert...\\rvert for unary minus");
+    assert.ok(safeTex.includes("\\raggedright\\hyphenpenalty=10000\\exhyphenpenalty=10000"), "Hero banner and headings must suppress hyphenation");
+    assert.ok(safeTex.includes("Math 22\\\\[2pt]Sample Final Exam A Complete Tutorial"), "Long em-dash title must cleanly break onto line 2 without hyphenating Tutorial");
+    assert.ok(safeTex.includes("Problem as Given \\textperiodcentered\\ Page 2"), "Nested parenthetical filenames must be stripped from Problem as Given header");
+    assert.ok(safeTex.includes("\\leavevmode\\sffamily\\bfseries\\color{TutInk}"), "Colored p-columns must emit \\leavevmode so headers stay baseline-aligned");
+    assert.ok(safeTex.includes("\\midrule\\endfirsthead") && safeTex.includes("\\clearpage\n\\section*{Quick Answer Key}"), "Quick Answer Key must start on its own page with explicit \\endfirsthead to prevent ghost headers");
+    assert.ok(safeTex.includes("Shift $y = x^3$ left 3 units, then reflect across the $x$-axis;"), "Quick Answer Key must unwrap prose \\text{...} out of math mode cleanly without breaking $x$-axis");
+    assert.ok(safeTex.includes("\\newtcolorbox{CoachingBox}[1][Coaching Prompt]{enhanced,") && !safeTex.includes("\\newtcolorbox{CoachingBox}[1][Coaching Prompt]{breakable"), "CoachingBox and MistakeBox must stay unbreakable across page breaks");
     assert.ok(safeTex.includes("\\tcbuselibrary{breakable,skins}") && safeTex.includes("\\usepackage{needspace}"), "TeX preamble must load compact breakable/skins tcolorbox and needspace");
-    assert.ok(!safeTex.includes("Complete Solution Guid}"), "Running header must truncate at word boundary with ellipsis, never mid-word");
     assert.ok(safeTex.includes("\\pageref*{prob:p1}"), "Problem locator and Quick Answer Key must use clickable pageref");
     assert.ok(safeTex.includes("\\begin{axis}"), "Coordinate plot must render pgfplots block");
+
+    const unaryMinusTex = renderDisplayMathBlockTex("(a) 5; \\quad (b) 0; \\quad (c) -7; \\quad (d) 12; \\quad (e) -15; \\quad (f) 20");
+    assert.ok(unaryMinusTex.includes("(c) {-}7"), "Negative value right after subpart label must force unary minus spacing");
+
     // Escaped currency \$ inside inline math must stay within one math span without desynchronizing subsequent math
     const currencyTex = renderMixedProseToTex("Profit is $\\$25{,}000$ between $45 - \\frac{5\\sqrt{2}}{2}$ and $45 + \\frac{5\\sqrt{2}}{2}$.");
     assert.ok(currencyTex.includes("$\\$25{,}000$") && currencyTex.includes("$45 - \\frac{5\\sqrt{2}}{2}$"), "Escaped currency inside inline math must not desync math delimiters");

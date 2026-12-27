@@ -39,8 +39,10 @@ RUN apt-get update \
     '\usepackage{hyperref,bookmark}' \
     '\IfFontExistsTF{TeX Gyre Pagella}{\setmainfont{TeX Gyre Pagella}}{\setmainfont{DejaVu Serif}}' \
     '\begin{document}' \
-    '\begin{tcolorbox}[breakable,enhanced,title=Smoke]OK: $x^2+1 \implies x=\pm i$.\end{tcolorbox}' \
-    '\begin{tikzpicture}\begin{axis}[width=5cm,height=3cm]\addplot coordinates {(0,0) (1,1)};\end{axis}\end{tikzpicture}' \
+    '\begin{tcolorbox}[colback=black,colframe=black]\raggedright\hyphenpenalty=10000\exhyphenpenalty=10000{\sffamily\LARGE\bfseries\color{white}Math 22\\[2pt]Sample Final Exam A Complete Tutorial}\end{tcolorbox}' \
+    '\begin{longtable}{@{} >{\leavevmode\sffamily\bfseries\raggedright\arraybackslash}p{0.25\linewidth} p{0.65\linewidth} @{}}\toprule\multicolumn{1}{@{}l}{\textbf{Term}} & \textbf{Meaning} \\\midrule\endfirsthead\toprule\multicolumn{1}{@{}l}{\textbf{Term}} & \textbf{Meaning} \\\midrule\endhead Asymptote & Boundary $x=c$. \\\bottomrule\end{longtable}' \
+    '\begin{tcolorbox}[breakable,enhanced,title=Smoke]OK: $x^2+1 \implies x=\pm i$, $\lvert -5 - 5\rvert = 10$, $(c)\;{-}7$.\end{tcolorbox}' \
+    '\begin{center}\begin{minipage}{\linewidth}\centering\begin{tikzpicture}\begin{axis}[width=5cm,height=3cm,title={\textbf{Part (b): $y=\left(\tfrac{1}{4}\right)^x$}}]\addplot coordinates {(0,0) (1,1)};\addlegendentry{$y=-x+3$};\end{axis}\end{tikzpicture}\par\vspace{2pt}{\footnotesize Window $[-3,3] \times [-1,6]$.}\end{minipage}\end{center}' \
     '\end{document}' > /tmp/xelatex-smoke/tutorial.tex \
  && cd /tmp/xelatex-smoke \
  && openout_any=p openin_any=r xelatex -no-shell-escape -interaction=nonstopmode -halt-on-error tutorial.tex \
