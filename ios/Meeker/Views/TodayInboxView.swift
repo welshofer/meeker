@@ -518,7 +518,7 @@ struct TodayInboxView: View {
                 Text("\(due.count)").foregroundStyle(.secondary).font(.title3)
                 Spacer()
                 Button { quickAdd = NewPlanItem(date: day) } label: {
-                    Image(systemName: "plus").frame(width: 44, height: 44)
+                    Image(systemName: "plus").frame(width: 44, height: 44).contentShape(Rectangle())
                 }.accessibilityLabel("Add reminder for this day")
             }
             if due.isEmpty { Text("No reminders due.").foregroundStyle(.secondary) }
@@ -685,7 +685,7 @@ struct TodayInboxView: View {
                                     }
                                 }
                             } label: {
-                                Image(systemName: "arrow.up.arrow.down").frame(width: 44, height: 44)
+                                Image(systemName: "arrow.up.arrow.down").frame(width: 44, height: 44).contentShape(Rectangle())
                             }.accessibilityLabel("Sort and filter reminders")
                         }
                         if scope == .today { reminderDayOverview }
@@ -914,7 +914,7 @@ struct TodayInboxView: View {
                 Text(item.title).strikethrough().frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             }
             Menu { itemActions(item) } label: {
-                Image(systemName: "ellipsis").frame(width: 44, height: 44)
+                Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
             }.accessibilityLabel("More actions for \(item.title)")
         }.buttonStyle(.plain).contextMenu { itemActions(item) }
     }
@@ -1375,8 +1375,19 @@ private struct PlanHeading: View {
                 Text(title).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button(action: add) {
-                    Image(systemName: "plus").font(.title2.weight(.medium)).frame(width: 44, height: 44)
-                }.buttonStyle(.plain).accessibilityLabel(date == nil ? "New project" : "Add reminder or event")
+                    Image(systemName: "plus")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 36, height: 36)
+                        .background(.primary.opacity(0.08), in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .tint(.primary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+                .accessibilityLabel(date == nil ? "New project" : "Add reminder or event")
             }
             if let date { Text(date, format: .dateTime.weekday(.wide).month(.abbreviated).day()).font(.headline).foregroundStyle(.secondary) }
         }
@@ -1994,28 +2005,43 @@ private enum ProjectScope: String, CaseIterable {
     case failed = "Needs attention"
 }
 
+private struct ProjectsModalSheet: Identifiable {
+    enum Kind {
+        case composer
+        case importSource
+        case workspace(ProjectRequest)
+        case edit(ActionItem)
+        case share(URL)
+    }
+
+    let id = UUID()
+    let kind: Kind
+}
+
+private enum ProjectsModalFollowUp {
+    case importSource
+    case openProject(ActionItem)
+    case deleteProject(ActionItem)
+}
+
 struct ProjectsView: View {
     @Bindable var model: MeekerAppModel
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var query = ""
     @State private var scope = ProjectScope.all
-    @State private var adding = false
-    @State private var importing = false
-    @State private var importAfterAdd = false
-    @State private var pendingProject: ActionItem?
-    @State private var workspace: ProjectRequest?
-    @State private var editing: ActionItem?
-    @State private var deleteAfterEdit: ActionItem?
+    @State private var activeSheet: ProjectsModalSheet?
+    @State private var macWorkspace: ProjectRequest?
+    @State private var pendingModalFollowUp = PendingModalTransition<ProjectsModalFollowUp>()
     @State private var deleting: ActionItem?
-    @State private var share: IdentifiableURL?
     @State private var exporting: String?
 
     private var projects: [ActionItem] {
         model.actionItems.filter { item in
             guard item.kind == .searchQuery && item.status != .dismissed && item.status != .undone else { return false }
             return item.status != .pending || item.isAnyBackgroundJobActive || item.hasCompletedWhitePaper ||
-                item.hasCompletedInfographic || item.hasCompletedGoogleSheet || item.hasCompletedGoogleSlides ||
-                item.hasCompletedVideo || item.condensedAnswer?.isEmpty == false || item.detailedAnswer?.isEmpty == false
+                item.hasCompletedTutorial || item.hasCompletedInfographic || item.hasCompletedGoogleSheet ||
+                item.hasCompletedGoogleSlides || item.hasCompletedVideo || item.condensedAnswer?.isEmpty == false ||
+                item.detailedAnswer?.isEmpty == false
         }.sorted { $0.updatedAt > $1.updatedAt }
     }
 
@@ -2025,6 +2051,46 @@ struct ProjectsView: View {
         case .running: return item.isAnyBackgroundJobActive
         case .ready: return !item.isAnyBackgroundJobActive && item.status != .failed
         case .failed: return item.status == .failed
+        }
+    }
+
+    private func presentComposer() {
+        activeSheet = ProjectsModalSheet(kind: .composer)
+    }
+
+    private func presentImportSource() {
+        activeSheet = ProjectsModalSheet(kind: .importSource)
+    }
+
+    private func presentWorkspace(_ request: ProjectRequest) {
+        if MeekerPlatform.isMac {
+            macWorkspace = request
+        } else {
+            activeSheet = ProjectsModalSheet(kind: .workspace(request))
+        }
+    }
+
+    private func presentEdit(_ item: ActionItem) {
+        activeSheet = ProjectsModalSheet(kind: .edit(item))
+    }
+
+    private func presentShare(_ url: URL) {
+        activeSheet = ProjectsModalSheet(kind: .share(url))
+    }
+
+    private func handleModalDismiss() {
+        guard let next = pendingModalFollowUp.consume() else { return }
+        switch next {
+        case .importSource:
+            presentImportSource()
+        case .openProject(let item):
+            if item.status == .pending && !item.isAnyBackgroundJobActive {
+                model.reviewInCapture(item)
+            } else {
+                presentWorkspace(ProjectRequest(item: item))
+            }
+        case .deleteProject(let item):
+            deleting = item
         }
     }
 
@@ -2040,7 +2106,7 @@ struct ProjectsView: View {
                         library(layout: layout)
                     }
                     .padding(.horizontal, layout.horizontalPadding)
-                    .padding(.top, layout.usesWideHeader ? 16 : 10)
+                    .padding(.top, 16)
                     .padding(.bottom, 32)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -2050,40 +2116,46 @@ struct ProjectsView: View {
             }
             .toolbar(.hidden, for: .navigationBar)
         }
-        .sheet(isPresented: $adding, onDismiss: {
-            if importAfterAdd { importAfterAdd = false; importing = true }
-            else { openPendingProject() }
-        }) {
-            ProjectComposer(model: model, onImport: { importAfterAdd = true }, onCreate: { pendingProject = $0 })
+        .sheet(item: $activeSheet, onDismiss: handleModalDismiss) { sheet in
+            switch sheet.kind {
+            case .composer:
+                ProjectComposer(
+                    model: model,
+                    onImport: { pendingModalFollowUp.schedule(.importSource) },
+                    onCreate: { pendingModalFollowUp.schedule(.openProject($0)) }
+                )
+            case .importSource:
+                ImportSourceSheet(
+                    model: model,
+                    onImportedNewItem: { pendingModalFollowUp.schedule(.openProject($0)) }
+                )
+            case .workspace(let request):
+                ResearchReportSheet(item: request.item, initialLaunch: request.launch) { depth in
+                    await model.rerunResearch(request.item, depth: depth)
+                }
+                .environment(model)
+                .modifier(WorkspaceStyle())
+                .presentationSizing(.page)
+            case .edit(let item):
+                EditActionSheet(
+                    item: item,
+                    onSave: { model.saveEditedAction($0) },
+                    onDelete: { pendingModalFollowUp.schedule(.deleteProject(item)) }
+                )
+            case .share(let url):
+                PDFActivityShareSheet(url: url)
+            }
         }
-        .sheet(isPresented: $importing, onDismiss: openPendingProject) {
-            ImportSourceSheet(model: model, onImportedNewItem: { pendingProject = $0 })
-        }
-        .projectWorkspacePresentation(item: $workspace) { request in
+        .fullScreenCover(item: $macWorkspace) { request in
             ResearchReportSheet(item: request.item, initialLaunch: request.launch) { depth in
                 await model.rerunResearch(request.item, depth: depth)
-            }.environment(model)
+            }
+            .environment(model)
+            .modifier(WorkspaceStyle())
         }
-        .sheet(item: $editing, onDismiss: {
-            deleting = deleteAfterEdit
-            deleteAfterEdit = nil
-        }) { item in
-            EditActionSheet(item: item, onSave: { model.saveEditedAction($0) }, onDelete: { deleteAfterEdit = item })
-        }
-        .sheet(item: $share) { PDFActivityShareSheet(url: $0.url) }
         .confirmationDialog("Delete “\(deleting?.title ?? "")”?", isPresented: isShowing($deleting), titleVisibility: .visible, presenting: deleting) { item in
             Button("Delete project", role: .destructive) { model.dismissAction(item) }
             Button("Cancel", role: .cancel) {}
-        }
-    }
-
-    private func openPendingProject() {
-        guard let pendingProject else { return }
-        self.pendingProject = nil
-        if pendingProject.status == .pending && !pendingProject.isAnyBackgroundJobActive {
-            model.reviewInCapture(pendingProject)
-        } else {
-            workspace = ProjectRequest(item: pendingProject)
         }
     }
 
@@ -2118,7 +2190,7 @@ struct ProjectsView: View {
     @ViewBuilder
     private func libraryActionsMenu(visible: [ActionItem], wide: Bool) -> some View {
         Menu {
-            Button("Import a source", systemImage: "square.and.arrow.down") { importing = true }
+            Button("Import a source", systemImage: "square.and.arrow.down") { presentImportSource() }
             Button("Export projects as Markdown", systemImage: "square.and.arrow.up") { exportLibrary(visible) }
                 .disabled(visible.isEmpty)
         } label: {
@@ -2167,19 +2239,21 @@ struct ProjectsView: View {
                     .frame(width: layout.searchFieldWidth)
                 scopeFilterMenu(wide: true)
                 libraryActionsMenu(visible: visible, wide: true)
-                Button { adding = true } label: {
+                Button { presentComposer() } label: {
                     Label("New project", systemImage: "plus")
                         .font(.subheadline.weight(.semibold))
                         .padding(.horizontal, 13)
                         .frame(height: 40)
                         .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .foregroundStyle(MeekerTheme.onAccent)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .accessibilityLabel("New project")
             }
         } else {
-            PlanHeading("Projects") { adding = true }
+            PlanHeading("Projects") { presentComposer() }
             SearchBox(query: $query, hint: "Search projects")
             HStack {
                 Text(scope == .all ? (query.isEmpty ? "Recent" : "Projects") : scope.rawValue)
@@ -2197,8 +2271,8 @@ struct ProjectsView: View {
                 } description: {
                     Text("Research a question or bring in a source to get started.")
                 } actions: {
-                    Button("New project") { adding = true }.buttonStyle(.borderedProminent)
-                    Button("Import a source") { importing = true }
+                    Button("New project") { presentComposer() }.buttonStyle(.borderedProminent)
+                    Button("Import a source") { presentImportSource() }
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.top, layout.usesWideHeader ? 48 : 16)
@@ -2321,7 +2395,7 @@ struct ProjectsView: View {
         return Group {
             if layout.usesHorizontalHero {
                 HStack(spacing: 0) {
-                    Button { workspace = ProjectRequest(item: item) } label: {
+                    Button { presentWorkspace(ProjectRequest(item: item)) } label: {
                         ProjectCover(
                             model: model,
                             file: cover ?? files.first,
@@ -2339,7 +2413,7 @@ struct ProjectsView: View {
 
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(alignment: .top, spacing: 12) {
-                            Button { workspace = ProjectRequest(item: item) } label: {
+                            Button { presentWorkspace(ProjectRequest(item: item)) } label: {
                                 VStack(alignment: .leading, spacing: 8) {
                                     Text(MathMLRenderer.prettyPlainText(for: item.title))
                                         .font(.title2.bold())
@@ -2427,7 +2501,7 @@ struct ProjectsView: View {
                 }
             } else {
                 VStack(alignment: .leading, spacing: 0) {
-                    Button { workspace = ProjectRequest(item: item) } label: {
+                    Button { presentWorkspace(ProjectRequest(item: item)) } label: {
                         ProjectCover(
                             model: model,
                             file: cover ?? files.first,
@@ -2443,7 +2517,7 @@ struct ProjectsView: View {
                     .accessibilityHidden(true)
 
                     HStack(alignment: .center, spacing: 12) {
-                        Button { workspace = ProjectRequest(item: item) } label: {
+                        Button { presentWorkspace(ProjectRequest(item: item)) } label: {
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(MathMLRenderer.prettyPlainText(for: item.title))
                                     .font(.title3.bold())
@@ -2514,7 +2588,7 @@ struct ProjectsView: View {
         }.prefix(3))
 
         return VStack(alignment: .leading, spacing: 0) {
-            Button { workspace = ProjectRequest(item: item) } label: {
+            Button { presentWorkspace(ProjectRequest(item: item)) } label: {
                 VStack(alignment: .leading, spacing: 0) {
                     ProjectCover(
                         model: model,
@@ -2599,9 +2673,9 @@ struct ProjectsView: View {
         if item.status == .failed {
             Button("Retry", systemImage: "arrow.clockwise") { Task { await model.approveAction(item) } }
         }
-        Button("Open project", systemImage: "folder") { workspace = ProjectRequest(item: item) }
-        Button("Create in Studio", systemImage: "sparkles") { workspace = ProjectRequest(item: item, launch: .tab(.studio)) }
-        Button("Edit", systemImage: "pencil") { editing = item }
+        Button("Open project", systemImage: "folder") { presentWorkspace(ProjectRequest(item: item)) }
+        Button("Create in Studio", systemImage: "sparkles") { presentWorkspace(ProjectRequest(item: item, launch: .tab(.studio))) }
+        Button("Edit", systemImage: "pencil") { presentEdit(item) }
         Button("Duplicate in Capture", systemImage: "plus.square.on.square") {
             let oldIDs = Set(model.actionItems.map(\.id))
             model.duplicateAction(item)
@@ -2612,7 +2686,7 @@ struct ProjectsView: View {
             exporting = item.id
             Task {
                 defer { exporting = nil }
-                if let url = await model.exportQuickPDFForActionItem(item) { share = IdentifiableURL(url: url) }
+                if let url = await model.exportQuickPDFForActionItem(item) { presentShare(url) }
             }
         }.disabled(exporting != nil)
         Button("Delete project", systemImage: "trash", role: .destructive) { deleting = item }
@@ -2622,7 +2696,7 @@ struct ProjectsView: View {
         let content = ResearchMarkdownHTMLConverter.formatResearchCompendium(items: items)
         do {
             let url = try TemporaryExport.write(Data(content.utf8), filename: "Meeker-Research-Library.md")
-            share = IdentifiableURL(url: url)
+            presentShare(url)
         } catch { model.showToast(error.localizedDescription) }
     }
 }

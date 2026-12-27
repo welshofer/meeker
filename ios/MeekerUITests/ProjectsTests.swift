@@ -27,6 +27,57 @@ final class ProjectsTests: XCTestCase {
         row.tap()
     }
 
+    func testProjectsPlusButtonOpensComposer() {
+        app.tapMeekerTab("Projects")
+
+        let addButton = app.buttons["New project"].firstMatch
+        XCTAssertTrue(addButton.waitForExistence(timeout: 6), app.debugDescription)
+        XCTAssertTrue(addButton.isHittable, "Add button not hittable: frame=\(addButton.frame)\n\(app.debugDescription)")
+        XCTAssertGreaterThanOrEqual(addButton.frame.width, 44, "Projects + button hit width must be >= 44pt, got \(addButton.frame)")
+        XCTAssertGreaterThanOrEqual(addButton.frame.height, 44, "Projects + button hit height must be >= 44pt, got \(addButton.frame)")
+
+        // 1. Tap near the left edge of the 44x44 touch target (outside the inner glyph)
+        let composerNav = app.navigationBars["New project"].firstMatch
+        addButton.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.5)).tap()
+        XCTAssertTrue(composerNav.waitForExistence(timeout: 4), "Left-edge tap (0.1, 0.5) on frame=\(addButton.frame) did not open New project composer.\n\(app.debugDescription)")
+        XCTAssertTrue(app.buttons["Import a source"].waitForExistence(timeout: 5))
+        composerNav.buttons["Cancel"].tap()
+        XCTAssertTrue(composerNav.waitForNonExistence(timeout: 5))
+
+        // 2. Open a project workspace sheet and dismiss it, then tap the bottom-right corner of +
+        let row = app.buttons.matching(NSPredicate(
+            format: "label CONTAINS %@ AND NOT (label BEGINSWITH %@)", "Kelp recovery", "Actions for"
+        )).firstMatch
+        if row.waitForExistence(timeout: 3) {
+            row.tap()
+            let closeBtn = app.buttons["Close"].firstMatch.exists ? app.buttons["Close"].firstMatch : app.buttons["Done"].firstMatch
+            if closeBtn.waitForExistence(timeout: 4) {
+                closeBtn.tap()
+            } else {
+                app.swipeDown(velocity: .fast)
+            }
+            XCTAssertTrue(addButton.waitForExistence(timeout: 5))
+            addButton.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.9)).tap()
+            XCTAssertTrue(composerNav.waitForExistence(timeout: 4), "After closing project workspace, tapping + did not open composer! frame=\(addButton.frame)\n\(app.debugDescription)")
+            composerNav.buttons["Cancel"].tap()
+            XCTAssertTrue(composerNav.waitForNonExistence(timeout: 5))
+        }
+
+        // 3. Chained transition: + -> Import a source -> Import source sheet -> Cancel -> + again
+        addButton.tap()
+        XCTAssertTrue(composerNav.waitForExistence(timeout: 4), "Third tap on + failed!")
+        app.buttons["Import a source"].tap()
+        let importNav = app.navigationBars["Import source"].firstMatch
+        XCTAssertTrue(importNav.waitForExistence(timeout: 5), "Import source sheet did not appear after tapping Import a source in composer!\n\(app.debugDescription)")
+        importNav.buttons["Cancel"].tap()
+        XCTAssertTrue(importNav.waitForNonExistence(timeout: 5))
+
+        addButton.tap()
+        XCTAssertTrue(composerNav.waitForExistence(timeout: 4), "After closing Import source sheet, tapping + did not open composer!\n\(app.debugDescription)")
+        composerNav.buttons["Cancel"].tap()
+        XCTAssertTrue(composerNav.waitForNonExistence(timeout: 5))
+    }
+
     func testImmersivePodcastStudio() {
         openKelpProject()
         XCTAssertTrue(app.buttons["Studio"].waitForExistence(timeout: 5))
