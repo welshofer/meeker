@@ -166,6 +166,7 @@ import {
   getAllowedTutorialAssetIds,
   getTutorialVariant,
   renderStoredTutorialHtml,
+  retypesetTutorialVariant,
 } from "./services/tutorial-studio";
 import {
   SourceIngestionError,
@@ -2892,10 +2893,49 @@ api.get("/research/reports/:reportId/tutorial/pdf", asyncHandler(async (req, res
   const wantDownload = req.query.download === "1" || req.query.download === "true";
   await streamAssetDescriptor(req, res, descriptor, {
     defaultMimeType: "application/pdf",
-    cacheControl: "private, max-age=604800, immutable",
+    cacheControl: "private, no-cache",
     disposition: wantDownload ? "attachment" : "inline",
     extraHeaders: { "X-Content-Type-Options": "nosniff" },
   });
+}));
+
+const RetypesetTutorialSchema = z.object({
+  variantId: z.string().max(64).optional(),
+  learnerName: z.string().max(64).optional(),
+  coachingMode: z.enum(["tutor", "self_study"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
+  visualThemeId: z.string().max(64).optional(),
+  visualTheme: z.string().max(64).optional(),
+});
+
+api.post("/research/reports/:reportId/tutorial/retypeset", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(RetypesetTutorialSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const out = await retypesetTutorialVariant({
+      store,
+      userId,
+      reportId,
+      variantId: data.variantId,
+      ...(data.learnerName !== undefined ? { learnerName: data.learnerName } : {}),
+      ...(data.coachingMode ? { coachingMode: data.coachingMode } : {}),
+      ...(data.style ? { style: data.style } : {}),
+      ...(data.visualThemeId || data.visualTheme ? { visualThemeId: data.visualThemeId || data.visualTheme } : {}),
+    });
+    res.status(200).json({
+      ok: true,
+      report: out.report,
+      variant: out.variant,
+      retypesetMs: out.retypesetMs,
+    });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not re-typeset tutorial");
+    console.warn(`[tutorial-studio] Re-typeset failed for ${reportId} (user=${userId}):`, msg);
+    const status = /not found|not been generated/i.test(msg) ? 404 : /not available|malformed/i.test(msg) ? 400 : 500;
+    res.status(status).json({ error: msg });
+  }
 }));
 
 api.get("/research/reports/:reportId/tutorial/tex", asyncHandler(async (req, res) => {
@@ -2921,7 +2961,7 @@ api.get("/research/reports/:reportId/tutorial/tex", asyncHandler(async (req, res
   }
   await streamAssetDescriptor(req, res, descriptor, {
     defaultMimeType: "text/plain; charset=utf-8",
-    cacheControl: "private, max-age=604800, immutable",
+    cacheControl: "private, no-cache",
     disposition: "attachment",
     extraHeaders: { "X-Content-Type-Options": "nosniff" },
   });

@@ -1384,6 +1384,18 @@ public struct TutorialDriveExportResponse: Codable, Sendable {
     }
 }
 
+public struct TutorialRetypesetResponse: Codable, Sendable {
+    public let report: WhitePaperReport
+    public let variant: TutorialVariant
+    public let retypesetMs: Int?
+
+    public init(report: WhitePaperReport, variant: TutorialVariant, retypesetMs: Int? = nil) {
+        self.report = report
+        self.variant = variant
+        self.retypesetMs = retypesetMs
+    }
+}
+
 public struct ParallaxStoryGenerateResponse: Codable, Sendable {
     public let report: WhitePaperReport
     public let status: String

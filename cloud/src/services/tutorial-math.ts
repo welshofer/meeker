@@ -640,8 +640,8 @@ function renderUnwrappedPlotSegmentToTex(segment: string): string {
   // Recognize bare LaTeX equations/commands and clean ASCII algebraic tokens that lack $...$
   const tokenRe = new RegExp(
     [
-      // Full equation containing a bare LaTeX command (e.g. "y = \left(\dfrac{1}{4}\right)^x", "y = \dfrac{1}{x - 1} - 3", "y = \log_{1/4}(x)")
-      "(?:\\b[a-zA-Z](?:\\([a-zA-Z]\\))?\\s*=\\s*[^,;.\n]*\\\\(?:left|d?frac|t?frac|log|ln|sqrt|sin|cos|tan)[^,;.\n]*?(?=\\s+(?:with|and|from|for|showing|where|shifted|on)\\b|[.,;]|$))",
+      // Full equation containing a bare LaTeX command (e.g. "y = \left(\dfrac{1}{4}\right)^x", "y = \dfrac{1}{x - 1} - 3", "y = \log_{1/4}(x)", "x = \pi/2")
+      "(?:\\b[a-zA-Z](?:\\([a-zA-Z]\\))?\\s*=\\s*[^,;.\n]*\\\\(?:left|d?frac|t?frac|log|ln|sqrt|sin|cos|tan|pi)[^,;.\n]*?(?=\\s+(?:with|and|from|for|showing|where|shifted|on)\\b|[.,;]|$))",
       // Bare LaTeX fraction, log, sqrt, or \left...\right
       "(?:\\\\left\\([^\\n]*?\\\\right\\)(?:\\^\\{[^}]+\\}|\\^[a-zA-Z0-9+-]+)?)",
       "(?:\\\\(?:d?frac|t?frac)\\{[^{}]+\\}\\{[^{}]+\\})",
@@ -1602,13 +1602,15 @@ const LATEX_SYMBOLS: Record<string, string> = {
   sigma: "σ", tau: "τ", upsilon: "υ", phi: "φ", varphi: "φ", chi: "χ", psi: "ψ", omega: "ω",
   Gamma: "Γ", Delta: "Δ", Theta: "Θ", Lambda: "Λ", Xi: "Ξ", Pi: "Π", Sigma: "Σ", Phi: "Φ", Psi: "Ψ", Omega: "Ω",
   pm: "±", mp: "∓", times: "×", cdot: "·", div: "÷", ast: "∗", star: "⋆", bullet: "•",
-  le: "≤", leq: "≤", ge: "≥", geq: "≥", ne: "≠", neq: "≠", approx: "≈", equiv: "≡", sim: "∼", simeq: "≃", cong: "≅",
+  le: "≤", leq: "≤", ge: "≥", geq: "≥", nleq: "≰", ngeq: "≱", ne: "≠", neq: "≠", approx: "≈", equiv: "≡", sim: "∼", simeq: "≃", cong: "≅",
   propto: "∝", infty: "∞", partial: "∂", nabla: "∇", forall: "∀", exists: "∃",
   in: "∈", notin: "∉", subset: "⊂", subseteq: "⊆", supset: "⊃", supseteq: "⊇",
   cup: "∪", cap: "∩", setminus: "∖", emptyset: "∅", varnothing: "∅",
   mid: "∣", parallel: "∥", perp: "⊥", angle: "∠", triangle: "△",
-  neg: "¬", land: "∧", lor: "∨", oplus: "⊕", otimes: "⊗",
-  to: "→", rightarrow: "→", leftarrow: "←", longrightarrow: "⟶", longleftarrow: "⟵",
+  lvert: "|", rvert: "|", lVert: "‖", rVert: "‖", vert: "|", Vert: "‖",
+  lfloor: "⌊", rfloor: "⌋", lceil: "⌈", rceil: "⌉", langle: "⟨", rangle: "⟩",
+  neg: "¬", land: "∧", lor: "∨", oplus: "⊕", otimes: "⊗", bmod: "mod", checkmark: "✓",
+  to: "→", rightarrow: "→", leftarrow: "←", uparrow: "↑", downarrow: "↓", longrightarrow: "⟶", longleftarrow: "⟵",
   Rightarrow: "⇒", Leftarrow: "⇐", implies: "⇒", impliedby: "⇐",
   Longrightarrow: "⟹", Longleftarrow: "⟸", iff: "⇔", Leftrightarrow: "⇔", Longleftrightarrow: "⟺",
   mapsto: "↦", longmapsto: "⟼", therefore: "∴", because: "∵", deg: "°", circ: "∘",
@@ -1882,6 +1884,37 @@ function renderLatexInnerToMathML(raw: string): string {
         pushNode(`<mover accent="true"><mrow>${renderLatexInnerToMathML(arg.content)}</mrow><mo>→</mo></mover>`, "atom");
         continue;
       }
+      if (cmd === "hat" || cmd === "widehat") {
+        const arg = readBracedArg(s, i);
+        i = arg.next;
+        pushNode(`<mover accent="true"><mrow>${renderLatexInnerToMathML(arg.content)}</mrow><mo>^</mo></mover>`, "atom");
+        continue;
+      }
+      if (cmd === "tilde" || cmd === "widetilde") {
+        const arg = readBracedArg(s, i);
+        i = arg.next;
+        pushNode(`<mover accent="true"><mrow>${renderLatexInnerToMathML(arg.content)}</mrow><mo>~</mo></mover>`, "atom");
+        continue;
+      }
+      if (cmd === "dot" || cmd === "ddot") {
+        const arg = readBracedArg(s, i);
+        i = arg.next;
+        pushNode(`<mover accent="true"><mrow>${renderLatexInnerToMathML(arg.content)}</mrow><mo>${cmd === "ddot" ? "¨" : "˙"}</mo></mover>`, "atom");
+        continue;
+      }
+      if (cmd === "binom" || cmd === "dbinom" || cmd === "tbinom") {
+        const top = readBracedArg(s, i);
+        const bot = readBracedArg(s, top.next);
+        i = bot.next;
+        pushNode(`<mrow><mo stretchy="true">(</mo><mfrac linethickness="0"><mrow>${renderLatexInnerToMathML(top.content)}</mrow><mrow>${renderLatexInnerToMathML(bot.content)}</mrow></mfrac><mo stretchy="true">)</mo></mrow>`, "atom");
+        continue;
+      }
+      if (cmd === "pmod") {
+        const arg = readBracedArg(s, i);
+        i = arg.next;
+        pushNode(`<mrow><mspace width="0.4em"/><mo stretchy="false">(</mo><mi mathvariant="normal">mod</mi><mspace width="0.25em"/>${renderLatexInnerToMathML(arg.content)}<mo stretchy="false">)</mo></mrow>`, "atom");
+        continue;
+      }
       // Scoped \left ... \right wrapped in its own <mrow> so delimiters NEVER stretch to sibling cases/matrices!
       if (cmd === "left") {
         const delim = readDelimiterToken(s, i);
@@ -1924,9 +1957,11 @@ function renderLatexInnerToMathML(raw: string): string {
         }
         continue;
       }
-      if (cmd === "sum" || cmd === "prod" || cmd === "int") {
-        const opChar = cmd === "sum" ? "∑" : cmd === "prod" ? "∏" : "∫";
-        pushNode(`<mo largeop="true">${opChar}</mo>`, "op");
+      if (cmd === "sum" || cmd === "prod" || cmd === "int" || cmd === "iint" || cmd === "iiint" || cmd === "oint") {
+        const opMap: Record<string, string> = {
+          sum: "∑", prod: "∏", int: "∫", iint: "∬", iiint: "∭", oint: "∮",
+        };
+        pushNode(`<mo largeop="true">${opMap[cmd]}</mo>`, "op");
         continue;
       }
       if (LATEX_OPERATORS.has(cmd)) {
@@ -2335,6 +2370,14 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
 
   const bareLogPlotTex = escapeTexPlotText("Part (c): y = \\log_{1/4}(x) on [-1, 6] \\times [-3, 3]");
   assert.ok(bareLogPlotTex.includes("$y = \\log_{1/4}(x)$") && bareLogPlotTex.includes("$\\times$") && !bareLogPlotTex.includes("\\textbackslash"), "Bare \\log and \\times in plot text must convert cleanly to math mode");
+
+  // Multi-subject MathML & Trig/Calculus/Physics/CS stress assertions:
+  const calcMl = renderLatexToMathML("\\int_{0}^{\\pi} \\sin(x)\\,dx = 2, \\quad \\lim_{x \\to 0} \\frac{\\sin x}{x} = 1, \\quad \\oint_C \\vec{F} \\cdot d\\vec{r}", true);
+  assert.ok(calcMl.includes("∫") && calcMl.includes("∮") && calcMl.includes("→"), "Calculus & Physics integrals/vectors must render cleanly in MathML");
+  const physCsMl = renderLatexToMathML("\\vec{a} = \\ddot{x}\\hat{i}, \\quad \\lfloor n/2 \\rfloor + \\lceil \\log_2 n \\rceil + \\binom{n}{k} + \\lvert -5 - 5\\rvert", true);
+  assert.ok(physCsMl.includes("¨") && physCsMl.includes("^") && physCsMl.includes("⌊") && physCsMl.includes("⌈") && physCsMl.includes('linethickness="0"') && !physCsMl.includes(">lvert<"), "Physics hats/ddots and CS floor/ceil/binom/lvert must render natively in MathML");
+  const trigAsymptoteTex = escapeTexPlotText("VA x = \\pi/2");
+  assert.ok(trigAsymptoteTex.includes("$x = \\pi/2$"), "Trig asymptote label with \\pi must render as clean math");
 
   console.log("tutorial-math self-check ✓");
 }
