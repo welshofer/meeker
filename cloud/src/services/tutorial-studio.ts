@@ -297,6 +297,107 @@ function subjectDisplayLabel(subject: Exclude<TutorialSubject, "auto">): string 
   }
 }
 
+function subjectCopyLabels(subject: Exclude<TutorialSubject, "auto">): {
+  answerBoxTitle: string;
+  answerBoxTitleTex: string;
+  entrySyntaxLabel: string;
+  quickKeyTitle: string;
+  quickKeyCol1: string;
+  quickKeyCol2: string;
+  quickKeyCol3: string;
+  methodHeading: string;
+  methodHeadingTex: string;
+} {
+  switch (subject) {
+    case "coding":
+      return {
+        answerBoxTitle: "Verified Solution & Complexity",
+        answerBoxTitleTex: "Verified Solution \\& Complexity",
+        entrySyntaxLabel: "Reference signature / output:",
+        quickKeyTitle: "Quick Solution & Complexity Key",
+        quickKeyCol1: "Problem",
+        quickKeyCol2: "Verified Solution",
+        quickKeyCol3: "Output / Complexity",
+        methodHeading: "Algorithm Strategy & Invariant",
+        methodHeadingTex: "Algorithm Strategy \\& Invariant",
+      };
+    case "humanities":
+      return {
+        answerBoxTitle: "Model Response & Key Takeaways",
+        answerBoxTitleTex: "Model Response \\& Key Takeaways",
+        entrySyntaxLabel: "Key thesis / citation:",
+        quickKeyTitle: "Quick Study Summary",
+        quickKeyCol1: "Prompt",
+        quickKeyCol2: "Core Takeaway",
+        quickKeyCol3: "Key Terms / Evidence",
+        methodHeading: "Analytical Lens & Approach",
+        methodHeadingTex: "Analytical Lens \\& Approach",
+      };
+    case "stem":
+    case "math":
+    default:
+      return {
+        answerBoxTitle: "Answer & What to Enter",
+        answerBoxTitleTex: "Answer \\& What to Enter",
+        entrySyntaxLabel: "Homework entry syntax:",
+        quickKeyTitle: "Quick Answer Key",
+        quickKeyCol1: "Problem",
+        quickKeyCol2: "Exact Answer",
+        quickKeyCol3: "Plain-Text Entry",
+        methodHeading: "What We Need & Why This Method",
+        methodHeadingTex: "What We Need \\& Why This Method",
+      };
+  }
+}
+
+/**
+ * Formats source code snippets safely for XeLaTeX monospace boxes:
+ * - Single-pass TeX special escaping (never turns <= into math, never converts straight quotes or 2x2)
+ * - Breaks TeX ligatures (--, <<, >>, ``, '') so operators like i-- stay literal
+ * - Preserves exact leading and consecutive indentation spaces via ~
+ * - Emits \mbox{} on blank lines so consecutive newlines never trigger "! There's no line here to end."
+ */
+function formatCodeSnippetToTex(raw: string): string {
+  const lines = String(raw || "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+    .split("\n");
+
+  return lines
+    .map(line => {
+      if (!line.trim()) return "\\mbox{}";
+      let escaped = line.replace(/[\\#$%&_{}^~]/g, ch => {
+        switch (ch) {
+          case "\\": return "\\textbackslash{}";
+          case "#": return "\\#";
+          case "$": return "\\$";
+          case "%": return "\\%";
+          case "&": return "\\&";
+          case "_": return "\\_";
+          case "{": return "\\{";
+          case "}": return "\\}";
+          case "^": return "\\textasciicircum{}";
+          case "~": return "\\textasciitilde{}";
+          default: return ch;
+        }
+      });
+      // Break TeX ligatures so code operators (--, <<, >>, ``, '') stay exact
+      escaped = escaped
+        .replace(/--/g, "-{}-")
+        .replace(/<</g, "<{}<")
+        .replace(/>>/g, ">{}>")
+        .replace(/``/g, "`{}`")
+        .replace(/''/g, "'{}'")
+        .replace(/\t/g, "    ");
+      // Preserve leading indentation and consecutive spaces in monospace lines
+      escaped = escaped
+        .replace(/^ +/, m => "~".repeat(m.length))
+        .replace(/ {2,}/g, m => ` ${"~".repeat(m.length - 1)}`);
+      return escaped;
+    })
+    .join("\\\\\n");
+}
+
 // ---- 3. Hardened TeX Sanitizer & Deterministic XeLaTeX Compiler ------------
 
 // Disallow dangerous TeX file/shell/macro-redefinition primitives inside math spans.
@@ -692,6 +793,7 @@ export function renderTutorialGuideToTex(
   const plainMath = Boolean(opts?.plainFallbackMath);
   const learner = guide.learnerName;
   const isTutorMode = guide.coachingMode === "tutor";
+  const labels = subjectCopyLabels(guide.subject);
   const askHeading = isTutorMode
     ? (learner ? `Ask ${learner}` : "Ask the Student")
     : "Pause \\& Try";
@@ -887,12 +989,12 @@ export function renderTutorialGuideToTex(
     tex.push(`\\begin{SourceBox}[${sourceHeader}]`);
     tex.push(renderMixedProseToTex(prob.statement, { plainFallbackMath: plainMath }));
     if (prob.unreadableWarning) {
-      tex.push(`\\par\\vspace{4pt}{\\footnotesize\\bfseries\\color{TutSecondary}Source visibility note: ${escapePlainTexText(prob.unreadableWarning)}}`);
+      tex.push(`\\par\\vspace{4pt}{\\footnotesize\\bfseries\\color{TutSecondary}Source visibility note: ${renderMixedProseToTex(prob.unreadableWarning, { plainFallbackMath: plainMath, compactInlineFractions: true })}}`);
     }
     tex.push("\\end{SourceBox}");
 
     if (prob.methodChoice) {
-      tex.push("\\subsection*{What We Need \\& Why This Method}");
+      tex.push(`\\subsection*{${labels.methodHeadingTex}}`);
       tex.push(renderMixedProseToTex(prob.methodChoice, { plainFallbackMath: plainMath }));
     }
 
@@ -904,33 +1006,54 @@ export function renderTutorialGuideToTex(
         tex.push(renderDisplayMathBlockTex(step.mathLatex, plainMath));
       }
       if (step.codeSnippet) {
-        tex.push("\\begin{tcolorbox}[colback=TutPale!45, colframe=TutBorder, boxrule=0.5pt, arc=2pt, left=8pt, right=8pt, top=5pt, bottom=5pt]");
-        tex.push(`{\\ttfamily\\footnotesize ${escapePlainTexText(step.codeSnippet).replace(/\n/g, "\\\\\n")}}`);
+        tex.push("\\begin{tcolorbox}[breakable, enhanced, colback=TutPale!45, colframe=TutBorder, boxrule=0.5pt, arc=2pt, left=8pt, right=8pt, top=5pt, bottom=5pt]");
+        tex.push(`{\\ttfamily\\footnotesize\\raggedright ${formatCodeSnippetToTex(step.codeSnippet)}}`);
         tex.push("\\end{tcolorbox}");
       }
     }
 
-    // Optional structured data / sign / trace table (extra row stretch for tall fractions + atomic minipage for compact tables)
+    // Optional structured data / sign / trace / evidence table (auto-wraps wide CS/Humanities tables via tabularx!)
     if (prob.table && prob.table.headers.length > 0 && prob.table.rows.length > 0) {
       const cols = Math.min(6, prob.table.headers.length);
-      const colSpec = Array.from({ length: cols }, () => "l").join(" ");
+      const maxColLens = Array.from({ length: cols }, (_, cIdx) => {
+        const headerLen = String(prob.table!.headers[cIdx] ?? "").replace(/\$[^$]*\$/g, "xxxx").length;
+        const bodyMax = prob.table!.rows.reduce((mx, row) => {
+          const cellLen = String(row[cIdx] ?? "").replace(/\$[^$]*\$/g, "xxxx").length;
+          return Math.max(mx, cellLen);
+        }, 0);
+        return Math.max(headerLen, bodyMax);
+      });
+      const totalEstimatedChars = maxColLens.reduce((a, b) => a + b, 0);
+      const useWrappingTabularX = totalEstimatedChars > 74;
       const wrapAtomic = prob.table.rows.length <= 12;
+
       tex.push("\\begin{center}");
       if (wrapAtomic) tex.push("\\begin{minipage}{\\linewidth}\\centering");
       tex.push("\\renewcommand{\\arraystretch}{1.42}");
       if (prob.table.caption) {
         tex.push(`{\\small\\bfseries\\color{TutInk}${renderMixedProseToTex(prob.table.caption, { plainFallbackMath: plainMath, compactInlineFractions: true })}}\\par\\vspace{4pt}`);
       }
-      tex.push(`\\begin{tabular}{@{} ${colSpec} @{}}`);
+      if (useWrappingTabularX) {
+        const xColSpecs = maxColLens.map((len, idx) =>
+          len <= 14 && idx < cols - 1 ? "l" : ">{\\raggedright\\arraybackslash}X",
+        );
+        if (!xColSpecs.some(c => c.includes("X"))) {
+          xColSpecs[xColSpecs.length - 1] = ">{\\raggedright\\arraybackslash}X";
+        }
+        tex.push(`\\begin{tabularx}{\\linewidth}{@{} ${xColSpecs.join(" ")} @{}}`);
+      } else {
+        const colSpec = Array.from({ length: cols }, () => "l").join(" ");
+        tex.push(`\\begin{tabular}{@{} ${colSpec} @{}}`);
+      }
       tex.push("\\toprule");
       tex.push(`${prob.table.headers.slice(0, cols).map(h => `\\textbf{${renderMixedProseToTex(h, { plainFallbackMath: plainMath, compactInlineFractions: true })}}`).join(" & ")} \\\\`);
       tex.push("\\midrule");
       for (const row of prob.table.rows) {
-        const padded = Array.from({ length: cols }, (_, idx) => renderMixedProseToTex(row[idx] ?? "", { plainFallbackMath: plainMath }));
+        const padded = Array.from({ length: cols }, (_, idx) => renderMixedProseToTex(row[idx] ?? "", { plainFallbackMath: plainMath, compactInlineFractions: useWrappingTabularX }));
         tex.push(`${padded.join(" & ")} \\\\`);
       }
       tex.push("\\bottomrule");
-      tex.push("\\end{tabular}");
+      tex.push(useWrappingTabularX ? "\\end{tabularx}" : "\\end{tabular}");
       if (wrapAtomic) tex.push("\\end{minipage}");
       tex.push("\\end{center}");
     }
@@ -951,7 +1074,7 @@ export function renderTutorialGuideToTex(
       (prob.exactAnswerLatex?.length || 0) + (prob.exactAnswerText?.length || 0) > 480
       || (prob.exactAnswerLatex?.split(/\\\\|\([a-h]\)/).length || 0) > 6;
     const answerEnv = isLongAnswer ? "AnswerBoxBreakable" : "AnswerBox";
-    tex.push(`\\begin{${answerEnv}}[Answer \\& What to Enter]`);
+    tex.push(`\\begin{${answerEnv}}[${labels.answerBoxTitleTex}]`);
     if (prob.exactAnswerLatex) {
       tex.push(renderDisplayMathBlockTex(prob.exactAnswerLatex, plainMath));
     }
@@ -959,7 +1082,7 @@ export function renderTutorialGuideToTex(
       tex.push(renderMixedProseToTex(prob.exactAnswerText, { plainFallbackMath: plainMath }));
     }
     if (prob.entrySyntax) {
-      tex.push(`\\par\\vspace{4pt}{\\small\\sffamily\\bfseries\\color{TutMuted}Homework entry syntax: }\\texttt{${escapePlainTexText(prob.entrySyntax)}}`);
+      tex.push(`\\par\\vspace{4pt}{\\small\\sffamily\\bfseries\\color{TutMuted}${escapePlainTexText(labels.entrySyntaxLabel)} }\\texttt{${escapePlainTexText(prob.entrySyntax)}}`);
     }
     tex.push(`\\end{${answerEnv}}`);
 
@@ -979,19 +1102,19 @@ export function renderTutorialGuideToTex(
     }
   });
 
-  // Quick Answer Key on its own clean page with explicit \endfirsthead/\endhead (prevents ghost duplicate headers!)
+  // Quick Answer Key / Study Summary on its own clean page with explicit \endfirsthead/\endhead
   if (guide.problems.length > 0) {
     tex.push("\\clearpage");
-    tex.push("\\section*{Quick Answer Key}");
-    tex.push("\\addcontentsline{toc}{section}{Quick Answer Key}");
+    tex.push(`\\section*{${escapePlainTexText(labels.quickKeyTitle)}}`);
+    tex.push(`\\addcontentsline{toc}{section}{${escapePlainTexText(labels.quickKeyTitle)}}`);
     tex.push("\\renewcommand{\\arraystretch}{1.32}");
     tex.push("\\setlength{\\LTpre}{4pt}\\setlength{\\LTpost}{8pt}");
     tex.push("\\begin{longtable}{@{} >{\\leavevmode\\sffamily\\bfseries\\color{TutAccent}\\raggedright\\arraybackslash}p{0.14\\linewidth} >{\\raggedright\\arraybackslash}p{0.46\\linewidth} >{\\raggedright\\arraybackslash}p{0.27\\linewidth} >{\\raggedleft\\arraybackslash}p{0.08\\linewidth} @{}}");
     tex.push("\\toprule");
-    tex.push("\\multicolumn{1}{@{}l}{\\sffamily\\bfseries\\color{TutAccent}Problem} & \\textbf{Exact Answer} & \\textbf{Plain-Text Entry} & \\multicolumn{1}{r@{}}{\\textbf{Page}} \\\\");
+    tex.push(`\\multicolumn{1}{@{}l}{\\sffamily\\bfseries\\color{TutAccent}${escapePlainTexText(labels.quickKeyCol1)}} & \\textbf{${escapePlainTexText(labels.quickKeyCol2)}} & \\textbf{${escapePlainTexText(labels.quickKeyCol3)}} & \\multicolumn{1}{r@{}}{\\textbf{Page}} \\\\`);
     tex.push("\\midrule\\endfirsthead");
     tex.push("\\toprule");
-    tex.push("\\multicolumn{1}{@{}l}{\\sffamily\\bfseries\\color{TutAccent}Problem} & \\textbf{Exact Answer} & \\textbf{Plain-Text Entry} & \\multicolumn{1}{r@{}}{\\textbf{Page}} \\\\");
+    tex.push(`\\multicolumn{1}{@{}l}{\\sffamily\\bfseries\\color{TutAccent}${escapePlainTexText(labels.quickKeyCol1)}} & \\textbf{${escapePlainTexText(labels.quickKeyCol2)}} & \\textbf{${escapePlainTexText(labels.quickKeyCol3)}} & \\multicolumn{1}{r@{}}{\\textbf{Page}} \\\\`);
     tex.push("\\midrule\\endhead");
     guide.problems.forEach((p, idx) => {
       const lbl = `prob:${safeSeg(p.id, "p")}`;
@@ -1156,6 +1279,7 @@ export function renderTutorialGuideToHtml(opts: {
   const { guide, cspNonce, pdfDownloadUrl, embeddedIOS } = opts;
   const palette = opts.palette || ALEX_TUTOR_PALETTE;
   const isTutorMode = guide.coachingMode === "tutor";
+  const labels = subjectCopyLabels(guide.subject);
   const askLabel = isTutorMode
     ? (guide.learnerName ? `Ask ${guide.learnerName}` : "Ask the Student")
     : "Pause & Try";
@@ -1253,12 +1377,12 @@ export function renderTutorialGuideToHtml(opts: {
           <div class="tut-box tut-box-source">
             <div class="tut-box-label">Problem as Given</div>
             <div class="tut-box-content">${renderMathProseToHtml(p.statement)}</div>
-            ${p.unreadableWarning ? `<div class="tut-warn-inline">Source visibility note: ${escapeHtml(p.unreadableWarning)}</div>` : ""}
+            ${p.unreadableWarning ? `<div class="tut-warn-inline">Source visibility note: ${renderMathProseToHtml(p.unreadableWarning)}</div>` : ""}
           </div>
 
           ${p.methodChoice ? `
             <div class="tut-subsection">
-              <h3>What We Need &amp; Why This Method</h3>
+              <h3>${escapeHtml(labels.methodHeading)}</h3>
               <p>${renderMathProseToHtml(p.methodChoice)}</p>
             </div>` : ""}
 
@@ -1280,11 +1404,11 @@ export function renderTutorialGuideToHtml(opts: {
             </div>` : ""}
 
           <div class="tut-box tut-box-answer tut-spoiler" tabindex="0" role="button" aria-label="Toggle answer visibility">
-            <div class="tut-box-label">Answer &amp; What to Enter <span class="tut-spoiler-hint">(tap to peek)</span></div>
+            <div class="tut-box-label">${escapeHtml(labels.answerBoxTitle)} <span class="tut-spoiler-hint">(tap to peek)</span></div>
             <div class="tut-spoiler-body">
               ${p.exactAnswerLatex ? `<div class="tut-math-display">${renderLatexToMathML(p.exactAnswerLatex, true)}</div>` : ""}
               ${p.exactAnswerText ? `<div class="tut-answer-prose">${renderMathProseToHtml(p.exactAnswerText)}</div>` : ""}
-              ${p.entrySyntax ? `<div class="tut-entry-syntax"><span>Homework entry:</span> <code>${escapeHtml(p.entrySyntax)}</code></div>` : ""}
+              ${p.entrySyntax ? `<div class="tut-entry-syntax"><span>${escapeHtml(labels.entrySyntaxLabel)}</span> <code>${escapeHtml(p.entrySyntax)}</code></div>` : ""}
             </div>
           </div>
 
@@ -1305,10 +1429,10 @@ export function renderTutorialGuideToHtml(opts: {
 
   const quickKeyHtml = guide.problems.length > 0
     ? `<section class="tut-card tut-quick-key" id="quick-answer-key">
-        <h2 class="tut-h2">Quick Answer Key</h2>
+        <h2 class="tut-h2">${escapeHtml(labels.quickKeyTitle)}</h2>
         <div class="tut-table-wrap">
           <table class="tut-table">
-            <thead><tr><th>Problem</th><th>Exact Answer</th><th>Homework Entry</th></tr></thead>
+            <thead><tr><th>${escapeHtml(labels.quickKeyCol1)}</th><th>${escapeHtml(labels.quickKeyCol2)}</th><th>${escapeHtml(labels.quickKeyCol3)}</th></tr></thead>
             <tbody>
               ${guide.problems.map(p => `
                 <tr>
@@ -2914,7 +3038,212 @@ async function runTutorialPipeline(params: {
   }
 }
 
-// ---- 8. Render HTML dynamically with CSP nonce / Export PDF to Drive -------
+// ---- 8. Instant Re-typeset, Dynamic HTML Renderer & Drive Export -----------
+
+export interface RetypesetTutorialOptions {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId?: string;
+  /** Pass a string to update learner name, empty string "" to clear it, or omit to preserve existing. */
+  learnerName?: string;
+  coachingMode?: TutorialCoachingMode;
+  style?: ReportStyle;
+  visualThemeId?: string;
+}
+
+export interface RetypesetTutorialResult {
+  report: WhitePaperReport;
+  variant: TutorialVariant;
+  retypesetMs: number;
+}
+
+/**
+ * Re-renders HTML, XeLaTeX `.tex`, compiled XeLaTeX `.pdf`, and cover thumbnail directly from
+ * the variant's already-verified `TutorialGuide` JSON (~2–4s, zero Gemini LLM calls).
+ * Lets users instantly pick up typography upgrades, switch Tutor <-> Self-Study mode, change
+ * learner name, or swap color theme without waiting for full AI regeneration.
+ */
+export async function retypesetTutorialVariant(
+  opts: RetypesetTutorialOptions,
+): Promise<RetypesetTutorialResult> {
+  const startedAt = Date.now();
+  const { store, userId, reportId, variantId } = opts;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) throw new Error("Research report not found");
+
+  const existingVariant = getTutorialVariant(report, variantId);
+  if (!existingVariant) throw new Error("Tutorial has not been generated for this project");
+  if (!existingVariant.jsonAssetId) {
+    throw new Error("Stored tutorial JSON is not available for fast re-typesetting; please regenerate the tutorial.");
+  }
+
+  const jsonBlob = await store.getWhitePaperAssetBlob(userId, reportId, existingVariant.jsonAssetId);
+  if (!jsonBlob || !jsonBlob.data.byteLength) {
+    throw new Error("Stored tutorial JSON asset could not be read");
+  }
+
+  let storedGuide: TutorialGuide;
+  try {
+    storedGuide = JSON.parse(jsonBlob.data.toString("utf8")) as TutorialGuide;
+  } catch {
+    throw new Error("Stored tutorial JSON is malformed");
+  }
+
+  const nextStyle: ReportStyle = normalizeReportStyle(opts.style || existingVariant.style || report.style);
+  const nextTheme = resolveVisualTheme(
+    normalizeVisualThemeId(opts.visualThemeId || existingVariant.visualThemeId),
+    nextStyle,
+  );
+  const nextCoachingMode: TutorialCoachingMode = opts.coachingMode
+    ? normalizeTutorialCoachingMode(opts.coachingMode)
+    : normalizeTutorialCoachingMode(existingVariant.coachingMode);
+  const nextLearnerName = opts.learnerName !== undefined
+    ? cleanLearnerName(opts.learnerName)
+    : cleanLearnerName(storedGuide.learnerName ?? existingVariant.learnerName);
+
+  // Scrub any legacy internal pixel-inspection bullets while preserving all verified math/plots
+  const cleanedNotes = Array.isArray(storedGuide.sourceLedgerNotes)
+    ? storedGuide.sourceLedgerNotes.map(n => sanitizeStudentLedgerNote(n)).filter(Boolean)
+    : [];
+
+  const updatedGuide: TutorialGuide = {
+    ...storedGuide,
+    coachingMode: nextCoachingMode,
+    sourceLedgerNotes: cleanedNotes,
+  };
+  if (nextLearnerName) {
+    updatedGuide.learnerName = nextLearnerName;
+  } else {
+    delete updatedGuide.learnerName;
+  }
+
+  const palette = resolveTutorialPalette(nextTheme);
+  const texSource = renderTutorialGuideToTex(updatedGuide, palette);
+  const compiledPdf = await compileTutorialGuideToPdf(updatedGuide, palette);
+  const pdfEngine: TutorialPdfEngine = compiledPdf ? "xelatex" : "html";
+
+  const revTag = crypto.randomBytes(4).toString("hex");
+  const pdfAssetId = compiledPdf ? `tut-${existingVariant.id}-r${revTag}-pdf` : undefined;
+  const htmlAssetId = `tut-${existingVariant.id}-r${revTag}-html`;
+  const texAssetId = `tut-${existingVariant.id}-r${revTag}-tex`;
+  const jsonAssetId = `tut-${existingVariant.id}-r${revTag}-json`;
+  const thumbnailAssetId = `tut-${existingVariant.id}-r${revTag}-thumb`;
+
+  const thumbSvg = renderTutorialThumbnailSvg(updatedGuide, palette);
+  const thumbRendered = await rasterizeSvgToPngIfAvailable(thumbSvg);
+  const htmlDoc = renderTutorialGuideToHtml({
+    guide: updatedGuide,
+    palette,
+    pdfDownloadUrl: pdfAssetId
+      ? `/api/research/reports/${encodeURIComponent(reportId)}/tutorial/pdf?variantId=${encodeURIComponent(existingVariant.id)}`
+      : undefined,
+  });
+
+  const fileSlug = safeSeg(updatedGuide.title.toLowerCase().replace(/\s+/g, "-"), "tutorial").slice(0, 48);
+  const saves: Array<Promise<void>> = [
+    store.saveWhitePaperAssetBlob(userId, reportId, {
+      assetId: htmlAssetId,
+      fileName: `${fileSlug}.html`,
+      mimeType: "text/html; charset=utf-8",
+      data: Buffer.from(htmlDoc, "utf8"),
+    }),
+    store.saveWhitePaperAssetBlob(userId, reportId, {
+      assetId: texAssetId,
+      fileName: `${fileSlug}.tex`,
+      mimeType: "text/plain; charset=utf-8",
+      data: Buffer.from(texSource, "utf8"),
+    }),
+    store.saveWhitePaperAssetBlob(userId, reportId, {
+      assetId: jsonAssetId,
+      fileName: `${fileSlug}.json`,
+      mimeType: "application/json; charset=utf-8",
+      data: Buffer.from(JSON.stringify(updatedGuide), "utf8"),
+    }),
+    store.saveWhitePaperAssetBlob(userId, reportId, {
+      assetId: thumbnailAssetId,
+      fileName: `${fileSlug}-thumb.${thumbRendered.ext}`,
+      mimeType: thumbRendered.mimeType,
+      data: thumbRendered.data,
+    }),
+  ];
+  if (compiledPdf && pdfAssetId) {
+    saves.push(
+      store.saveWhitePaperAssetBlob(userId, reportId, {
+        assetId: pdfAssetId,
+        fileName: `${fileSlug}.pdf`,
+        mimeType: "application/pdf",
+        data: compiledPdf.pdfBuffer,
+      }),
+    );
+  }
+  await Promise.all(saves);
+
+  const now = new Date().toISOString();
+  const updatedVariant: TutorialVariant = {
+    ...existingVariant,
+    title: updatedGuide.title,
+    subtitle: updatedGuide.subtitle,
+    ...(nextLearnerName ? { learnerName: nextLearnerName } : { learnerName: undefined }),
+    coachingMode: nextCoachingMode,
+    style: nextStyle,
+    visualThemeId: nextTheme.id,
+    visualThemeName: nextTheme.name,
+    ...(compiledPdf ? { pageCount: compiledPdf.pageCount } : {}),
+    pdfEngine,
+    ...(pdfAssetId ? { pdfAssetId } : { pdfAssetId: undefined }),
+    htmlAssetId,
+    texAssetId,
+    jsonAssetId,
+    thumbnailAssetId,
+    // Clear stale Drive link since the compiled PDF changed
+    driveUrl: undefined,
+    byteSize: compiledPdf ? compiledPdf.pdfBuffer.byteLength : Buffer.byteLength(htmlDoc, "utf8"),
+    createdAt: now,
+  };
+  if (!nextLearnerName) delete updatedVariant.learnerName;
+  if (!pdfAssetId) delete updatedVariant.pdfAssetId;
+  delete updatedVariant.driveUrl;
+
+  const latest = (await store.getWhitePaperReport(userId, reportId)) || report;
+  const nextVariants = (latest.tutorialVariants || []).map(v =>
+    v.id === existingVariant.id ? updatedVariant : v,
+  );
+  const isActive = !latest.tutorialActiveVariantId || latest.tutorialActiveVariantId === existingVariant.id;
+  const stageSummary = [
+    `${updatedVariant.problemCount} ${updatedVariant.problemCount === 1 ? "problem" : "problems"}`,
+    updatedVariant.plotCount > 0 ? `${updatedVariant.plotCount} ${updatedVariant.plotCount === 1 ? "graph" : "graphs"}` : "",
+    compiledPdf ? `${compiledPdf.pageCount}p PDF` : "Interactive guide",
+  ].filter(Boolean).join(" · ");
+
+  const updatedReport = await store.upsertWhitePaperReport({
+    ...latest,
+    ...(isActive
+      ? {
+          tutorialStyle: nextStyle,
+          tutorialThemeId: nextTheme.id,
+          tutorialLearnerName: nextLearnerName,
+          tutorialCoachingMode: nextCoachingMode,
+          tutorialStage: `Re-typeset ready (${stageSummary})`,
+          ...(compiledPdf ? { tutorialPageCount: compiledPdf.pageCount } : {}),
+          ...(pdfAssetId ? { tutorialPdfAssetId: pdfAssetId } : {}),
+          tutorialHtmlAssetId: htmlAssetId,
+          tutorialTexAssetId: texAssetId,
+          tutorialThumbnailAssetId: thumbnailAssetId,
+          tutorialDriveUrl: undefined,
+        }
+      : {}),
+    tutorialVariants: nextVariants,
+    updatedAt: now,
+  });
+
+  emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
+  return {
+    report: updatedReport,
+    variant: updatedVariant,
+    retypesetMs: Date.now() - startedAt,
+  };
+}
 
 export async function renderStoredTutorialHtml(opts: {
   store: DataStore;
@@ -3222,6 +3551,137 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       pdfDownloadUrl: "/api/pdf",
     });
     assert.ok(storedHtml && storedHtml.html.includes('nonce="freshNonce"'));
+
+    // 4. Instant Re-typeset verification (zero LLM calls, updates mode/learnerName & scrubs legacy notes)
+    const retypesetRes = await retypesetTutorialVariant({
+      store,
+      userId,
+      reportId,
+      variantId: variant.id,
+      learnerName: "Jordan",
+      coachingMode: "self_study",
+      visualThemeId: "blueprint",
+    });
+    assert.equal(retypesetRes.variant.id, variant.id, "Re-typeset must preserve variant ID in-place");
+    assert.equal(retypesetRes.variant.learnerName, "Jordan");
+    assert.equal(retypesetRes.variant.coachingMode, "self_study");
+    assert.notEqual(retypesetRes.variant.htmlAssetId, variant.htmlAssetId, "Re-typeset must mint fresh revision asset IDs");
+    const reHtml = await renderStoredTutorialHtml({ store, userId, report: retypesetRes.report, variantId: variant.id });
+    assert.ok(reHtml && reHtml.html.includes("Pause &amp; Try") && reHtml.html.includes("For Jordan"), "Re-typeset HTML must reflect switched Self-Study mode & new learner name");
+
+    // 5. Multi-Subject Stress Tests: Trig/Calculus, Physics/STEM, CS/Coding, Humanities, and Handwritten/Cropped Edge Cases
+    const multiSubjectGuides: TutorialGuide[] = [
+      // (a) Trigonometry + Calculus (piTicksX, shaded integral, asymptotes, limits)
+      {
+        title: "Calculus & Trigonometry — Integrals, Limits & Wave Graphs",
+        subtitle: "Definite Integrals, Tangent Asymptotes & Shaded Areas",
+        subject: "math",
+        coachingMode: "self_study",
+        scopeSummary: "Covers $\\int_0^{\\pi} \\sin(x)\\,dx = 2$ and $\\tan(x)$ asymptotes.",
+        sourceLedgerNotes: ["Exact radian values required."],
+        vocabulary: [{ term: "Definite Integral", meaning: "Signed area $\\int_a^b f(x)\\,dx$ between the curve and the $x$-axis." }],
+        toolkit: [{ name: "Fundamental Theorem", formulaLatex: "\\int_a^b f(x)\\,dx = F(b) - F(a)", whenToUse: "Evaluate areas cleanly." }],
+        problems: [{
+          id: "calc1", numberLabel: "Problem 1", shortTitle: "Area Under One Arch of $\\sin(x)$", topicTag: "Definite Integrals",
+          sourceRef: "Page 1", statement: "Compute $\\int_0^{\\pi} \\sin(x)\\,dx$ and sketch the shaded region.",
+          methodChoice: "Use antiderivative $-\\cos(x)$.",
+          steps: [{ stepNumber: 1, title: "Integrate", explanation: "Antiderivative of $\\sin(x)$ is $-\\cos(x)$.", mathLatex: "\\int_0^{\\pi} \\sin(x)\\,dx = \\Big[-\\cos(x)\\Big]_0^{\\pi} = 1 - (-1) = 2" }],
+          checkWork: "Rectangle bound $\\pi \\cdot 1 \\approx 3.14 > 2$ checks out.",
+          exactAnswerLatex: "2", exactAnswerText: "The exact area is $2$ square units.", entrySyntax: "2",
+          coachingPrompt: "Why is the answer positive over $[0, \\pi]$?", listenFor: "$\\sin(x) \\ge 0$ on $[0, \\pi]$.", commonMistake: "Dropping the double negative.",
+          plots: [{ kind: "coordinate", title: "Shaded Arch $y = \\sin(x)$", xMin: -Math.PI / 2, xMax: 1.5 * Math.PI, yMin: -1.5, yMax: 1.5, piTicksX: true, curves: [{ expr: "sin(x)", label: "y = sin(x)", shade: "to_axis", shadeMin: 0, shadeMax: Math.PI }], verticalLines: [{ value: Math.PI / 2, label: "VA x = \\pi/2", style: "dashed" }], points: [{ x: Math.PI / 2, y: 1, label: "Peak (\\pi/2, 1)", anchor: "above" }] }],
+        }],
+        finalCheckQuestions: [{ question: "What happens if the upper limit extends to $2\\pi$?", expectedInsight: "Signed area cancels to $0$." }],
+        verifiedMath: true,
+      },
+      // (b) Computer Science / Coding (indented Python, <=, --, blank lines, wide trace table)
+      {
+        title: "CS 101 — Binary Search & Loop Invariants",
+        subtitle: "Indented Python Reference, Edge Cases & Complexity Trace",
+        subject: "coding",
+        coachingMode: "tutor",
+        learnerName: "Alexander",
+        scopeSummary: "Traces iterative binary search in $O(\\log n)$ time.",
+        sourceLedgerNotes: ["Arrays are 0-indexed and sorted ascending."],
+        vocabulary: [{ term: "Loop Invariant", meaning: "A condition that holds before and after every iteration." }],
+        toolkit: [{ name: "Binary Search Bound", formulaLatex: "T(n) = T(\\lfloor n/2 \\rfloor) + O(1) = O(\\log n)", whenToUse: "Halving sorted search spaces." }],
+        problems: [{
+          id: "cs1", numberLabel: "Problem 1", shortTitle: "Iterative Binary Search Trace", topicTag: "Algorithms",
+          sourceRef: "Lab 4 (cs101_lab4.pdf)", statement: "Implement `binary_search(arr, target)` returning the index or `-1`.",
+          methodChoice: "Maintain closed interval `[lo, hi]`.",
+          steps: [{
+            stepNumber: 1, title: "Write invariant-safe loop", explanation: "Avoid integer overflow and decrement `hi` cleanly.",
+            codeSnippet: "def binary_search(arr, target):\n    lo, hi = 0, len(arr) - 1\n\n    while lo <= hi:\n        mid = lo + (hi - lo) // 2\n        if arr[mid] == target:\n            return mid\n        # Compare '2x2' style comment & i-- operator\n        if arr[mid] < target:\n            lo = mid + 1\n        else:\n            hi = mid - 1  # not i--\n    return -1",
+          }],
+          table: {
+            caption: "Execution Trace on `arr = [2, 5, 9, 14, 21]`, `target = 14`",
+            headers: ["Iter", "lo / mid / hi", "Comparison & State Transition Explanation"],
+            rows: [
+              ["1", "0 / 2 / 4", "arr[2] = 9 < 14, so discard left half including mid and set lo = 3."],
+              ["2", "3 / 3 / 4", "arr[3] = 14 == 14, target found immediately; return index 3 in O(log n) steps."],
+            ],
+          },
+          checkWork: "Verify single-element and missing-target edge cases.",
+          exactAnswerLatex: "O(\\log n) \\text{ time}, \\; O(1) \\text{ space}", exactAnswerText: "Returns index `3` in $O(\\log n)$ time and $O(1)$ space.", entrySyntax: "binary_search([2,5,9,14,21], 14) -> 3",
+          coachingPrompt: "Why must the loop condition be `lo <= hi` rather than `lo < hi`?", listenFor: "Otherwise a 1-element remaining range `[lo, lo]` is skipped.", commonMistake: "Setting `hi = mid` instead of `mid - 1` and causing an infinite loop.",
+        }],
+        finalCheckQuestions: [{ question: "Why does `lo + (hi - lo) // 2` matter in C++ or Java?", expectedInsight: "Prevents signed 32-bit integer overflow when `lo + hi > INT_MAX`." }],
+        verifiedMath: false,
+      },
+      // (c) Humanities + Handwritten Photo Edge Case (non-math rubric table, unreadableWarning with math, special chars)
+      {
+        title: "Modern History — Industrialization Primary Source Analysis",
+        subtitle: "Claim, Evidence & Counterargument Synthesis",
+        subject: "humanities",
+        coachingMode: "self_study",
+        scopeSummary: "Evaluates 19th-century factory testimonies (80% textile output growth, \\$1,250 wage index, & parliamentary debates).",
+        sourceLedgerNotes: ["Cite specific dates and witnesses in every body paragraph."],
+        vocabulary: [{ term: "Corroboration", meaning: "Cross-checking one primary testimony against independent economic data." }],
+        toolkit: [],
+        problems: [{
+          id: "hum1", numberLabel: "Prompt 1", shortTitle: "Factory Act of 1833 — Evidence Synthesis", topicTag: "Primary Sources",
+          sourceRef: "Handwritten Notes p. 2", statement: "Evaluate how Parliamentary testimonies shaped the Factory Act of 1833.",
+          unreadableWarning: "Margin date next to $a_2$ witness note was partially cropped in the photo; verified from main text.",
+          methodChoice: "Contrast mill-owner economic claims with medical inspector testimony.",
+          steps: [{ stepNumber: 1, title: "Frame a defensible thesis", explanation: "Anchor the claim in both economic productivity and child-labor reform.", }],
+          table: {
+            caption: "Thesis & Primary Evidence Matrix",
+            headers: ["Claim Pillar", "Primary Source Evidence", "Counterargument & Rebuttal"],
+            rows: [
+              ["Enforcement shift", "Introduced four salaried national inspectors with authority to fine mills.", "Mill owners argued self-regulation sufficed, yet prior 1819 & 1825 acts went largely unenforced."],
+            ],
+          },
+          checkWork: "Confirm every claim cites at least one named primary witness.",
+          exactAnswerText: "The Factory Act of 1833 succeeded where earlier acts failed primarily because it created independent, salaried enforcement inspectors.",
+          entrySyntax: "Thesis: Salaried national inspectors turned labor reform from symbolic law into enforceable policy.",
+          coachingPrompt: "What distinguished the 1833 Act from earlier textile laws?", listenFor: "Independent paid inspectors rather than local magistrates.", commonMistake: "Summarizing testimonies chronologically instead of organizing around an analytical claim.",
+        }],
+        finalCheckQuestions: [{ question: "Why pair qualitative testimony with quantitative wage/output records?", expectedInsight: "Together they refute claims that reform collapsed industrial output." }],
+        verifiedMath: false,
+      },
+    ];
+
+    for (const g of multiSubjectGuides) {
+      const tex = renderTutorialGuideToTex(g);
+      const docHtml = renderTutorialGuideToHtml({ guide: g });
+      assert.ok(!tex.includes("\\textbackslash\\{"), `No double-escaped backslashes in ${g.subject}`);
+      assert.ok(docHtml.includes("<!DOCTYPE html>"), `Valid HTML for ${g.subject}`);
+      if (g.subject === "coding") {
+        assert.ok(tex.includes("~~~~while lo <= hi:"), "Code snippets must preserve exact indentation and literal <= without math substitution");
+        assert.ok(tex.includes("\\mbox{}\\\\"), "Blank lines inside code snippets must emit \\mbox{} so XeLaTeX never crashes");
+        assert.ok(tex.includes("-{}-"), "Double hyphens inside code snippets must break TeX en-dash ligatures");
+        assert.ok(tex.includes("\\begin{tabularx}{\\linewidth}"), "Wide CS trace tables must auto-wrap using tabularx");
+        assert.ok(tex.includes("Quick Solution \\& Complexity Key"), "Coding tutorials must use coding-specific Quick Key title");
+      }
+      if (g.subject === "humanities") {
+        assert.ok(tex.includes("Model Response \\& Key Takeaways") && tex.includes("Quick Study Summary"), "Humanities tutorials must use subject-appropriate headings");
+        assert.ok(tex.includes("\\begin{tabularx}{\\linewidth}"), "Wide Humanities evidence tables must auto-wrap using tabularx");
+        assert.ok(tex.includes("Source visibility note: Margin date next to $a_2$"), "unreadableWarning must render inline math cleanly");
+      }
+      if (g.subject === "math") {
+        assert.ok(tex.includes("\\frac{\\pi}{2}") && tex.includes("$x = \\pi/2$"), "Trig plots must emit pi/2 ticks and clean math asymptote labels");
+      }
+    }
 
     console.log("tutorial-studio self-check ✓");
   })().catch(err => {

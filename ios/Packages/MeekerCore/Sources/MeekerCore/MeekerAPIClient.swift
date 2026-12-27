@@ -1649,6 +1649,42 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: TutorialDriveExportResponse.self)
     }
 
+    /// Re-compiles XeLaTeX PDF, interactive HTML, and thumbnail from an existing Tutorial's stored verified JSON
+    /// (~2–4s, zero AI regeneration) — useful for picking up layout updates or switching Tutor/Self-Study mode & learner name.
+    public func retypesetTutorial(
+        reportId: String,
+        variantId: String? = nil,
+        learnerName: String? = nil,
+        coachingMode: TutorialCoachingMode? = nil,
+        style: String? = nil,
+        visualThemeId: String? = nil
+    ) async throws -> TutorialRetypesetResponse {
+        struct Req: Encodable {
+            let variantId: String?
+            let learnerName: String?
+            let coachingMode: String?
+            let style: String?
+            let visualThemeId: String?
+        }
+        let trimmedLearner = learnerName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = try JSONEncoder().encode(
+            Req(
+                variantId: cleanOptionalString(variantId),
+                learnerName: trimmedLearner,
+                coachingMode: coachingMode?.rawValue,
+                style: cleanOptionalString(style),
+                visualThemeId: cleanOptionalString(visualThemeId)
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/tutorial/retypeset",
+            method: "POST",
+            body: body,
+            timeout: 90
+        )
+        return try await perform(req, as: TutorialRetypesetResponse.self)
+    }
+
     // MARK: - Unified White Paper Variants & Project Enrichment (v2.8.0)
 
     /// Authors (or retrieves a cached) White Paper variant from a project's unified knowledge base.

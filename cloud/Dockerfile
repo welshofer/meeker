@@ -41,8 +41,10 @@ RUN apt-get update \
     '\begin{document}' \
     '\begin{tcolorbox}[colback=black,colframe=black]\raggedright\hyphenpenalty=10000\exhyphenpenalty=10000{\sffamily\LARGE\bfseries\color{white}Math 22\\[2pt]Sample Final Exam A Complete Tutorial}\end{tcolorbox}' \
     '\begin{longtable}{@{} >{\leavevmode\sffamily\bfseries\raggedright\arraybackslash}p{0.25\linewidth} p{0.65\linewidth} @{}}\toprule\multicolumn{1}{@{}l}{\textbf{Term}} & \textbf{Meaning} \\\midrule\endfirsthead\toprule\multicolumn{1}{@{}l}{\textbf{Term}} & \textbf{Meaning} \\\midrule\endhead Asymptote & Boundary $x=c$. \\\bottomrule\end{longtable}' \
-    '\begin{tcolorbox}[breakable,enhanced,title=Smoke]OK: $x^2+1 \implies x=\pm i$, $\lvert -5 - 5\rvert = 10$, $(c)\;{-}7$.\end{tcolorbox}' \
-    '\begin{center}\begin{minipage}{\linewidth}\centering\begin{tikzpicture}\begin{axis}[width=5cm,height=3cm,title={\textbf{Part (b): $y=\left(\tfrac{1}{4}\right)^x$}}]\addplot coordinates {(0,0) (1,1)};\addlegendentry{$y=-x+3$};\end{axis}\end{tikzpicture}\par\vspace{2pt}{\footnotesize Window $[-3,3] \times [-1,6]$.}\end{minipage}\end{center}' \
+    '\begin{tcolorbox}[breakable,enhanced,title=Smoke]OK: $x^2+1 \implies x=\pm i$, $\lvert -5 - 5\rvert = 10$, $(c)\;{-}7$, $\int_0^{\pi}\sin(x)\,dx=2$.\end{tcolorbox}' \
+    '\begin{tcolorbox}[breakable,enhanced,colback=gray!10]{\ttfamily\footnotesize\raggedright def~search(a,~t):\\~~~~lo,~hi~=~0,~len(a)-1\\\mbox{}\\~~~~return~-1~-~{-}1}\end{tcolorbox}' \
+    '\begin{center}\begin{minipage}{\linewidth}\centering\begin{tabularx}{\linewidth}{@{} >{\raggedright\arraybackslash}p{0.25\linewidth} >{\raggedright\arraybackslash}X @{}}\toprule\textbf{Step} & \textbf{Trace} \\\midrule 1 & Indented Python and wide Humanities evidence wrap cleanly. \\\bottomrule\end{tabularx}\end{minipage}\end{center}' \
+    '\begin{center}\begin{minipage}{\linewidth}\centering\begin{tikzpicture}\begin{axis}[width=5cm,height=3cm,title={\textbf{Part (b): $y=\left(\tfrac{1}{4}\right)^x$}},xtick={0,1.5708,3.1416},xticklabels={{$0$},{$\frac{\pi}{2}$},{$\pi$}}]\addplot coordinates {(0,0) (1.5708,1) (3.1416,0)};\addlegendentry{$y=-x+3$};\end{axis}\end{tikzpicture}\par\vspace{2pt}{\footnotesize Window $[-3,3] \times [-1,6]$.}\end{minipage}\end{center}' \
     '\end{document}' > /tmp/xelatex-smoke/tutorial.tex \
  && cd /tmp/xelatex-smoke \
  && openout_any=p openin_any=r xelatex -no-shell-escape -interaction=nonstopmode -halt-on-error tutorial.tex \

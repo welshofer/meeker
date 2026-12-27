@@ -50,16 +50,23 @@ struct TutorialReaderSheet: View {
     let variant: TutorialVariant
     let onShareLink: (() -> Void)?
 
+    @State private var activeVariant: TutorialVariant
     @State private var mode: TutorialReaderMode
     @State private var htmlURL: URL?
     @State private var htmlString: String?
     @State private var pdfURL: URL?
+    @State private var pdfReloadToken: Int = 0
+    @State private var htmlReloadToken: Int = 0
     @State private var isLoadingHTML = false
     @State private var isLoadingPDF = false
+    @State private var isRetypesetting = false
     @State private var isExportingDrive = false
     @State private var driveUrlString: String?
     @State private var errorMessage: String?
     @State private var shareFileURL: URL?
+    @State private var showRetypesetSheet = false
+    @State private var draftCoachingMode: TutorialCoachingMode
+    @State private var draftLearnerName: String
     @State private var currentPDFPage: Int = 1
     @State private var totalPDFPages: Int = 0
 
@@ -72,25 +79,28 @@ struct TutorialReaderSheet: View {
         self.reportId = reportId
         self.variant = variant
         self.onShareLink = onShareLink
+        _activeVariant = State(initialValue: variant)
         // Prefer Publication PDF first when a server-compiled XeLaTeX PDF exists, else Interactive Tutor
         let resolvedInitial: TutorialReaderMode = initialMode ?? (variant.hasCompiledPDF ? .pdf : .interactive)
         _mode = State(initialValue: resolvedInitial)
         _driveUrlString = State(initialValue: variant.driveUrl)
+        _draftCoachingMode = State(initialValue: TutorialCoachingMode(rawValue: variant.coachingMode) ?? .tutor)
+        _draftLearnerName = State(initialValue: variant.learnerName ?? "")
     }
 
     private var subtitleMeta: String {
         var bits: [String] = []
-        if let learner = variant.learnerName?.trimmingCharacters(in: .whitespacesAndNewlines), !learner.isEmpty {
+        if let learner = activeVariant.learnerName?.trimmingCharacters(in: .whitespacesAndNewlines), !learner.isEmpty {
             bits.append("For \(learner)")
         }
-        bits.append(variant.parsedSubject.shortName)
-        if variant.problemCount > 0 {
-            bits.append("\(variant.problemCount) \(variant.problemCount == 1 ? "problem" : "problems")")
+        bits.append(activeVariant.parsedSubject.shortName)
+        if activeVariant.problemCount > 0 {
+            bits.append("\(activeVariant.problemCount) \(activeVariant.problemCount == 1 ? "problem" : "problems")")
         }
-        if variant.plotCount > 0 {
-            bits.append("\(variant.plotCount) \(variant.plotCount == 1 ? "graph" : "graphs")")
+        if activeVariant.plotCount > 0 {
+            bits.append("\(activeVariant.plotCount) \(activeVariant.plotCount == 1 ? "graph" : "graphs")")
         }
-        if let pages = variant.pageCount, pages > 0 {
+        if let pages = activeVariant.pageCount, pages > 0 {
             bits.append("\(pages)p PDF")
         }
         return bits.joined(separator: " · ")
@@ -114,7 +124,7 @@ struct TutorialReaderSheet: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .background(MeekerTheme.groupedBackground)
-            .navigationTitle(variant.title)
+            .navigationTitle(activeVariant.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -126,7 +136,7 @@ struct TutorialReaderSheet: View {
                     } label: {
                         Image(systemName: "printer")
                     }
-                    .disabled(isLoadingPDF)
+                    .disabled(isLoadingPDF || isRetypesetting)
                     .accessibilityLabel("Print Tutorial PDF")
 
                     Button {
@@ -134,10 +144,33 @@ struct TutorialReaderSheet: View {
                     } label: {
                         Image(systemName: "square.and.arrow.up")
                     }
-                    .disabled(isLoadingPDF)
+                    .disabled(isLoadingPDF || isRetypesetting)
                     .accessibilityLabel("Share Tutorial PDF")
 
                     Menu {
+                        if activeVariant.jsonAssetId != nil {
+                            Button {
+                                Task { await retypesetTutorial(coachingMode: nil, learnerName: nil) }
+                            } label: {
+                                Label(
+                                    isRetypesetting ? "Re-typesetting…" : "Re-typeset PDF (Latest Layout)",
+                                    systemImage: "arrow.triangle.2.circlepath.doc.on.clipboard"
+                                )
+                            }
+                            .disabled(isRetypesetting)
+
+                            Button {
+                                draftCoachingMode = TutorialCoachingMode(rawValue: activeVariant.coachingMode) ?? .tutor
+                                draftLearnerName = activeVariant.learnerName ?? ""
+                                showRetypesetSheet = true
+                            } label: {
+                                Label("Switch Mode / Learner Name…", systemImage: "slider.horizontal.3")
+                            }
+                            .disabled(isRetypesetting)
+
+                            Divider()
+                        }
+
                         if let existingDrive = driveUrlString, let url = URL(string: existingDrive) {
                             Button {
                                 openURL(url)
@@ -153,7 +186,7 @@ struct TutorialReaderSheet: View {
                                     systemImage: "icloud.and.arrow.up"
                                 )
                             }
-                            .disabled(isExportingDrive)
+                            .disabled(isExportingDrive || isRetypesetting)
                         }
 
                         if let onShareLink {
@@ -169,6 +202,26 @@ struct TutorialReaderSheet: View {
                     .accessibilityLabel("More tutorial actions")
                 }
             }
+            .overlay {
+                if isRetypesetting {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .tint(TutorialStudioPalette.teal)
+                            .scaleEffect(1.15)
+                        Text("Re-typesetting Publication PDF…")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Compiling XeLaTeX from verified solutions (~3s)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(22)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .shadow(color: .black.opacity(0.14), radius: 18, y: 6)
+                }
+            }
+            .sheet(isPresented: $showRetypesetSheet) {
+                retypesetOptionsSheet
+            }
             .sheet(item: Binding(
                 get: { shareFileURL.map { IdentifiableURL(url: $0) } },
                 set: { if $0 == nil { shareFileURL = nil } }
@@ -180,6 +233,60 @@ struct TutorialReaderSheet: View {
                 await ensureLoaded(for: mode)
             }
         }
+    }
+
+    private var retypesetOptionsSheet: some View {
+        NavigationStack {
+            Form {
+                Section("Coaching Mode") {
+                    Picker("Mode", selection: $draftCoachingMode) {
+                        ForEach(TutorialCoachingMode.allCases) { item in
+                            Label(item.displayName, systemImage: item.iconName).tag(item)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    Text(draftCoachingMode.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("Learner Name (Optional)") {
+                    TextField("e.g. Alexander (leave blank for generic)", text: $draftLearnerName)
+                        .textInputAutocapitalization(.words)
+                        .autocorrectionDisabled()
+                }
+
+                Section {
+                    Button {
+                        showRetypesetSheet = false
+                        Task {
+                            await retypesetTutorial(
+                                coachingMode: draftCoachingMode,
+                                learnerName: draftLearnerName
+                            )
+                        }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Label("Re-typeset PDF (~3s)", systemImage: "sparkles")
+                                .font(.headline)
+                            Spacer()
+                        }
+                    }
+                    .tint(TutorialStudioPalette.teal)
+                } footer: {
+                    Text("Recompiles the publication PDF and interactive guide directly from your verified solutions without re-running AI authoring.")
+                }
+            }
+            .navigationTitle("Re-typeset Tutorial")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { showRetypesetSheet = false }
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 
     private var topModeStrip: some View {
@@ -194,7 +301,7 @@ struct TutorialReaderSheet: View {
             }
 
             HStack(spacing: 8) {
-                if variant.verifiedMath {
+                if activeVariant.verifiedMath {
                     Label("Verified", systemImage: "checkmark.seal.fill")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(TutorialStudioPalette.teal)
@@ -222,7 +329,7 @@ struct TutorialReaderSheet: View {
     @ViewBuilder
     private var interactiveContent: some View {
         if let htmlURL {
-            TutorialInteractiveWebView(fileURL: htmlURL)
+            TutorialInteractiveWebView(fileURL: htmlURL, reloadToken: htmlReloadToken)
         } else if isLoadingHTML {
             ProgressView("Loading interactive tutorial…")
                 .tint(TutorialStudioPalette.teal)
@@ -241,6 +348,7 @@ struct TutorialReaderSheet: View {
         if let pdfURL {
             TutorialPDFKitView(
                 url: pdfURL,
+                reloadToken: pdfReloadToken,
                 currentPage: $currentPDFPage,
                 totalPages: $totalPDFPages
             )
@@ -248,7 +356,7 @@ struct TutorialReaderSheet: View {
             VStack(spacing: 10) {
                 ProgressView()
                     .tint(TutorialStudioPalette.teal)
-                Text(variant.hasCompiledPDF ? "Loading publication PDF…" : "Rendering US Letter PDF…")
+                Text(activeVariant.hasCompiledPDF ? "Loading publication PDF…" : "Rendering US Letter PDF…")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -299,11 +407,12 @@ struct TutorialReaderSheet: View {
         do {
             let localURL = try await appModel.prepareLocalTutorialHTML(
                 reportId: reportId,
-                variant: variant,
+                variant: activeVariant,
                 forceRefresh: force
             )
             htmlURL = localURL
             htmlString = try? String(contentsOf: localURL, encoding: .utf8)
+            htmlReloadToken &+= 1
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -314,37 +423,73 @@ struct TutorialReaderSheet: View {
         isLoadingPDF = true
         defer { isLoadingPDF = false }
         do {
-            if variant.hasCompiledPDF {
+            if activeVariant.hasCompiledPDF {
                 let localPDF = try await appModel.prepareLocalTutorialPDF(
                     reportId: reportId,
-                    variant: variant,
+                    variant: activeVariant,
                     forceRefresh: force
                 )
                 pdfURL = localPDF
+                pdfReloadToken &+= 1
                 return
             }
             // Graceful local US Letter vector PDF fallback when server XeLaTeX was unavailable
             let localHTML: URL
-            if let existingHTML = htmlURL {
+            if let existingHTML = htmlURL, !force {
                 localHTML = existingHTML
             } else {
                 localHTML = try await appModel.prepareLocalTutorialHTML(
                     reportId: reportId,
-                    variant: variant,
-                    forceRefresh: false
+                    variant: activeVariant,
+                    forceRefresh: force
                 )
                 htmlURL = localHTML
+                htmlReloadToken &+= 1
             }
             let rawHTML = try String(contentsOf: localHTML, encoding: .utf8)
             htmlString = rawHTML
             let exported = try await ResearchPDFExporter.exportRawHTMLToPDF(
                 html: rawHTML,
-                documentTitle: variant.title,
+                documentTitle: activeVariant.title,
                 headerLabel: "Meeker Tutorial Guide"
             )
             pdfURL = exported
+            pdfReloadToken &+= 1
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func retypesetTutorial(
+        coachingMode: TutorialCoachingMode?,
+        learnerName: String?
+    ) async {
+        guard let appModel, !isRetypesetting else { return }
+        isRetypesetting = true
+        errorMessage = nil
+        defer { isRetypesetting = false }
+        do {
+            let updated = try await appModel.retypesetTutorial(
+                reportId: reportId,
+                variantId: activeVariant.id,
+                learnerName: learnerName,
+                coachingMode: coachingMode
+            )
+            activeVariant = updated
+            driveUrlString = updated.driveUrl
+            MeekerHaptics.actionApproved()
+            // Force-refresh whichever view is visible right now, and invalidate the other so it reloads fresh on switch
+            if mode == .pdf {
+                htmlURL = nil
+                htmlString = nil
+                await loadOrRenderPDF(force: true)
+            } else {
+                pdfURL = nil
+                await loadInteractiveHTML(force: true)
+            }
+        } catch {
+            MeekerHaptics.warning()
+            appModel.showToast("Re-typeset failed: \(error.localizedDescription)")
         }
     }
 
@@ -373,7 +518,7 @@ struct TutorialReaderSheet: View {
         let controller = UIPrintInteractionController.shared
         let info = UIPrintInfo(dictionary: nil)
         info.outputType = .general
-        info.jobName = variant.title
+        info.jobName = activeVariant.title
         controller.printInfo = info
         controller.printingItem = data
         controller.present(animated: true)
@@ -386,7 +531,7 @@ struct TutorialReaderSheet: View {
         do {
             let link = try await appModel.exportTutorialToGoogleDrive(
                 reportId: reportId,
-                variantId: variant.id
+                variantId: activeVariant.id
             )
             driveUrlString = link
             MeekerHaptics.actionApproved()
@@ -401,6 +546,7 @@ struct TutorialReaderSheet: View {
 
 private struct TutorialPDFKitView: UIViewRepresentable {
     let url: URL
+    let reloadToken: Int
     @Binding var currentPage: Int
     @Binding var totalPages: Int
 
@@ -417,12 +563,16 @@ private struct TutorialPDFKitView: UIViewRepresentable {
         view.pageBreakMargins = UIEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
         view.backgroundColor = UIColor.secondarySystemBackground
         context.coordinator.observe(view)
+        context.coordinator.lastLoadedURL = url
+        context.coordinator.lastReloadToken = reloadToken
         loadDocument(into: view, coordinator: context.coordinator)
         return view
     }
 
     func updateUIView(_ uiView: PDFView, context: Context) {
-        if uiView.document?.documentURL != url {
+        if context.coordinator.lastLoadedURL != url || context.coordinator.lastReloadToken != reloadToken {
+            context.coordinator.lastLoadedURL = url
+            context.coordinator.lastReloadToken = reloadToken
             loadDocument(into: uiView, coordinator: context.coordinator)
         }
     }
@@ -441,6 +591,8 @@ private struct TutorialPDFKitView: UIViewRepresentable {
     final class Coordinator: NSObject {
         let currentPage: Binding<Int>
         let totalPages: Binding<Int>
+        var lastLoadedURL: URL?
+        var lastReloadToken: Int = -1
         private var observer: NSObjectProtocol?
 
         init(currentPage: Binding<Int>, totalPages: Binding<Int>) {
@@ -476,9 +628,10 @@ private struct TutorialPDFKitView: UIViewRepresentable {
 
 private struct TutorialInteractiveWebView: UIViewRepresentable {
     let fileURL: URL
+    let reloadToken: Int
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(allowedFileURL: fileURL)
+        Coordinator(allowedFileURL: fileURL, lastReloadToken: reloadToken)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -495,17 +648,20 @@ private struct TutorialInteractiveWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
-        if context.coordinator.allowedFileURL != fileURL {
+        if context.coordinator.allowedFileURL != fileURL || context.coordinator.lastReloadToken != reloadToken {
             context.coordinator.allowedFileURL = fileURL
+            context.coordinator.lastReloadToken = reloadToken
             uiView.loadFileURL(fileURL, allowingReadAccessTo: fileURL.deletingLastPathComponent())
         }
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
         var allowedFileURL: URL
+        var lastReloadToken: Int
 
-        init(allowedFileURL: URL) {
+        init(allowedFileURL: URL, lastReloadToken: Int) {
             self.allowedFileURL = allowedFileURL
+            self.lastReloadToken = lastReloadToken
         }
 
         func webView(

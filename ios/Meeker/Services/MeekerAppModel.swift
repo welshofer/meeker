@@ -8597,17 +8597,17 @@ final class MeekerAppModel {
         variant: TutorialVariant,
         forceRefresh: Bool = false
     ) async throws -> URL {
+        let cacheKey = variant.htmlAssetId.isEmpty ? variant.id : variant.htmlAssetId
         if !forceRefresh,
-           let cached = ParallaxStoryCache.shared.cachedTutorialFileURL(reportId: reportId, variantId: variant.id, ext: "html") {
+           let cached = ParallaxStoryCache.shared.cachedTutorialFileURL(reportId: reportId, variantId: cacheKey, ext: "html") {
             return cached
         }
         await ensureFirebaseAuthSession()
         let data = try await performAuthedCloudCall {
             try await self.api.downloadTutorialHTML(reportId: reportId, variantId: variant.id, embedded: true)
         }
-        let variantId = variant.id
         return try await Task.detached(priority: .userInitiated) {
-            try ParallaxStoryCache.shared.writeTutorialFile(reportId: reportId, variantId: variantId, ext: "html", data: data)
+            try ParallaxStoryCache.shared.writeTutorialFile(reportId: reportId, variantId: cacheKey, ext: "html", data: data)
         }.value
     }
 
@@ -8616,17 +8616,17 @@ final class MeekerAppModel {
         variant: TutorialVariant,
         forceRefresh: Bool = false
     ) async throws -> URL {
+        let cacheKey = (variant.pdfAssetId?.isEmpty == false ? variant.pdfAssetId! : variant.id)
         if !forceRefresh,
-           let cached = ParallaxStoryCache.shared.cachedTutorialFileURL(reportId: reportId, variantId: variant.id, ext: "pdf") {
+           let cached = ParallaxStoryCache.shared.cachedTutorialFileURL(reportId: reportId, variantId: cacheKey, ext: "pdf") {
             return cached
         }
         await ensureFirebaseAuthSession()
         let data = try await performAuthedCloudCall {
             try await self.api.downloadTutorialPDF(reportId: reportId, variantId: variant.id)
         }
-        let variantId = variant.id
         return try await Task.detached(priority: .userInitiated) {
-            try ParallaxStoryCache.shared.writeTutorialFile(reportId: reportId, variantId: variantId, ext: "pdf", data: data)
+            try ParallaxStoryCache.shared.writeTutorialFile(reportId: reportId, variantId: cacheKey, ext: "pdf", data: data)
         }.value
     }
 
@@ -8639,6 +8639,36 @@ final class MeekerAppModel {
         applyTutorialReport(response.report, itemId: matchedItemId, isStandaloneBrief: false)
         showToast("Saved Tutorial PDF to Google Drive!")
         return response.driveUrl
+    }
+
+    func retypesetTutorial(
+        reportId: String,
+        variantId: String,
+        learnerName: String? = nil,
+        coachingMode: TutorialCoachingMode? = nil,
+        style: String? = nil,
+        visualThemeId: String? = nil
+    ) async throws -> TutorialVariant {
+        await ensureFirebaseAuthSession()
+        let response = try await performAuthedCloudCall {
+            try await self.api.retypesetTutorial(
+                reportId: reportId,
+                variantId: variantId,
+                learnerName: learnerName,
+                coachingMode: coachingMode,
+                style: style,
+                visualThemeId: visualThemeId
+            )
+        }
+        let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: response.report.actionItemId)?.id
+        applyTutorialReport(response.report, itemId: matchedItemId, isStandaloneBrief: false)
+        if let ms = response.retypesetMs, ms > 0 {
+            let seconds = String(format: "%.1fs", Double(ms) / 1000.0)
+            showToast("Re-typeset PDF ready in \(seconds)!")
+        } else {
+            showToast("Re-typeset PDF ready!")
+        }
+        return response.variant
     }
 
     // MARK: - Unified Project Knowledge, White Paper Variants & Peer-Artifact Hub (v2.8.0)
