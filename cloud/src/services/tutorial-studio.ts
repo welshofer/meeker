@@ -50,9 +50,16 @@ import {
 } from "../utils/resilience";
 import {
   createGenAIClient,
+  generateImageWithGoogleModel,
   WHITEPAPER_AUTHOR_MODEL,
+  WHITEPAPER_DIAGRAM_MODEL,
   WHITEPAPER_FAST_MODEL,
 } from "./whitepaper";
+import {
+  PAPERVIZ_ARCHETYPES,
+  runPaperVizPipeline,
+  type PaperVizArchetypeId,
+} from "./paperviz-engine";
 import {
   getVisualThemeById,
   normalizeVisualThemeId,
@@ -113,6 +120,19 @@ export interface TutorialTable {
   rows: string[][];
 }
 
+export interface TutorialConceptDiagramSpec {
+  id: string;
+  title: string;
+  caption?: string;
+  communicativeIntent: string;
+  archetypeId?: PaperVizArchetypeId;
+  verifiedLabels?: string[];
+  assetId?: string;
+  mimeType?: string;
+}
+
+export type TutorialDiagramAssetMap = Map<string, { fileName: string; data: Buffer; mimeType: string }>;
+
 export interface TutorialProblem {
   id: string;
   numberLabel: string;
@@ -130,6 +150,7 @@ export interface TutorialProblem {
   listenFor: string;
   commonMistake: string;
   plots?: TutorialPlotSpec[];
+  diagram?: TutorialConceptDiagramSpec;
   table?: TutorialTable;
   unreadableWarning?: string;
 }
@@ -793,9 +814,10 @@ function renderAnswerCellTex(rawLatex: string, plainFallback = false): string {
 export function renderTutorialGuideToTex(
   guide: TutorialGuide,
   palette: TutorialPalette = ALEX_TUTOR_PALETTE,
-  opts?: { plainFallbackMath?: boolean },
+  opts?: { plainFallbackMath?: boolean; diagramAssets?: TutorialDiagramAssetMap },
 ): string {
   const plainMath = Boolean(opts?.plainFallbackMath);
+  const diagramAssets = opts?.diagramAssets;
   const learner = guide.learnerName;
   const isTutorMode = guide.coachingMode === "tutor";
   const labels = subjectCopyLabels(guide.subject);
@@ -809,6 +831,7 @@ export function renderTutorialGuideToTex(
     "\\documentclass[11pt,letterpaper]{article}",
     "\\usepackage[margin=0.75in,top=0.82in,bottom=0.80in]{geometry}",
     "\\usepackage{fontspec}",
+    "\\usepackage{graphicx}",
     "\\usepackage{amsmath,amssymb,mathtools}",
     "\\usepackage{xcolor}",
     "\\usepackage{booktabs,tabularx,longtable,array}",
@@ -1069,6 +1092,20 @@ export function renderTutorialGuideToTex(
       tex.push(renderPlotToPgfplotsTex(plot, { compactHeight: compactPlots }));
     }
 
+    // PaperVizAgent conceptual STEM/Humanities diagram (embedded relative filename inside tmpDir)
+    if (prob.diagram?.assetId && diagramAssets?.has(prob.diagram.assetId)) {
+      const diagAsset = diagramAssets.get(prob.diagram.assetId)!;
+      tex.push("\\begin{center}");
+      tex.push("\\begin{minipage}{\\linewidth}\\centering");
+      tex.push(`{\\small\\sffamily\\bfseries\\color{TutInk}${renderMixedProseToTex(prob.diagram.title, { plainFallbackMath: plainMath, compactInlineFractions: true })}}\\par\\vspace{4pt}`);
+      tex.push(`\\includegraphics[width=0.84\\linewidth,height=7.4cm,keepaspectratio]{${diagAsset.fileName}}`);
+      if (prob.diagram.caption) {
+        tex.push(`\\par\\vspace{3pt}{\\footnotesize\\color{TutMuted}${renderMixedProseToTex(prob.diagram.caption, { plainFallbackMath: plainMath, compactInlineFractions: true })}}`);
+      }
+      tex.push("\\end{minipage}");
+      tex.push("\\end{center}");
+    }
+
     if (prob.checkWork) {
       tex.push("\\subsection*{Check the Result}");
       tex.push(renderMixedProseToTex(prob.checkWork, { plainFallbackMath: plainMath }));
@@ -1197,13 +1234,21 @@ function extractXeLaTeXErrorExcerpt(err: any, logText = ""): string {
   return String(err?.message || err).slice(0, 400);
 }
 
-async function runXeLaTeXPasses(texSource: string): Promise<{ pdfBuffer: Buffer; pageCount: number; warnings: string[] }> {
+async function runXeLaTeXPasses(
+  texSource: string,
+  extraFiles?: Array<{ fileName: string; data: Buffer }>,
+): Promise<{ pdfBuffer: Buffer; pageCount: number; warnings: string[] }> {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "meeker-tut-tex-"));
   const texPath = path.join(tmpDir, "tutorial.tex");
   const pdfPath = path.join(tmpDir, "tutorial.pdf");
   const logPath = path.join(tmpDir, "tutorial.log");
   try {
     await fs.writeFile(texPath, texSource, "utf8");
+    if (extraFiles && extraFiles.length > 0) {
+      await Promise.all(
+        extraFiles.map(f => fs.writeFile(path.join(tmpDir, path.basename(f.fileName)), f.data)),
+      );
+    }
     // Security: openout_any=p forbids writing outside cwd; openin_any=r (restricted) forbids reading
     // arbitrary system files while still permitting TeX Live packages/fonts and relative cwd inputs.
     const env = {
@@ -1251,19 +1296,29 @@ async function runXeLaTeXPasses(texSource: string): Promise<{ pdfBuffer: Buffer;
 export async function compileTutorialGuideToPdf(
   guide: TutorialGuide,
   palette: TutorialPalette,
+  opts?: { diagramAssets?: TutorialDiagramAssetMap },
 ): Promise<XeLaTeXCompileResult | null> {
   if (!(await isXeLaTeXAvailable())) {
     return null;
   }
-  const primaryTex = renderTutorialGuideToTex(guide, palette, { plainFallbackMath: false });
+  const extraFiles = opts?.diagramAssets
+    ? Array.from(opts.diagramAssets.values()).map(v => ({ fileName: v.fileName, data: v.data }))
+    : undefined;
+  const primaryTex = renderTutorialGuideToTex(guide, palette, {
+    plainFallbackMath: false,
+    diagramAssets: opts?.diagramAssets,
+  });
   try {
-    const res = await runXeLaTeXPasses(primaryTex);
+    const res = await runXeLaTeXPasses(primaryTex, extraFiles);
     return { ...res, usedFallbackSanitizer: false };
   } catch (err: any) {
     console.warn(`[tutorial-studio] Primary XeLaTeX compile failed; retrying with fallback math sanitizer:`, err?.message || err);
     try {
-      const fallbackTex = renderTutorialGuideToTex(guide, palette, { plainFallbackMath: true });
-      const res = await runXeLaTeXPasses(fallbackTex);
+      const fallbackTex = renderTutorialGuideToTex(guide, palette, {
+        plainFallbackMath: true,
+        diagramAssets: opts?.diagramAssets,
+      });
+      const res = await runXeLaTeXPasses(fallbackTex, extraFiles);
       return { ...res, usedFallbackSanitizer: true };
     } catch (fallbackErr: any) {
       console.warn(`[tutorial-studio] Fallback XeLaTeX compile also failed:`, fallbackErr?.message || fallbackErr);
@@ -1462,8 +1517,9 @@ export function renderTutorialGuideToHtml(opts: {
   cspNonce?: string;
   pdfDownloadUrl?: string;
   embeddedIOS?: boolean;
+  diagramAssets?: TutorialDiagramAssetMap;
 }): string {
-  const { guide, cspNonce, pdfDownloadUrl, embeddedIOS } = opts;
+  const { guide, cspNonce, pdfDownloadUrl, embeddedIOS, diagramAssets } = opts;
   const palette = opts.palette || ALEX_TUTOR_PALETTE;
   const isTutorMode = guide.coachingMode === "tutor";
   const labels = subjectCopyLabels(guide.subject);
@@ -1553,6 +1609,20 @@ export function renderTutorialGuideToHtml(opts: {
           </figure>`)
         .join("");
 
+      const conceptDiagramHtml = (() => {
+        const diag = p.diagram;
+        if (!diag?.assetId || !diagramAssets?.has(diag.assetId)) return "";
+        const asset = diagramAssets.get(diag.assetId)!;
+        const safeMime = asset.mimeType.startsWith("image/") ? asset.mimeType : "image/png";
+        const dataUri = `data:${safeMime};base64,${asset.data.toString("base64")}`;
+        return `
+          <figure class="tut-figure tut-concept-diagram">
+            <div style="font-size:13px;font-weight:750;color:var(--ink);margin-bottom:6px;">${renderMathProseToHtml(diag.title)}</div>
+            <img src="${dataUri}" alt="${escapeHtml(diag.title)}" style="display:block;max-width:100%;max-height:420px;margin:0 auto;border-radius:10px;border:1px solid var(--border);background:#fff;"/>
+            ${diag.caption ? `<figcaption>${renderMathProseToHtml(diag.caption)}</figcaption>` : ""}
+          </figure>`;
+      })();
+
       const cleanRefHtml = formatSourceRefLabel(p.sourceRef);
       return `
         <article class="tut-problem" id="${escapeHtml(anchor)}" data-problem-id="${escapeHtml(anchor)}">
@@ -1583,6 +1653,7 @@ export function renderTutorialGuideToHtml(opts: {
 
           ${tableHtml}
           ${plotsHtml}
+          ${conceptDiagramHtml}
 
           ${p.checkWork ? `
             <div class="tut-subsection tut-check-work">
@@ -2475,6 +2546,7 @@ async function authorTutorialGuideStage(params: {
     "5. Use true stacked fractions (\\dfrac{a}{b}), scoped radicals (\\sqrt{...}), \\Rightarrow for implication arrows, and clear aligned steps — never ugly inline slash fractions in display math, never use `\\overline{)...}` hacks for polynomial long division (show clean aligned quotient/subtraction steps instead), and ALWAYS include spaces inside `\\text{ ... }` and after closing inline `$...$` so words never glue to math.",
     "6. For multi-part problems with 3 or more parts (a)-(f), stack `exactAnswerLatex` across multiple lines using `\\begin{aligned}` (or `\\\\`) rather than cramming all parts onto one wide line. Keep `exactAnswerLatex` pure concise math (put full English sentences in `exactAnswerText`, NOT wrapped in `\\text{...}` inside `exactAnswerLatex`).",
     "7. For `plots`, ONLY emit plots when a graph, coordinate plane, number line, unit circle, or geometry/vector diagram genuinely illuminates the problem — AND when a problem asks to sketch multiple subparts (e.g., parts (a), (b), (c), and (d)), emit a separate plot for EVERY SINGLE graphing subpart (up to 8 plots per problem, NEVER drop the last subpart!). Supported `kind` values: `coordinate` (supports `curves` in `x`, `parametricCurves` with `xExpr`/`yExpr` in `t` for circles/ellipses/hyperbolas/sideways parabolas/polar curves, `shadedRegions` with `topExpr`/`bottomExpr`/`xMin`/`xMax` for area between two curves, `verticalLines`, `horizontalLines`, `points`), `number_line` (`intervals`, `points`), `unit_circle` (`unitAngles` with `deg`, `label`, `coordLabel`, `highlight`, `showReferenceTriangle`), and `geometry` (`polygons`, `segments` with optional `arrow: 'end'` for force/velocity vectors, `angles` with `rightAngle: true` or arc `label`, `points`). Every curve expression MUST be pure safe math syntax (`*`, `/`, `^`, `pi`, `sin`, `cos`, `tan`, `sqrt`, `abs`, `ln`, `log`, `log2`, `exp`) — NO LaTeX backslashes inside expressions! Wrap any LaTeX in `plot.title`, `plot.caption`, and `plot.outOfWindowNote` inside `$...$` cleanly (never bare `\\times` or `\\dfrac` outside `$...$`). Keep `curve.label` concise (e.g., `y = 2x + 9`) so legends stay tidy. Use `piTicksX: true` for trigonometry plots. Include verified labeled `points` (vertices, intercepts, open holes) and `verticalLines`/`horizontalLines` (axes of symmetry, asymptotes). If an intercept lies outside a zoomed window, explain it in `outOfWindowNote`.",
+    "7b. For non-math conceptual subjects (Biology cellular pathways/organelles, Chemistry molecular reaction mechanisms, Physics circuits/optics/apparatus, Computer Science OS/memory/network architectures, or Humanities timelines/causal diagrams) where a clean textbook conceptual diagram clarifies the problem and cannot be drawn as a math plot, you MAY emit an optional `diagram` object `{ \"title\", \"caption\", \"communicativeIntent\", \"archetypeId\", \"verifiedLabels\" }` (at most 3 conceptual diagrams across the entire tutorial; NEVER use `diagram` for coordinate graphs, functions, integrals, unit circles, or triangles—always use exact `plots` for those!). Allowed `archetypeId` values: `biological_pathway`, `chemical_mechanism`, `physics_apparatus`, `layered_architecture`, `cycle_feedback`, `timeline_causality`, `comparison_matrix`, `decision_tree`, `anatomical_cutaway`, `network_topology`, `pipeline_flow`.",
     `8. Every problem MUST include \`coachingPrompt\` (${isTutor ? `a Socratic question to ask ${learnerRef} aloud before showing the answer` : "a 'Pause & Try' self-check question"}) and \`listenFor\` (${isTutor ? "what conceptual understanding to listen for in their explanation" : "what to confirm before moving on"}) plus \`commonMistake\`.`,
     "9. Include `vocabulary` (3–6 plain-language terms), `toolkit` (3–6 reusable formulas/methods), and `finalCheckQuestions` (3–5 capstone synthesis questions). Keep `sourceLedgerNotes` strictly student-facing (exam rules, calculator policy, graphing requirements) with proper punctuation — NEVER mention 'inspected from pixels' or raw PDF filenames. Keep `sourceRef` brief like `Page 2` (no parenthetical filenames).",
     "",
@@ -2513,6 +2585,7 @@ async function authorTutorialGuideStage(params: {
       "commonMistake": "...",
       "unreadableWarning": "",
       "table": {"caption": "...", "headers": ["..."], "rows": [["..."]]},
+      "diagram": {"title": "optional conceptual diagram title (non-math Bio/Chem/CS/History/Physics apparatus ONLY)", "caption": "...", "communicativeIntent": "concise conceptual visual description", "archetypeId": "biological_pathway", "verifiedLabels": ["Label A", "Label B"]},
       "plots": [
         {
           "kind": "coordinate",
@@ -2783,6 +2856,153 @@ function sanitizePlotSpec(raw: any, idx: number): TutorialPlotSpec | null {
   };
 }
 
+const VALID_CONCEPT_ARCHETYPES = new Set<string>(PAPERVIZ_ARCHETYPES.map(a => a.id));
+
+function sanitizeConceptDiagramSpec(raw: any, probIdx: number): TutorialConceptDiagramSpec | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const title = cleanLine(raw.title, 120);
+  const communicativeIntent = cleanMultiline(raw.communicativeIntent, 500);
+  if (!title || communicativeIntent.length < 12) return undefined;
+  const rawArch = String(raw.archetypeId || "").trim();
+  const archetypeId = VALID_CONCEPT_ARCHETYPES.has(rawArch) ? (rawArch as PaperVizArchetypeId) : undefined;
+  const verifiedLabels = Array.isArray(raw.verifiedLabels)
+    ? raw.verifiedLabels.map((s: any) => cleanLine(s, 48)).filter(Boolean).slice(0, 12)
+    : undefined;
+  return {
+    id: safeSeg(String(raw.id || `diag_${probIdx + 1}`), `diag_${probIdx + 1}`),
+    title,
+    ...(raw.caption ? { caption: cleanLine(raw.caption, 260) } : {}),
+    communicativeIntent,
+    ...(archetypeId ? { archetypeId } : {}),
+    ...(verifiedLabels && verifiedLabels.length > 0 ? { verifiedLabels } : {}),
+  };
+}
+
+function diagramLocalFileName(assetId: string, mimeType: string): string {
+  const ext = mimeType.includes("jpeg") || mimeType.includes("jpg") ? "jpg"
+    : mimeType.includes("webp") ? "webp"
+    : "png";
+  return `diag_${safeSeg(assetId, "fig")}.${ext}`;
+}
+
+async function materializeTutorialConceptDiagrams(opts: {
+  ai: GoogleGenAI;
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  runId: string;
+  guide: TutorialGuide;
+  palette: TutorialPalette;
+}): Promise<TutorialDiagramAssetMap> {
+  const { ai, store, userId, reportId, runId, guide, palette } = opts;
+  const assetMap: TutorialDiagramAssetMap = new Map();
+  // Cap conceptual raster diagrams to 3 per tutorial and never replace exact math plots
+  const candidates = guide.problems
+    .filter(p => Boolean(p.diagram && p.diagram.communicativeIntent && (!p.plots || p.plots.length === 0)))
+    .slice(0, 3);
+  if (candidates.length === 0) return assetMap;
+
+  await Promise.all(
+    candidates.map(async (prob, idx) => {
+      const spec = prob.diagram!;
+      try {
+        const result = await runPaperVizPipeline({
+          ai,
+          title: spec.title,
+          communicativeIntent: spec.communicativeIntent,
+          sourceContext: `${prob.statement}\n${prob.methodChoice}\n${prob.steps.map(s => `${s.title}: ${s.explanation}`).join("\n")}`,
+          preferredArchetypeId: spec.archetypeId,
+          palette: {
+            canvasHex: "#FFFFFF",
+            surfaceHex: palette.paleHex,
+            inkHex: palette.inkHex,
+            accentHex: palette.accentHex,
+            secondaryHex: palette.secondaryHex,
+            mutedHex: palette.mutedHex,
+            isDark: false,
+            styleName: "Academic Textbook Figure",
+          },
+          surfaceRule: "Seamless pure #FFFFFF paper background with zero outer frame or drop shadow, crisp textbook vector lines, and short verbatim labels.",
+          aspectRatio: "3:2",
+          mode: "tutorial_diagram",
+          verifiedLabels: spec.verifiedLabels,
+          targetAudience: `College student studying ${subjectDisplayLabel(guide.subject)}`,
+          runPlanner: true,
+          runStylist: true,
+          maxCriticRounds: 2,
+          earlyStopScore: 88,
+          fastModel: WHITEPAPER_FAST_MODEL,
+          renderImage: async ({ prompt, referenceImage }) =>
+            generateImageWithGoogleModel(
+              ai,
+              prompt,
+              WHITEPAPER_DIAGRAM_MODEL,
+              "3:2",
+              "2K",
+              {
+                thinkingLevel: "HIGH",
+                ...(referenceImage ? { referenceImages: [referenceImage] } : {}),
+              },
+            ),
+        });
+
+        const assetId = `tut-${runId}-diag-${idx + 1}`;
+        const localName = diagramLocalFileName(assetId, result.mimeType);
+        await store.saveWhitePaperAssetBlob(userId, reportId, {
+          assetId,
+          fileName: localName,
+          mimeType: result.mimeType,
+          data: result.data,
+        });
+        spec.assetId = assetId;
+        spec.mimeType = result.mimeType;
+        spec.archetypeId = result.archetypeId;
+        assetMap.set(assetId, { fileName: localName, data: result.data, mimeType: result.mimeType });
+      } catch (err: any) {
+        console.warn(`[tutorial-studio] PaperViz concept diagram skipped for ${prob.id}:`, String(err?.message || err).slice(0, 150));
+      }
+    }),
+  );
+
+  return assetMap;
+}
+
+async function loadTutorialDiagramAssets(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  guide: TutorialGuide;
+}): Promise<TutorialDiagramAssetMap> {
+  const { store, userId, reportId, guide } = opts;
+  const assetMap: TutorialDiagramAssetMap = new Map();
+  const assetIds: Array<{ assetId: string; mimeType?: string }> = [];
+  for (const p of guide.problems) {
+    if (p.diagram?.assetId) {
+      assetIds.push({ assetId: p.diagram.assetId, mimeType: p.diagram.mimeType });
+    }
+  }
+  if (assetIds.length === 0) return assetMap;
+
+  await Promise.all(
+    assetIds.map(async ({ assetId, mimeType }) => {
+      try {
+        const blob = await store.getWhitePaperAssetBlob(userId, reportId, assetId);
+        if (blob && blob.data.byteLength > 64) {
+          const resolvedMime = blob.mimeType || mimeType || "image/png";
+          assetMap.set(assetId, {
+            fileName: diagramLocalFileName(assetId, resolvedMime),
+            data: blob.data,
+            mimeType: resolvedMime,
+          });
+        }
+      } catch {
+        // Non-fatal if a diagram asset is missing
+      }
+    }),
+  );
+  return assetMap;
+}
+
 function normalizeTutorialGuide(
   raw: Record<string, any>,
   ledger: SourceLedger,
@@ -2828,6 +3048,8 @@ function normalizeTutorialGuide(
       }
     }
 
+    const diagram = (!plots || plots.length === 0) ? sanitizeConceptDiagramSpec(p?.diagram, idx) : undefined;
+
     return {
       id: safeSeg(String(p?.id || `p${idx + 1}`), `p${idx + 1}`),
       numberLabel: cleanLine(p?.numberLabel, 40) || ledgerMatch?.numberLabel || `Problem ${idx + 1}`,
@@ -2851,6 +3073,7 @@ function normalizeTutorialGuide(
         || "Look for clear reasoning about each transformation and units.",
       commonMistake: cleanMultiline(p?.commonMistake, 800) || "",
       ...(plots && plots.length > 0 ? { plots } : {}),
+      ...(diagram ? { diagram } : {}),
       ...(table ? { table } : {}),
       unreadableWarning: cleanLine(p?.unreadableWarning || ledgerMatch?.unreadableWarning, 240) || undefined,
     };
@@ -3142,13 +3365,28 @@ async function runTutorialPipeline(params: {
         });
       }
 
+      const palette = resolveTutorialPalette(theme);
+      let diagramAssets: TutorialDiagramAssetMap = new Map();
+      if (!guideOverride && guide.problems.some(p => Boolean(p.diagram && (!p.plots || p.plots.length === 0)))) {
+        await updateProgress("rendering", 78, "Illustrating conceptual textbook diagrams (PaperViz Critic)...");
+        const ai = createGenAIClient();
+        diagramAssets = await materializeTutorialConceptDiagrams({
+          ai,
+          store,
+          userId,
+          reportId,
+          runId,
+          guide,
+          palette,
+        });
+      }
+
       await updateProgress("rendering", 84, "Typesetting publication PDF & interactive study reader...");
 
-      const palette = resolveTutorialPalette(theme);
-      const texSource = renderTutorialGuideToTex(guide, palette);
+      const texSource = renderTutorialGuideToTex(guide, palette, { diagramAssets });
       const worksheetTexSource = renderTutorialWorksheetToTex(guide, palette);
       const [compiledPdf, compiledWorksheetPdf] = await Promise.all([
-        compileTutorialGuideToPdf(guide, palette),
+        compileTutorialGuideToPdf(guide, palette, { diagramAssets }),
         compileTutorialWorksheetToPdf(guide, palette),
       ]);
       const pdfEngine: TutorialPdfEngine = compiledPdf ? "xelatex" : "html";
@@ -3166,6 +3404,7 @@ async function runTutorialPipeline(params: {
       const htmlDoc = renderTutorialGuideToHtml({
         guide,
         palette,
+        diagramAssets,
         pdfDownloadUrl: pdfAssetId
           ? `/api/research/reports/${encodeURIComponent(reportId)}/tutorial/pdf?variantId=${encodeURIComponent(runId)}`
           : undefined,
@@ -3447,10 +3686,16 @@ export async function retypesetTutorialVariant(
   }
 
   const palette = resolveTutorialPalette(nextTheme);
-  const texSource = renderTutorialGuideToTex(updatedGuide, palette);
+  const diagramAssets = await loadTutorialDiagramAssets({
+    store,
+    userId,
+    reportId,
+    guide: updatedGuide,
+  });
+  const texSource = renderTutorialGuideToTex(updatedGuide, palette, { diagramAssets });
   const worksheetTexSource = renderTutorialWorksheetToTex(updatedGuide, palette);
   const [compiledPdf, compiledWorksheetPdf] = await Promise.all([
-    compileTutorialGuideToPdf(updatedGuide, palette),
+    compileTutorialGuideToPdf(updatedGuide, palette, { diagramAssets }),
     compileTutorialWorksheetToPdf(updatedGuide, palette),
   ]);
   const pdfEngine: TutorialPdfEngine = compiledPdf ? "xelatex" : "html";
@@ -3469,6 +3714,7 @@ export async function retypesetTutorialVariant(
   const htmlDoc = renderTutorialGuideToHtml({
     guide: updatedGuide,
     palette,
+    diagramAssets,
     pdfDownloadUrl: pdfAssetId
       ? `/api/research/reports/${encodeURIComponent(reportId)}/tutorial/pdf?variantId=${encodeURIComponent(existingVariant.id)}`
       : undefined,
@@ -3622,10 +3868,17 @@ export async function renderStoredTutorialHtml(opts: {
         const guide = JSON.parse(jsonBlob.data.toString("utf8")) as TutorialGuide;
         const theme = getVisualThemeById(variant.visualThemeId);
         const palette = resolveTutorialPalette(theme);
+        const diagramAssets = await loadTutorialDiagramAssets({
+          store,
+          userId,
+          reportId: report.id,
+          guide,
+        });
         const html = renderTutorialGuideToHtml({
           guide,
           palette,
           cspNonce,
+          diagramAssets,
           pdfDownloadUrl: variant.pdfAssetId ? pdfDownloadUrl : undefined,
           embeddedIOS,
         });
@@ -4244,10 +4497,21 @@ export async function generatePracticeTwinTutorial(
 
         await updateProgress("rendering", 86, "Compiling Practice Solution PDF & Student Practice Worksheet PDF...");
         const palette = resolveTutorialPalette(theme);
-        const texSource = renderTutorialGuideToTex(guide, palette);
+        const diagramAssets = guide.problems.some(p => Boolean(p.diagram && (!p.plots || p.plots.length === 0)))
+          ? await materializeTutorialConceptDiagrams({
+              ai,
+              store,
+              userId,
+              reportId,
+              runId,
+              guide,
+              palette,
+            })
+          : new Map();
+        const texSource = renderTutorialGuideToTex(guide, palette, { diagramAssets });
         const worksheetTexSource = renderTutorialWorksheetToTex(guide, palette);
         const [compiledPdf, compiledWorksheetPdf] = await Promise.all([
-          compileTutorialGuideToPdf(guide, palette),
+          compileTutorialGuideToPdf(guide, palette, { diagramAssets }),
           compileTutorialWorksheetToPdf(guide, palette),
         ]);
         const pdfEngine: TutorialPdfEngine = compiledPdf ? "xelatex" : "html";
@@ -4263,6 +4527,7 @@ export async function generatePracticeTwinTutorial(
         const htmlDoc = renderTutorialGuideToHtml({
           guide,
           palette,
+          diagramAssets,
           pdfDownloadUrl: pdfAssetId
             ? `/api/research/reports/${encodeURIComponent(reportId)}/tutorial/pdf?variantId=${encodeURIComponent(runId)}`
             : undefined,
@@ -4871,6 +5136,50 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     const outline = await getTutorialGuideOutline({ store, userId, reportId });
     assert.equal(outline.summary.revisit, 1, "Outline summary should reflect revisit count");
     assert.equal(outline.problems[0].note, "Check thousands unit conversion");
+
+    // PaperViz conceptual diagram embedding assertions (Biology pathway in XeLaTeX + offline HTML)
+    const bioGuide: TutorialGuide = {
+      title: "Cell Biology — Oxidative Phosphorylation",
+      subtitle: "Electron Transport Chain & Chemiosmosis",
+      subject: "stem",
+      coachingMode: "tutor",
+      scopeSummary: "Traces NADH/FADH2 electron flow across inner mitochondrial membrane complexes I–IV.",
+      sourceLedgerNotes: [],
+      vocabulary: [],
+      toolkit: [],
+      problems: [{
+        id: "bio1",
+        numberLabel: "Problem 1",
+        shortTitle: "Proton Gradient Across Inner Mitochondrial Membrane",
+        topicTag: "Cellular Respiration",
+        statement: "Explain how Complexes I, III, and IV build the proton-motive force driving ATP synthase.",
+        methodChoice: "Follow electron transfer and H+ pumping across the inner membrane.",
+        steps: [{ stepNumber: 1, title: "Trace electron entry", explanation: "NADH donates electrons at Complex I." }],
+        checkWork: "Confirm O2 serves as the final electron acceptor forming H2O.",
+        exactAnswerText: "Complexes I, III, and IV pump H+ into the intermembrane space, driving ATP synthase.",
+        coachingPrompt: "Why does blocking oxygen halt ATP synthesis even upstream?",
+        listenFor: "Electrons back up along the chain, stopping proton pumping.",
+        commonMistake: "Thinking Complex II pumps protons across the membrane.",
+        diagram: {
+          id: "diag_bio1",
+          title: "Mitochondrial Electron Transport Chain",
+          caption: "Proton pumping across the inner membrane drives ATP synthase.",
+          communicativeIntent: "Left-to-right cross-section of inner mitochondrial membrane with Complexes I-IV and ATP synthase",
+          archetypeId: "biological_pathway",
+          assetId: "tut-bio-diag-1",
+          mimeType: "image/png",
+        },
+      }],
+      finalCheckQuestions: [],
+      verifiedMath: false,
+    };
+    const fakeDiagAssets: TutorialDiagramAssetMap = new Map([
+      ["tut-bio-diag-1", { fileName: "diag_tut-bio-diag-1.png", data: Buffer.from([0x89, 0x50, 0x4e, 0x47]), mimeType: "image/png" }],
+    ]);
+    const bioTex = renderTutorialGuideToTex(bioGuide, ALEX_TUTOR_PALETTE, { diagramAssets: fakeDiagAssets });
+    const bioHtml = renderTutorialGuideToHtml({ guide: bioGuide, diagramAssets: fakeDiagAssets });
+    assert.ok(bioTex.includes("\\usepackage{graphicx}") && bioTex.includes("\\includegraphics[width=0.84\\linewidth,height=7.4cm,keepaspectratio]{diag_tut-bio-diag-1.png}"), "XeLaTeX must embed conceptual PaperViz diagram via graphicx");
+    assert.ok(bioHtml.includes("data:image/png;base64,") && bioHtml.includes("tut-concept-diagram"), "Offline HTML must inline conceptual PaperViz diagram as base64 data URI");
 
     console.log("tutorial-studio self-check ✓");
   })().catch(err => {

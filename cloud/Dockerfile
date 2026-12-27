@@ -31,7 +31,7 @@ RUN apt-get update \
  && printf '%s\n' \
     '\documentclass[11pt,letterpaper]{article}' \
     '\usepackage[margin=0.75in]{geometry}' \
-    '\usepackage{fontspec,amsmath,amssymb,mathtools,xcolor,booktabs,tabularx,longtable,array,enumitem,titlesec,fancyhdr,lastpage,needspace}' \
+    '\usepackage{fontspec,graphicx,amsmath,amssymb,mathtools,xcolor,booktabs,tabularx,longtable,array,enumitem,titlesec,fancyhdr,lastpage,needspace}' \
     '\usepackage{tcolorbox}' \
     '\tcbuselibrary{breakable,skins}' \
     '\usepackage{pgfplots}' \

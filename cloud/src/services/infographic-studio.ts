@@ -59,6 +59,7 @@ import {
   slugifyTitle,
 } from "./whitepaper";
 import { hydrateFallbackWhitePaperReport, type FallbackWhitePaperSeed } from "./whitepaper-extras";
+import { runPaperVizPipeline } from "./paperviz-engine";
 import { gdriveEnsureFolder, gdriveUploadBinaryFile } from "./workspace-tools";
 
 export const INFOGRAPHIC_ASSET_ID = "infographic-main";
@@ -779,32 +780,90 @@ export async function renderInfographicImage(
   style: ReportStyle,
   brandKit?: BrandKit,
   visualThemeId?: string,
+  onStage?: (stage: string, round: number, totalRounds: number) => Promise<void> | void,
 ): Promise<{
   data: Buffer;
   mimeType: string;
   model: string;
   prompt: string;
   aspectRatio: "3:4" | "16:9";
+  criticScore?: number;
+  criticRounds?: number;
 }> {
   const aspectRatio: "3:4" | "16:9" = plan.orientation === "portrait" ? "3:4" : "16:9";
+  const palette = resolveInfographicPalette(style, brandKit, visualThemeId);
   const fullPrompt = buildInfographicRenderPrompt(plan, style, brandKit, visualThemeId);
 
-  // Primary: Nano Banana 3 (WHITEPAPER_DIAGRAM_MODEL = gemini-nano-banana-3) rendered at native 4K resolution
-  // for razor-sharp editorial typography & fine data legibility (auto-falling back to 2K / Nano Banana 2.1 if needed).
-  try {
-    const rendered = await generateImageWithGoogleModel(ai, fullPrompt, WHITEPAPER_DIAGRAM_MODEL, aspectRatio, "4K");
-    return { ...rendered, prompt: fullPrompt, aspectRatio };
-  } catch (primaryErr: any) {
-    if (WHITEPAPER_DIAGRAM_MODEL === WHITEPAPER_IMAGE_MODEL) {
-      throw primaryErr;
-    }
-    console.warn(
-      `[infographic-studio] Diagram model (${WHITEPAPER_DIAGRAM_MODEL}) 4K chain failed, falling back to ${WHITEPAPER_IMAGE_MODEL}:`,
-      String(primaryErr?.message || primaryErr).slice(0, 160),
-    );
-    const fallback = await generateImageWithGoogleModel(ai, fullPrompt, WHITEPAPER_IMAGE_MODEL, aspectRatio, "4K");
-    return { ...fallback, prompt: fullPrompt, aspectRatio };
-  }
+  const verifiedFacts: string[] = [
+    `Title: ${plan.title}`,
+    `Subtitle: ${plan.subtitle}`,
+    ...plan.sections.flatMap(sec => [
+      `Section: ${sec.heading}${sec.stat ? ` — ${sec.stat} (${sec.statLabel || ""})` : ""}`,
+      ...sec.bullets.map(b => `  • ${b}`),
+    ]),
+    ...(plan.footerSourceLine ? [`Footer: ${plan.footerSourceLine}`] : []),
+  ];
+  const verifiedLabels = [
+    plan.title,
+    ...plan.sections.flatMap(s => [s.heading, ...(s.stat ? [s.stat] : [])]),
+  ].filter(Boolean);
+
+  // PaperVizAgent closed-loop pipeline: Stylist decluttering -> Nano Banana 3 4K render <-> 2-round Vision Critic
+  const paperViz = await runPaperVizPipeline({
+    ai,
+    title: plan.title,
+    communicativeIntent: `${plan.subtitle} (${plan.orientation} editorial infographic)`,
+    draftPrompt: fullPrompt,
+    preferredArchetypeId: "infographic_dashboard",
+    palette: {
+      canvasHex: palette.canvasHex,
+      surfaceHex: palette.cardBgHex,
+      inkHex: palette.inkHex,
+      accentHex: palette.accentHex,
+      secondaryHex: palette.secondaryHex,
+      mutedHex: palette.mutedInkHex,
+      isDark: palette.isDark,
+      styleName: palette.styleName,
+    },
+    surfaceRule: `Full-bleed ${aspectRatio} ${palette.isDark ? `dark ${palette.canvasHex}` : `clean ${palette.canvasHex}`} editorial poster with >= 25% whitespace, crisp readable 4K typography, and zero edge clipping.`,
+    aspectRatio,
+    mode: "infographic",
+    verifiedLabels,
+    verifiedFacts,
+    runPlanner: false,
+    runStylist: true,
+    maxCriticRounds: 2,
+    earlyStopScore: 88,
+    fastModel: WHITEPAPER_FAST_MODEL,
+    onStage,
+    renderImage: async ({ prompt, referenceImage }) => {
+      const renderOpts = referenceImage
+        ? { thinkingLevel: "HIGH" as const, referenceImages: [referenceImage] }
+        : { thinkingLevel: "HIGH" as const };
+      try {
+        return await generateImageWithGoogleModel(ai, prompt, WHITEPAPER_DIAGRAM_MODEL, aspectRatio, "4K", renderOpts);
+      } catch (primaryErr: any) {
+        if (WHITEPAPER_DIAGRAM_MODEL === WHITEPAPER_IMAGE_MODEL) {
+          throw primaryErr;
+        }
+        console.warn(
+          `[infographic-studio] Diagram model (${WHITEPAPER_DIAGRAM_MODEL}) 4K chain failed, falling back to ${WHITEPAPER_IMAGE_MODEL}:`,
+          String(primaryErr?.message || primaryErr).slice(0, 160),
+        );
+        return await generateImageWithGoogleModel(ai, prompt, WHITEPAPER_IMAGE_MODEL, aspectRatio, "4K", renderOpts);
+      }
+    },
+  });
+
+  return {
+    data: paperViz.data,
+    mimeType: paperViz.mimeType,
+    model: paperViz.model,
+    prompt: paperViz.styledPrompt,
+    aspectRatio,
+    criticScore: paperViz.finalScore,
+    criticRounds: paperViz.roundsExecuted,
+  };
 }
 
 // ---- 5. Action Item Mirroring & Background Pipeline ------------------------
@@ -1189,7 +1248,10 @@ async function runInfographicPipeline(opts: {
       ))) {
         return null;
       }
-      return await renderInfographicImage(ai, plan, style, brandKit, effectivePaletteThemeId);
+      return await renderInfographicImage(ai, plan, style, brandKit, effectivePaletteThemeId, async (stageLabel, round) => {
+        const pct = round === 0 ? 64 : round === 1 ? 74 : 84;
+        await checkpoint("rendering", stageLabel, pct);
+      });
     });
     if (!rendered || isSuperseded()) return;
 

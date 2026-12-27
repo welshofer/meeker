@@ -44,6 +44,7 @@ import { emitDecisionTelemetry, gradeResearchSourcesWithDecisions, isDecisionsAp
 import { notifyUserJobCompletePush } from "./push-notifications";
 import { emitUserSyncEvent } from "./sync-events";
 import { synthesizeSpeechWav } from "./tts";
+import { runPaperVizPipeline } from "./paperviz-engine";
 import { registerStudioJob, STUDIO_RENDER_SEMAPHORE, withRetry } from "../utils/resilience";
 
 export const WHITEPAPER_FAST_MODEL = process.env.GEMINI_MODEL || "gemini-4-hydrogen";
@@ -2539,52 +2540,102 @@ export async function materializeVisualAsset(
     }
   }
 
-  // 3. Direct Google Gemini Native Image Models (Nano Banana 3 / Nano Banana 2.1) + Multimodal Vision QA
+  // 3. Direct Google Gemini Native Image Models (Nano Banana 3 / Nano Banana 2.1) + PaperViz Stylist & Multi-Round Vision Critic
   const preferredModel = brief.kind === "diagram" ? WHITEPAPER_DIAGRAM_MODEL : WHITEPAPER_IMAGE_MODEL;
   const aspectRatio: GoogleImageAspectRatio = brief.kind === "cover" ? "16:9" : "3:2";
   const basePrompt = brief.prompt
     || `Clean editorial ${brief.kind} illustrating "${brief.title}" for a white paper. ${styleArtDirection(style)}`;
+  const surfaceRule = brief.kind === "cover"
+    ? "Zero text, zero letters, zero numbers, zero captions, zero watermarks."
+    : "Seamless uniform flat pure #FFFFFF background blending into white paper (no card frame, no shadows, no warm beige/cream wash), crisp minimal short labels only.";
   const effectivePrompt = brief.kind === "cover"
     ? `${basePrompt} CRITICAL: ZERO text, ZERO letters, ZERO numbers, ZERO watermarks.`
-    : `${basePrompt} Surface rule: seamless uniform flat pure #FFFFFF background blending into white paper (no card frame, no shadows, no warm beige/cream wash), crisp minimal short labels only.`;
+    : `${basePrompt} Surface rule: ${surfaceRule}`;
 
   try {
-    let generated = await generateImageWithGoogleModel(
-      ai,
-      effectivePrompt,
-      preferredModel,
-      aspectRatio,
-      "2K",
-      { thinkingLevel: "HIGH" },
-    );
+    let generated: { data: Buffer; mimeType: string; model: string };
+    let finalPrompt = effectivePrompt;
 
-    const auditMode: VisualAuditMode = brief.kind === "cover" ? "cover" : "figure";
-    let audit = await auditVisualAssetWithVision(ai, generated, brief, auditMode);
-    if (!audit.pass && audit.severity === "fix" && audit.fixPrompt) {
-      try {
-        generated = await generateImageWithGoogleModel(
-          ai,
-          `${audit.fixPrompt} Preserve all accurate visual structure, seamless #FFFFFF background, and exact verified terminology.`,
-          preferredModel,
-          aspectRatio,
-          "2K",
-          {
-            thinkingLevel: "HIGH",
-            referenceImages: [{ data: generated.data, mimeType: generated.mimeType }],
-          },
-        );
-        audit = await auditVisualAssetWithVision(ai, generated, brief, auditMode);
-      } catch (fixErr: any) {
-        console.warn(`[whitepaper] Vision QA fix pass failed for "${brief.id}":`, String(fixErr?.message || fixErr).slice(0, 140));
+    if (brief.kind === "cover") {
+      generated = await generateImageWithGoogleModel(
+        ai,
+        effectivePrompt,
+        preferredModel,
+        aspectRatio,
+        "2K",
+        { thinkingLevel: "HIGH" },
+      );
+      const audit = await auditVisualAssetWithVision(ai, generated, brief, "cover");
+      if (!audit.pass && audit.severity === "fix" && audit.fixPrompt) {
+        try {
+          generated = await generateImageWithGoogleModel(
+            ai,
+            `${audit.fixPrompt} Keep rich editorial composition with ZERO text, ZERO letters, ZERO numbers, and ZERO watermarks.`,
+            preferredModel,
+            aspectRatio,
+            "2K",
+            {
+              thinkingLevel: "HIGH",
+              referenceImages: [{ data: generated.data, mimeType: generated.mimeType }],
+            },
+          );
+        } catch (fixErr: any) {
+          console.warn(`[whitepaper] Cover QA fix pass failed for "${brief.id}":`, String(fixErr?.message || fixErr).slice(0, 140));
+        }
       }
-    }
+    } else {
+      const theme = resolveVisualTheme(undefined, style);
+      const paperViz = await runPaperVizPipeline({
+        ai,
+        title: brief.title,
+        communicativeIntent: brief.caption || brief.title,
+        draftPrompt: effectivePrompt,
+        palette: {
+          canvasHex: "#FFFFFF",
+          surfaceHex: theme.surfaceBgHex,
+          inkHex: theme.inkHex,
+          accentHex: theme.accentHex,
+          secondaryHex: theme.secondaryHex,
+          mutedHex: theme.mutedInkHex,
+          isDark: false,
+          styleName: theme.name,
+        },
+        surfaceRule,
+        aspectRatio,
+        mode: brief.kind === "infographic" ? "infographic" : "diagram",
+        runPlanner: false,
+        runStylist: brief.kind === "diagram" || brief.kind === "infographic",
+        maxCriticRounds: 2,
+        earlyStopScore: 88,
+        fastModel: WHITEPAPER_FAST_MODEL,
+        renderImage: async ({ prompt, referenceImage }) =>
+          generateImageWithGoogleModel(
+            ai,
+            prompt,
+            preferredModel,
+            aspectRatio,
+            "2K",
+            {
+              thinkingLevel: "HIGH",
+              ...(referenceImage ? { referenceImages: [referenceImage] } : {}),
+            },
+          ),
+      });
 
-    if (!audit.pass && audit.severity === "drop" && brief.kind !== "cover") {
-      console.warn(`[whitepaper] Vision QA dropped visual "${brief.id}":`, audit.issues.join("; "));
-      if (hasValidChartData(brief.chartSpec)) {
-        return buildSvgAssetFromChartSpec(brief, figureNumber, style, now, slug);
+      if (!paperViz.passedCritic && paperViz.finalScore < 58) {
+        console.warn(`[whitepaper] PaperViz Vision Critic dropped low-scoring visual "${brief.id}" (score=${paperViz.finalScore})`);
+        if (hasValidChartData(brief.chartSpec)) {
+          return buildSvgAssetFromChartSpec(brief, figureNumber, style, now, slug);
+        }
+        return null;
       }
-      return null;
+
+      generated = {
+        data: paperViz.data,
+        mimeType: paperViz.mimeType,
+        model: paperViz.model,
+      };
+      finalPrompt = paperViz.styledPrompt;
     }
 
     const ext = generated.mimeType.includes("jpeg") || generated.mimeType.includes("jpg") ? "jpg"
@@ -2602,7 +2653,7 @@ export async function materializeVisualAsset(
         mimeType: generated.mimeType,
         width: aspectRatio === "3:2" ? 1536 : 1920,
         height: aspectRatio === "3:2" ? 1024 : 1080,
-        prompt: effectivePrompt,
+        prompt: finalPrompt,
         model: generated.model,
         byteSize: generated.data.length,
         createdAt: now,
