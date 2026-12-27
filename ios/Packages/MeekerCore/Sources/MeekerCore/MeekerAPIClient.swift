@@ -1631,20 +1631,172 @@ public struct MeekerAPIClient: Sendable {
         return try await performDataGet(req, defaultErrorMessage: "Could not download tutorial thumbnail")
     }
 
-    /// Uploads a Tutorial PDF (or HTML fallback) directly into the user's "Meeker Tutorials" folder in Google Drive.
-    public func exportTutorialToGoogleDrive(
+    /// Downloads the paired spoiler-free Student Worksheet PDF (compiled on-demand in ~2-3s if needed).
+    public func downloadTutorialWorksheetPDF(
+        reportId: String,
+        variantId: String? = nil,
+        refresh: Bool = false
+    ) async throws -> Data {
+        var queryItems: [String] = []
+        if let cleanVariant = cleanOptionalString(variantId) {
+            queryItems.append("variantId=\(encodeQueryValue(cleanVariant))")
+        }
+        if refresh {
+            queryItems.append("refresh=1")
+        }
+        let suffix = queryItems.isEmpty ? "" : "?\(queryItems.joined(separator: "&"))"
+        var req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/tutorial/worksheet/pdf\(suffix)",
+            timeout: 120
+        )
+        req.setValue("application/pdf, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not compile Student Worksheet PDF")
+    }
+
+    /// Fetches structured problem list, step outlines, and saved mastery progress for the in-reader Navigator & Coach.
+    public func fetchTutorialGuideOutline(
         reportId: String,
         variantId: String? = nil
+    ) async throws -> TutorialGuideOutline {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/tutorial/guide"
+        if let cleanVariant = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(cleanVariant))"
+        }
+        let req = try makeRequest(path: path, timeout: 45)
+        let response = try await perform(req, as: TutorialGuideOutlineResponse.self)
+        return response.outline
+    }
+
+    /// Persists a problem's tutoring mastery status (Got It / Revisit / Stuck) and optional note across devices.
+    public func updateTutorialProblemProgress(
+        reportId: String,
+        variantId: String? = nil,
+        problemId: String,
+        status: TutorialProblemMasteryStatus,
+        note: String? = nil
+    ) async throws -> TutorialProgressUpdateResponse {
+        struct Req: Encodable {
+            let variantId: String?
+            let problemId: String
+            let status: String
+            let note: String?
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                variantId: cleanOptionalString(variantId),
+                problemId: problemId,
+                status: status.rawValue,
+                note: note
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/tutorial/progress",
+            method: "PATCH",
+            body: body,
+            timeout: 45
+        )
+        return try await perform(req, as: TutorialProgressUpdateResponse.self)
+    }
+
+    /// Launches a verified isomorphic "Practice Twin" problem set targeting flagged weak spots or the full exam.
+    public func generateTutorialPracticeSet(
+        reportId: String,
+        variantId: String? = nil,
+        problemIds: [String]? = nil,
+        difficulty: TutorialPracticeDifficulty = .same,
+        learnerName: String? = nil,
+        coachingMode: TutorialCoachingMode? = nil
+    ) async throws -> TutorialGenerateResponse {
+        struct Req: Encodable {
+            let variantId: String?
+            let problemIds: [String]?
+            let difficulty: String
+            let learnerName: String?
+            let coachingMode: String?
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                variantId: cleanOptionalString(variantId),
+                problemIds: problemIds,
+                difficulty: difficulty.rawValue,
+                learnerName: cleanOptionalString(learnerName),
+                coachingMode: coachingMode?.rawValue
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/tutorial/practice",
+            method: "POST",
+            body: body,
+            timeout: 60
+        )
+        return try await perform(req, as: TutorialGenerateResponse.self)
+    }
+
+    /// Runs live grounded step coaching or handwritten scratch-work photo diagnosis against the verified solution.
+    public func coachTutorialProblem(
+        reportId: String,
+        variantId: String? = nil,
+        problemId: String,
+        stepNumber: Int? = nil,
+        mode: TutorialCoachMode = .deeper,
+        question: String? = nil,
+        imageBase64: String? = nil,
+        imageMimeType: String? = nil
+    ) async throws -> TutorialCoachResult {
+        struct Req: Encodable {
+            let variantId: String?
+            let problemId: String
+            let stepNumber: Int?
+            let mode: String
+            let question: String?
+            let imageBase64: String?
+            let imageMimeType: String?
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                variantId: cleanOptionalString(variantId),
+                problemId: problemId,
+                stepNumber: stepNumber,
+                mode: mode.rawValue,
+                question: cleanOptionalString(question),
+                imageBase64: imageBase64,
+                imageMimeType: cleanOptionalString(imageMimeType)
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/tutorial/coach",
+            method: "POST",
+            body: body,
+            timeout: 120
+        )
+        let res = try await perform(req, as: TutorialCoachResponse.self)
+        return res.result
+    }
+
+    /// Uploads a Tutorial PDF, Student Worksheet PDF, or Apple Pencil annotated PDF directly into "Meeker Tutorials" on Google Drive.
+    public func exportTutorialToGoogleDrive(
+        reportId: String,
+        variantId: String? = nil,
+        documentKind: TutorialDocumentKind = .tutor,
+        annotatedPdfBase64: String? = nil
     ) async throws -> TutorialDriveExportResponse {
         struct Req: Encodable {
             let variantId: String?
+            let documentKind: String
+            let annotatedPdfBase64: String?
         }
-        let body = try JSONEncoder().encode(Req(variantId: cleanOptionalString(variantId)))
+        let body = try JSONEncoder().encode(
+            Req(
+                variantId: cleanOptionalString(variantId),
+                documentKind: documentKind.rawValue,
+                annotatedPdfBase64: annotatedPdfBase64
+            )
+        )
         let req = try makeRequest(
             path: "/api/research/reports/\(encodePathSegment(reportId))/tutorial/drive",
             method: "POST",
             body: body,
-            timeout: 90
+            timeout: 120
         )
         return try await perform(req, as: TutorialDriveExportResponse.self)
     }

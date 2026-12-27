@@ -216,6 +216,14 @@ export type WhitePaperTutorialStatus =
   | "completed"
   | "failed";
 
+export type TutorialProblemMasteryStatus = "unreviewed" | "mastered" | "revisit" | "stuck";
+
+export interface TutorialProblemProgressEntry {
+  status: TutorialProblemMasteryStatus;
+  note?: string;
+  updatedAt: string;
+}
+
 export interface TutorialVariant {
   id: string;
   title: string;
@@ -232,12 +240,19 @@ export interface TutorialVariant {
   verifiedMath: boolean;
   pdfEngine: TutorialPdfEngine;
   pdfAssetId?: string;
+  worksheetPdfAssetId?: string;
+  worksheetTexAssetId?: string;
+  worksheetPageCount?: number;
+  worksheetDriveUrl?: string;
   htmlAssetId: string;
   texAssetId?: string;
   jsonAssetId?: string;
   thumbnailAssetId?: string;
   driveUrl?: string;
   byteSize?: number;
+  problemProgress?: Record<string, TutorialProblemProgressEntry>;
+  isPracticeSet?: boolean;
+  sourceVariantId?: string;
   createdAt: string;
 }
 

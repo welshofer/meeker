@@ -161,12 +161,17 @@ import {
 import {
   briefTutorialReportIdForItem,
   cleanLearnerName,
+  coachTutorialProblem,
+  ensureTutorialWorksheetPdf,
   exportTutorialPdfToGoogleDrive,
+  generatePracticeTwinTutorial,
   generateTutorialForReport,
   getAllowedTutorialAssetIds,
+  getTutorialGuideOutline,
   getTutorialVariant,
   renderStoredTutorialHtml,
   retypesetTutorialVariant,
+  updateTutorialProblemProgress,
 } from "./services/tutorial-studio";
 import {
   SourceIngestionError,
@@ -888,6 +893,44 @@ app.get("/r/:token/tutorial.pdf", shareReaderRateLimit, asyncHandler(async (req,
     });
   } catch (err: any) {
     console.warn("[share-reader] Tutorial PDF stream failed:", err?.message || err);
+    res.status(500).end();
+  }
+}));
+
+app.get("/r/:token/tutorial-worksheet.pdf", shareReaderRateLimit, asyncHandler(async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).end();
+    return;
+  }
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || shareLink.includeTutorial === false) {
+      res.status(404).end();
+      return;
+    }
+    const ensured = await ensureTutorialWorksheetPdf({
+      store,
+      userId: shareLink.userId,
+      reportId: shareLink.reportId,
+    });
+    const descriptor = await store.openWhitePaperAssetStream(shareLink.userId, shareLink.reportId, ensured.assetId);
+    if (!descriptor || !descriptor.byteSize) {
+      res.status(404).end();
+      return;
+    }
+    await streamAssetDescriptor(req, res, descriptor, {
+      defaultMimeType: "application/pdf",
+      cacheControl: "private, no-store",
+      disposition: "inline",
+      extraHeaders: {
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "X-Robots-Tag": "noindex, nofollow",
+      },
+    });
+  } catch (err: any) {
+    console.warn("[share-reader] Tutorial worksheet PDF stream failed:", err?.message || err);
     res.status(500).end();
   }
 }));
@@ -3004,8 +3047,169 @@ api.get("/research/reports/:reportId/tutorial/thumb/:assetId", asyncHandler(asyn
 
 const ExportTutorialDriveSchema = z.object({
   variantId: z.string().max(64).optional(),
+  documentKind: z.enum(["tutor", "worksheet"]).optional(),
+  annotatedPdfBase64: z.string().max(35_000_000).optional(),
   accessToken: z.string().min(10).optional(),
 });
+
+api.get("/research/reports/:reportId/tutorial/worksheet/pdf", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const forceRegenerate = req.query.refresh === "1" || req.query.refresh === "true";
+  try {
+    const ensured = await ensureTutorialWorksheetPdf({
+      store,
+      userId,
+      reportId,
+      variantId,
+      forceRegenerate,
+    });
+    const descriptor = await store.openWhitePaperAssetStream(userId, reportId, ensured.assetId);
+    if (!descriptor || !descriptor.byteSize) {
+      res.status(404).json({ error: "Student Worksheet PDF asset not found" });
+      return;
+    }
+    const wantDownload = req.query.download === "1" || req.query.download === "true";
+    await streamAssetDescriptor(req, res, descriptor, {
+      defaultMimeType: "application/pdf",
+      cacheControl: "private, no-cache",
+      disposition: wantDownload ? "attachment" : "inline",
+      extraHeaders: { "X-Content-Type-Options": "nosniff" },
+    });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not compile Student Worksheet PDF");
+    const status = /not found|not been generated/i.test(msg) ? 404 : /not available|unavailable/i.test(msg) ? 503 : 500;
+    res.status(status).json({ error: msg });
+  }
+}));
+
+api.get("/research/reports/:reportId/tutorial/guide", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  try {
+    const outline = await getTutorialGuideOutline({ store, userId, reportId, variantId });
+    res.status(200).json({ ok: true, outline });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not load tutorial outline");
+    const status = /not found|not been generated/i.test(msg) ? 404 : 500;
+    res.status(status).json({ error: msg });
+  }
+}));
+
+const TutorialProgressSchema = z.object({
+  variantId: z.string().max(64).optional(),
+  problemId: z.string().min(1).max(64),
+  status: z.enum(["unreviewed", "mastered", "revisit", "stuck"]),
+  note: z.string().max(400).optional(),
+});
+
+api.patch("/research/reports/:reportId/tutorial/progress", asyncHandler(async (req, res) => {
+  const data = parseOr400(TutorialProgressSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const out = await updateTutorialProblemProgress({
+      store,
+      userId,
+      reportId,
+      variantId: data.variantId,
+      problemId: data.problemId,
+      status: data.status,
+      note: data.note,
+    });
+    res.status(200).json({
+      ok: true,
+      report: out.report,
+      variant: out.variant,
+      problemProgress: out.problemProgress,
+    });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not update problem progress");
+    const status = /not found|not been generated/i.test(msg) ? 404 : 500;
+    res.status(status).json({ error: msg });
+  }
+}));
+
+const PracticeTwinSchema = z.object({
+  variantId: z.string().max(64).optional(),
+  problemIds: z.array(z.string().max(64)).max(20).optional(),
+  difficulty: z.enum(["same", "step_up"]).optional(),
+  learnerName: z.string().max(64).optional(),
+  coachingMode: z.enum(["tutor", "self_study"]).optional(),
+});
+
+api.post("/research/reports/:reportId/tutorial/practice", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(PracticeTwinSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const out = await generatePracticeTwinTutorial({
+      store,
+      userId,
+      reportId,
+      variantId: data.variantId,
+      problemIds: data.problemIds,
+      difficulty: data.difficulty,
+      learnerName: data.learnerName,
+      coachingMode: data.coachingMode,
+      googleAccessToken: googleAccessToken && googleAccessToken !== "sandbox" ? googleAccessToken : undefined,
+    });
+    res.status(202).json({
+      ok: true,
+      report: out.report,
+      status: out.status,
+      variantId: out.variantId,
+    });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not start Practice Twin generation");
+    const status = /not found|not been generated/i.test(msg) ? 404 : 500;
+    res.status(status).json({ error: msg });
+  }
+}));
+
+const TutorialCoachSchema = z.object({
+  variantId: z.string().max(64).optional(),
+  problemId: z.string().min(1).max(64),
+  stepNumber: z.number().int().min(1).max(30).optional(),
+  mode: z.enum(["gentle_hint", "deeper", "alternate_method", "check_work"]).default("deeper"),
+  question: z.string().max(1_000).optional(),
+  imageBase64: z.string().max(14_000_000).optional(),
+  imageMimeType: z.string().max(64).optional(),
+});
+
+api.post("/research/reports/:reportId/tutorial/coach", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(TutorialCoachSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const result = await coachTutorialProblem({
+      store,
+      userId,
+      reportId,
+      variantId: data.variantId,
+      problemId: data.problemId,
+      stepNumber: data.stepNumber,
+      mode: data.mode,
+      question: data.question,
+      imageBase64: data.imageBase64,
+      imageMimeType: data.imageMimeType,
+    });
+    res.status(200).json({ ok: true, result });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not run live tutorial coach");
+    const status = /not found|not available/i.test(msg) ? 404 : 500;
+    res.status(status).json({ error: msg });
+  }
+}));
 
 api.post("/research/reports/:reportId/tutorial/drive", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(ExportTutorialDriveSchema, req.body || {}, res);
@@ -3019,6 +3223,20 @@ api.post("/research/reports/:reportId/tutorial/drive", aiRateLimit, asyncHandler
     });
     return;
   }
+  let annotatedPdfBuffer: Buffer | undefined;
+  if (data.annotatedPdfBase64) {
+    const cleanB64 = data.annotatedPdfBase64.replace(/^data:[^;]+;base64,/, "").trim();
+    const buf = Buffer.from(cleanB64, "base64");
+    if (buf.byteLength > 25 * 1024 * 1024) {
+      res.status(413).json({ error: "Annotated PDF exceeds the 25 MB Drive upload limit." });
+      return;
+    }
+    if (buf.byteLength < 100 || buf.subarray(0, 5).toString("ascii") !== "%PDF-") {
+      res.status(400).json({ error: "Uploaded annotated file is not a valid PDF document." });
+      return;
+    }
+    annotatedPdfBuffer = buf;
+  }
   const reportId = safeSeg(req.params.reportId, "wp");
   try {
     const out = await exportTutorialPdfToGoogleDrive({
@@ -3026,6 +3244,8 @@ api.post("/research/reports/:reportId/tutorial/drive", aiRateLimit, asyncHandler
       userId,
       reportId,
       variantId: data.variantId,
+      documentKind: data.documentKind,
+      annotatedPdfBuffer,
       googleAccessToken: token,
     });
     res.status(200).json({ ok: true, ...out });

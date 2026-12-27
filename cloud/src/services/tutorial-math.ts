@@ -61,9 +61,67 @@ export interface TutorialNumberLineInterval {
   label?: string;
 }
 
+export interface TutorialParametricCurve {
+  /** Safe algebraic expression in parameter t (or theta), e.g. "3*cos(t)", "t^2 - 2". */
+  xExpr: string;
+  yExpr: string;
+  tMin: number;
+  tMax: number;
+  label?: string;
+  color?: string;
+  style?: PlotLineStyle;
+}
+
+export interface TutorialShadedRegion {
+  /** Upper and lower curves y = topExpr(x) and y = bottomExpr(x) for area-between-curves shading. */
+  topExpr: string;
+  bottomExpr: string;
+  xMin: number;
+  xMax: number;
+  color?: string;
+  label?: string;
+}
+
+export interface TutorialUnitCircleAngle {
+  /** Angle in degrees (e.g. 30, 45, 135, 210, -60). */
+  deg: number;
+  label?: string;
+  coordLabel?: string;
+  highlight?: boolean;
+  showReferenceTriangle?: boolean;
+}
+
+export interface TutorialGeometrySegment {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  label?: string;
+  style?: PlotLineStyle;
+  arrow?: "none" | "end" | "both";
+  color?: string;
+}
+
+export interface TutorialGeometryPolygon {
+  vertices: Array<{ x: number; y: number }>;
+  fill?: string;
+  stroke?: string;
+}
+
+export interface TutorialGeometryAngle {
+  vx: number;
+  vy: number;
+  p1x: number;
+  p1y: number;
+  p2x: number;
+  p2y: number;
+  label?: string;
+  rightAngle?: boolean;
+}
+
 export interface TutorialPlotSpec {
   id?: string;
-  kind: "coordinate" | "number_line";
+  kind: "coordinate" | "number_line" | "unit_circle" | "geometry";
   title: string;
   caption?: string;
   outOfWindowNote?: string;
@@ -75,10 +133,16 @@ export interface TutorialPlotSpec {
   yMax?: number;
   piTicksX?: boolean;
   curves?: TutorialPlotCurve[];
+  parametricCurves?: TutorialParametricCurve[];
+  shadedRegions?: TutorialShadedRegion[];
   verticalLines?: TutorialPlotGuideLine[];
   horizontalLines?: TutorialPlotGuideLine[];
   points?: TutorialPlotPoint[];
   intervals?: TutorialNumberLineInterval[];
+  unitAngles?: TutorialUnitCircleAngle[];
+  segments?: TutorialGeometrySegment[];
+  polygons?: TutorialGeometryPolygon[];
+  angles?: TutorialGeometryAngle[];
 }
 
 export interface TutorialPalette {
@@ -300,7 +364,7 @@ function parseMathAst(expr: string): AstNode {
     }
     if (tok.kind === "ident") {
       consume();
-      if (tok.value === "x" || tok.value === "t" || tok.value === "u" || tok.value === "n") {
+      if (tok.value === "x" || tok.value === "t" || tok.value === "u" || tok.value === "n" || tok.value === "theta") {
         return { type: "var" };
       }
       if (tok.value in ALLOWED_CONSTANTS) {
@@ -878,6 +942,9 @@ function resolvePlotBounds(spec: TutorialPlotSpec): { xMin: number; xMax: number
   if (spec.kind === "number_line") {
     return { xMin, xMax, yMin: -1, yMax: 1 };
   }
+  if (spec.kind === "unit_circle") {
+    return { xMin: -1.45, xMax: 1.45, yMin: -1.45, yMax: 1.45 };
+  }
 
   let yMin = typeof spec.yMin === "number" && Number.isFinite(spec.yMin) ? spec.yMin : Number.NaN;
   let yMax = typeof spec.yMax === "number" && Number.isFinite(spec.yMax) ? spec.yMax : Number.NaN;
@@ -889,6 +956,26 @@ function resolvePlotBounds(spec: TutorialPlotSpec): { xMin: number; xMax: number
       if (Number.isFinite(pt.y)) {
         lo = Math.min(lo, pt.y);
         hi = Math.max(hi, pt.y);
+      }
+    }
+    for (const seg of spec.segments || []) {
+      if (Number.isFinite(seg.y1)) { lo = Math.min(lo, seg.y1); hi = Math.max(hi, seg.y1); }
+      if (Number.isFinite(seg.y2)) { lo = Math.min(lo, seg.y2); hi = Math.max(hi, seg.y2); }
+    }
+    for (const poly of spec.polygons || []) {
+      for (const v of poly.vertices || []) {
+        if (Number.isFinite(v.y)) { lo = Math.min(lo, v.y); hi = Math.max(hi, v.y); }
+      }
+    }
+    for (const pc of spec.parametricCurves || []) {
+      const fy = compileSafeMathFunction(pc.yExpr);
+      if (!fy || !Number.isFinite(pc.tMin) || !Number.isFinite(pc.tMax) || pc.tMax <= pc.tMin) continue;
+      for (let i = 0; i <= 80; i++) {
+        const y = fy(pc.tMin + ((pc.tMax - pc.tMin) * i) / 80);
+        if (Number.isFinite(y) && Math.abs(y) < 1e6) {
+          lo = Math.min(lo, y);
+          hi = Math.max(hi, y);
+        }
       }
     }
     for (const curve of spec.curves || []) {
@@ -916,6 +1003,74 @@ function resolvePlotBounds(spec: TutorialPlotSpec): { xMin: number; xMax: number
   return { xMin, xMax, yMin, yMax };
 }
 
+function sampleParametricSegments(
+  fx: (t: number) => number,
+  fy: (t: number) => number,
+  tMin: number,
+  tMax: number,
+  xMin: number,
+  xMax: number,
+  yMin: number,
+  yMax: number,
+  samples = 240,
+): Array<Array<{ x: number; y: number }>> {
+  const xSpan = Math.max(1e-6, xMax - xMin);
+  const ySpan = Math.max(1e-6, yMax - yMin);
+  const xLo = xMin - xSpan * 0.65;
+  const xHi = xMax + xSpan * 0.65;
+  const yLo = yMin - ySpan * 0.65;
+  const yHi = yMax + ySpan * 0.65;
+  const maxStep = Math.hypot(xSpan, ySpan) * 0.65;
+
+  const segments: Array<Array<{ x: number; y: number }>> = [];
+  let current: Array<{ x: number; y: number }> = [];
+  for (let i = 0; i <= samples; i++) {
+    const t = tMin + ((tMax - tMin) * i) / samples;
+    const x = fx(t);
+    const y = fy(t);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || x < xLo || x > xHi || y < yLo || y > yHi) {
+      if (current.length >= 2) segments.push(current);
+      current = [];
+      continue;
+    }
+    if (current.length > 0) {
+      const prev = current[current.length - 1];
+      if (Math.hypot(x - prev.x, y - prev.y) > maxStep) {
+        if (current.length >= 2) segments.push(current);
+        current = [{ x, y }];
+        continue;
+      }
+    }
+    current.push({ x, y });
+  }
+  if (current.length >= 2) segments.push(current);
+  return segments;
+}
+
+function sampleShadedBetweenPolygon(
+  topFn: (x: number) => number,
+  bottomFn: (x: number) => number,
+  xMin: number,
+  xMax: number,
+  yMin: number,
+  yMax: number,
+  samples = 110,
+): Array<{ x: number; y: number }> {
+  const clampY = (y: number) => Math.max(yMin, Math.min(yMax, y));
+  const topPts: Array<{ x: number; y: number }> = [];
+  const botPts: Array<{ x: number; y: number }> = [];
+  for (let i = 0; i <= samples; i++) {
+    const x = xMin + ((xMax - xMin) * i) / samples;
+    const yt = topFn(x);
+    const yb = bottomFn(x);
+    if (!Number.isFinite(yt) || !Number.isFinite(yb)) continue;
+    topPts.push({ x, y: clampY(yt) });
+    botPts.push({ x, y: clampY(yb) });
+  }
+  if (topPts.length < 2) return [];
+  return [...topPts, ...botPts.reverse()];
+}
+
 function strokeDashArray(style?: PlotLineStyle): string {
   if (style === "dashed") return ' stroke-dasharray="6,4"';
   if (style === "dotted") return ' stroke-dasharray="2.5,3.5"';
@@ -931,6 +1086,12 @@ export function renderPlotToSvg(
   const bounds = resolvePlotBounds(spec);
   if (spec.kind === "number_line") {
     return renderNumberLineSvg(spec, bounds.xMin, bounds.xMax, palette);
+  }
+  if (spec.kind === "unit_circle") {
+    return renderUnitCircleSvg(spec, palette);
+  }
+  if (spec.kind === "geometry") {
+    return renderGeometrySvg(spec, bounds, palette);
   }
 
   const width = 640;
@@ -949,6 +1110,16 @@ export function renderPlotToSvg(
       rawLegendEntries.push({
         label: formatPrettyPlotText(curve.label),
         color: safeHex(curve.color, curveColors[idx % curveColors.length]),
+      });
+    }
+  });
+  (spec.parametricCurves || []).forEach((pc, idx) => {
+    if (!compileSafeMathFunction(pc.xExpr) || !compileSafeMathFunction(pc.yExpr)) return;
+    if (pc.label) {
+      const colIdx = (spec.curves?.length || 0) + idx;
+      rawLegendEntries.push({
+        label: formatPrettyPlotText(pc.label),
+        color: safeHex(pc.color, curveColors[colIdx % curveColors.length]),
       });
     }
   });
@@ -1047,6 +1218,39 @@ export function renderPlotToSvg(
     }
   }
 
+  // Shaded regions between two curves (rendered behind curves so strokes remain sharp)
+  (spec.shadedRegions || []).forEach((reg, idx) => {
+    const topFn = compileSafeMathFunction(reg.topExpr);
+    const botFn = compileSafeMathFunction(reg.bottomExpr);
+    if (!topFn || !botFn || !Number.isFinite(reg.xMin) || !Number.isFinite(reg.xMax) || reg.xMax <= reg.xMin) return;
+    const poly = sampleShadedBetweenPolygon(
+      topFn,
+      botFn,
+      Math.max(bounds.xMin, reg.xMin),
+      Math.min(bounds.xMax, reg.xMax),
+      bounds.yMin,
+      bounds.yMax,
+      140,
+    );
+    if (poly.length < 3) return;
+    const fillCol = safeHex(reg.color, curveColors[idx % curveColors.length]);
+    const pts = poly.map(p => `${toX(p.x).toFixed(1)},${toY(p.y).toFixed(1)}`).join(" ");
+    parts.push(`<polygon points="${pts}" fill="${fillCol}" fill-opacity="0.18"/>`);
+    if (reg.label) {
+      const midX = (Math.max(bounds.xMin, reg.xMin) + Math.min(bounds.xMax, reg.xMax)) / 2;
+      const yt = topFn(midX);
+      const yb = botFn(midX);
+      if (Number.isFinite(yt) && Number.isFinite(yb)) {
+        const ly = toY((yt + yb) / 2);
+        const lx = toX(midX);
+        const text = formatPrettyPlotText(reg.label);
+        const tw = Math.ceil(text.length * 6.2 + 10);
+        parts.push(`<rect x="${(lx - tw / 2).toFixed(1)}" y="${(ly - 8).toFixed(1)}" width="${tw}" height="16" rx="4" fill="${palette.canvasHex}" fill-opacity="0.88"/>`);
+        parts.push(`<text x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="700" fill="${fillCol}">${escapeXml(text)}</text>`);
+      }
+    }
+  });
+
   // Curves + optional shading
   (spec.curves || []).forEach((curve, idx) => {
     const fn = compileSafeMathFunction(curve.expr);
@@ -1088,6 +1292,29 @@ export function renderPlotToSvg(
         })
         .join(" ");
       parts.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"${strokeDashArray(curve.style)}/>`);
+    }
+  });
+
+  // Parametric / Conic curves (x(t), y(t))
+  (spec.parametricCurves || []).forEach((pc, idx) => {
+    const fx = compileSafeMathFunction(pc.xExpr);
+    const fy = compileSafeMathFunction(pc.yExpr);
+    if (!fx || !fy || !Number.isFinite(pc.tMin) || !Number.isFinite(pc.tMax) || pc.tMax <= pc.tMin) return;
+    const colIdx = (spec.curves?.length || 0) + idx;
+    const color = safeHex(pc.color, curveColors[colIdx % curveColors.length]);
+    const segments = sampleParametricSegments(fx, fy, pc.tMin, pc.tMax, bounds.xMin, bounds.xMax, bounds.yMin, bounds.yMax, 260);
+    for (const seg of segments) {
+      const d = seg
+        .map((p, k) => {
+          const sx = toX(p.x);
+          const sy = toY(p.y);
+          if (k % 4 === 0 && sx >= padL && sx <= padL + plotW && sy >= padT && sy <= padT + plotH) {
+            sampledPixelPoints.push({ x: sx, y: sy });
+          }
+          return `${k === 0 ? "M" : "L"}${sx.toFixed(1)},${sy.toFixed(1)}`;
+        })
+        .join(" ");
+      parts.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"${strokeDashArray(pc.style)}/>`);
     }
   });
 
@@ -1322,6 +1549,181 @@ function renderNumberLineSvg(
   return parts.join("");
 }
 
+function renderUnitCircleSvg(spec: TutorialPlotSpec, palette: TutorialPalette): string {
+  const size = 420;
+  const cx = 210;
+  const cy = 224;
+  const r = 132;
+  const parts: string[] = [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size + 28}" width="100%" role="img" aria-label="${escapeXml(spec.title)}" style="display:block;max-width:440px;margin:0 auto;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','Inter',sans-serif;">`,
+    `<rect x="0" y="0" width="${size}" height="${size + 28}" rx="10" fill="${palette.canvasHex}" stroke="${palette.borderHex}" stroke-width="1"/>`,
+    `<text x="${cx}" y="26" text-anchor="middle" font-size="13" font-weight="750" fill="${palette.inkHex}">${escapeXml(formatPrettyPlotText(spec.title))}</text>`,
+    `<line x1="${cx - r - 38}" y1="${cy}" x2="${cx + r + 38}" y2="${cy}" stroke="${palette.inkHex}" stroke-width="1.3"/>`,
+    `<line x1="${cx}" y1="${cy - r - 38}" x2="${cx}" y2="${cy + r + 38}" stroke="${palette.inkHex}" stroke-width="1.3"/>`,
+    `<circle cx="${cx}" cy="${cy}" r="${r}" fill="#FAFCFC" stroke="${palette.accentHex}" stroke-width="2.2"/>`,
+    `<text x="${cx + r + 42}" y="${cy + 4}" font-size="11" font-weight="700" fill="${palette.inkHex}">x</text>`,
+    `<text x="${cx + 6}" y="${cy - r - 32}" font-size="11" font-weight="700" fill="${palette.inkHex}">y</text>`,
+  ];
+
+  const angles = (spec.unitAngles && spec.unitAngles.length > 0)
+    ? spec.unitAngles
+    : [
+        { deg: 0, label: "0", coordLabel: "(1, 0)" },
+        { deg: 90, label: "π/2", coordLabel: "(0, 1)" },
+        { deg: 180, label: "π", coordLabel: "(-1, 0)" },
+        { deg: 270, label: "3π/2", coordLabel: "(0, -1)" },
+      ];
+
+  for (const ang of angles) {
+    const rad = (ang.deg * Math.PI) / 180;
+    const px = cx + r * Math.cos(rad);
+    const py = cy - r * Math.sin(rad);
+    const col = ang.highlight ? palette.secondaryHex : palette.accentHex;
+
+    if (ang.showReferenceTriangle) {
+      parts.push(`<polygon points="${cx},${cy} ${px.toFixed(1)},${cy} ${px.toFixed(1)},${py.toFixed(1)}" fill="${col}" fill-opacity="0.14" stroke="${col}" stroke-width="1.3" stroke-dasharray="4,3"/>`);
+    }
+    parts.push(`<line x1="${cx}" y1="${cy}" x2="${px.toFixed(1)}" y2="${py.toFixed(1)}" stroke="${col}" stroke-width="${ang.highlight ? "2.4" : "1.5"}"/>`);
+    parts.push(`<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="4.6" fill="${col}" stroke="${palette.canvasHex}" stroke-width="1.4"/>`);
+
+    const labelDist = r + 24;
+    const lx = cx + labelDist * Math.cos(rad);
+    const ly = cy - labelDist * Math.sin(rad);
+    const textAnchor = Math.cos(rad) > 0.25 ? "start" : Math.cos(rad) < -0.25 ? "end" : "middle";
+    const text = [ang.label, ang.coordLabel].filter(Boolean).map(t => formatPrettyPlotText(t!)).join(" ");
+    if (text) {
+      parts.push(`<text x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="${textAnchor}" font-size="10.5" font-weight="700" fill="${ang.highlight ? palette.secondaryHex : palette.inkHex}">${escapeXml(text)}</text>`);
+    }
+  }
+
+  parts.push(`</svg>`);
+  return parts.join("");
+}
+
+function renderGeometrySvg(
+  spec: TutorialPlotSpec,
+  bounds: { xMin: number; xMax: number; yMin: number; yMax: number },
+  palette: TutorialPalette,
+): string {
+  const width = 560;
+  const height = 340;
+  const padL = 44;
+  const padR = 44;
+  const padT = 44;
+  const padB = 34;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+  const spanX = Math.max(1e-6, bounds.xMax - bounds.xMin);
+  const spanY = Math.max(1e-6, bounds.yMax - bounds.yMin);
+  const scale = Math.min(plotW / spanX, plotH / spanY);
+  const offX = padL + (plotW - spanX * scale) / 2;
+  const offY = padT + (plotH - spanY * scale) / 2;
+  const toX = (x: number) => offX + (x - bounds.xMin) * scale;
+  const toY = (y: number) => offY + (bounds.yMax - y) * scale;
+  const arrowId = `geo-arrow-${Math.abs(hashString(spec.title)).toString(36)}`;
+
+  const parts: string[] = [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="100%" role="img" aria-label="${escapeXml(spec.title)}" style="display:block;max-width:560px;margin:0 auto;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','Inter',sans-serif;">`,
+    `<defs><marker id="${arrowId}" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="${palette.accentHex}"/></marker></defs>`,
+    `<rect x="0" y="0" width="${width}" height="${height}" rx="10" fill="${palette.canvasHex}" stroke="${palette.borderHex}" stroke-width="1"/>`,
+    `<text x="${width / 2}" y="25" text-anchor="middle" font-size="13" font-weight="750" fill="${palette.inkHex}">${escapeXml(formatPrettyPlotText(spec.title))}</text>`,
+  ];
+
+  // Polygons (filled triangles / shapes)
+  for (const poly of spec.polygons || []) {
+    if (!poly.vertices || poly.vertices.length < 3) continue;
+    const pts = poly.vertices.map(v => `${toX(v.x).toFixed(1)},${toY(v.y).toFixed(1)}`).join(" ");
+    const fill = safeHex(poly.fill, palette.paleHex);
+    const stroke = safeHex(poly.stroke, palette.inkHex);
+    parts.push(`<polygon points="${pts}" fill="${fill}" fill-opacity="0.55" stroke="${stroke}" stroke-width="2" stroke-linejoin="round"/>`);
+  }
+
+  // Angle arcs & right-angle squares
+  for (const a of spec.angles || []) {
+    const vx = toX(a.vx);
+    const vy = toY(a.vy);
+    const u1x = toX(a.p1x) - vx;
+    const u1y = toY(a.p1y) - vy;
+    const u2x = toX(a.p2x) - vx;
+    const u2y = toY(a.p2y) - vy;
+    const len1 = Math.hypot(u1x, u1y) || 1;
+    const len2 = Math.hypot(u2x, u2y) || 1;
+    const n1x = u1x / len1;
+    const n1y = u1y / len1;
+    const n2x = u2x / len2;
+    const n2y = u2y / len2;
+    if (a.rightAngle) {
+      const s = 12;
+      const c1x = vx + n1x * s;
+      const c1y = vy + n1y * s;
+      const c2x = vx + (n1x + n2x) * s;
+      const c2y = vy + (n1y + n2y) * s;
+      const c3x = vx + n2x * s;
+      const c3y = vy + n2y * s;
+      parts.push(`<polyline points="${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${c3x.toFixed(1)},${c3y.toFixed(1)}" fill="none" stroke="${palette.secondaryHex}" stroke-width="1.6"/>`);
+    } else {
+      const rArc = 20;
+      const sx = vx + n1x * rArc;
+      const sy = vy + n1y * rArc;
+      const ex = vx + n2x * rArc;
+      const ey = vy + n2y * rArc;
+      const cross = n1x * n2y - n1y * n2x;
+      const sweep = cross >= 0 ? 1 : 0;
+      parts.push(`<path d="M ${sx.toFixed(1)} ${sy.toFixed(1)} A ${rArc} ${rArc} 0 0 ${sweep} ${ex.toFixed(1)} ${ey.toFixed(1)}" fill="none" stroke="${palette.secondaryHex}" stroke-width="1.8"/>`);
+    }
+    if (a.label) {
+      const bx = n1x + n2x;
+      const by = n1y + n2y;
+      const bLen = Math.hypot(bx, by) || 1;
+      const lx = vx + (bx / bLen) * 31;
+      const ly = vy + (by / bLen) * 31;
+      parts.push(`<text x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="middle" font-size="11" font-weight="700" fill="${palette.secondaryHex}">${escapeXml(formatPrettyPlotText(a.label))}</text>`);
+    }
+  }
+
+  // Segments and vectors
+  for (const seg of spec.segments || []) {
+    const x1 = toX(seg.x1);
+    const y1 = toY(seg.y1);
+    const x2 = toX(seg.x2);
+    const y2 = toY(seg.y2);
+    const col = safeHex(seg.color, seg.arrow && seg.arrow !== "none" ? palette.accentHex : palette.inkHex);
+    const markerEnd = seg.arrow === "end" || seg.arrow === "both" ? ` marker-end="url(#${arrowId})"` : "";
+    const markerStart = seg.arrow === "both" ? ` marker-start="url(#${arrowId})"` : "";
+    parts.push(`<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${col}" stroke-width="2.3"${strokeDashArray(seg.style)}${markerStart}${markerEnd}/>`);
+    if (seg.label) {
+      const mx = (x1 + x2) / 2;
+      const my = (y1 + y2) / 2;
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const len = Math.hypot(dx, dy) || 1;
+      const nx = -dy / len;
+      const ny = dx / len;
+      const lx = mx + nx * 13;
+      const ly = my + ny * 13;
+      const txt = formatPrettyPlotText(seg.label);
+      const tw = Math.ceil(txt.length * 6.4 + 10);
+      parts.push(`<rect x="${(lx - tw / 2).toFixed(1)}" y="${(ly - 8.5).toFixed(1)}" width="${tw}" height="17" rx="4" fill="${palette.canvasHex}" fill-opacity="0.9"/>`);
+      parts.push(`<text x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="middle" font-size="11" font-weight="700" fill="${col}">${escapeXml(txt)}</text>`);
+    }
+  }
+
+  // Labeled vertices / points
+  for (const pt of spec.points || []) {
+    const px = toX(pt.x);
+    const py = toY(pt.y);
+    const col = safeHex(pt.color, palette.inkHex);
+    parts.push(`<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="4.2" fill="${col}" stroke="${palette.canvasHex}" stroke-width="1.3"/>`);
+    if (pt.label) {
+      const { bx, by } = computeLabelBoxForAnchor(pt.anchor || "above_right", px, py, 24, 15);
+      parts.push(`<text x="${(bx + 12).toFixed(1)}" y="${(by + 11).toFixed(1)}" text-anchor="middle" font-size="11" font-weight="750" fill="${col}">${escapeXml(formatPrettyPlotText(pt.label))}</text>`);
+    }
+  }
+
+  parts.push(`</svg>`);
+  return parts.join("");
+}
+
 function hashString(input: string): number {
   let h = 0;
   for (let i = 0; i < input.length; i++) {
@@ -1359,10 +1761,19 @@ export function renderPlotToPgfplotsTex(
   if (spec.kind === "number_line") {
     return renderNumberLinePgfTex(spec, bounds.xMin, bounds.xMax);
   }
+  if (spec.kind === "unit_circle") {
+    return renderUnitCirclePgfTex(spec);
+  }
+  if (spec.kind === "geometry") {
+    return renderGeometryPgfTex(spec, bounds);
+  }
 
   const xTicks = buildTicks(bounds.xMin, bounds.xMax, Boolean(spec.piTicksX));
   const yTicks = buildTicks(bounds.yMin, bounds.yMax, false);
-  const labeledCurves = (spec.curves || []).filter(c => Boolean(c.label && compileSafeMathFunction(c.expr)));
+  const labeledCurves = [
+    ...(spec.curves || []).filter(c => Boolean(c.label && compileSafeMathFunction(c.expr))),
+    ...(spec.parametricCurves || []).filter(pc => Boolean(pc.label && compileSafeMathFunction(pc.xExpr) && compileSafeMathFunction(pc.yExpr))),
+  ];
   const legendBelow = labeledCurves.length >= 2 || labeledCurves.some(c => (c.label || "").length > 18);
   const axisHeight = opts?.compactHeight ? "4.8cm" : "5.6cm";
   const lines: string[] = [];
@@ -1438,6 +1849,34 @@ export function renderPlotToPgfplotsTex(
     }
   }
 
+  // Area-between-two-curves shaded regions (drawn behind curves using pure closed coordinate polygons)
+  (spec.shadedRegions || []).forEach((reg, idx) => {
+    const topFn = compileSafeMathFunction(reg.topExpr);
+    const botFn = compileSafeMathFunction(reg.bottomExpr);
+    if (!topFn || !botFn || !Number.isFinite(reg.xMin) || !Number.isFinite(reg.xMax) || reg.xMax <= reg.xMin) return;
+    const poly = sampleShadedBetweenPolygon(
+      topFn,
+      botFn,
+      Math.max(bounds.xMin, reg.xMin),
+      Math.min(bounds.xMax, reg.xMax),
+      bounds.yMin,
+      bounds.yMax,
+      90,
+    );
+    if (poly.length < 3) return;
+    const col = pgfColorName(idx);
+    const coords = poly.map(p => `(${p.x.toFixed(4)},${p.y.toFixed(4)})`).join(" ");
+    lines.push(`\\addplot[draw=none, fill=${col}, fill opacity=0.16, forget plot] coordinates { ${coords} } \\closedcycle;`);
+    if (reg.label) {
+      const midX = (Math.max(bounds.xMin, reg.xMin) + Math.min(bounds.xMax, reg.xMax)) / 2;
+      const yt = topFn(midX);
+      const yb = botFn(midX);
+      if (Number.isFinite(yt) && Number.isFinite(yb)) {
+        lines.push(`\\node[font=\\scriptsize\\bfseries, text=${col}, fill=white, fill opacity=0.9, text opacity=1, inner sep=1.6pt, rounded corners=1.5pt] at (axis cs:${midX.toFixed(4)},${((yt + yb) / 2).toFixed(4)}) {${escapeTexPlotText(reg.label)}};`);
+      }
+    }
+  });
+
   // Curves plotted from pre-sampled safe coordinates so asymptotes/domain breaks NEVER crash pgfplots!
   (spec.curves || []).forEach((curve, idx) => {
     const fn = compileSafeMathFunction(curve.expr);
@@ -1472,6 +1911,24 @@ export function renderPlotToPgfplotsTex(
       lines.push(`\\addplot[${col}, line width=1.45pt${dashOpt}${forget}] coordinates { ${coords} };`);
       if (segIdx === 0 && curve.label) {
         lines.push(`\\addlegendentry{${escapeTexPlotText(curve.label, { preferFullMath: true })}}`);
+      }
+    });
+  });
+
+  // Parametric / Conic curves sampled safely to coordinates
+  (spec.parametricCurves || []).forEach((pc, idx) => {
+    const fx = compileSafeMathFunction(pc.xExpr);
+    const fy = compileSafeMathFunction(pc.yExpr);
+    if (!fx || !fy || !Number.isFinite(pc.tMin) || !Number.isFinite(pc.tMax) || pc.tMax <= pc.tMin) return;
+    const col = pgfColorName((spec.curves?.length || 0) + idx);
+    const dashOpt = pc.style === "dashed" ? ", dashed" : pc.style === "dotted" ? ", dotted" : "";
+    const segments = sampleParametricSegments(fx, fy, pc.tMin, pc.tMax, bounds.xMin, bounds.xMax, bounds.yMin, bounds.yMax, 180);
+    segments.forEach((seg, segIdx) => {
+      const coords = seg.map(p => `(${p.x.toFixed(4)},${p.y.toFixed(4)})`).join(" ");
+      const forget = segIdx > 0 || !pc.label ? ", forget plot" : "";
+      lines.push(`\\addplot[${col}, line width=1.45pt${dashOpt}${forget}] coordinates { ${coords} };`);
+      if (segIdx === 0 && pc.label) {
+        lines.push(`\\addlegendentry{${escapeTexPlotText(pc.label, { preferFullMath: true })}}`);
       }
     });
   });
@@ -1588,6 +2045,243 @@ function renderNumberLinePgfTex(spec: TutorialPlotSpec, xMin: number, xMax: numb
   if (spec.caption) {
     lines.push(`\\par\\vspace{3pt}{\\footnotesize\\color{TutMuted}${escapeTexPlotText(spec.caption)}}`);
   }
+  lines.push("\\end{minipage}");
+  lines.push("\\end{center}");
+  return lines.join("\n");
+}
+
+function renderUnitCirclePgfTex(spec: TutorialPlotSpec): string {
+  const r = 2.25;
+  const lines: string[] = [
+    "\\begin{center}",
+    "\\begin{minipage}{\\linewidth}\\centering",
+    `{\\small\\bfseries\\color{TutInk}${escapeTexPlotText(spec.title)}}\\par\\vspace{4pt}`,
+    "\\begin{tikzpicture}",
+    `\\draw[->, TutInk!80, line width=0.8pt] (${(-r - 0.7).toFixed(2)},0) -- (${(r + 0.7).toFixed(2)},0) node[right, font=\\scriptsize\\bfseries] {$x$};`,
+    `\\draw[->, TutInk!80, line width=0.8pt] (0,${(-r - 0.7).toFixed(2)}) -- (0,${(r + 0.7).toFixed(2)}) node[above, font=\\scriptsize\\bfseries] {$y$};`,
+    `\\draw[TutAccent, line width=1.35pt] (0,0) circle (${r}cm);`,
+  ];
+
+  const angles = (spec.unitAngles && spec.unitAngles.length > 0)
+    ? spec.unitAngles
+    : [
+        { deg: 0, label: "$0$", coordLabel: "$(1,0)$" },
+        { deg: 90, label: "$\\frac{\\pi}{2}$", coordLabel: "$(0,1)$" },
+        { deg: 180, label: "$\\pi$", coordLabel: "$(-1,0)$" },
+        { deg: 270, label: "$\\frac{3\\pi}{2}$", coordLabel: "$(0,-1)$" },
+      ];
+
+  for (const ang of angles) {
+    const rad = (ang.deg * Math.PI) / 180;
+    const px = Number((r * Math.cos(rad)).toFixed(3));
+    const py = Number((r * Math.sin(rad)).toFixed(3));
+    const col = ang.highlight ? "TutSecondary" : "TutAccent";
+    if (ang.showReferenceTriangle) {
+      lines.push(`\\filldraw[fill=${col}!14, draw=${col}, dashed, line width=0.8pt] (0,0) -- (${px},0) -- (${px},${py}) -- cycle;`);
+    }
+    lines.push(`\\draw[${col}, line width=${ang.highlight ? "1.45pt" : "0.95pt"}] (0,0) -- (${px},${py});`);
+    lines.push(`\\filldraw[fill=${col}, draw=white, line width=0.6pt] (${px},${py}) circle (2.2pt);`);
+    const labelText = [ang.label, ang.coordLabel].filter(Boolean).map(t => escapeTexPlotText(t!)).join(" ");
+    if (labelText) {
+      const lx = Number(((r + 0.42) * Math.cos(rad)).toFixed(3));
+      const ly = Number(((r + 0.42) * Math.sin(rad)).toFixed(3));
+      const anchor = Math.cos(rad) > 0.25 ? "west" : Math.cos(rad) < -0.25 ? "east" : (Math.sin(rad) >= 0 ? "south" : "north");
+      lines.push(`\\node[anchor=${anchor}, font=\\scriptsize\\bfseries, text=${ang.highlight ? "TutSecondary" : "TutInk"}] at (${lx},${ly}) {${labelText}};`);
+    }
+  }
+
+  lines.push("\\end{tikzpicture}");
+  if (spec.caption) {
+    lines.push(`\\par\\vspace{3pt}{\\footnotesize\\color{TutMuted}${escapeTexPlotText(spec.caption)}}`);
+  }
+  lines.push("\\end{minipage}");
+  lines.push("\\end{center}");
+  return lines.join("\n");
+}
+
+function renderGeometryPgfTex(
+  spec: TutorialPlotSpec,
+  bounds: { xMin: number; xMax: number; yMin: number; yMax: number },
+): string {
+  const spanX = Math.max(1e-6, bounds.xMax - bounds.xMin);
+  const spanY = Math.max(1e-6, bounds.yMax - bounds.yMin);
+  const scale = Math.min(8.2 / spanX, 4.8 / spanY);
+  const mx = (x: number) => Number(((x - bounds.xMin) * scale).toFixed(3));
+  const my = (y: number) => Number(((y - bounds.yMin) * scale).toFixed(3));
+
+  const lines: string[] = [
+    "\\begin{center}",
+    "\\begin{minipage}{\\linewidth}\\centering",
+    `{\\small\\bfseries\\color{TutInk}${escapeTexPlotText(spec.title)}}\\par\\vspace{4pt}`,
+    "\\begin{tikzpicture}",
+  ];
+
+  for (const poly of spec.polygons || []) {
+    if (!poly.vertices || poly.vertices.length < 3) continue;
+    const pts = poly.vertices.map(v => `(${mx(v.x)},${my(v.y)})`).join(" -- ");
+    lines.push(`\\filldraw[fill=TutPale!85, draw=TutInk, line width=1.1pt, line join=round] ${pts} -- cycle;`);
+  }
+
+  for (const a of spec.angles || []) {
+    const vx = mx(a.vx);
+    const vy = my(a.vy);
+    const dx1 = mx(a.p1x) - vx;
+    const dy1 = my(a.p1y) - vy;
+    const dx2 = mx(a.p2x) - vx;
+    const dy2 = my(a.p2y) - vy;
+    const l1 = Math.hypot(dx1, dy1) || 1;
+    const l2 = Math.hypot(dx2, dy2) || 1;
+    const n1x = dx1 / l1;
+    const n1y = dy1 / l1;
+    const n2x = dx2 / l2;
+    const n2y = dy2 / l2;
+    if (a.rightAngle) {
+      const s = 0.28;
+      lines.push(
+        `\\draw[TutSecondary, line width=0.9pt] (${(vx + n1x * s).toFixed(3)},${(vy + n1y * s).toFixed(3)}) -- (${(vx + (n1x + n2x) * s).toFixed(3)},${(vy + (n1y + n2y) * s).toFixed(3)}) -- (${(vx + n2x * s).toFixed(3)},${(vy + n2y * s).toFixed(3)});`,
+      );
+    } else {
+      const a1 = (Math.atan2(dy1, dx1) * 180) / Math.PI;
+      let a2 = (Math.atan2(dy2, dx2) * 180) / Math.PI;
+      let diff = a2 - a1;
+      while (diff > 180) diff -= 360;
+      while (diff < -180) diff += 360;
+      a2 = a1 + diff;
+      const rArc = 0.45;
+      lines.push(`\\draw[TutSecondary, line width=0.95pt] (${(vx + n1x * rArc).toFixed(3)},${(vy + n1y * rArc).toFixed(3)}) arc[start angle=${a1.toFixed(1)}, end angle=${a2.toFixed(1)}, radius=${rArc}];`);
+    }
+    if (a.label) {
+      const bx = n1x + n2x;
+      const by = n1y + n2y;
+      const bl = Math.hypot(bx, by) || 1;
+      lines.push(`\\node[font=\\scriptsize\\bfseries, text=TutSecondary] at (${(vx + (bx / bl) * 0.72).toFixed(3)},${(vy + (by / bl) * 0.72).toFixed(3)}) {${escapeTexPlotText(a.label)}};`);
+    }
+  }
+
+  for (const seg of spec.segments || []) {
+    const x1 = mx(seg.x1);
+    const y1 = my(seg.y1);
+    const x2 = mx(seg.x2);
+    const y2 = my(seg.y2);
+    const col = seg.arrow && seg.arrow !== "none" ? "TutAccent" : "TutInk";
+    const dash = seg.style === "dashed" ? ", dashed" : seg.style === "dotted" ? ", dotted" : "";
+    const arrow = seg.arrow === "end" ? "->, " : seg.arrow === "both" ? "<->, " : "";
+    lines.push(`\\draw[${arrow}${col}, line width=1.25pt${dash}] (${x1},${y1}) -- (${x2},${y2});`);
+    if (seg.label) {
+      const midX = (x1 + x2) / 2;
+      const midY = (y1 + y2) / 2;
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const len = Math.hypot(dx, dy) || 1;
+      const lx = Number((midX - (dy / len) * 0.34).toFixed(3));
+      const ly = Number((midY + (dx / len) * 0.34).toFixed(3));
+      lines.push(`\\node[font=\\scriptsize\\bfseries, text=${col}, fill=white, fill opacity=0.92, text opacity=1, inner sep=1.4pt, rounded corners=1.5pt] at (${lx},${ly}) {${escapeTexPlotText(seg.label)}};`);
+    }
+  }
+
+  for (const pt of spec.points || []) {
+    const px = mx(pt.x);
+    const py = my(pt.y);
+    lines.push(`\\filldraw[fill=TutInk, draw=white, line width=0.5pt] (${px},${py}) circle (1.9pt);`);
+    if (pt.label) {
+      lines.push(`\\node[${pgfAnchor(pt.anchor || "above_right")}, font=\\scriptsize\\bfseries, text=TutInk] at (${px},${py}) {${escapeTexPlotText(pt.label)}};`);
+    }
+  }
+
+  lines.push("\\end{tikzpicture}");
+  if (spec.caption) {
+    lines.push(`\\par\\vspace{3pt}{\\footnotesize\\color{TutMuted}${escapeTexPlotText(spec.caption)}}`);
+  }
+  lines.push("\\end{minipage}");
+  lines.push("\\end{center}");
+  return lines.join("\n");
+}
+
+/**
+ * Renders a clean, spoiler-free blank grid, blank number line, or blank unit circle for the paired
+ * Student Worksheet PDF so the learner can plot/sketch directly using the exact window & ticks.
+ */
+export function renderBlankWorksheetPlotToPgfTex(spec: TutorialPlotSpec): string {
+  const bounds = resolvePlotBounds(spec);
+  if (spec.kind === "number_line") {
+    const ticks = buildTicks(bounds.xMin, bounds.xMax, Boolean(spec.piTicksX));
+    const scale = 11.2 / Math.max(1e-6, bounds.xMax - bounds.xMin);
+    const mapX = (x: number) => Number(((x - bounds.xMin) * scale).toFixed(3));
+    const lines = [
+      "\\begin{center}",
+      "\\begin{minipage}{\\linewidth}\\centering",
+      `{\\footnotesize\\sffamily\\bfseries\\color{TutMuted}Graph your solution on the number line below:}\\par\\vspace{6pt}`,
+      "\\begin{tikzpicture}",
+      "\\draw[<->, TutInk, line width=0.9pt] (-0.45,0) -- (11.65,0);",
+      ...ticks.flatMap(t => {
+        const px = mapX(t.value);
+        return [
+          `\\draw[TutInk, line width=0.65pt] (${px},-0.12) -- (${px},0.12);`,
+          `\\node[below=3pt, font=\\scriptsize, text=TutMuted] at (${px},-0.12) {${t.texLabel}};`,
+        ];
+      }),
+      "\\end{tikzpicture}",
+      "\\end{minipage}",
+      "\\end{center}",
+    ];
+    return lines.join("\n");
+  }
+
+  if (spec.kind === "unit_circle") {
+    const r = 2.05;
+    return [
+      "\\begin{center}",
+      "\\begin{minipage}{\\linewidth}\\centering",
+      "{\\footnotesize\\sffamily\\bfseries\\color{TutMuted}Label the angle, reference triangle, and coordinates on the unit circle:}\\par\\vspace{4pt}",
+      "\\begin{tikzpicture}",
+      `\\draw[->, TutInk!75, line width=0.8pt] (${(-r - 0.55).toFixed(2)},0) -- (${(r + 0.55).toFixed(2)},0) node[right, font=\\scriptsize] {$x$};`,
+      `\\draw[->, TutInk!75, line width=0.8pt] (0,${(-r - 0.55).toFixed(2)}) -- (0,${(r + 0.55).toFixed(2)}) node[above, font=\\scriptsize] {$y$};`,
+      `\\draw[TutBorder, line width=1.1pt] (0,0) circle (${r}cm);`,
+      "\\end{tikzpicture}",
+      "\\end{minipage}",
+      "\\end{center}",
+    ].join("\n");
+  }
+
+  // Blank coordinate grid (used for coordinate & geometry sketching)
+  const xTicks = buildTicks(bounds.xMin, bounds.xMax, Boolean(spec.piTicksX));
+  const yTicks = buildTicks(bounds.yMin, bounds.yMax, false);
+  const lines = [
+    "\\begin{center}",
+    "\\begin{minipage}{\\linewidth}\\centering",
+    "\\begin{tikzpicture}",
+    "\\begin{axis}[",
+    "  width=0.76\\linewidth,",
+    "  height=4.7cm,",
+    `  xmin=${bounds.xMin}, xmax=${bounds.xMax},`,
+    `  ymin=${bounds.yMin}, ymax=${bounds.yMax},`,
+    `  xlabel={${escapeTexPlotText(spec.xLabel || "x")}},`,
+    `  ylabel={${escapeTexPlotText(spec.yLabel || "y")}},`,
+    "  grid=both,",
+    "  grid style={line width=0.35pt, draw=TutBorder!75},",
+    "  axis lines=box,",
+    "  axis line style={draw=TutInk!65},",
+    "  tick label style={font=\\scriptsize, text=TutMuted},",
+    "  label style={font=\\footnotesize\\bfseries, text=TutInk},",
+  ];
+  if (spec.piTicksX && xTicks.length >= 2) {
+    lines.push(`  xtick={${xTicks.map(t => t.value.toFixed(4)).join(",")}},`);
+    lines.push(`  xticklabels={${xTicks.map(t => `{${t.texLabel}}`).join(",")}},`);
+  } else if (xTicks.length >= 2) {
+    lines.push(`  xtick={${xTicks.map(t => Number(t.value.toFixed(4))).join(",")}},`);
+  }
+  if (yTicks.length >= 2) {
+    lines.push(`  ytick={${yTicks.map(t => Number(t.value.toFixed(4))).join(",")}},`);
+  }
+  lines.push("]");
+  if (bounds.yMin < 0 && bounds.yMax > 0) {
+    lines.push(`\\draw[TutInk!75, line width=0.8pt] (axis cs:${bounds.xMin},0) -- (axis cs:${bounds.xMax},0);`);
+  }
+  if (bounds.xMin < 0 && bounds.xMax > 0) {
+    lines.push(`\\draw[TutInk!75, line width=0.8pt] (axis cs:0,${bounds.yMin}) -- (axis cs:0,${bounds.yMax});`);
+  }
+  lines.push("\\end{axis}");
+  lines.push("\\end{tikzpicture}");
   lines.push("\\end{minipage}");
   lines.push("\\end{center}");
   return lines.join("\n");
@@ -2378,6 +3072,55 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(physCsMl.includes("¨") && physCsMl.includes("^") && physCsMl.includes("⌊") && physCsMl.includes("⌈") && physCsMl.includes('linethickness="0"') && !physCsMl.includes(">lvert<"), "Physics hats/ddots and CS floor/ceil/binom/lvert must render natively in MathML");
   const trigAsymptoteTex = escapeTexPlotText("VA x = \\pi/2");
   assert.ok(trigAsymptoteTex.includes("$x = \\pi/2$"), "Trig asymptote label with \\pi must render as clean math");
+
+  // Expanded STEM visual assertions: parametric conic, area between two curves, unit circle, geometry/vectors, blank worksheet grid
+  const conicAndAreaPlot: TutorialPlotSpec = {
+    kind: "coordinate",
+    title: "Ellipse & Area Between Curves",
+    xMin: -4,
+    xMax: 4,
+    yMin: -3,
+    yMax: 3,
+    parametricCurves: [{ xExpr: "3*cos(t)", yExpr: "2*sin(t)", tMin: 0, tMax: 2 * Math.PI, label: "x^2/9 + y^2/4 = 1" }],
+    shadedRegions: [{ topExpr: "2 - 0.5*x^2", bottomExpr: "0.5*x - 1", xMin: -2, xMax: 1.5, label: "Area R" }],
+  };
+  const conicSvg = renderPlotToSvg(conicAndAreaPlot);
+  const conicPgf = renderPlotToPgfplotsTex(conicAndAreaPlot);
+  assert.ok(conicSvg.includes("<path") && conicSvg.includes("<polygon") && conicSvg.includes("Area R"), "Parametric conic and shaded region must render in SVG");
+  assert.ok(conicPgf.includes("\\closedcycle") && conicPgf.includes("\\addlegendentry"), "Parametric conic and between-curves shading must render in PGFPlots");
+  const blankGridTex = renderBlankWorksheetPlotToPgfTex(conicAndAreaPlot);
+  assert.ok(blankGridTex.includes("\\begin{axis}") && !blankGridTex.includes("Area R") && !blankGridTex.includes("\\addplot"), "Blank worksheet grid must omit solution curves and labels");
+
+  const unitCircleSpec: TutorialPlotSpec = {
+    kind: "unit_circle",
+    title: "Unit Circle Reference Angle 2π/3",
+    xMin: -1.5,
+    xMax: 1.5,
+    unitAngles: [{ deg: 120, label: "2π/3", coordLabel: "(-1/2, √3/2)", highlight: true, showReferenceTriangle: true }],
+  };
+  assert.ok(renderPlotToSvg(unitCircleSpec).includes("<circle") && renderPlotToPgfplotsTex(unitCircleSpec).includes("circle (2.25cm)"), "Unit circle must render in SVG and TikZ");
+  assert.ok(renderBlankWorksheetPlotToPgfTex(unitCircleSpec).includes("unit circle"), "Blank unit circle worksheet prompt should emit");
+
+  const geoSpec: TutorialPlotSpec = {
+    kind: "geometry",
+    title: "Right Triangle & Force Vector",
+    xMin: -1,
+    xMax: 5,
+    yMin: -1,
+    yMax: 4,
+    polygons: [{ vertices: [{ x: 0, y: 0 }, { x: 4, y: 0 }, { x: 4, y: 3 }] }],
+    segments: [
+      { x1: 0, y1: 0, x2: 4, y2: 3, label: "c = 5", arrow: "end" },
+      { x1: 0, y1: 0, x2: 4, y2: 0, label: "a = 4" },
+      { x1: 4, y1: 0, x2: 4, y2: 3, label: "b = 3" },
+    ],
+    angles: [
+      { vx: 4, vy: 0, p1x: 0, p1y: 0, p2x: 4, p2y: 3, rightAngle: true },
+      { vx: 0, vy: 0, p1x: 4, p1y: 0, p2x: 4, p2y: 3, label: "θ" },
+    ],
+    points: [{ x: 0, y: 0, label: "A", anchor: "below_left" }, { x: 4, y: 3, label: "C", anchor: "above_right" }],
+  };
+  assert.ok(renderPlotToSvg(geoSpec).includes("marker-end") && renderPlotToPgfplotsTex(geoSpec).includes("arc[start angle="), "Geometry triangles, right-angle markers, angle arcs, and vectors must render in SVG and TikZ");
 
   console.log("tutorial-math self-check ✓");
 }

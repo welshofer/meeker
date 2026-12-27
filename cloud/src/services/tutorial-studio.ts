@@ -33,6 +33,8 @@ import type {
   ReportStyle,
   TutorialCoachingMode,
   TutorialPdfEngine,
+  TutorialProblemMasteryStatus,
+  TutorialProblemProgressEntry,
   TutorialSubject,
   TutorialVariant,
   UserSourceAttachment,
@@ -60,6 +62,7 @@ import {
 import { normalizeReportStyle } from "./report-html";
 import {
   ALEX_TUTOR_PALETTE,
+  renderBlankWorksheetPlotToPgfTex,
   renderLatexToMathML,
   renderMathProseToHtml,
   renderPlotToPgfplotsTex,
@@ -256,6 +259,8 @@ export function getTutorialVariant(
 export function getAllowedTutorialAssetIds(variant: TutorialVariant): string[] {
   return [
     variant.pdfAssetId,
+    variant.worksheetPdfAssetId,
+    variant.worksheetTexAssetId,
     variant.htmlAssetId,
     variant.texAssetId,
     variant.jsonAssetId,
@@ -1262,6 +1267,188 @@ export async function compileTutorialGuideToPdf(
       return { ...res, usedFallbackSanitizer: true };
     } catch (fallbackErr: any) {
       console.warn(`[tutorial-studio] Fallback XeLaTeX compile also failed:`, fallbackErr?.message || fallbackErr);
+      return null;
+    }
+  }
+}
+
+/**
+ * Deterministically emits a clean, spoiler-free US Letter XeLaTeX Student Worksheet paired with
+ * the Tutor Guide: Name/Date header, optional compact Formula Toolkit reference, verbatim problem
+ * statements, blank coordinate grids / number lines / unit circles (same windows & ticks, zero
+ * solution curves), and spacious framed writing workspaces with final-answer lines.
+ */
+export function renderTutorialWorksheetToTex(
+  guide: TutorialGuide,
+  palette: TutorialPalette = ALEX_TUTOR_PALETTE,
+  opts?: { plainFallbackMath?: boolean; includeToolkit?: boolean },
+): string {
+  const plainMath = Boolean(opts?.plainFallbackMath);
+  const includeToolkit = opts?.includeToolkit !== false;
+  const learner = guide.learnerName;
+  const worksheetTitle = `${guide.title} — Student Worksheet`;
+
+  const tex: string[] = [
+    "% Generated deterministically by Meeker Tutorial Studio (Student Worksheet)",
+    "\\documentclass[11pt,letterpaper]{article}",
+    "\\usepackage[margin=0.72in,top=0.78in,bottom=0.76in]{geometry}",
+    "\\usepackage{fontspec}",
+    "\\usepackage{amsmath,amssymb,mathtools}",
+    "\\usepackage{xcolor}",
+    "\\usepackage{booktabs,tabularx,longtable,array}",
+    "\\usepackage{enumitem}",
+    "\\usepackage{titlesec}",
+    "\\usepackage{fancyhdr}",
+    "\\usepackage{lastpage}",
+    "\\usepackage{needspace}",
+    "\\usepackage{tcolorbox}",
+    "\\tcbuselibrary{breakable,skins}",
+    "\\usepackage{pgfplots}",
+    "\\pgfplotsset{compat=1.18}",
+    "\\usepackage{hyperref}",
+    "\\usepackage{bookmark}",
+    "",
+    "\\IfFontExistsTF{TeX Gyre Pagella}{\\setmainfont{TeX Gyre Pagella}}{\\IfFontExistsTF{Liberation Serif}{\\setmainfont{Liberation Serif}}{\\setmainfont{DejaVu Serif}}}",
+    "\\IfFontExistsTF{TeX Gyre Heros}{\\setsansfont{TeX Gyre Heros}}{\\IfFontExistsTF{Liberation Sans}{\\setsansfont{Liberation Sans}}{\\setsansfont{DejaVu Sans}}}",
+    "\\IfFontExistsTF{TeX Gyre Cursor}{\\setmonofont[Scale=0.88]{TeX Gyre Cursor}}{\\IfFontExistsTF{Liberation Mono}{\\setmonofont[Scale=0.88]{Liberation Mono}}{\\setmonofont[Scale=0.86]{DejaVu Sans Mono}}}",
+    "",
+    `\\definecolor{TutInk}{HTML}{${hexToTexRgb(palette.inkHex)}}`,
+    `\\definecolor{TutAccent}{HTML}{${hexToTexRgb(palette.accentHex)}}`,
+    `\\definecolor{TutSecondary}{HTML}{${hexToTexRgb(palette.secondaryHex)}}`,
+    `\\definecolor{TutPale}{HTML}{${hexToTexRgb(palette.paleHex)}}`,
+    `\\definecolor{TutBorder}{HTML}{${hexToTexRgb(palette.borderHex)}}`,
+    `\\definecolor{TutMuted}{HTML}{${hexToTexRgb(palette.mutedHex)}}`,
+    "",
+    "\\hypersetup{",
+    "  colorlinks=true,",
+    "  linkcolor=TutAccent,",
+    `  pdftitle={${escapePlainTexText(worksheetTitle)}},`,
+    "  pdfauthor={Meeker Tutorial Studio}",
+    "}",
+    "",
+    "\\setlength{\\parindent}{0pt}",
+    "\\setlength{\\parskip}{4pt}",
+    "\\setlist{leftmargin=1.4em,itemsep=2pt,topsep=2pt}",
+    "",
+    "\\pagestyle{fancy}",
+    "\\fancyhf{}",
+    `\\lhead{\\sffamily\\scriptsize\\color{TutMuted}${escapePlainTexText(truncateAtWordBoundary(guide.title, 58))} \\textperiodcentered\\ Student Worksheet}`,
+    `\\rhead{\\sffamily\\scriptsize\\color{TutAccent}${escapePlainTexText(subjectDisplayLabel(guide.subject))}${learner ? ` \\textperiodcentered\\ ${escapePlainTexText(learner)}` : ""}}`,
+    "\\lfoot{\\sffamily\\scriptsize\\color{TutMuted}Meeker Student Worksheet (No Spoilers)}",
+    "\\rfoot{\\sffamily\\scriptsize\\color{TutMuted}Page \\thepage\\ / \\pageref*{LastPage}}",
+    "\\renewcommand{\\headrulewidth}{0.4pt}",
+    "\\renewcommand{\\footrulewidth}{0.4pt}",
+    "\\renewcommand{\\headrule}{\\hbox to\\headwidth{\\color{TutBorder}\\leaders\\hrule height \\headrulewidth\\hfill}}",
+    "\\renewcommand{\\footrule}{\\hbox to\\headwidth{\\color{TutBorder}\\leaders\\hrule height \\footrulewidth\\hfill}}",
+    "",
+    "\\titleformat{\\section}{\\sffamily\\large\\bfseries\\color{TutInk}\\raggedright\\hyphenpenalty=10000\\exhyphenpenalty=10000}{}{0pt}{}[\\vspace{2pt}{\\color{TutAccent}\\titlerule[0.9pt]}]",
+    "\\titlespacing*{\\section}{0pt}{10pt}{5pt}",
+    "",
+    "\\newtcolorbox{WsProblemBox}[1][Problem]{breakable, enhanced, colback=TutPale!75, colframe=TutAccent, coltitle=white, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=3pt, boxrule=0.65pt, left=8pt, right=8pt, top=5pt, bottom=5pt, before skip=5pt, after skip=5pt}",
+    "\\newtcolorbox{WsToolkitBox}[1][Formula & Strategy Reference]{breakable, enhanced, colback=TutPale!45, colframe=TutBorder, coltitle=TutInk, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=3pt, boxrule=0.6pt, left=8pt, right=8pt, top=4pt, bottom=4pt, before skip=5pt, after skip=6pt}",
+    "",
+    "\\begin{document}",
+    "\\thispagestyle{empty}",
+    "",
+    "% Clean high-contrast Student Worksheet header (printer-friendly light banner)",
+    "\\begin{tcolorbox}[colback=TutPale, colframe=TutAccent, borderline north={3pt}{0pt}{TutAccent}, arc=3pt, left=12pt, right=12pt, top=10pt, bottom=10pt]",
+    "\\raggedright\\hyphenpenalty=10000\\exhyphenpenalty=10000\\sloppy",
+    `{\\sffamily\\scriptsize\\bfseries\\color{TutAccent}\\MakeUppercase{${escapePlainTexText(subjectDisplayLabel(guide.subject))} \\quad\\textperiodcentered\\quad STUDENT PRACTICE WORKSHEET}}\\par\\vspace{4pt}`,
+    (() => {
+      const hero = formatHeroTitleTex(guide.title);
+      return `{\\sffamily${hero.sizeCmd}\\bfseries\\color{TutInk}${hero.tex}}\\par\\vspace{4pt}`;
+    })(),
+    `{\\sffamily\\small\\color{TutMuted}${escapePlainTexText(guide.subtitle)}}\\par\\vspace{8pt}`,
+    `{\\sffamily\\small\\color{TutInk}\\textbf{Name:} ${learner ? `\\underline{\\hspace{4pt}${escapePlainTexText(learner)}\\hspace{1.8cm}}` : "\\rule{4.6cm}{0.5pt}"} \\hfill \\textbf{Date:} \\rule{2.8cm}{0.5pt} \\hfill \\textbf{Score:} \\rule{1.8cm}{0.5pt}}`,
+    "\\end{tcolorbox}",
+    "\\vspace{4pt}",
+  ];
+
+  if (guide.sourceLedgerNotes.length > 0) {
+    tex.push("{\\small\\sffamily\\bfseries\\color{TutInk}Instructions \\& Notes:}");
+    tex.push("\\begin{itemize}");
+    for (const note of guide.sourceLedgerNotes.slice(0, 5)) {
+      tex.push(`  \\item {\\small ${renderMixedProseToTex(note, { plainFallbackMath: plainMath, compactInlineFractions: true })}}`);
+    }
+    tex.push("\\end{itemize}");
+  }
+
+  if (includeToolkit && guide.toolkit.length > 0) {
+    tex.push("\\begin{WsToolkitBox}[Quick Reference Formulas (No Solutions)]");
+    tex.push("{\\raggedright\\small");
+    tex.push("\\begin{itemize}");
+    for (const tool of guide.toolkit) {
+      const compactFormula = tool.formulaLatex
+        ? sanitizeLatexMathFragment(tool.formulaLatex).replace(/\\(?:d)?frac(?![a-zA-Z])/g, "\\tfrac")
+        : "";
+      const formulaPart = compactFormula
+        ? plainMath
+          ? ` — \\texttt{${escapePlainTexText(compactFormula)}}`
+          : ` — $${compactFormula}$`
+        : "";
+      tex.push(`  \\item \\textbf{${escapePlainTexText(tool.name)}}${formulaPart}`);
+    }
+    tex.push("\\end{itemize}");
+    tex.push("}");
+    tex.push("\\end{WsToolkitBox}");
+  }
+
+  guide.problems.forEach((prob, idx) => {
+    const lbl = `wsprob:${safeSeg(prob.id, `p${idx + 1}`)}`;
+    const hasPlots = Boolean(prob.plots && prob.plots.length > 0);
+    // Keep related problem statement and workspace together cleanly
+    if (idx > 0) {
+      tex.push(hasPlots ? "\\clearpage" : "\\vspace{8pt}\\needspace{14\\baselineskip}");
+    }
+    tex.push(`\\phantomsection\\label{${lbl}}`);
+    tex.push(`\\section*{${escapePlainTexText(prob.numberLabel)} \\textemdash\\ ${renderMixedProseToTex(prob.shortTitle, { plainFallbackMath: plainMath, compactInlineFractions: true })}}`);
+    tex.push(`\\addcontentsline{toc}{section}{${escapePlainTexText(`${prob.numberLabel}: ${prob.shortTitle}`)}}`);
+
+    const cleanRef = formatSourceRefLabel(prob.sourceRef);
+    const boxTitle = `${escapePlainTexText(prob.topicTag)}${cleanRef ? ` \\textperiodcentered\\ ${escapePlainTexText(cleanRef)}` : ""}`;
+    tex.push(`\\begin{WsProblemBox}[${boxTitle}]`);
+    tex.push(renderMixedProseToTex(prob.statement, { plainFallbackMath: plainMath }));
+    tex.push("\\end{WsProblemBox}");
+
+    // Emit clean spoiler-free blank graphs (max 2 per problem so student has space to sketch)
+    if (hasPlots) {
+      for (const plot of (prob.plots || []).slice(0, 2)) {
+        tex.push(renderBlankWorksheetPlotToPgfTex(plot));
+      }
+    }
+
+    // Framed writing workspace with subtle label & dedicated Final Answer bar
+    const workHeight = hasPlots ? "3.8cm" : (prob.steps.length >= 4 ? "6.2cm" : "4.8cm");
+    tex.push(`\\begin{tcolorbox}[enhanced, colback=white, colframe=TutBorder, boxrule=0.6pt, arc=2pt, height=${workHeight}, left=8pt, right=8pt, top=6pt, bottom=6pt, before skip=4pt, after skip=4pt]`);
+    tex.push("{\\sffamily\\scriptsize\\color{TutMuted}Show your step-by-step work:}");
+    tex.push("\\vfill");
+    tex.push("{\\sffamily\\footnotesize\\bfseries\\color{TutInk}Final Answer:} \\hrulefill");
+    tex.push("\\end{tcolorbox}");
+  });
+
+  tex.push("\\end{document}");
+  return tex.join("\n");
+}
+
+export async function compileTutorialWorksheetToPdf(
+  guide: TutorialGuide,
+  palette: TutorialPalette,
+): Promise<XeLaTeXCompileResult | null> {
+  if (!(await isXeLaTeXAvailable())) {
+    return null;
+  }
+  const primaryTex = renderTutorialWorksheetToTex(guide, palette, { plainFallbackMath: false });
+  try {
+    const res = await runXeLaTeXPasses(primaryTex);
+    return { ...res, usedFallbackSanitizer: false };
+  } catch (err: any) {
+    console.warn(`[tutorial-studio] Primary worksheet XeLaTeX compile failed; retrying fallback:`, err?.message || err);
+    try {
+      const fallbackTex = renderTutorialWorksheetToTex(guide, palette, { plainFallbackMath: true });
+      const res = await runXeLaTeXPasses(fallbackTex);
+      return { ...res, usedFallbackSanitizer: true };
+    } catch (fallbackErr: any) {
+      console.warn(`[tutorial-studio] Fallback worksheet XeLaTeX compile failed:`, fallbackErr?.message || fallbackErr);
       return null;
     }
   }
@@ -2287,7 +2474,7 @@ async function authorTutorialGuideStage(params: {
     "4. Explain WHY each move works in calm, plain English beside clean LaTeX math (use $...$ inline inside prose, step titles, table headers/cells, and captions; use raw LaTeX without outer $$ in `mathLatex` / `exactAnswerLatex` / `formulaLatex`). NEVER write raw ASCII math like `x^2`, `log_4(x)`, `log_{1/4}(x)`, `(-oo, 3]`, `>=`, `<=`, `2x2`, or `sqrt(x)` outside `$...$` in prose, titles, or tables (only `entrySyntax` should be plain-text homework entry syntax). In sign-chart inclusion columns, write crisp words like `No (open)` or `Yes (closed)` instead of awkward doubled brackets like `No ((0)` or `Yes ([3)`.",
     "5. Use true stacked fractions (\\dfrac{a}{b}), scoped radicals (\\sqrt{...}), \\Rightarrow for implication arrows, and clear aligned steps — never ugly inline slash fractions in display math, never use `\\overline{)...}` hacks for polynomial long division (show clean aligned quotient/subtraction steps instead), and ALWAYS include spaces inside `\\text{ ... }` and after closing inline `$...$` so words never glue to math.",
     "6. For multi-part problems with 3 or more parts (a)-(f), stack `exactAnswerLatex` across multiple lines using `\\begin{aligned}` (or `\\\\`) rather than cramming all parts onto one wide line. Keep `exactAnswerLatex` pure concise math (put full English sentences in `exactAnswerText`, NOT wrapped in `\\text{...}` inside `exactAnswerLatex`).",
-    "7. For `plots`, ONLY emit plots when a graph, coordinate plane, or number line genuinely illuminates the problem — AND when a problem asks to sketch multiple subparts (e.g., parts (a), (b), (c), and (d)), emit a separate plot for EVERY SINGLE graphing subpart (up to 8 plots per problem, NEVER drop the last subpart!). Every curve `expr` MUST be pure safe math syntax in variable `x` (e.g. `-2*(x - 45)^2 + 25`, `2*sin(2*x)`, `1/(x - 2)`, `sqrt(x + 3)`, `ln(x)/ln(4)`, `-ln(x)/ln(4)`) using `*`, `/`, `^`, `pi`, `sin`, `cos`, `tan`, `sqrt`, `abs`, `ln`, `log`, `log2`, `exp` — NO LaTeX backslashes inside `plot.curves[].expr`! Wrap any LaTeX in `plot.title`, `plot.caption`, and `plot.outOfWindowNote` inside `$...$` cleanly (never bare `\\times` or `\\dfrac` outside `$...$`). Keep `curve.label` concise (e.g., `y = 2x + 9`) so legends stay tidy. Use `piTicksX: true` for trigonometry plots. Include verified labeled `points` (vertices, intercepts, open holes) and `verticalLines`/`horizontalLines` (axes of symmetry, asymptotes). If an intercept lies outside a zoomed window, explain it in `outOfWindowNote`.",
+    "7. For `plots`, ONLY emit plots when a graph, coordinate plane, number line, unit circle, or geometry/vector diagram genuinely illuminates the problem — AND when a problem asks to sketch multiple subparts (e.g., parts (a), (b), (c), and (d)), emit a separate plot for EVERY SINGLE graphing subpart (up to 8 plots per problem, NEVER drop the last subpart!). Supported `kind` values: `coordinate` (supports `curves` in `x`, `parametricCurves` with `xExpr`/`yExpr` in `t` for circles/ellipses/hyperbolas/sideways parabolas/polar curves, `shadedRegions` with `topExpr`/`bottomExpr`/`xMin`/`xMax` for area between two curves, `verticalLines`, `horizontalLines`, `points`), `number_line` (`intervals`, `points`), `unit_circle` (`unitAngles` with `deg`, `label`, `coordLabel`, `highlight`, `showReferenceTriangle`), and `geometry` (`polygons`, `segments` with optional `arrow: 'end'` for force/velocity vectors, `angles` with `rightAngle: true` or arc `label`, `points`). Every curve expression MUST be pure safe math syntax (`*`, `/`, `^`, `pi`, `sin`, `cos`, `tan`, `sqrt`, `abs`, `ln`, `log`, `log2`, `exp`) — NO LaTeX backslashes inside expressions! Wrap any LaTeX in `plot.title`, `plot.caption`, and `plot.outOfWindowNote` inside `$...$` cleanly (never bare `\\times` or `\\dfrac` outside `$...$`). Keep `curve.label` concise (e.g., `y = 2x + 9`) so legends stay tidy. Use `piTicksX: true` for trigonometry plots. Include verified labeled `points` (vertices, intercepts, open holes) and `verticalLines`/`horizontalLines` (axes of symmetry, asymptotes). If an intercept lies outside a zoomed window, explain it in `outOfWindowNote`.",
     `8. Every problem MUST include \`coachingPrompt\` (${isTutor ? `a Socratic question to ask ${learnerRef} aloud before showing the answer` : "a 'Pause & Try' self-check question"}) and \`listenFor\` (${isTutor ? "what conceptual understanding to listen for in their explanation" : "what to confirm before moving on"}) plus \`commonMistake\`.`,
     "9. Include `vocabulary` (3–6 plain-language terms), `toolkit` (3–6 reusable formulas/methods), and `finalCheckQuestions` (3–5 capstone synthesis questions). Keep `sourceLedgerNotes` strictly student-facing (exam rules, calculator policy, graphing requirements) with proper punctuation — NEVER mention 'inspected from pixels' or raw PDF filenames. Keep `sourceRef` brief like `Page 2` (no parenthetical filenames).",
     "",
@@ -2386,9 +2573,13 @@ async function authorTutorialGuideStage(params: {
 
 function sanitizePlotSpec(raw: any, idx: number): TutorialPlotSpec | null {
   if (!raw || typeof raw !== "object") return null;
-  const kind: "coordinate" | "number_line" = raw.kind === "number_line" ? "number_line" : "coordinate";
-  const xMin = Number(raw.xMin);
-  const xMax = Number(raw.xMax);
+  const rawKind = String(raw.kind || "coordinate");
+  const kind: TutorialPlotSpec["kind"] =
+    rawKind === "number_line" || rawKind === "unit_circle" || rawKind === "geometry"
+      ? rawKind
+      : "coordinate";
+  const xMin = kind === "unit_circle" ? -1.5 : Number(raw.xMin);
+  const xMax = kind === "unit_circle" ? 1.5 : Number(raw.xMax);
   if (!Number.isFinite(xMin) || !Number.isFinite(xMax) || xMax <= xMin) return null;
 
   const curves = Array.isArray(raw.curves)
@@ -2404,6 +2595,103 @@ function sanitizePlotSpec(raw: any, idx: number): TutorialPlotSpec | null {
           ...(c.shade === "to_axis" || c.shade === "above" || c.shade === "below" ? { shade: c.shade } : {}),
           ...(Number.isFinite(Number(c.shadeMin)) ? { shadeMin: Number(c.shadeMin) } : {}),
           ...(Number.isFinite(Number(c.shadeMax)) ? { shadeMax: Number(c.shadeMax) } : {}),
+        }))
+    : undefined;
+
+  const parametricCurves = Array.isArray(raw.parametricCurves)
+    ? raw.parametricCurves
+        .filter((p: any) =>
+          p && typeof p.xExpr === "string" && p.xExpr.trim() && typeof p.yExpr === "string" && p.yExpr.trim()
+          && Number.isFinite(Number(p.tMin)) && Number.isFinite(Number(p.tMax)) && Number(p.tMax) > Number(p.tMin),
+        )
+        .slice(0, 4)
+        .map((p: any) => ({
+          xExpr: cleanLine(p.xExpr, 200),
+          yExpr: cleanLine(p.yExpr, 200),
+          tMin: Number(p.tMin),
+          tMax: Number(p.tMax),
+          ...(p.label ? { label: cleanLine(p.label, 80) } : {}),
+          ...(p.style === "dashed" || p.style === "dotted" ? { style: p.style } : {}),
+        }))
+    : undefined;
+
+  const shadedRegions = Array.isArray(raw.shadedRegions)
+    ? raw.shadedRegions
+        .filter((r: any) =>
+          r && typeof r.topExpr === "string" && r.topExpr.trim() && typeof r.bottomExpr === "string" && r.bottomExpr.trim()
+          && Number.isFinite(Number(r.xMin)) && Number.isFinite(Number(r.xMax)) && Number(r.xMax) > Number(r.xMin),
+        )
+        .slice(0, 3)
+        .map((r: any) => ({
+          topExpr: cleanLine(r.topExpr, 200),
+          bottomExpr: cleanLine(r.bottomExpr, 200),
+          xMin: Number(r.xMin),
+          xMax: Number(r.xMax),
+          ...(r.label ? { label: cleanLine(r.label, 60) } : {}),
+        }))
+    : undefined;
+
+  const unitAngles = Array.isArray(raw.unitAngles)
+    ? raw.unitAngles
+        .filter((a: any) => a && Number.isFinite(Number(a.deg)))
+        .slice(0, 12)
+        .map((a: any) => ({
+          deg: Number(a.deg),
+          ...(a.label ? { label: cleanLine(a.label, 40) } : {}),
+          ...(a.coordLabel ? { coordLabel: cleanLine(a.coordLabel, 48) } : {}),
+          ...(a.highlight ? { highlight: true } : {}),
+          ...(a.showReferenceTriangle ? { showReferenceTriangle: true } : {}),
+        }))
+    : undefined;
+
+  const segments = Array.isArray(raw.segments)
+    ? raw.segments
+        .filter((s: any) =>
+          s && Number.isFinite(Number(s.x1)) && Number.isFinite(Number(s.y1))
+          && Number.isFinite(Number(s.x2)) && Number.isFinite(Number(s.y2)),
+        )
+        .slice(0, 16)
+        .map((s: any) => ({
+          x1: Number(s.x1),
+          y1: Number(s.y1),
+          x2: Number(s.x2),
+          y2: Number(s.y2),
+          ...(s.label ? { label: cleanLine(s.label, 60) } : {}),
+          ...(s.style === "dashed" || s.style === "dotted" ? { style: s.style } : {}),
+          ...(s.arrow === "end" || s.arrow === "both" ? { arrow: s.arrow } : {}),
+        }))
+    : undefined;
+
+  const polygons = Array.isArray(raw.polygons)
+    ? raw.polygons
+        .filter((poly: any) => Array.isArray(poly?.vertices) && poly.vertices.length >= 3)
+        .slice(0, 6)
+        .map((poly: any) => ({
+          vertices: poly.vertices
+            .filter((v: any) => v && Number.isFinite(Number(v.x)) && Number.isFinite(Number(v.y)))
+            .slice(0, 12)
+            .map((v: any) => ({ x: Number(v.x), y: Number(v.y) })),
+        }))
+        .filter((poly: any) => poly.vertices.length >= 3)
+    : undefined;
+
+  const angles = Array.isArray(raw.angles)
+    ? raw.angles
+        .filter((a: any) =>
+          a && Number.isFinite(Number(a.vx)) && Number.isFinite(Number(a.vy))
+          && Number.isFinite(Number(a.p1x)) && Number.isFinite(Number(a.p1y))
+          && Number.isFinite(Number(a.p2x)) && Number.isFinite(Number(a.p2y)),
+        )
+        .slice(0, 8)
+        .map((a: any) => ({
+          vx: Number(a.vx),
+          vy: Number(a.vy),
+          p1x: Number(a.p1x),
+          p1y: Number(a.p1y),
+          p2x: Number(a.p2x),
+          p2y: Number(a.p2y),
+          ...(a.label ? { label: cleanLine(a.label, 36) } : {}),
+          ...(a.rightAngle ? { rightAngle: true } : {}),
         }))
     : undefined;
 
@@ -2452,10 +2740,19 @@ function sanitizePlotSpec(raw: any, idx: number): TutorialPlotSpec | null {
       }))
     : undefined;
 
-  if (kind === "coordinate" && (!curves || curves.length === 0) && (!points || points.length === 0)) {
+  if (
+    kind === "coordinate"
+    && (!curves || curves.length === 0)
+    && (!parametricCurves || parametricCurves.length === 0)
+    && (!shadedRegions || shadedRegions.length === 0)
+    && (!points || points.length === 0)
+  ) {
     return null;
   }
   if (kind === "number_line" && (!intervals || intervals.length === 0) && (!points || points.length === 0)) {
+    return null;
+  }
+  if (kind === "geometry" && (!segments || segments.length === 0) && (!polygons || polygons.length === 0)) {
     return null;
   }
 
@@ -2473,10 +2770,16 @@ function sanitizePlotSpec(raw: any, idx: number): TutorialPlotSpec | null {
     ...(Number.isFinite(Number(raw.yMax)) ? { yMax: Number(raw.yMax) } : {}),
     piTicksX: Boolean(raw.piTicksX),
     ...(curves && curves.length > 0 ? { curves } : {}),
+    ...(parametricCurves && parametricCurves.length > 0 ? { parametricCurves } : {}),
+    ...(shadedRegions && shadedRegions.length > 0 ? { shadedRegions } : {}),
     ...(verticalLines && verticalLines.length > 0 ? { verticalLines } : {}),
     ...(horizontalLines && horizontalLines.length > 0 ? { horizontalLines } : {}),
     ...(points && points.length > 0 ? { points } : {}),
     ...(intervals && intervals.length > 0 ? { intervals } : {}),
+    ...(unitAngles && unitAngles.length > 0 ? { unitAngles } : {}),
+    ...(segments && segments.length > 0 ? { segments } : {}),
+    ...(polygons && polygons.length > 0 ? { polygons } : {}),
+    ...(angles && angles.length > 0 ? { angles } : {}),
   };
 }
 
@@ -2843,10 +3146,16 @@ async function runTutorialPipeline(params: {
 
       const palette = resolveTutorialPalette(theme);
       const texSource = renderTutorialGuideToTex(guide, palette);
-      const compiledPdf = await compileTutorialGuideToPdf(guide, palette);
+      const worksheetTexSource = renderTutorialWorksheetToTex(guide, palette);
+      const [compiledPdf, compiledWorksheetPdf] = await Promise.all([
+        compileTutorialGuideToPdf(guide, palette),
+        compileTutorialWorksheetToPdf(guide, palette),
+      ]);
       const pdfEngine: TutorialPdfEngine = compiledPdf ? "xelatex" : "html";
 
       const pdfAssetId = compiledPdf ? `tut-${runId}-pdf` : undefined;
+      const worksheetPdfAssetId = compiledWorksheetPdf ? `tut-${runId}-ws-pdf` : undefined;
+      const worksheetTexAssetId = `tut-${runId}-ws-tex`;
       const htmlAssetId = `tut-${runId}-html`;
       const texAssetId = `tut-${runId}-tex`;
       const jsonAssetId = `tut-${runId}-json`;
@@ -2877,6 +3186,12 @@ async function runTutorialPipeline(params: {
           data: Buffer.from(texSource, "utf8"),
         }),
         store.saveWhitePaperAssetBlob(userId, reportId, {
+          assetId: worksheetTexAssetId,
+          fileName: `${fileSlug}-worksheet.tex`,
+          mimeType: "text/plain; charset=utf-8",
+          data: Buffer.from(worksheetTexSource, "utf8"),
+        }),
+        store.saveWhitePaperAssetBlob(userId, reportId, {
           assetId: jsonAssetId,
           fileName: `${fileSlug}.json`,
           mimeType: "application/json; charset=utf-8",
@@ -2896,6 +3211,16 @@ async function runTutorialPipeline(params: {
             fileName: `${fileSlug}.pdf`,
             mimeType: "application/pdf",
             data: compiledPdf.pdfBuffer,
+          }),
+        );
+      }
+      if (compiledWorksheetPdf && worksheetPdfAssetId) {
+        saves.push(
+          store.saveWhitePaperAssetBlob(userId, reportId, {
+            assetId: worksheetPdfAssetId,
+            fileName: `${fileSlug}-worksheet.pdf`,
+            mimeType: "application/pdf",
+            data: compiledWorksheetPdf.pdfBuffer,
           }),
         );
       }
@@ -2934,6 +3259,9 @@ async function runTutorialPipeline(params: {
         verifiedMath: guide.verifiedMath,
         pdfEngine,
         ...(pdfAssetId ? { pdfAssetId } : {}),
+        ...(worksheetPdfAssetId ? { worksheetPdfAssetId } : {}),
+        worksheetTexAssetId,
+        ...(compiledWorksheetPdf ? { worksheetPageCount: compiledWorksheetPdf.pageCount } : {}),
         htmlAssetId,
         texAssetId,
         jsonAssetId,
@@ -3120,11 +3448,17 @@ export async function retypesetTutorialVariant(
 
   const palette = resolveTutorialPalette(nextTheme);
   const texSource = renderTutorialGuideToTex(updatedGuide, palette);
-  const compiledPdf = await compileTutorialGuideToPdf(updatedGuide, palette);
+  const worksheetTexSource = renderTutorialWorksheetToTex(updatedGuide, palette);
+  const [compiledPdf, compiledWorksheetPdf] = await Promise.all([
+    compileTutorialGuideToPdf(updatedGuide, palette),
+    compileTutorialWorksheetToPdf(updatedGuide, palette),
+  ]);
   const pdfEngine: TutorialPdfEngine = compiledPdf ? "xelatex" : "html";
 
   const revTag = crypto.randomBytes(4).toString("hex");
   const pdfAssetId = compiledPdf ? `tut-${existingVariant.id}-r${revTag}-pdf` : undefined;
+  const worksheetPdfAssetId = compiledWorksheetPdf ? `tut-${existingVariant.id}-r${revTag}-ws-pdf` : undefined;
+  const worksheetTexAssetId = `tut-${existingVariant.id}-r${revTag}-ws-tex`;
   const htmlAssetId = `tut-${existingVariant.id}-r${revTag}-html`;
   const texAssetId = `tut-${existingVariant.id}-r${revTag}-tex`;
   const jsonAssetId = `tut-${existingVariant.id}-r${revTag}-json`;
@@ -3155,6 +3489,12 @@ export async function retypesetTutorialVariant(
       data: Buffer.from(texSource, "utf8"),
     }),
     store.saveWhitePaperAssetBlob(userId, reportId, {
+      assetId: worksheetTexAssetId,
+      fileName: `${fileSlug}-worksheet.tex`,
+      mimeType: "text/plain; charset=utf-8",
+      data: Buffer.from(worksheetTexSource, "utf8"),
+    }),
+    store.saveWhitePaperAssetBlob(userId, reportId, {
       assetId: jsonAssetId,
       fileName: `${fileSlug}.json`,
       mimeType: "application/json; charset=utf-8",
@@ -3177,6 +3517,16 @@ export async function retypesetTutorialVariant(
       }),
     );
   }
+  if (compiledWorksheetPdf && worksheetPdfAssetId) {
+    saves.push(
+      store.saveWhitePaperAssetBlob(userId, reportId, {
+        assetId: worksheetPdfAssetId,
+        fileName: `${fileSlug}-worksheet.pdf`,
+        mimeType: "application/pdf",
+        data: compiledWorksheetPdf.pdfBuffer,
+      }),
+    );
+  }
   await Promise.all(saves);
 
   const now = new Date().toISOString();
@@ -3192,18 +3542,24 @@ export async function retypesetTutorialVariant(
     ...(compiledPdf ? { pageCount: compiledPdf.pageCount } : {}),
     pdfEngine,
     ...(pdfAssetId ? { pdfAssetId } : { pdfAssetId: undefined }),
+    ...(worksheetPdfAssetId ? { worksheetPdfAssetId } : { worksheetPdfAssetId: undefined }),
+    worksheetTexAssetId,
+    ...(compiledWorksheetPdf ? { worksheetPageCount: compiledWorksheetPdf.pageCount } : {}),
     htmlAssetId,
     texAssetId,
     jsonAssetId,
     thumbnailAssetId,
-    // Clear stale Drive link since the compiled PDF changed
+    // Clear stale Drive links since the compiled PDFs changed
     driveUrl: undefined,
+    worksheetDriveUrl: undefined,
     byteSize: compiledPdf ? compiledPdf.pdfBuffer.byteLength : Buffer.byteLength(htmlDoc, "utf8"),
     createdAt: now,
   };
   if (!nextLearnerName) delete updatedVariant.learnerName;
   if (!pdfAssetId) delete updatedVariant.pdfAssetId;
+  if (!worksheetPdfAssetId) delete updatedVariant.worksheetPdfAssetId;
   delete updatedVariant.driveUrl;
+  delete updatedVariant.worksheetDriveUrl;
 
   const latest = (await store.getWhitePaperReport(userId, reportId)) || report;
   const nextVariants = (latest.tutorialVariants || []).map(v =>
@@ -3286,26 +3642,828 @@ export async function renderStoredTutorialHtml(opts: {
   return { html: htmlBlob.data.toString("utf8"), variant };
 }
 
-export async function exportTutorialPdfToGoogleDrive(opts: {
+export async function ensureTutorialWorksheetPdf(opts: {
   store: DataStore;
   userId: string;
   reportId: string;
   variantId?: string;
-  googleAccessToken: string;
-}): Promise<{ driveUrl: string; fileId: string; report: WhitePaperReport }> {
-  const { store, userId, reportId, variantId, googleAccessToken } = opts;
+  forceRegenerate?: boolean;
+}): Promise<{ assetId: string; pageCount?: number; variant: TutorialVariant; report: WhitePaperReport }> {
+  const { store, userId, reportId, variantId, forceRegenerate } = opts;
   const report = await store.getWhitePaperReport(userId, reportId);
   if (!report) throw new Error("Research report not found");
   const variant = getTutorialVariant(report, variantId);
   if (!variant) throw new Error("Tutorial has not been generated for this project");
 
-  const assetId = variant.pdfAssetId || variant.htmlAssetId;
-  const blob = await store.getWhitePaperAssetBlob(userId, reportId, assetId);
-  if (!blob || !blob.data.byteLength) {
-    throw new Error("Tutorial file is not available for export");
+  if (!forceRegenerate && variant.worksheetPdfAssetId) {
+    const existing = await store.openWhitePaperAssetStream(userId, reportId, variant.worksheetPdfAssetId);
+    if (existing && existing.byteSize > 0) {
+      return {
+        assetId: variant.worksheetPdfAssetId,
+        pageCount: variant.worksheetPageCount,
+        variant,
+        report,
+      };
+    }
   }
 
-  const isPdf = Boolean(variant.pdfAssetId && assetId === variant.pdfAssetId);
+  if (!variant.jsonAssetId) {
+    throw new Error("Stored tutorial JSON is not available to compile a Student Worksheet.");
+  }
+  const jsonBlob = await store.getWhitePaperAssetBlob(userId, reportId, variant.jsonAssetId);
+  if (!jsonBlob || !jsonBlob.data.byteLength) {
+    throw new Error("Stored tutorial JSON asset could not be read");
+  }
+  const guide = JSON.parse(jsonBlob.data.toString("utf8")) as TutorialGuide;
+  const theme = getVisualThemeById(variant.visualThemeId);
+  const palette = resolveTutorialPalette(theme);
+  const worksheetTex = renderTutorialWorksheetToTex(guide, palette);
+  const compiled = await compileTutorialWorksheetToPdf(guide, palette);
+  if (!compiled) {
+    throw new Error("XeLaTeX is unavailable to compile the Student Worksheet PDF");
+  }
+
+  const revTag = crypto.randomBytes(4).toString("hex");
+  const worksheetPdfAssetId = `tut-${variant.id}-ws-${revTag}-pdf`;
+  const worksheetTexAssetId = `tut-${variant.id}-ws-${revTag}-tex`;
+  const fileSlug = safeSeg(guide.title.toLowerCase().replace(/\s+/g, "-"), "tutorial").slice(0, 48);
+
+  await Promise.all([
+    store.saveWhitePaperAssetBlob(userId, reportId, {
+      assetId: worksheetPdfAssetId,
+      fileName: `${fileSlug}-worksheet.pdf`,
+      mimeType: "application/pdf",
+      data: compiled.pdfBuffer,
+    }),
+    store.saveWhitePaperAssetBlob(userId, reportId, {
+      assetId: worksheetTexAssetId,
+      fileName: `${fileSlug}-worksheet.tex`,
+      mimeType: "text/plain; charset=utf-8",
+      data: Buffer.from(worksheetTex, "utf8"),
+    }),
+  ]);
+
+  const updatedVariant: TutorialVariant = {
+    ...variant,
+    worksheetPdfAssetId,
+    worksheetTexAssetId,
+    worksheetPageCount: compiled.pageCount,
+  };
+  const latest = (await store.getWhitePaperReport(userId, reportId)) || report;
+  const nextVariants = (latest.tutorialVariants || []).map(v =>
+    v.id === variant.id ? updatedVariant : v,
+  );
+  const updatedReport = await store.upsertWhitePaperReport({
+    ...latest,
+    tutorialVariants: nextVariants,
+    updatedAt: new Date().toISOString(),
+  });
+  emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
+  return {
+    assetId: worksheetPdfAssetId,
+    pageCount: compiled.pageCount,
+    variant: updatedVariant,
+    report: updatedReport,
+  };
+}
+
+export interface TutorialGuideOutline {
+  variantId: string;
+  title: string;
+  subtitle: string;
+  subject: Exclude<TutorialSubject, "auto">;
+  learnerName?: string;
+  coachingMode: TutorialCoachingMode;
+  verifiedMath: boolean;
+  isPracticeSet?: boolean;
+  problems: Array<{
+    id: string;
+    numberLabel: string;
+    shortTitle: string;
+    topicTag: string;
+    statement: string;
+    exactAnswerText: string;
+    coachingPrompt: string;
+    commonMistake: string;
+    steps: Array<{ stepNumber: number; title: string; explanation: string }>;
+    status: TutorialProblemMasteryStatus;
+    note?: string;
+  }>;
+  summary: {
+    total: number;
+    mastered: number;
+    revisit: number;
+    stuck: number;
+    unreviewed: number;
+  };
+}
+
+export async function getTutorialGuideOutline(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId?: string;
+}): Promise<TutorialGuideOutline> {
+  const { store, userId, reportId, variantId } = opts;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) throw new Error("Research report not found");
+  const variant = getTutorialVariant(report, variantId);
+  if (!variant) throw new Error("Tutorial has not been generated for this project");
+  if (!variant.jsonAssetId) throw new Error("Structured tutorial outline is not available");
+
+  const jsonBlob = await store.getWhitePaperAssetBlob(userId, reportId, variant.jsonAssetId);
+  if (!jsonBlob || !jsonBlob.data.byteLength) throw new Error("Structured tutorial outline could not be read");
+  const guide = JSON.parse(jsonBlob.data.toString("utf8")) as TutorialGuide;
+  const progressMap = variant.problemProgress || {};
+
+  let mastered = 0;
+  let revisit = 0;
+  let stuck = 0;
+  let unreviewed = 0;
+
+  const problems = guide.problems.map(p => {
+    const entry = progressMap[p.id];
+    const status: TutorialProblemMasteryStatus =
+      entry?.status === "mastered" || entry?.status === "revisit" || entry?.status === "stuck"
+        ? entry.status
+        : "unreviewed";
+    if (status === "mastered") mastered++;
+    else if (status === "revisit") revisit++;
+    else if (status === "stuck") stuck++;
+    else unreviewed++;
+
+    return {
+      id: p.id,
+      numberLabel: p.numberLabel,
+      shortTitle: p.shortTitle,
+      topicTag: p.topicTag,
+      statement: p.statement,
+      exactAnswerText: p.exactAnswerText,
+      coachingPrompt: p.coachingPrompt,
+      commonMistake: p.commonMistake,
+      steps: p.steps.map(st => ({
+        stepNumber: st.stepNumber,
+        title: st.title,
+        explanation: st.explanation,
+      })),
+      status,
+      ...(entry?.note ? { note: entry.note } : {}),
+    };
+  });
+
+  return {
+    variantId: variant.id,
+    title: guide.title,
+    subtitle: guide.subtitle,
+    subject: guide.subject,
+    ...(guide.learnerName ? { learnerName: guide.learnerName } : {}),
+    coachingMode: guide.coachingMode,
+    verifiedMath: guide.verifiedMath,
+    ...(variant.isPracticeSet ? { isPracticeSet: true } : {}),
+    problems,
+    summary: { total: problems.length, mastered, revisit, stuck, unreviewed },
+  };
+}
+
+export async function updateTutorialProblemProgress(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId?: string;
+  problemId: string;
+  status: TutorialProblemMasteryStatus;
+  note?: string;
+}): Promise<{ report: WhitePaperReport; variant: TutorialVariant; problemProgress: Record<string, TutorialProblemProgressEntry> }> {
+  const { store, userId, reportId, variantId, problemId, status, note } = opts;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) throw new Error("Research report not found");
+  const variant = getTutorialVariant(report, variantId);
+  if (!variant) throw new Error("Tutorial has not been generated for this project");
+
+  const cleanProblemId = safeSeg(problemId, "p1");
+  const now = new Date().toISOString();
+  const nextProgress: Record<string, TutorialProblemProgressEntry> = {
+    ...(variant.problemProgress || {}),
+  };
+  const cleanNote = typeof note === "string" ? note.trim().slice(0, 400) : undefined;
+  if (status === "unreviewed" && !cleanNote) {
+    delete nextProgress[cleanProblemId];
+  } else {
+    nextProgress[cleanProblemId] = {
+      status,
+      ...(cleanNote ? { note: cleanNote } : {}),
+      updatedAt: now,
+    };
+  }
+
+  const updatedVariant: TutorialVariant = {
+    ...variant,
+    problemProgress: nextProgress,
+  };
+  const nextVariants = (report.tutorialVariants || []).map(v =>
+    v.id === variant.id ? updatedVariant : v,
+  );
+  const updatedReport = await store.upsertWhitePaperReport({
+    ...report,
+    tutorialVariants: nextVariants,
+    updatedAt: now,
+  });
+  emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
+  return { report: updatedReport, variant: updatedVariant, problemProgress: nextProgress };
+}
+
+export type TutorialCoachMode = "gentle_hint" | "deeper" | "alternate_method" | "check_work";
+export type TutorialCoachVerdict = "correct" | "almost" | "sign_or_arithmetic" | "conceptual_gap" | "explanation";
+
+export interface TutorialCoachResult {
+  problemId: string;
+  numberLabel: string;
+  mode: TutorialCoachMode;
+  verdict: TutorialCoachVerdict;
+  headline: string;
+  whatWentWell: string;
+  spotOfDivergence?: string;
+  guidance: string;
+  nextCoachingQuestion: string;
+  renderedHtml: string;
+}
+
+/**
+ * Grounded live tutoring coach + handwritten scratch-work photo diagnostician.
+ * Reads the already-verified TutorialProblem from stored JSON so Gemini never hallucinates
+ * answers, inspects an optional photo of the student's work, and returns a crisp structured
+ * diagnosis with offline MathML Core HTML.
+ */
+export async function coachTutorialProblem(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId?: string;
+  problemId: string;
+  stepNumber?: number;
+  mode: TutorialCoachMode;
+  question?: string;
+  imageBase64?: string;
+  imageMimeType?: string;
+}): Promise<TutorialCoachResult> {
+  const { store, userId, reportId, variantId, problemId, stepNumber, mode, question, imageBase64, imageMimeType } = opts;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) throw new Error("Research report not found");
+  const variant = getTutorialVariant(report, variantId);
+  if (!variant || !variant.jsonAssetId) throw new Error("Tutorial content is not available for coaching");
+
+  const jsonBlob = await store.getWhitePaperAssetBlob(userId, reportId, variant.jsonAssetId);
+  if (!jsonBlob || !jsonBlob.data.byteLength) throw new Error("Stored tutorial JSON could not be read");
+  const guide = JSON.parse(jsonBlob.data.toString("utf8")) as TutorialGuide;
+  const problem = guide.problems.find(p => p.id === problemId) || guide.problems[0];
+  if (!problem) throw new Error("Problem not found in tutorial");
+
+  const targetStep = stepNumber
+    ? problem.steps.find(s => s.stepNumber === stepNumber)
+    : undefined;
+  const learnerRef = guide.learnerName || "the student";
+  const hasPhoto = Boolean(imageBase64 && imageBase64.trim().length > 32);
+
+  const modeDirective =
+    mode === "check_work" || hasPhoto
+      ? `Inspect ${learnerRef}'s handwritten scratch work carefully line-by-line against the VERIFIED SOLUTION below. Praise what is algebraically/logically right first, pinpoint the EXACT line or step where the first error occurs (sign flip, arithmetic slip, distribution error, domain drop, etc.) — OR confirm if their work is completely correct! Never invent errors if their alternative method is valid.`
+      : mode === "gentle_hint"
+        ? `Give a warm Socratic nudge that helps ${learnerRef} take the very next step WITHOUT giving away the final answer.`
+        : mode === "alternate_method"
+          ? `Show a clean, genuinely different valid method or intuitive visual way to solve this problem (or step), arriving at the exact same verified answer.`
+          : `Explain ${targetStep ? `Step ${targetStep.stepNumber} ("${targetStep.title}")` : "the trickiest move in this problem"} at a deeper intuitive level — break down the micro-steps and why the rule works.`;
+
+  const promptText = [
+    "You are AlexTutor, a warm, mathematically rigorous college tutor assisting during a live tutoring session.",
+    `Subject: ${subjectDisplayLabel(guide.subject)}`,
+    `Mode: ${mode}`,
+    modeDirective,
+    question ? `Tutor/Student follow-up question: ${question}` : "",
+    "",
+    "VERIFIED PROBLEM & SOLUTION (GROUND TRUTH — DO NOT CONTRADICT):",
+    JSON.stringify({
+      numberLabel: problem.numberLabel,
+      shortTitle: problem.shortTitle,
+      statement: problem.statement,
+      methodChoice: problem.methodChoice,
+      steps: problem.steps,
+      exactAnswerLatex: problem.exactAnswerLatex,
+      exactAnswerText: problem.exactAnswerText,
+      commonMistake: problem.commonMistake,
+      ...(targetStep ? { focusStep: targetStep } : {}),
+    }),
+    "",
+    "Use clean inline $...$ LaTeX for all math (never raw ASCII like x^2 or sqrt(x) outside $...$).",
+    "Return ONLY valid JSON matching:",
+    `{
+  "verdict": "correct" | "almost" | "sign_or_arithmetic" | "conceptual_gap" | "explanation",
+  "headline": "Short punchy 4-9 word takeaway",
+  "whatWentWell": "Encouraging observation of what is solid (or why this step matters)",
+  "spotOfDivergence": "Exact line/step where an error happened, or empty string if correct/explanation",
+  "guidance": "Clear step-by-step explanation or micro-breakdown with inline $...$ and display $$...$$ math",
+  "nextCoachingQuestion": "One Socratic question the tutor can ask ${learnerRef} aloud right now"
+}`,
+  ].filter(Boolean).join("\n");
+
+  const parts: Array<Record<string, any>> = [];
+  if (hasPhoto) {
+    const cleanB64 = imageBase64!.replace(/^data:[^;]+;base64,/, "").trim();
+    const safeMime = (imageMimeType && /^image\/(jpeg|jpg|png|webp|heic)$/i.test(imageMimeType))
+      ? imageMimeType.toLowerCase().replace("image/jpg", "image/jpeg")
+      : "image/jpeg";
+    parts.push({ inlineData: { mimeType: safeMime, data: cleanB64 } });
+  }
+  parts.push({ text: promptText });
+
+  const ai = createGenAIClient();
+  const res = await withRetry(
+    () =>
+      ai.models.generateContent({
+        model: hasPhoto ? WHITEPAPER_AUTHOR_MODEL : WHITEPAPER_FAST_MODEL,
+        contents: [{ role: "user", parts }],
+        config: {
+          responseMimeType: "application/json",
+          thinkingConfig: { thinkingLevel: hasPhoto ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW },
+          maxOutputTokens: 4_096,
+        },
+      }),
+    { maxAttempts: 2, baseDelayMs: 600, maxDelayMs: 3_000, timeoutMs: 90_000, label: "tutorial-coach" },
+  );
+
+  const raw = JSON.parse(cleanJsonString(res.text || "{}")) as Record<string, any>;
+  const rawVerdict = String(raw.verdict || (hasPhoto ? "almost" : "explanation"));
+  const verdict: TutorialCoachVerdict =
+    rawVerdict === "correct" || rawVerdict === "almost" || rawVerdict === "sign_or_arithmetic" || rawVerdict === "conceptual_gap"
+      ? rawVerdict
+      : "explanation";
+  const headline = cleanLine(raw.headline, 140) || (hasPhoto ? "Scratch-Work Review" : "Step Coaching");
+  const whatWentWell = cleanMultiline(raw.whatWentWell, 800) || "Good instinct pausing to check this step carefully.";
+  const spotOfDivergence = cleanMultiline(raw.spotOfDivergence, 800) || undefined;
+  const guidance = cleanMultiline(raw.guidance, 3_000) || problem.methodChoice;
+  const nextCoachingQuestion = cleanMultiline(raw.nextCoachingQuestion, 600) || problem.coachingPrompt;
+
+  const renderedHtml = `<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  body { margin: 0; padding: 12px 14px; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; font-size: 15px; line-height: 1.55; color: #1E293B; background: transparent; }
+  .coach-section { margin-bottom: 12px; }
+  .coach-label { font-size: 11px; font-weight: 750; text-transform: uppercase; letter-spacing: 0.06em; color: #176D73; margin-bottom: 4px; }
+  .coach-warn { background: #FEF7EE; border-left: 3.5px solid #D97706; padding: 9px 12px; border-radius: 8px; margin-bottom: 12px; }
+  .coach-warn .coach-label { color: #B45309; }
+  .coach-ask { background: #EDF4F4; border-left: 3.5px solid #176D73; padding: 9px 12px; border-radius: 8px; }
+  .tut-math-display, .tut-math-block { margin: 8px 0; padding: 8px 10px; background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 8px; overflow-x: auto; text-align: center; }
+  code { font-family: ui-monospace, Menlo, monospace; font-size: 0.9em; background: #F1F5F9; padding: 1px 4px; border-radius: 4px; }
+</style></head><body>
+  <div class="coach-section"><div class="coach-label">What Works</div><div>${renderMathProseToHtml(whatWentWell)}</div></div>
+  ${spotOfDivergence ? `<div class="coach-warn"><div class="coach-label">Exact Spot to Check</div><div>${renderMathProseToHtml(spotOfDivergence)}</div></div>` : ""}
+  <div class="coach-section"><div class="coach-label">Coaching Explanation</div><div>${renderMathProseToHtml(guidance)}</div></div>
+  <div class="coach-ask"><div class="coach-label">Ask ${escapeHtml(learnerRef)} Next</div><div>${renderMathProseToHtml(nextCoachingQuestion)}</div></div>
+</body></html>`;
+
+  return {
+    problemId: problem.id,
+    numberLabel: problem.numberLabel,
+    mode: hasPhoto ? "check_work" : mode,
+    verdict,
+    headline,
+    whatWentWell,
+    ...(spotOfDivergence ? { spotOfDivergence } : {}),
+    guidance,
+    nextCoachingQuestion,
+    renderedHtml,
+  };
+}
+
+export interface GeneratePracticeTwinOptions {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId?: string;
+  problemIds?: string[];
+  difficulty?: "same" | "step_up";
+  learnerName?: string;
+  coachingMode?: TutorialCoachingMode;
+  googleAccessToken?: string;
+}
+
+/**
+ * Generates a fresh isomorphic "Practice Twin" TutorialVariant from a stored tutorial's
+ * verified problems (either all problems or specifically flagged Revisit/Stuck weak spots),
+ * independently verified via Python/SymPy and compiled into BOTH a Solution Key PDF and a
+ * clean Student Practice Worksheet PDF.
+ */
+export async function generatePracticeTwinTutorial(
+  opts: GeneratePracticeTwinOptions,
+): Promise<{ report: WhitePaperReport; status: WhitePaperTutorialStatus; variantId: string }> {
+  const { store, userId, reportId, variantId, problemIds, difficulty = "same", googleAccessToken } = opts;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) throw new Error("Research report not found");
+  const sourceVariant = getTutorialVariant(report, variantId);
+  if (!sourceVariant || !sourceVariant.jsonAssetId) {
+    throw new Error("Source tutorial JSON is required to generate a Practice Twin set");
+  }
+
+  const jobKey = `${userId}::${reportId}`;
+  const inFlight = activeTutorialJobs.get(jobKey);
+  if (inFlight) {
+    return { report, status: report.tutorialStatus || "running" as WhitePaperTutorialStatus, variantId: inFlight.runId };
+  }
+
+  const jsonBlob = await store.getWhitePaperAssetBlob(userId, reportId, sourceVariant.jsonAssetId);
+  if (!jsonBlob || !jsonBlob.data.byteLength) {
+    throw new Error("Could not read source tutorial JSON");
+  }
+  const sourceGuide = JSON.parse(jsonBlob.data.toString("utf8")) as TutorialGuide;
+  const requestedSet = Array.isArray(problemIds) && problemIds.length > 0 ? new Set(problemIds) : null;
+  const targetProblems = requestedSet
+    ? sourceGuide.problems.filter(p => requestedSet.has(p.id))
+    : sourceGuide.problems;
+  const chosenProblems = (targetProblems.length > 0 ? targetProblems : sourceGuide.problems).slice(0, 18);
+
+  const runId = `prac_${crypto.randomBytes(5).toString("hex")}`;
+  const effectiveLearner = cleanLearnerName(opts.learnerName ?? sourceVariant.learnerName ?? sourceGuide.learnerName);
+  const effectiveMode: TutorialCoachingMode = opts.coachingMode
+    ? normalizeTutorialCoachingMode(opts.coachingMode)
+    : normalizeTutorialCoachingMode(sourceVariant.coachingMode);
+  const style = normalizeReportStyle(sourceVariant.style || report.style);
+  const theme = resolveVisualTheme(normalizeVisualThemeId(sourceVariant.visualThemeId), style);
+  const isTargeted = Boolean(requestedSet && chosenProblems.length < sourceGuide.problems.length);
+
+  const now = new Date().toISOString();
+  const queuedReport = await store.upsertWhitePaperReport({
+    ...report,
+    tutorialStatus: "queued",
+    tutorialProgress: 8,
+    tutorialStage: isTargeted
+      ? `Drafting ${chosenProblems.length} targeted practice twins...`
+      : `Drafting full practice exam twin (${chosenProblems.length} problems)...`,
+    tutorialError: undefined,
+    updatedAt: now,
+  });
+  if (queuedReport.actionItemId) {
+    await store.updateActionItem(userId, queuedReport.actionItemId, {
+      tutorialStatus: "queued",
+      tutorialProgress: 8,
+    }).catch(() => {});
+  }
+  emitUserSyncEvent(userId, { type: "report_update", report: queuedReport });
+
+  const jobPromise = (async () => {
+    const reg = registerStudioJob({
+      kind: "tutorial",
+      userId,
+      reportId,
+      label: isTargeted ? `Practice Twin (${chosenProblems.length} weak spots)` : "Practice Exam Twin",
+    });
+    const updateProgress = async (status: WhitePaperTutorialStatus, progress: number, stage: string) => {
+      reg.touch();
+      const cur = await store.getWhitePaperReport(userId, reportId);
+      if (!cur) return;
+      const next = await store.upsertWhitePaperReport({
+        ...cur,
+        tutorialStatus: status,
+        tutorialProgress: progress,
+        tutorialStage: stage,
+        updatedAt: new Date().toISOString(),
+      });
+      if (next.actionItemId) {
+        await store.updateActionItem(userId, next.actionItemId, {
+          tutorialStatus: status,
+          tutorialProgress: progress,
+        }).catch(() => {});
+      }
+      emitUserSyncEvent(userId, { type: "report_update", report: next });
+    };
+
+    try {
+      await STUDIO_RENDER_SEMAPHORE.withPermit(async () => {
+        const ai = createGenAIClient();
+        await updateProgress(
+          "analyzing",
+          22,
+          `Creating fresh ${difficulty === "step_up" ? "step-up" : "isomorphic"} numbers for ${chosenProblems.length} problems...`,
+        );
+
+        const twinPrompt = [
+          "You are AlexTutor designing a brand-new Practice Twin problem set modeled on an existing assignment.",
+          `Subject: ${subjectDisplayLabel(sourceGuide.subject)}`,
+          `Difficulty calibration: ${difficulty === "step_up" ? "STEP UP slightly (keep exact same topics, add one extra algebraic twist or cleaner non-trivial coefficient)" : "SAME LEVEL (strictly isomorphic difficulty, fresh clean numbers so solutions stay crisp without messy ugly decimals unless original had them)"}`,
+          "CRITICAL RULES:",
+          "1. Generate ONE brand-new twin problem for EVERY template problem below. Change ALL numbers, functions, parameters, or contexts so the student cannot memorize old answers.",
+          "2. Preserve the exact underlying skill, subparts, graphing requirements, and common traps.",
+          "3. Ensure every new problem has clean, solvable math (avoid accidental division-by-zero or impossible roots unless intentionally testing domain).",
+          "Return ONLY valid JSON matching SourceLedger:",
+          `{
+  "detectedSubject": "${sourceGuide.subject}",
+  "assignmentTitle": "${isTargeted ? `${sourceGuide.title} — Targeted Practice (${chosenProblems.length} Weak Spots)` : `${sourceGuide.title} — Practice Exam Twin`}",
+  "assignmentSubtitle": "${difficulty === "step_up" ? "Step-Up Mastery Drill with Verified Solutions & Student Worksheet" : "Fresh Isomorphic Practice Set with Verified Solutions & Student Worksheet"}",
+  "scopeSummary": "...",
+  "sourceNotes": ["Fresh isomorphic practice problems targeting the exact concepts from the source guide."],
+  "problems": [
+    {
+      "numberLabel": "Practice 1",
+      "sourceRef": "Twin of Problem 1",
+      "verbatimStatement": "Full fresh problem statement with inline $...$ math",
+      "subparts": [],
+      "requiredAnswerFormat": "...",
+      "units": "...",
+      "needsGraph": false
+    }
+  ]
+}`,
+          "",
+          "SOURCE TEMPLATE PROBLEMS:",
+          JSON.stringify(
+            chosenProblems.map(p => ({
+              numberLabel: p.numberLabel,
+              shortTitle: p.shortTitle,
+              topicTag: p.topicTag,
+              statement: p.statement,
+              hadGraph: Boolean(p.plots && p.plots.length > 0),
+              commonMistake: p.commonMistake,
+            })),
+            null,
+            2,
+          ),
+        ].join("\n");
+
+        const twinRes = await withRetry(
+          () =>
+            ai.models.generateContent({
+              model: WHITEPAPER_AUTHOR_MODEL,
+              contents: twinPrompt,
+              config: {
+                responseMimeType: "application/json",
+                thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+                maxOutputTokens: 16_384,
+              },
+            }),
+          { maxAttempts: 2, baseDelayMs: 800, maxDelayMs: 5_000, timeoutMs: 120_000, label: "tutorial-practice-twins" },
+        );
+        const parsedLedger = JSON.parse(cleanJsonString(twinRes.text || "{}")) as Record<string, any>;
+        const ledger: SourceLedger = {
+          detectedSubject: sourceGuide.subject,
+          assignmentTitle: cleanLine(parsedLedger.assignmentTitle, 140)
+            || (isTargeted ? `${sourceGuide.title} — Targeted Practice` : `${sourceGuide.title} — Practice Set`),
+          assignmentSubtitle: cleanLine(parsedLedger.assignmentSubtitle, 180)
+            || "Fresh Practice Set & Verified Solution Key",
+          scopeSummary: cleanMultiline(parsedLedger.scopeSummary, 1_200)
+            || `Fresh isomorphic practice problems covering ${chosenProblems.map(p => p.topicTag).slice(0, 4).join(", ")}.`,
+          sourceNotes: Array.isArray(parsedLedger.sourceNotes)
+            ? parsedLedger.sourceNotes.map((n: any) => sanitizeStudentLedgerNote(n)).filter(Boolean).slice(0, 6)
+            : [],
+          problems: Array.isArray(parsedLedger.problems)
+            ? parsedLedger.problems.slice(0, 20).map((p: any, idx: number) => ({
+                numberLabel: cleanLine(p?.numberLabel, 40) || `Practice ${idx + 1}`,
+                sourceRef: cleanLine(p?.sourceRef, 80) || `Twin of ${chosenProblems[idx]?.numberLabel || `Problem ${idx + 1}`}`,
+                verbatimStatement: cleanMultiline(p?.verbatimStatement, 2_000) || chosenProblems[idx]?.statement || "",
+                subparts: Array.isArray(p?.subparts) ? p.subparts.map((s: any) => cleanLine(s, 120)).filter(Boolean) : [],
+                ...(p?.requiredAnswerFormat ? { requiredAnswerFormat: cleanLine(p.requiredAnswerFormat, 120) } : {}),
+                ...(p?.units ? { units: cleanLine(p.units, 60) } : {}),
+                needsGraph: Boolean(p?.needsGraph || (chosenProblems[idx]?.plots?.length || 0) > 0),
+              }))
+            : [],
+        };
+        if (ledger.problems.length === 0) {
+          throw new Error("Could not synthesize fresh practice problems");
+        }
+
+        await updateProgress("verifying", 44, "Independently verifying new practice answers with Python/SymPy...");
+        const { verificationLog, verifiedMath } = await verifySolutionsStage({ ai, ledger });
+
+        await updateProgress("authoring", 66, "Writing step-by-step practice solutions, graphs & coaching cues...");
+        const guide = await authorTutorialGuideStage({
+          ai,
+          ledger,
+          verificationLog,
+          verifiedMath,
+          learnerName: effectiveLearner,
+          coachingMode: effectiveMode,
+          instructions: `This is a fresh Practice Twin set (${difficulty === "step_up" ? "step-up difficulty" : "isomorphic difficulty"}). Include complete step-by-step solutions, graphs, and coaching questions.`,
+        });
+
+        await updateProgress("rendering", 86, "Compiling Practice Solution PDF & Student Practice Worksheet PDF...");
+        const palette = resolveTutorialPalette(theme);
+        const texSource = renderTutorialGuideToTex(guide, palette);
+        const worksheetTexSource = renderTutorialWorksheetToTex(guide, palette);
+        const [compiledPdf, compiledWorksheetPdf] = await Promise.all([
+          compileTutorialGuideToPdf(guide, palette),
+          compileTutorialWorksheetToPdf(guide, palette),
+        ]);
+        const pdfEngine: TutorialPdfEngine = compiledPdf ? "xelatex" : "html";
+        const pdfAssetId = compiledPdf ? `tut-${runId}-pdf` : undefined;
+        const worksheetPdfAssetId = compiledWorksheetPdf ? `tut-${runId}-ws-pdf` : undefined;
+        const worksheetTexAssetId = `tut-${runId}-ws-tex`;
+        const htmlAssetId = `tut-${runId}-html`;
+        const texAssetId = `tut-${runId}-tex`;
+        const jsonAssetId = `tut-${runId}-json`;
+        const thumbSvg = renderTutorialThumbnailSvg(guide, palette);
+        const thumbRendered = await rasterizeSvgToPngIfAvailable(thumbSvg);
+        const thumbnailAssetId = `tut-${runId}-thumb`;
+        const htmlDoc = renderTutorialGuideToHtml({
+          guide,
+          palette,
+          pdfDownloadUrl: pdfAssetId
+            ? `/api/research/reports/${encodeURIComponent(reportId)}/tutorial/pdf?variantId=${encodeURIComponent(runId)}`
+            : undefined,
+        });
+
+        const fileSlug = safeSeg(guide.title.toLowerCase().replace(/\s+/g, "-"), "practice-set").slice(0, 48);
+        const saves: Array<Promise<void>> = [
+          store.saveWhitePaperAssetBlob(userId, reportId, {
+            assetId: htmlAssetId,
+            fileName: `${fileSlug}.html`,
+            mimeType: "text/html; charset=utf-8",
+            data: Buffer.from(htmlDoc, "utf8"),
+          }),
+          store.saveWhitePaperAssetBlob(userId, reportId, {
+            assetId: texAssetId,
+            fileName: `${fileSlug}.tex`,
+            mimeType: "text/plain; charset=utf-8",
+            data: Buffer.from(texSource, "utf8"),
+          }),
+          store.saveWhitePaperAssetBlob(userId, reportId, {
+            assetId: worksheetTexAssetId,
+            fileName: `${fileSlug}-worksheet.tex`,
+            mimeType: "text/plain; charset=utf-8",
+            data: Buffer.from(worksheetTexSource, "utf8"),
+          }),
+          store.saveWhitePaperAssetBlob(userId, reportId, {
+            assetId: jsonAssetId,
+            fileName: `${fileSlug}.json`,
+            mimeType: "application/json; charset=utf-8",
+            data: Buffer.from(JSON.stringify(guide), "utf8"),
+          }),
+          store.saveWhitePaperAssetBlob(userId, reportId, {
+            assetId: thumbnailAssetId,
+            fileName: `${fileSlug}-thumb.${thumbRendered.ext}`,
+            mimeType: thumbRendered.mimeType,
+            data: thumbRendered.data,
+          }),
+        ];
+        if (compiledPdf && pdfAssetId) {
+          saves.push(
+            store.saveWhitePaperAssetBlob(userId, reportId, {
+              assetId: pdfAssetId,
+              fileName: `${fileSlug}.pdf`,
+              mimeType: "application/pdf",
+              data: compiledPdf.pdfBuffer,
+            }),
+          );
+        }
+        if (compiledWorksheetPdf && worksheetPdfAssetId) {
+          saves.push(
+            store.saveWhitePaperAssetBlob(userId, reportId, {
+              assetId: worksheetPdfAssetId,
+              fileName: `${fileSlug}-worksheet.pdf`,
+              mimeType: "application/pdf",
+              data: compiledWorksheetPdf.pdfBuffer,
+            }),
+          );
+        }
+        await Promise.all(saves);
+
+        let driveUrl: string | undefined;
+        if (compiledPdf && googleAccessToken && googleAccessToken !== "sandbox") {
+          try {
+            const uploaded = await gdriveUploadBinaryFile(googleAccessToken, {
+              fileName: `${guide.title.slice(0, 90)}.pdf`,
+              mimeType: "application/pdf",
+              data: compiledPdf.pdfBuffer,
+            });
+            driveUrl = uploaded.webViewLink;
+          } catch {
+            // Optional Drive upload skipped
+          }
+        }
+
+        const plotCount = guide.problems.reduce((sum, p) => sum + (p.plots?.length || 0), 0);
+        const createdAt = new Date().toISOString();
+        const variant: TutorialVariant = {
+          id: runId,
+          title: guide.title,
+          subtitle: guide.subtitle,
+          ...(guide.learnerName ? { learnerName: guide.learnerName } : {}),
+          subject: guide.subject,
+          coachingMode: guide.coachingMode,
+          style,
+          visualThemeId: theme.id,
+          visualThemeName: theme.name,
+          problemCount: guide.problems.length,
+          plotCount,
+          ...(compiledPdf ? { pageCount: compiledPdf.pageCount } : {}),
+          verifiedMath: guide.verifiedMath,
+          pdfEngine,
+          ...(pdfAssetId ? { pdfAssetId } : {}),
+          ...(worksheetPdfAssetId ? { worksheetPdfAssetId } : {}),
+          worksheetTexAssetId,
+          ...(compiledWorksheetPdf ? { worksheetPageCount: compiledWorksheetPdf.pageCount } : {}),
+          htmlAssetId,
+          texAssetId,
+          jsonAssetId,
+          thumbnailAssetId,
+          ...(driveUrl ? { driveUrl } : {}),
+          byteSize: compiledPdf ? compiledPdf.pdfBuffer.byteLength : Buffer.byteLength(htmlDoc, "utf8"),
+          isPracticeSet: true,
+          sourceVariantId: sourceVariant.id,
+          createdAt,
+        };
+
+        const latest = await store.getWhitePaperReport(userId, reportId);
+        if (!latest) return;
+        const nextVariants = [...(latest.tutorialVariants || []), variant].slice(-MAX_TUTORIAL_VARIANTS);
+        const stageSummary = `${guide.problems.length} practice ${guide.problems.length === 1 ? "problem" : "problems"}${compiledWorksheetPdf ? ` · ${compiledWorksheetPdf.pageCount}p worksheet` : ""}`;
+        const finalReport = await store.upsertWhitePaperReport({
+          ...latest,
+          tutorialStatus: "completed",
+          tutorialProgress: 100,
+          tutorialStage: `Practice set ready (${stageSummary})`,
+          tutorialActiveVariantId: variant.id,
+          tutorialVariants: nextVariants,
+          tutorialError: undefined,
+          updatedAt: createdAt,
+        });
+        if (finalReport.actionItemId) {
+          const updatedItem = await store.updateActionItem(userId, finalReport.actionItemId, {
+            tutorialStatus: "completed",
+            tutorialProgress: 100,
+            tutorialCount: nextVariants.length,
+          });
+          if (updatedItem) emitUserSyncEvent(userId, { type: "action_upsert", item: updatedItem });
+        }
+        emitUserSyncEvent(userId, { type: "report_update", report: finalReport });
+        void notifyUserJobCompletePush(store, userId, {
+          title: "Practice Set Ready",
+          body: `${guide.title} (${stageSummary})`,
+          deepLink: `meeker://research/${encodeURIComponent(reportId)}`,
+          threadId: "meeker-studio-tutorial",
+          category: "MEEKER_STUDIO",
+        }).catch(() => {});
+      });
+    } catch (err: any) {
+      const errMsg = String(err?.message || "Practice set generation failed").slice(0, 260);
+      console.warn(`[tutorial-studio] Practice twin failed for ${reportId}:`, errMsg);
+      const cur = await store.getWhitePaperReport(userId, reportId).catch(() => null);
+      if (cur) {
+        const failed = await store.upsertWhitePaperReport({
+          ...cur,
+          tutorialStatus: "completed",
+          tutorialProgress: 100,
+          tutorialStage: "Practice generation failed — original tutorial intact",
+          tutorialError: errMsg,
+          updatedAt: new Date().toISOString(),
+        });
+        emitUserSyncEvent(userId, { type: "report_update", report: failed });
+      }
+    } finally {
+      reg.finish();
+    }
+  })().finally(() => {
+    if (activeTutorialJobs.get(jobKey)?.runId === runId) {
+      activeTutorialJobs.delete(jobKey);
+    }
+  });
+
+  activeTutorialJobs.set(jobKey, { promise: jobPromise, signature: `practice::${runId}`, runId });
+  return { report: queuedReport, status: "queued", variantId: runId };
+}
+
+export async function exportTutorialPdfToGoogleDrive(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId?: string;
+  documentKind?: "tutor" | "worksheet";
+  annotatedPdfBuffer?: Buffer;
+  googleAccessToken: string;
+}): Promise<{ driveUrl: string; fileId: string; report: WhitePaperReport }> {
+  const { store, userId, reportId, variantId, documentKind = "tutor", annotatedPdfBuffer, googleAccessToken } = opts;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) throw new Error("Research report not found");
+  const variant = getTutorialVariant(report, variantId);
+  if (!variant) throw new Error("Tutorial has not been generated for this project");
+
+  let dataBuffer: Buffer;
+  let isPdf = true;
+  if (annotatedPdfBuffer && annotatedPdfBuffer.byteLength > 100) {
+    dataBuffer = annotatedPdfBuffer;
+    isPdf = true;
+  } else if (documentKind === "worksheet") {
+    const ensured = await ensureTutorialWorksheetPdf({ store, userId, reportId, variantId: variant.id });
+    const blob = await store.getWhitePaperAssetBlob(userId, reportId, ensured.assetId);
+    if (!blob || !blob.data.byteLength) throw new Error("Student Worksheet PDF is not available for export");
+    dataBuffer = blob.data;
+    isPdf = true;
+  } else {
+    const assetId = variant.pdfAssetId || variant.htmlAssetId;
+    const blob = await store.getWhitePaperAssetBlob(userId, reportId, assetId);
+    if (!blob || !blob.data.byteLength) {
+      throw new Error("Tutorial file is not available for export");
+    }
+    dataBuffer = blob.data;
+    isPdf = Boolean(variant.pdfAssetId && assetId === variant.pdfAssetId);
+  }
+
   let folderId: string | undefined;
   try {
     folderId = await gdriveCreateFolder(googleAccessToken, "Meeker Tutorials");
@@ -3313,24 +4471,36 @@ export async function exportTutorialPdfToGoogleDrive(opts: {
     // Upload to Drive root if folder creation is unavailable
   }
 
-  const cleanTitle = (variant.title || report.title).replace(/[/\\:*?"<>|]/g, " ").trim().slice(0, 90) || "Meeker Tutorial";
+  const baseTitle = (variant.title || report.title).replace(/[/\\:*?"<>|]/g, " ").trim().slice(0, 82) || "Meeker Tutorial";
+  const suffix =
+    annotatedPdfBuffer && annotatedPdfBuffer.byteLength > 100
+      ? (documentKind === "worksheet" ? " - Annotated Worksheet" : " - Annotated")
+      : (documentKind === "worksheet" ? " - Student Worksheet" : "");
   const uploaded = await gdriveUploadBinaryFile(googleAccessToken, {
-    fileName: `${cleanTitle}.${isPdf ? "pdf" : "html"}`,
+    fileName: `${baseTitle}${suffix}.${isPdf ? "pdf" : "html"}`,
     mimeType: isPdf ? "application/pdf" : "text/html",
-    data: blob.data,
+    data: dataBuffer,
     folderId,
   });
 
-  const nextVariants = (report.tutorialVariants || []).map(v =>
-    v.id === variant.id ? { ...v, driveUrl: uploaded.webViewLink } : v,
+  const latest = (await store.getWhitePaperReport(userId, reportId)) || report;
+  const nextVariants = (latest.tutorialVariants || []).map(v =>
+    v.id === variant.id
+      ? {
+          ...v,
+          ...(documentKind === "worksheet"
+            ? { worksheetDriveUrl: uploaded.webViewLink }
+            : { driveUrl: uploaded.webViewLink }),
+        }
+      : v,
   );
   const updated = await store.upsertWhitePaperReport({
-    ...report,
-    tutorialDriveUrl: uploaded.webViewLink,
+    ...latest,
+    ...(documentKind === "tutor" ? { tutorialDriveUrl: uploaded.webViewLink } : {}),
     tutorialVariants: nextVariants,
     updatedAt: new Date().toISOString(),
   });
-  if (updated.actionItemId) {
+  if (documentKind === "tutor" && updated.actionItemId) {
     await store.updateActionItem(userId, updated.actionItemId, {
       tutorialDriveUrl: uploaded.webViewLink,
     }).catch(() => {});
@@ -3682,6 +4852,25 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         assert.ok(tex.includes("\\frac{\\pi}{2}") && tex.includes("$x = \\pi/2$"), "Trig plots must emit pi/2 ticks and clean math asymptote labels");
       }
     }
+
+    // Student Worksheet TeX (no spoilers!) + Mastery Progress + Guide Outline assertions
+    const wsTex = renderTutorialWorksheetToTex(sampleGuide);
+    assert.ok(wsTex.includes("STUDENT PRACTICE WORKSHEET") && wsTex.includes("Show your step-by-step work:"), "Worksheet TeX must render student workspace header and writing box");
+    assert.ok(!wsTex.includes("Common Mistake") && !wsTex.includes("Listen for") && !wsTex.includes("25000"), "Worksheet TeX must NEVER leak answers, coaching cues, or mistakes");
+    assert.ok(wsTex.includes("\\begin{axis}") && !wsTex.includes("\\addplot"), "Worksheet plots must render blank grids with zero solution curves");
+
+    const progressRes = await updateTutorialProblemProgress({
+      store,
+      userId,
+      reportId,
+      problemId: "p1",
+      status: "revisit",
+      note: "Check thousands unit conversion",
+    });
+    assert.equal(progressRes.problemProgress.p1?.status, "revisit", "Mastery progress should persist on variant");
+    const outline = await getTutorialGuideOutline({ store, userId, reportId });
+    assert.equal(outline.summary.revisit, 1, "Outline summary should reflect revisit count");
+    assert.equal(outline.problems[0].note, "Check thousands unit conversion");
 
     console.log("tutorial-studio self-check ✓");
   })().catch(err => {
