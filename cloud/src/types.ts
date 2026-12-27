@@ -218,6 +218,53 @@ export type WhitePaperTutorialStatus =
 
 export type TutorialProblemMasteryStatus = "unreviewed" | "mastered" | "revisit" | "stuck";
 
+export interface VisualQaRubric {
+  faithfulness: number; // 0-25
+  readability: number;  // 0-25
+  layout: number;       // 0-25
+  aesthetics: number;   // 0-25
+}
+
+export interface VisualQaSummary {
+  score: number; // 0-100
+  passed: boolean;
+  rounds: number;
+  archetypeId?: string;
+  rubric?: VisualQaRubric;
+  defects?: string[];
+  engine?: string;
+  auditedCount?: number;
+  lowScoreCount?: number;
+  auditedAt?: string;
+}
+
+export interface TutorialMathVerificationSummary {
+  verified: boolean;
+  engine: "python_sympy" | "algebraic_review" | "none";
+  verifiedProblemCount: number;
+  totalProblemCount: number;
+  codeExecutionUsed: boolean;
+  summary?: string;
+}
+
+export interface TutorialDiagramQaEntry {
+  problemId: string;
+  problemNumberLabel: string;
+  diagramId: string;
+  assetId?: string;
+  title: string;
+  archetypeId?: string;
+  qa: VisualQaSummary;
+}
+
+export interface TutorialWeakSpotPoolSummary {
+  variantWeakCount: number;
+  projectWeakCount: number;
+  subjectWeakCount: number;
+  stuckCount: number;
+  revisitCount: number;
+}
+
 export interface TutorialProblemProgressEntry {
   status: TutorialProblemMasteryStatus;
   note?: string;
@@ -238,6 +285,8 @@ export interface TutorialVariant {
   plotCount: number;
   pageCount?: number;
   verifiedMath: boolean;
+  mathQa?: TutorialMathVerificationSummary;
+  visualQa?: VisualQaSummary;
   pdfEngine: TutorialPdfEngine;
   pdfAssetId?: string;
   worksheetPdfAssetId?: string;
@@ -252,6 +301,8 @@ export interface TutorialVariant {
   byteSize?: number;
   problemProgress?: Record<string, TutorialProblemProgressEntry>;
   isPracticeSet?: boolean;
+  isWeakSpotDrill?: boolean;
+  drillSourceSummary?: string;
   sourceVariantId?: string;
   createdAt: string;
 }
@@ -284,6 +335,7 @@ export interface ParallaxStoryVariant {
   layerCount: number;
   scenes: ParallaxStorySceneMeta[];
   thumbnailAssetId?: string;
+  qa?: VisualQaSummary;
   createdAt: string;
 }
 
@@ -315,6 +367,7 @@ export interface WhitePaperAsset {
   prompt?: string;
   model?: string;
   byteSize?: number;
+  qa?: VisualQaSummary;
   createdAt: string;
 }
 
@@ -328,6 +381,7 @@ export interface InfographicVariant {
   title: string;
   caption?: string;
   driveUrl?: string;
+  qa?: VisualQaSummary;
   createdAt: string;
 }
 
@@ -343,6 +397,7 @@ export interface SlidesVariant {
   deckMode: SlideDeckMode;
   slideCount?: number;
   narrativeArcName?: string;
+  qa?: VisualQaSummary;
   createdAt: string;
 }
 
@@ -376,6 +431,7 @@ export interface VideoVariant {
   sceneCount?: number;
   chapters?: VideoChapter[];
   driveUrl?: string;
+  qa?: VisualQaSummary;
   createdAt: string;
 }
 

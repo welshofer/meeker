@@ -537,6 +537,7 @@ private struct ParallaxStoryFeaturedPreviewCard: View {
 
     @State private var thumbnailImage: UIImage?
     @State private var isLoadingThumb = false
+    @State private var showQaSheet = false
 
     private var theme: VisualThemePreset {
         ParallaxStoryCardSnapshot.theme(for: variant, fallbackStyle: reportStyle)
@@ -605,6 +606,15 @@ private struct ParallaxStoryFeaturedPreviewCard: View {
             defer { isLoadingThumb = false }
             thumbnailImage = await loadThumbnail(assetId)
         }
+        .sheet(isPresented: $showQaSheet) {
+            if let qa = variant.qa {
+                VisualQaInspectorSheet(
+                    title: variant.title,
+                    subtitle: "\(theme.name) · \(badgeText) 2.5D Parallax Story QA",
+                    qa: qa
+                )
+            }
+        }
     }
 
     private var topBadges: some View {
@@ -631,6 +641,26 @@ private struct ParallaxStoryFeaturedPreviewCard: View {
             .padding(.vertical, 4.5)
             .background(accent.opacity(0.86), in: Capsule())
             .foregroundStyle(.white)
+
+            if let qa = variant.qa {
+                Button {
+                    MeekerHaptics.lightTap()
+                    showQaSheet = true
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: qa.needsPolish ? "wand.and.stars" : "checkmark.seal.fill")
+                            .font(.caption2.weight(.bold))
+                        Text("QA \(qa.score)")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                    }
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 4.5)
+                    .background((qa.needsPolish ? Color.orange : MeekerTheme.sage).opacity(0.9), in: Capsule())
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Inspect PaperViz quality score \(qa.score)")
+            }
         }
         .padding(.top, 9)
         .padding(.leading, 9)

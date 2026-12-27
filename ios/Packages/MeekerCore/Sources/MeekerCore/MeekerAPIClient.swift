@@ -1732,6 +1732,69 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: TutorialGenerateResponse.self)
     }
 
+    /// Generates a spaced-repetition Weak-Spot Drill mini-exam prioritized from Stuck & Revisit markers.
+    public func generateTutorialWeakSpotsDrill(
+        reportId: String,
+        variantId: String? = nil,
+        scope: TutorialWeakSpotDrillScope = .project,
+        maxProblems: Int = 6,
+        difficulty: TutorialPracticeDifficulty = .same,
+        learnerName: String? = nil,
+        coachingMode: TutorialCoachingMode? = nil
+    ) async throws -> TutorialWeakSpotDrillResponse {
+        struct Req: Encodable {
+            let variantId: String?
+            let scope: String
+            let maxProblems: Int
+            let difficulty: String
+            let learnerName: String?
+            let coachingMode: String?
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                variantId: cleanOptionalString(variantId),
+                scope: scope.rawValue,
+                maxProblems: max(2, min(12, maxProblems)),
+                difficulty: difficulty.rawValue,
+                learnerName: cleanOptionalString(learnerName),
+                coachingMode: coachingMode?.rawValue
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/tutorial/drill-weak-spots",
+            method: "POST",
+            body: body,
+            timeout: 60
+        )
+        return try await perform(req, as: TutorialWeakSpotDrillResponse.self)
+    }
+
+    /// Re-rolls a single conceptual textbook diagram via PaperViz Stylist + Vision Critic and re-typesets the tutorial.
+    public func regenerateTutorialDiagram(
+        reportId: String,
+        variantId: String? = nil,
+        diagramId: String,
+        direction: String? = nil
+    ) async throws -> TutorialDiagramRegenerateResponse {
+        struct Req: Encodable {
+            let variantId: String?
+            let direction: String?
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                variantId: cleanOptionalString(variantId),
+                direction: cleanOptionalString(direction)
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/tutorial/diagrams/\(encodePathSegment(diagramId))/regenerate",
+            method: "POST",
+            body: body,
+            timeout: 180
+        )
+        return try await perform(req, as: TutorialDiagramRegenerateResponse.self)
+    }
+
     /// Runs live grounded step coaching or handwritten scratch-work photo diagnosis against the verified solution.
     public func coachTutorialProblem(
         reportId: String,

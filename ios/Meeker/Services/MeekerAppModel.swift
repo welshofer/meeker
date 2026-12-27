@@ -8718,6 +8718,59 @@ final class MeekerAppModel {
         return response
     }
 
+    func generateTutorialWeakSpotsDrill(
+        reportId: String,
+        variantId: String? = nil,
+        scope: TutorialWeakSpotDrillScope = .project,
+        maxProblems: Int = 6,
+        difficulty: TutorialPracticeDifficulty = .same,
+        learnerName: String? = nil,
+        coachingMode: TutorialCoachingMode? = nil
+    ) async throws -> TutorialWeakSpotDrillResponse {
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+        let response = try await performAuthedCloudCall {
+            try await self.api.generateTutorialWeakSpotsDrill(
+                reportId: reportId,
+                variantId: variantId,
+                scope: scope,
+                maxProblems: maxProblems,
+                difficulty: difficulty,
+                learnerName: learnerName,
+                coachingMode: coachingMode
+            )
+        }
+        let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: response.report.actionItemId)?.id
+        applyTutorialReport(response.report, itemId: matchedItemId, isStandaloneBrief: false)
+        startPollingTutorial(reportId: response.report.id, itemId: matchedItemId, isStandaloneBrief: false)
+        let countText = response.selectedCount.map { "\($0) weak spots" } ?? "weak spots"
+        showToast("Building Weak-Spot Drill (\(countText))…")
+        return response
+    }
+
+    func regenerateTutorialDiagram(
+        reportId: String,
+        variantId: String? = nil,
+        diagramId: String,
+        direction: String? = nil
+    ) async throws -> TutorialDiagramRegenerateResponse {
+        await ensureFirebaseAuthSession()
+        let response = try await performAuthedCloudCall {
+            try await self.api.regenerateTutorialDiagram(
+                reportId: reportId,
+                variantId: variantId,
+                diagramId: diagramId,
+                direction: direction
+            )
+        }
+        let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: response.report.actionItemId)?.id
+        applyTutorialReport(response.report, itemId: matchedItemId, isStandaloneBrief: false)
+        showToast("Diagram polished (QA \(response.diagram.qa.score)/100)")
+        return response
+    }
+
     func coachTutorialProblem(
         reportId: String,
         variantId: String? = nil,

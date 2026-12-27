@@ -19,6 +19,7 @@
 		1A8FB9AF5024B49CDFAEAFAF /* ReportStylePickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CCA7FCE9F16D2D20B518297 /* ReportStylePickerView.swift */; };
 		1ADFF40A2F09DAE73A6FAF2D /* VideoStudioViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17CECA1992B753A5E623F36A /* VideoStudioViews.swift */; };
 		1B5330FF561D0AFC2D2173ED /* MeekerAppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F78E9778CB8DF538B60AC60 /* MeekerAppModel.swift */; };
+		1E1AF0760BABAA04FDF8CCEA /* QualityInspectorViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E79E511408F388A835FDE47 /* QualityInspectorViews.swift */; };
 		2004E7E21E0731013F0D191D /* LiveCompanionSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B98FC59D3B914F3E20FFDD6D /* LiveCompanionSheet.swift */; };
 		2249225A8E2BD6B758C49B78 /* AppleVisionOCR.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7753990715C9643FEA356831 /* AppleVisionOCR.swift */; };
 		2253E80D45A8A05AA97961CD /* ResearchPDFExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B025AB47DF4C5D784588B11E /* ResearchPDFExporter.swift */; };
@@ -148,6 +149,7 @@
 		9881754FC3DA6401339A65C0 /* MeekerAppIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeekerAppIntents.swift; sourceTree = "<group>"; };
 		99B5A9544D56B21914CC386F /* TodayActionHubWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodayActionHubWidget.swift; sourceTree = "<group>"; };
 		9CCA7FCE9F16D2D20B518297 /* ReportStylePickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReportStylePickerView.swift; sourceTree = "<group>"; };
+		9E79E511408F388A835FDE47 /* QualityInspectorViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QualityInspectorViews.swift; sourceTree = "<group>"; };
 		9F78E9778CB8DF538B60AC60 /* MeekerAppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeekerAppModel.swift; sourceTree = "<group>"; };
 		A340DD199E1057F0A162100B /* MeekerTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeekerTheme.swift; sourceTree = "<group>"; };
 		A4552D68F7DDDD06088FC330 /* MathExpressionCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MathExpressionCardView.swift; sourceTree = "<group>"; };
@@ -320,6 +322,7 @@
 				7A36676119352ACB682C4C52 /* ParallaxStoryViews.swift */,
 				D61BA8E7CFB5B8BBA45ADB36 /* ProjectConversationView.swift */,
 				7157882D271C3177768EABA9 /* ProjectWorkspaceViews.swift */,
+				9E79E511408F388A835FDE47 /* QualityInspectorViews.swift */,
 				9CCA7FCE9F16D2D20B518297 /* ReportStylePickerView.swift */,
 				A61CC5CA9DC4418E5C573078 /* ResearchReportSheet.swift */,
 				B3E032B134CB620F2FCC5B40 /* ResearchStudioVariantViews.swift */,
@@ -558,6 +561,7 @@
 				A85B3614CE0F9386800F2C4D /* ParallaxStoryViews.swift in Sources */,
 				026C9B1E7F8E6A0CA5F5987C /* ProjectConversationView.swift in Sources */,
 				2BBD6D38C057F0DFE46B0820 /* ProjectWorkspaceViews.swift in Sources */,
+				1E1AF0760BABAA04FDF8CCEA /* QualityInspectorViews.swift in Sources */,
 				1A8FB9AF5024B49CDFAEAFAF /* ReportStylePickerView.swift in Sources */,
 				2253E80D45A8A05AA97961CD /* ResearchPDFExporter.swift in Sources */,
 				F0A575C9F36C12DBE8905F8C /* ResearchReportSheet.swift in Sources */,
@@ -679,7 +683,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 59;
+				CURRENT_PROJECT_VERSION = 60;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -789,7 +793,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 59;
+				CURRENT_PROJECT_VERSION = 60;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
 				ENABLE_NS_ASSERTIONS = NO;

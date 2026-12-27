@@ -326,6 +326,7 @@ struct VideoStudioCardView: View {
     @State private var pendingDeleteVariant: VideoVariant?
     @State private var isDeletingVariant = false
     @State private var previousVariantIds: [String] = []
+    @State private var qaInspectVariant: VideoVariant?
 
     private var accent: Color { Self.videoAccent }
     private var isBusyGenerating: Bool { state.isGenerating || state.isStarting }
@@ -414,6 +415,15 @@ struct VideoStudioCardView: View {
                         pendingDeleteVariant = active
                     }
                 )
+
+                if let qa = active.qa {
+                    HStack {
+                        VisualQaPillBadge(qa: qa) {
+                            qaInspectVariant = active
+                        }
+                        Spacer()
+                    }
+                }
 
                 if let actionError, !actionError.isEmpty {
                     Label(actionError, systemImage: "exclamationmark.triangle.fill")
@@ -552,6 +562,21 @@ struct VideoStudioCardView: View {
             }
         } message: {
             Text("This removes the rendered MP4 variant from your report gallery.")
+        }
+        .sheet(item: $qaInspectVariant) { variant in
+            if let qa = variant.qa {
+                VisualQaInspectorSheet(
+                    title: variant.title,
+                    subtitle: "\(variant.visualTheme.name) · \(variant.mode.studioBadgeLabel) Keyframe QA",
+                    qa: qa,
+                    polishActionLabel: onRefineVideo != nil ? "Refine Video Visuals" : nil,
+                    onPolish: onRefineVideo != nil
+                        ? { _ in
+                            onRefineVideo?(variant)
+                        }
+                        : nil
+                )
+            }
         }
     }
 

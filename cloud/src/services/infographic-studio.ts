@@ -18,6 +18,7 @@ import type {
   InfographicOrientation,
   InfographicVariant,
   ReportStyle,
+  VisualQaSummary,
   WhitePaperInfographicStatus,
   WhitePaperMetric,
   WhitePaperReport,
@@ -59,7 +60,10 @@ import {
   slugifyTitle,
 } from "./whitepaper";
 import { hydrateFallbackWhitePaperReport, type FallbackWhitePaperSeed } from "./whitepaper-extras";
-import { runPaperVizPipeline } from "./paperviz-engine";
+import {
+  buildVisualQaSummaryFromPipeline,
+  runPaperVizPipeline,
+} from "./paperviz-engine";
 import { gdriveEnsureFolder, gdriveUploadBinaryFile } from "./workspace-tools";
 
 export const INFOGRAPHIC_ASSET_ID = "infographic-main";
@@ -789,6 +793,7 @@ export async function renderInfographicImage(
   aspectRatio: "3:4" | "16:9";
   criticScore?: number;
   criticRounds?: number;
+  qa?: VisualQaSummary;
 }> {
   const aspectRatio: "3:4" | "16:9" = plan.orientation === "portrait" ? "3:4" : "16:9";
   const palette = resolveInfographicPalette(style, brandKit, visualThemeId);
@@ -863,6 +868,7 @@ export async function renderInfographicImage(
     aspectRatio,
     criticScore: paperViz.finalScore,
     criticRounds: paperViz.roundsExecuted,
+    qa: buildVisualQaSummaryFromPipeline(paperViz, "paperviz"),
   };
 }
 
@@ -1305,6 +1311,7 @@ async function runInfographicPipeline(opts: {
       title: plan.title,
       ...(plan.subtitle ? { caption: plan.subtitle } : {}),
       ...(driveUrl ? { driveUrl } : {}),
+      ...(rendered.qa ? { qa: rendered.qa } : {}),
       createdAt: completedAt,
     };
     const { nextVariants, droppedVariants } = appendInfographicVariant(latestBeforeComplete, newVariant);

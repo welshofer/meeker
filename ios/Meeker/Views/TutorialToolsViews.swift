@@ -143,6 +143,7 @@ struct TutorialProblemNavigatorSheet: View {
     let onUpdateStatus: (TutorialGuideProblemOutline, TutorialProblemMasteryStatus, String?) -> Void
     let onOpenCoach: (TutorialGuideProblemOutline) -> Void
     let onOpenPracticeGenerator: ([String]) -> Void
+    var onOpenWeakSpotDrill: (() -> Void)? = nil
 
     private enum FilterScope: String, CaseIterable, Identifiable {
         case all = "All"
@@ -385,18 +386,45 @@ struct TutorialProblemNavigatorSheet: View {
     }
 
     private var bottomPracticeBar: some View {
-        HStack(spacing: 10) {
+        let poolCount = max(
+            weakSpotIds.count,
+            max(outline?.weakSpotPool?.projectWeakCount ?? 0, outline?.weakSpotPool?.subjectWeakCount ?? 0)
+        )
+        return HStack(spacing: 8) {
+            if let onOpenWeakSpotDrill, poolCount > 0 {
+                Button {
+                    MeekerHaptics.lightTap()
+                    dismiss()
+                    onOpenWeakSpotDrill()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "flame.fill")
+                        Text("Drill Weak Spots (\(poolCount))")
+                            .font(.caption.weight(.bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(Color.orange, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+            }
+
             Button {
                 MeekerHaptics.lightTap()
                 dismiss()
                 onOpenPracticeGenerator(weakSpotIds)
             } label: {
-                HStack {
+                HStack(spacing: 5) {
                     Image(systemName: "doc.on.doc.fill")
                     Text(weakSpotIds.isEmpty
-                         ? "Generate Practice Exam Twin"
-                         : "Generate Practice Set (\(weakSpotIds.count) Weak \(weakSpotIds.count == 1 ? "Spot" : "Spots"))")
-                        .font(.subheadline.weight(.semibold))
+                         ? "Practice Exam Twin"
+                         : "Practice Twin (\(weakSpotIds.count))")
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 11)

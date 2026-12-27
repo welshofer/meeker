@@ -173,6 +173,8 @@ struct TutorialReaderSheet: View {
     @State private var showNavigator = false
     @State private var showPracticeSheet = false
     @State private var practiceInitialProblemIds: [String] = []
+    @State private var showDrillSheet = false
+    @State private var showQualitySheet = false
     @State private var showCoachSheet = false
     @State private var coachInitialProblemId: String?
     @State private var showRetypesetSheet = false
@@ -216,9 +218,39 @@ struct TutorialReaderSheet: View {
         return activeVariant.problemProgress?.values.filter { $0.status.needsPractice }.count ?? 0
     }
 
+    private var effectiveWeakPool: TutorialWeakSpotPoolSummary {
+        if let pool = outline?.weakSpotPool {
+            return pool
+        }
+        let stuck = activeVariant.problemProgress?.values.filter { $0.status == .stuck }.count ?? 0
+        let revisit = activeVariant.problemProgress?.values.filter { $0.status == .revisit }.count ?? 0
+        let total = stuck + revisit
+        return TutorialWeakSpotPoolSummary(
+            variantWeakCount: total,
+            projectWeakCount: total,
+            subjectWeakCount: total,
+            stuckCount: stuck,
+            revisitCount: revisit
+        )
+    }
+
+    private var totalPoolWeakSpots: Int {
+        max(effectiveWeakPool.variantWeakCount, max(effectiveWeakPool.projectWeakCount, effectiveWeakPool.subjectWeakCount))
+    }
+
+    private var effectiveVisualQa: VisualQaSummary? {
+        outline?.visualQa ?? activeVariant.visualQa
+    }
+
+    private var effectiveMathQa: TutorialMathVerificationSummary? {
+        outline?.mathQa ?? activeVariant.mathQa
+    }
+
     private var subtitleMeta: String {
         var bits: [String] = []
-        if activeVariant.isPracticeSet == true {
+        if activeVariant.isWeakSpotDrill == true {
+            bits.append("Weak-Spot Drill")
+        } else if activeVariant.isPracticeSet == true {
             bits.append("Practice Set")
         }
         if let learner = activeVariant.learnerName?.trimmingCharacters(in: .whitespacesAndNewlines), !learner.isEmpty {
@@ -366,6 +398,20 @@ struct TutorialReaderSheet: View {
 
                         if activeVariant.jsonAssetId != nil {
                             Button {
+                                showDrillSheet = true
+                                if outline == nil {
+                                    Task { await loadOutline(force: false) }
+                                }
+                            } label: {
+                                Label(
+                                    totalPoolWeakSpots > 0
+                                        ? "Drill Weak Spots (\(totalPoolWeakSpots) Ready)"
+                                        : "Drill Weak Spots (Spaced Repetition)…",
+                                    systemImage: "flame.fill"
+                                )
+                            }
+
+                            Button {
                                 practiceInitialProblemIds = outline?.problems.filter { $0.status.needsPractice }.map(\.id) ?? []
                                 showPracticeSheet = true
                                 if outline == nil {
@@ -376,6 +422,15 @@ struct TutorialReaderSheet: View {
                                     weakSpotCount > 0 ? "Generate Practice Set (\(weakSpotCount) Weak Spots)" : "Generate Practice Exam Twin…",
                                     systemImage: "doc.on.doc.fill"
                                 )
+                            }
+
+                            Button {
+                                showQualitySheet = true
+                                if outline == nil {
+                                    Task { await loadOutline(force: false) }
+                                }
+                            } label: {
+                                Label("Verification & Quality Report…", systemImage: "checkmark.seal.fill")
                             }
 
                             Divider()
@@ -480,8 +535,37 @@ struct TutorialReaderSheet: View {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                             showPracticeSheet = true
                         }
+                    },
+                    onOpenWeakSpotDrill: {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            showDrillSheet = true
+                        }
                     }
                 )
+            }
+            .sheet(isPresented: $showDrillSheet) {
+                TutorialWeakSpotDrillSheet(
+                    subjectName: activeVariant.parsedSubject.shortName,
+                    pool: effectiveWeakPool,
+                    defaultLearnerName: activeVariant.learnerName,
+                    defaultCoachingMode: TutorialCoachingMode(rawValue: activeVariant.coachingMode) ?? .tutor
+                ) { scope, maxProblems, difficulty, learner, coaching in
+                    await launchWeakSpotDrill(
+                        scope: scope,
+                        maxProblems: maxProblems,
+                        difficulty: difficulty,
+                        learnerName: learner,
+                        coachingMode: coaching
+                    )
+                }
+            }
+            .sheet(isPresented: $showQualitySheet) {
+                TutorialQualityInspectorSheet(
+                    variant: activeVariant,
+                    outline: outline
+                ) { diagram, direction in
+                    try await regenerateConceptualDiagram(diagram: diagram, direction: direction)
+                }
             }
             .sheet(isPresented: $showPracticeSheet) {
                 TutorialPracticeGeneratorSheet(
@@ -707,14 +791,45 @@ struct TutorialReaderSheet: View {
                 .pickerStyle(.segmented)
             }
 
-            HStack(spacing: 8) {
-                if activeVariant.verifiedMath {
-                    Label("Verified", systemImage: "checkmark.seal.fill")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(TutorialStudioPalette.teal)
-                        .padding(.horizontal, 8)
+            HStack(spacing: 6) {
+                MathVerificationPillBadge(
+                    mathQa: effectiveMathQa,
+                    verifiedFallback: activeVariant.verifiedMath
+                ) {
+                    showQualitySheet = true
+                    if outline == nil {
+                        Task { await loadOutline(force: false) }
+                    }
+                }
+                if let visualQa = effectiveVisualQa {
+                    VisualQaPillBadge(qa: visualQa, compact: true) {
+                        showQualitySheet = true
+                        if outline == nil {
+                            Task { await loadOutline(force: false) }
+                        }
+                    }
+                }
+                if totalPoolWeakSpots > 0 {
+                    Button {
+                        MeekerHaptics.lightTap()
+                        showDrillSheet = true
+                        if outline == nil {
+                            Task { await loadOutline(force: false) }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "flame.fill")
+                                .font(.caption2.weight(.bold))
+                            Text("Drill \(totalPoolWeakSpots)")
+                                .font(.caption2.monospacedDigit().weight(.bold))
+                        }
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(TutorialStudioPalette.teal.opacity(0.12), in: Capsule())
+                        .background(Color.orange.opacity(0.13), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Drill \(totalPoolWeakSpots) weak spots")
                 }
                 if hasInkOnActiveDoc && mode.isPDFMode {
                     Label("Annotated", systemImage: "pencil.line")
@@ -958,6 +1073,52 @@ struct TutorialReaderSheet: View {
             MeekerHaptics.warning()
             appModel.showToast("Practice set failed: \(error.localizedDescription)")
         }
+    }
+
+    private func launchWeakSpotDrill(
+        scope: TutorialWeakSpotDrillScope,
+        maxProblems: Int,
+        difficulty: TutorialPracticeDifficulty,
+        learnerName: String?,
+        coachingMode: TutorialCoachingMode
+    ) async {
+        guard let appModel else { return }
+        do {
+            _ = try await appModel.generateTutorialWeakSpotsDrill(
+                reportId: reportId,
+                variantId: activeVariant.id,
+                scope: scope,
+                maxProblems: maxProblems,
+                difficulty: difficulty,
+                learnerName: learnerName,
+                coachingMode: coachingMode
+            )
+            MeekerHaptics.actionApproved()
+        } catch {
+            MeekerHaptics.warning()
+            appModel.showToast("Weak-spot drill failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func regenerateConceptualDiagram(
+        diagram: TutorialDiagramQaEntry,
+        direction: String?
+    ) async throws {
+        guard let appModel else { throw URLError(.unknown) }
+        let res = try await appModel.regenerateTutorialDiagram(
+            reportId: reportId,
+            variantId: activeVariant.id,
+            diagramId: diagram.diagramId,
+            direction: direction
+        )
+        activeVariant = res.variant
+        driveUrlString = res.variant.driveUrl
+        htmlURL = nil
+        htmlString = nil
+        pdfURL = nil
+        await loadOutline(force: true)
+        await ensureLoaded(for: mode)
+        MeekerHaptics.actionApproved()
     }
 
     private func loadInteractiveHTML(force: Bool) async {
