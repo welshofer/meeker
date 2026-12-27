@@ -543,8 +543,9 @@ export async function critiquePaperVizImage(opts: {
         ]
       : mode === "cover"
         ? [
-            "- Covers MUST contain ZERO text, letters, numbers, captions, or watermarks.",
-            "- Verify rich editorial art direction with clean focal composition.",
+            "- Covers and zero-text editorial/cutout illustrations MUST contain ZERO text, letters, numbers, captions, or watermarks.",
+            "- Verify rich editorial art direction with clean focal composition and no accidental card borders or mismatched white/beige background boxes.",
+            `- Verify surface & background compliance: ${surfaceRule}`,
           ]
         : [
             "- Check EVERY rendered diagram label, formula symbol, and arrow direction for spelling, legibility, and scientific/logical accuracy.",
