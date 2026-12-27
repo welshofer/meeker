@@ -67,6 +67,7 @@ import {
   WHITEPAPER_IMAGE_MODEL,
 } from "./whitepaper";
 import { hydrateFallbackWhitePaperReport, rasterizeSvgToPng, type FallbackWhitePaperSeed } from "./whitepaper-extras";
+import { runPaperVizPipeline } from "./paperviz-engine";
 import { cleanRgbaPngBuffer, inspectPngAlpha } from "./parallax-studio";
 import {
   gdriveEnsureFolder,
@@ -1233,6 +1234,57 @@ const TRANSPARENT_CUTOUT_ELIGIBLE_LAYOUTS = new Set<string>([
 
 const FULL_BLEED_OPAQUE_LAYOUT_RE = /^(cover|section_divider|divider|full_bleed|photo_bleed|full_bleed_photo|photo_hero|quote_insight|comparison_table)$/i;
 const FULL_BLEED_PHOTO_PROMPT_RE = /\b(full[- ]bleed|panoramic|landscape|skyline|aerial photo|photograph of a room)\b/i;
+
+export interface SlidePaperVizRouting {
+  mode: "diagram" | "cover";
+  runStylist: boolean;
+  maxCriticRounds: number;
+  earlyStopScore: number;
+  surfaceRule: string;
+}
+
+export function resolveSlidePaperVizRouting(opts: {
+  layout: string;
+  isDiagramDirective: boolean;
+  useTransparentCutout: boolean;
+  featureScene: boolean;
+  isDarkCanvas: boolean;
+  targetBgHex: string;
+}): SlidePaperVizRouting {
+  const { layout, isDiagramDirective, useTransparentCutout, featureScene, isDarkCanvas, targetBgHex } = opts;
+  if (useTransparentCutout) {
+    return {
+      mode: "cover",
+      runStylist: false,
+      maxCriticRounds: 2,
+      earlyStopScore: 86,
+      surfaceRule: `Isolated single focal subject on a completely transparent RGBA background (zero outer frame, zero background box, zero cast floor shadow) designed for a ${isDarkCanvas ? "dark" : "light"} slide canvas, with ZERO text, ZERO letters, ZERO numbers, and ZERO watermarks.`,
+    };
+  }
+  const isDiagramSlide = !featureScene && (isDiagramDirective || layout === "full_visual_showcase");
+  if (isDiagramSlide) {
+    return {
+      mode: "diagram",
+      runStylist: true,
+      maxCriticRounds: 2,
+      earlyStopScore: 88,
+      surfaceRule: isDarkCanvas
+        ? `Seamless edge-to-edge solid dark ${targetBgHex} canvas (NEVER white, cream, or beige background boxes), crisp high-contrast short labels (1-3 words), non-crossing arrows, and zero outer frame.`
+        : `Seamless edge-to-edge solid ${targetBgHex} canvas blending cleanly into the slide (no outer card frame or drop shadow), crisp short labels (1-3 words), and non-crossing connectors.`,
+    };
+  }
+  return {
+    mode: "cover",
+    runStylist: false,
+    maxCriticRounds: 2,
+    earlyStopScore: 86,
+    surfaceRule: featureScene
+      ? `Full-bleed portrait editorial scene filling all four edges with strong focal subject in center 80% and ZERO text, ZERO letters, ZERO numbers, and ZERO watermarks.`
+      : isDarkCanvas
+        ? `Seamless edge-to-edge deep solid dark ${targetBgHex} background (NEVER a white, cream, or light box), no borders or frames, and ZERO text, ZERO letters, ZERO numbers, or watermarks.`
+        : `Seamless edge-to-edge solid ${targetBgHex} background with no outer card box or border, and ZERO text, ZERO letters, ZERO numbers, or watermarks.`,
+  };
+}
 
 /**
  * Decides whether a generated slide visual should use Nano Banana 3 native RGBA transparent cutout mode.
@@ -3108,6 +3160,29 @@ async function materializeSlideImages(opts: {
 
           let gen: { data: Buffer; mimeType: string };
           let preserveAlpha = false;
+          const pvRouting = resolveSlidePaperVizRouting({
+            layout: slide.layout,
+            isDiagramDirective,
+            useTransparentCutout,
+            featureScene,
+            isDarkCanvas,
+            targetBgHex,
+          });
+          const slidePalette = {
+            canvasHex: targetBgHex,
+            surfaceHex: isDarkCanvas ? theme.darkBgHex : theme.canvasBgHex,
+            inkHex: isDarkCanvas ? "#F8FAFC" : rgbToHex(theme.ink),
+            accentHex: theme.accentHex,
+            secondaryHex: rgbToHex(theme.accentSecondary),
+            isDark: isDarkCanvas,
+            styleName: activeVisualTheme?.name || style,
+          };
+          const slideIntent = [
+            slide.title,
+            slide.subtitle,
+            slide.callout,
+            ...(slide.bullets || []).slice(0, 4),
+          ].filter(Boolean).join(" — ");
 
           if (useTransparentCutout) {
             const cutoutPrompt = [
@@ -3118,14 +3193,36 @@ async function materializeSlideImages(opts: {
               SLIDE_ARTWORK_STANDARD,
             ].filter(Boolean).join(" ");
 
-            gen = await generateImageWithGoogleModel(
+            const pvCutout = await runPaperVizPipeline({
               ai,
-              cutoutPrompt,
-              WHITEPAPER_IMAGE_MODEL,
+              title: slide.title,
+              communicativeIntent: slideIntent,
+              draftPrompt: cutoutPrompt,
+              palette: slidePalette,
+              surfaceRule: pvRouting.surfaceRule,
               aspectRatio,
-              "2K",
-              { background: "TRANSPARENT", outputMimeType: "image/png" },
-            );
+              mode: pvRouting.mode,
+              runPlanner: false,
+              runStylist: pvRouting.runStylist,
+              maxCriticRounds: pvRouting.maxCriticRounds,
+              earlyStopScore: pvRouting.earlyStopScore,
+              fastModel: WHITEPAPER_FAST_MODEL,
+              renderImage: async ({ prompt, referenceImage }) =>
+                generateImageWithGoogleModel(
+                  ai,
+                  prompt,
+                  WHITEPAPER_IMAGE_MODEL,
+                  aspectRatio,
+                  "2K",
+                  {
+                    background: "TRANSPARENT",
+                    outputMimeType: "image/png",
+                    thinkingLevel: "HIGH",
+                    ...(referenceImage ? { referenceImages: [referenceImage] } : {}),
+                  },
+                ),
+            });
+            gen = { data: pvCutout.data, mimeType: pvCutout.mimeType };
 
             try {
               const targetDims = getCutoutTargetDims(aspectRatio);
@@ -3165,16 +3262,37 @@ async function materializeSlideImages(opts: {
               SLIDE_ARTWORK_STANDARD,
             ].filter(Boolean).join(" ");
 
-            try {
-              gen = await generateImageWithGoogleModel(ai, visualPrompt, preferredModel, aspectRatio);
-            } catch (primaryErr: any) {
-              if (preferredModel !== WHITEPAPER_IMAGE_MODEL) {
-                console.warn(`[slides-studio] Diagram model failed on ${slide.id}, retrying with ${WHITEPAPER_IMAGE_MODEL}:`, primaryErr?.message || primaryErr);
-                gen = await generateImageWithGoogleModel(ai, visualPrompt, WHITEPAPER_IMAGE_MODEL, aspectRatio);
-              } else {
-                throw primaryErr;
-              }
-            }
+            const pvRendered = await runPaperVizPipeline({
+              ai,
+              title: slide.title,
+              communicativeIntent: slideIntent,
+              draftPrompt: visualPrompt,
+              palette: slidePalette,
+              surfaceRule: pvRouting.surfaceRule,
+              aspectRatio,
+              mode: pvRouting.mode,
+              runPlanner: false,
+              runStylist: pvRouting.runStylist,
+              maxCriticRounds: pvRouting.maxCriticRounds,
+              earlyStopScore: pvRouting.earlyStopScore,
+              fastModel: WHITEPAPER_FAST_MODEL,
+              renderImage: async ({ prompt, referenceImage }) => {
+                const renderOpts = {
+                  thinkingLevel: "HIGH" as const,
+                  ...(referenceImage ? { referenceImages: [referenceImage] } : {}),
+                };
+                try {
+                  return await generateImageWithGoogleModel(ai, prompt, preferredModel, aspectRatio, "2K", renderOpts);
+                } catch (primaryErr: any) {
+                  if (preferredModel !== WHITEPAPER_IMAGE_MODEL) {
+                    console.warn(`[slides-studio] Diagram model failed on ${slide.id}, retrying with ${WHITEPAPER_IMAGE_MODEL}:`, primaryErr?.message || primaryErr);
+                    return await generateImageWithGoogleModel(ai, prompt, WHITEPAPER_IMAGE_MODEL, aspectRatio, "2K", renderOpts);
+                  }
+                  throw primaryErr;
+                }
+              },
+            });
+            gen = { data: pvRendered.data, mimeType: pvRendered.mimeType };
           }
 
           const ext = preserveAlpha
@@ -6886,6 +7004,42 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     }),
     false,
   );
+
+  // Verify PaperViz routing policy for Slides: full Stylist+Critic on diagrams/showcase, fast zero-text Critic on covers & cutouts
+  const diagramSlideRoute = resolveSlidePaperVizRouting({
+    layout: "full_visual_showcase",
+    isDiagramDirective: true,
+    useTransparentCutout: false,
+    featureScene: false,
+    isDarkCanvas: false,
+    targetBgHex: "#FFFFFF",
+  });
+  assert.equal(diagramSlideRoute.mode, "diagram");
+  assert.equal(diagramSlideRoute.runStylist, true, "Diagram/showcase slides must run decoupled PaperViz Stylist pass");
+  assert.equal(diagramSlideRoute.maxCriticRounds, 2);
+
+  const darkCoverRoute = resolveSlidePaperVizRouting({
+    layout: "cover",
+    isDiagramDirective: false,
+    useTransparentCutout: false,
+    featureScene: false,
+    isDarkCanvas: true,
+    targetBgHex: "#0B2545",
+  });
+  assert.equal(darkCoverRoute.mode, "cover");
+  assert.equal(darkCoverRoute.runStylist, false, "Editorial covers skip Stylist for low latency while keeping Vision Critic guard");
+  assert.ok(darkCoverRoute.surfaceRule.includes("#0B2545") && darkCoverRoute.surfaceRule.includes("ZERO text"));
+
+  const cutoutRoute = resolveSlidePaperVizRouting({
+    layout: "split_visual_right",
+    isDiagramDirective: false,
+    useTransparentCutout: true,
+    featureScene: false,
+    isDarkCanvas: false,
+    targetBgHex: "#FFFFFF",
+  });
+  assert.equal(cutoutRoute.mode, "cover");
+  assert.ok(cutoutRoute.surfaceRule.includes("transparent RGBA"));
 
   // Verify optimizeSlideImageBlob preserves image/png MIME type and PNG signature (89 50 4e 47) when preserveAlpha=true
   void (async () => {
