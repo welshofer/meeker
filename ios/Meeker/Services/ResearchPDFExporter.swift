@@ -1,5 +1,6 @@
 import Foundation
 import MeekerCore
+import PDFKit
 import UIKit
 import WebKit
 
@@ -262,8 +263,9 @@ enum ResearchPDFExporter {
         }
 
         try await waiter.load(html: html, in: webView)
-        // Brief settle so embedded base64 images and inline SVGs complete final layout pass.
-        try await Task.sleep(for: .milliseconds(160))
+        webView.layoutIfNeeded()
+        // Brief settle so embedded base64 images, MathML Core, and inline SVGs complete final layout pass.
+        try await Task.sleep(for: .milliseconds(240))
 
         let formatter = webView.viewPrintFormatter()
         let renderer = MeekerResearchPrintPageRenderer(documentTitle: documentTitle, headerLabel: headerLabel)
@@ -272,7 +274,7 @@ enum ResearchPDFExporter {
         renderer.setValue(NSValue(cgRect: printableRect), forKey: "printableRect")
 
         renderer.prepare(forDrawingPages: NSRange(location: 0, length: renderer.numberOfPages))
-        let pageCount = max(1, renderer.numberOfPages)
+        let rawPageCount = max(1, renderer.numberOfPages)
 
         let meta: [String: Any] = [
             kCGPDFContextCreator as String: "Meeker for iOS",
@@ -282,15 +284,122 @@ enum ResearchPDFExporter {
         let format = UIGraphicsPDFRendererFormat()
         format.documentInfo = meta
 
-        let pdfRenderer = UIGraphicsPDFRenderer(bounds: paperRect, format: format)
-        let data = pdfRenderer.pdfData { ctx in
-            for pageIndex in 0..<pageCount {
+        // Pass 1: let WKWebView's print formatter render vector body content once without chrome
+        // so we can deterministically inspect each page and drop blank mid-document / trailing pages.
+        renderer.suppressChrome = true
+        let bodyRenderer = UIGraphicsPDFRenderer(bounds: paperRect, format: format)
+        let bodyData = bodyRenderer.pdfData { ctx in
+            for rawIdx in 0..<rawPageCount {
                 ctx.beginPage()
-                renderer.drawPage(at: pageIndex, in: paperRect)
+                renderer.drawPage(at: rawIdx, in: paperRect)
             }
+        }
+        renderer.suppressChrome = false
+
+        guard let pdfDoc = PDFDocument(data: bodyData), pdfDoc.pageCount > 0 else {
+            guard !bodyData.isEmpty else { throw ExportError.renderFailed }
+            return bodyData
+        }
+
+        let keptIndices = Self.nonBlankPageIndices(in: pdfDoc, paperRect: paperRect, printableRect: printableRect)
+        let headerRect = CGRect(
+            x: printableRect.minX,
+            y: printableRect.minY,
+            width: printableRect.width,
+            height: renderer.headerHeight
+        )
+        let footerRect = CGRect(
+            x: printableRect.minX,
+            y: printableRect.maxY - renderer.footerHeight,
+            width: printableRect.width,
+            height: renderer.footerHeight
+        )
+
+        // Pass 2: composite kept vector PDF pages with contiguous running headers & footers.
+        let finalRenderer = UIGraphicsPDFRenderer(bounds: paperRect, format: format)
+        let data = finalRenderer.pdfData { ctx in
+            let displayTotal = keptIndices.count
+            for (displayIdx, rawIdx) in keptIndices.enumerated() {
+                guard let page = pdfDoc.page(at: rawIdx) else { continue }
+                renderer.activeDisplayPage = (index: displayIdx, total: displayTotal)
+                ctx.beginPage()
+                let cgCtx = ctx.cgContext
+                cgCtx.saveGState()
+                // CoreGraphics PDF drawing uses bottom-left origin; flip UIKit's top-left context.
+                cgCtx.translateBy(x: 0, y: paperRect.height)
+                cgCtx.scaleBy(x: 1, y: -1)
+                page.draw(with: .mediaBox, to: cgCtx)
+                cgCtx.restoreGState()
+                renderer.drawHeaderForPage(at: rawIdx, in: headerRect)
+                renderer.drawFooterForPage(at: rawIdx, in: footerRect)
+            }
+            renderer.activeDisplayPage = nil
         }
         guard !data.isEmpty else { throw ExportError.renderFailed }
         return data
+    }
+
+    /// Detects and filters completely blank pages (both mid-document forced breaks and trailing
+    /// overflow pages emitted by `WKWebView`'s print formatter) by rasterizing each rendered
+    /// `PDFPage` at low resolution inside `printableRect` and checking for any visible non-white ink.
+    @MainActor
+    private static func nonBlankPageIndices(
+        in pdfDoc: PDFDocument,
+        paperRect: CGRect,
+        printableRect: CGRect
+    ) -> [Int] {
+        let count = pdfDoc.pageCount
+        guard count > 1 else { return [0] }
+        let sampleScale: CGFloat = 0.25
+        let sampleW = max(32, Int((paperRect.width * sampleScale).rounded()))
+        let sampleH = max(32, Int((paperRect.height * sampleScale).rounded()))
+        let bytesPerRow = sampleW * 4
+        var buffer = [UInt8](repeating: 255, count: bytesPerRow * sampleH)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+        // Inspect strictly inside printableRect so stray edge anti-aliasing never gives false positives
+        let minX = max(0, Int((printableRect.minX * sampleScale).rounded(.down)))
+        let maxX = min(sampleW - 1, Int((printableRect.maxX * sampleScale).rounded(.up)))
+        let minY = max(0, Int((printableRect.minY * sampleScale).rounded(.down)))
+        let maxY = min(sampleH - 1, Int((printableRect.maxY * sampleScale).rounded(.up)))
+
+        var kept: [Int] = []
+        kept.reserveCapacity(count)
+
+        for rawIdx in 0..<count {
+            guard let page = pdfDoc.page(at: rawIdx) else { continue }
+            buffer.withUnsafeMutableBytes { ptr in
+                guard let base = ptr.baseAddress else { return }
+                memset(base, 255, bytesPerRow * sampleH)
+                guard let cgCtx = CGContext(
+                    data: base,
+                    width: sampleW,
+                    height: sampleH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: bytesPerRow,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { return }
+                cgCtx.scaleBy(x: sampleScale, y: sampleScale)
+                page.draw(with: .mediaBox, to: cgCtx)
+            }
+
+            var hasInk = false
+            outer: for y in minY...maxY {
+                let rowOffset = y * bytesPerRow
+                for x in minX...maxX {
+                    let p = rowOffset + x * 4
+                    if buffer[p] < 248 || buffer[p + 1] < 248 || buffer[p + 2] < 248 {
+                        hasInk = true
+                        break outer
+                    }
+                }
+            }
+            if hasInk {
+                kept.append(rawIdx)
+            }
+        }
+        return kept.isEmpty ? [0] : kept
     }
 
     @MainActor
@@ -415,6 +524,10 @@ private final class WebKitNavigationWaiter: NSObject, WKNavigationDelegate {
 private final class MeekerResearchPrintPageRenderer: UIPrintPageRenderer {
     private let documentTitle: String
     private let headerLabel: String
+    /// When true, omits header/footer chrome during the initial body-only pass.
+    var suppressChrome = false
+    /// When blank pages are filtered out, overrides the displayed page number & total count cleanly.
+    var activeDisplayPage: (index: Int, total: Int)?
 
     init(documentTitle: String, headerLabel: String = "MEEKER RESEARCH BRIEF") {
         self.documentTitle = documentTitle
@@ -425,23 +538,41 @@ private final class MeekerResearchPrintPageRenderer: UIPrintPageRenderer {
     }
 
     override func drawHeaderForPage(at pageIndex: Int, in headerRect: CGRect) {
-        guard pageIndex > 0 else { return }
+        guard !suppressChrome else { return }
+        let displayIndex = activeDisplayPage?.index ?? pageIndex
+        guard displayIndex > 0 else { return }
         let attrs: [NSAttributedString.Key: Any] = [
             .font: UIFont.systemFont(ofSize: 8.5, weight: .semibold),
             .foregroundColor: UIColor(red: 0.48, green: 0.44, blue: 0.40, alpha: 1),
         ]
         let left = headerLabel as NSString
+        let leftSize = left.size(withAttributes: attrs)
         left.draw(at: CGPoint(x: printableRect.minX, y: headerRect.minY + 6), withAttributes: attrs)
 
-        let trimmedTitle = String(documentTitle.prefix(52)) as NSString
-        let size = trimmedTitle.size(withAttributes: attrs)
-        trimmedTitle.draw(
-            at: CGPoint(x: printableRect.maxX - size.width, y: headerRect.minY + 6),
-            withAttributes: attrs
+        let maxTitleWidth = max(90, printableRect.width - leftSize.width - 20)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .right
+        paragraph.lineBreakMode = .byTruncatingTail
+        var rightAttrs = attrs
+        rightAttrs[.paragraphStyle] = paragraph
+        let rightRect = CGRect(
+            x: printableRect.maxX - maxTitleWidth,
+            y: headerRect.minY + 6,
+            width: maxTitleWidth,
+            height: max(14, headerRect.height - 6)
+        )
+        (documentTitle as NSString).draw(
+            with: rightRect,
+            options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+            attributes: rightAttrs,
+            context: nil
         )
     }
 
     override func drawFooterForPage(at pageIndex: Int, in footerRect: CGRect) {
+        guard !suppressChrome else { return }
+        let displayIndex = activeDisplayPage?.index ?? pageIndex
+        let displayTotal = activeDisplayPage?.total ?? max(1, numberOfPages)
         let separatorY = footerRect.minY + 4
         let path = UIBezierPath()
         path.move(to: CGPoint(x: printableRect.minX, y: separatorY))
@@ -457,7 +588,7 @@ private final class MeekerResearchPrintPageRenderer: UIPrintPageRenderer {
         let left = "Generated by Meeker · Grounded Research & Visual Studio" as NSString
         left.draw(at: CGPoint(x: printableRect.minX, y: separatorY + 6), withAttributes: attrs)
 
-        let right = "Page \(pageIndex + 1) of \(max(1, numberOfPages))" as NSString
+        let right = "Page \(displayIndex + 1) of \(max(1, displayTotal))" as NSString
         let size = right.size(withAttributes: attrs)
         right.draw(
             at: CGPoint(x: printableRect.maxX - size.width, y: separatorY + 6),

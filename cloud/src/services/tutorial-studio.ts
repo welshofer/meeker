@@ -64,6 +64,7 @@ import {
   renderMathProseToHtml,
   renderPlotToPgfplotsTex,
   renderPlotToSvg,
+  splitWideMultiPartLatex,
   type TutorialPalette,
   type TutorialPlotSpec,
 } from "./tutorial-math";
@@ -449,8 +450,17 @@ export function renderMixedProseToTex(raw: string, opts?: { plainFallbackMath?: 
   return out;
 }
 
+function truncateAtWordBoundary(raw: string, maxChars: number): string {
+  const s = String(raw || "").trim();
+  if (s.length <= maxChars) return s;
+  const slice = s.slice(0, Math.max(12, maxChars - 1));
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut = lastSpace >= Math.floor(maxChars * 0.55) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.replace(/[—–\-:,;]+$/, "").trim()}…`;
+}
+
 function formatProseChunkToTex(chunk: string): string {
-  // Handle inline `code` and **bold** safely before escaping plain text
+  // Handle inline `code`, **bold**, and *italic* safely before escaping plain text
   const parts = chunk.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/g);
   return parts
     .map(part => {
@@ -460,7 +470,19 @@ function formatProseChunkToTex(chunk: string): string {
       if (part.startsWith("**") && part.endsWith("**") && part.length >= 4) {
         return `\\textbf{${escapePlainTexText(part.slice(2, -2))}}`;
       }
-      return escapePlainTexText(part).replace(/\n{2,}/g, "\n\n").replace(/\n/g, "\\\\\n");
+      // Split word/phrase *italic* emphasis (skipping bare math multiplication like 6 * x)
+      const italicParts = part.split(/(^|[\s([{"'—–-])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?=$|[\s.,;:!?)\]}"'—–-])/g);
+      let rendered = "";
+      for (let i = 0; i < italicParts.length; i += 3) {
+        const plain = italicParts[i] || "";
+        rendered += escapePlainTexText(plain).replace(/\n{2,}/g, "\n\n").replace(/\n/g, "\\\\\n");
+        if (i + 2 < italicParts.length) {
+          const lead = italicParts[i + 1] || "";
+          const emph = italicParts[i + 2] || "";
+          rendered += `${escapePlainTexText(lead)}\\textit{${escapePlainTexText(emph)}}`;
+        }
+      }
+      return rendered;
     })
     .join("");
 }
@@ -478,16 +500,42 @@ function renderDisplayMathBlockTex(rawLatex: string, plainFallback = false): str
     return `\\begin{center}\\texttt{${escapePlainTexText(clean)}}\\end{center}`;
   }
   // If the author provided an explicit align/cases/matrix environment, wrap cleanly
-  if (/\\begin\{(?:align\*?|aligned|gather\*?|eqnarray\*?)\}/.test(clean)) {
+  if (/\\begin\{(?:align\*?|aligned|gather\*?|gathered|eqnarray\*?)\}/.test(clean)) {
     const inner = clean
       .replace(/\\begin\{align\*?\}/g, "\\begin{aligned}")
-      .replace(/\\end\{align\*?\}/g, "\\end{aligned}");
+      .replace(/\\end\{align\*?\}/g, "\\end{aligned}")
+      .replace(/\\begin\{gather\*?\}/g, "\\begin{gathered}")
+      .replace(/\\end\{gather\*?\}/g, "\\end{gathered}");
     return `\\[\n${inner}\n\\]`;
   }
   if (clean.includes("\\\\")) {
     return `\\[\n\\begin{aligned}\n${clean}\n\\end{aligned}\n\\]`;
   }
+  // Auto-stack wide multi-part answers like "(a)...; (b)...; (c)...; (d)..." so they never overflow
+  const splitLines = splitWideMultiPartLatex(clean, 78);
+  if (splitLines) {
+    return `\\[\n\\begin{gathered}\n${splitLines.join(" \\\\\n")}\n\\end{gathered}\n\\]`;
+  }
   return `\\[\n${clean}\n\\]`;
+}
+
+function renderAnswerCellTex(rawLatex: string, plainFallback = false): string {
+  const clean = sanitizeLatexMathFragment(rawLatex);
+  if (!clean) return "";
+  if (plainFallback) {
+    return `{\\raggedright\\ttfamily\\footnotesize ${escapePlainTexText(clean)}}`;
+  }
+  const splitLines = splitWideMultiPartLatex(clean, 48);
+  if (splitLines) {
+    return `{\\raggedright\\small ${splitLines.map(line => `$${line}$`).join(" \\newline ")}}`;
+  }
+  if (/\\begin\{|\\\\/.test(clean)) {
+    const inner = clean
+      .replace(/\\begin\{align\*?\}/g, "\\begin{aligned}")
+      .replace(/\\end\{align\*?\}/g, "\\end{aligned}");
+    return `{\\raggedright\\small $${inner}$}`;
+  }
+  return `{\\raggedright\\small $${clean}$}`;
 }
 
 export function renderTutorialGuideToTex(
@@ -506,7 +554,7 @@ export function renderTutorialGuideToTex(
   const tex: string[] = [
     "% Generated deterministically by Meeker Tutorial Studio",
     "\\documentclass[11pt,letterpaper]{article}",
-    "\\usepackage[margin=0.82in,top=0.88in,bottom=0.88in]{geometry}",
+    "\\usepackage[margin=0.75in,top=0.82in,bottom=0.80in]{geometry}",
     "\\usepackage{fontspec}",
     "\\usepackage{amsmath,amssymb,mathtools}",
     "\\usepackage{xcolor}",
@@ -515,7 +563,9 @@ export function renderTutorialGuideToTex(
     "\\usepackage{titlesec}",
     "\\usepackage{fancyhdr}",
     "\\usepackage{lastpage}",
-    "\\usepackage[most]{tcolorbox}",
+    "\\usepackage{needspace}",
+    "\\usepackage{tcolorbox}",
+    "\\tcbuselibrary{breakable,skins}",
     "\\usepackage{pgfplots}",
     "\\pgfplotsset{compat=1.18}",
     "\\usepackage{hyperref}",
@@ -523,7 +573,7 @@ export function renderTutorialGuideToTex(
     "",
     "% Clean OpenType font stack with guaranteed Debian/macOS fallbacks",
     "\\IfFontExistsTF{TeX Gyre Pagella}{\\setmainfont{TeX Gyre Pagella}}{\\IfFontExistsTF{Liberation Serif}{\\setmainfont{Liberation Serif}}{\\setmainfont{DejaVu Serif}}}",
-    "\\IfFontExistsTF{TeX Gyre Heros}{\\setsansfont{TeX Gyre Heros}}{\\IfFontExistsTF{Liberation Sans}{\\setsansfont{Liberation Sans}}{\\setmainfont{DejaVu Sans}}}",
+    "\\IfFontExistsTF{TeX Gyre Heros}{\\setsansfont{TeX Gyre Heros}}{\\IfFontExistsTF{Liberation Sans}{\\setsansfont{Liberation Sans}}{\\setsansfont{DejaVu Sans}}}",
     "\\IfFontExistsTF{TeX Gyre Cursor}{\\setmonofont[Scale=0.88]{TeX Gyre Cursor}}{\\IfFontExistsTF{Liberation Mono}{\\setmonofont[Scale=0.88]{Liberation Mono}}{\\setmonofont[Scale=0.86]{DejaVu Sans Mono}}}",
     "",
     "% Palette",
@@ -547,13 +597,13 @@ export function renderTutorialGuideToTex(
     "}",
     "",
     "\\setlength{\\parindent}{0pt}",
-    "\\setlength{\\parskip}{5.5pt}",
-    "\\setlist{leftmargin=1.4em,itemsep=3pt,topsep=3pt}",
+    "\\setlength{\\parskip}{4.5pt}",
+    "\\setlist{leftmargin=1.4em,itemsep=2.5pt,topsep=2.5pt}",
     "",
     "% Running header & footer",
     "\\pagestyle{fancy}",
     "\\fancyhf{}",
-    `\\lhead{\\sffamily\\scriptsize\\color{TutMuted}${escapePlainTexText(guide.title.slice(0, 68))}}`,
+    `\\lhead{\\sffamily\\scriptsize\\color{TutMuted}${escapePlainTexText(truncateAtWordBoundary(guide.title, 62))}}`,
     `\\rhead{\\sffamily\\scriptsize\\color{TutAccent}${escapePlainTexText(subjectDisplayLabel(guide.subject))}${learner ? ` \\textperiodcentered\\ ${escapePlainTexText(learner)}` : ""}}`,
     "\\lfoot{\\sffamily\\scriptsize\\color{TutMuted}Meeker Tutorial Guide}",
     "\\rfoot{\\sffamily\\scriptsize\\color{TutMuted}Page \\thepage\\ / \\pageref*{LastPage}}",
@@ -564,16 +614,16 @@ export function renderTutorialGuideToTex(
     "",
     "% Section styling",
     "\\titleformat{\\section}{\\sffamily\\Large\\bfseries\\color{TutInk}}{}{0pt}{}[\\vspace{2pt}{\\color{TutAccent}\\titlerule[1.1pt]}]",
-    "\\titleformat{\\subsection}{\\sffamily\\large\\bfseries\\color{TutAccent}}{}{0pt}{}",
-    "\\titlespacing*{\\section}{0pt}{14pt}{6pt}",
-    "\\titlespacing*{\\subsection}{0pt}{10pt}{4pt}",
+    "\\titleformat{\\subsection}{\\sffamily\\normalsize\\bfseries\\color{TutAccent}}{}{0pt}{}",
+    "\\titlespacing*{\\section}{0pt}{12pt}{5pt}",
+    "\\titlespacing*{\\subsection}{0pt}{8pt}{3pt}",
     "",
-    "% Pedagogical tcolorbox callout system (breakable across pages, zero clipped boxes)",
-    "\\newtcolorbox{SourceBox}[1][Problem as Given]{breakable, enhanced, colback=TutPale, colframe=TutAccent, coltitle=white, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=3pt, boxrule=0.7pt, left=9pt, right=9pt, top=6pt, bottom=6pt}",
-    "\\newtcolorbox{AnswerBox}[1][Verified Answer]{breakable, enhanced, colback=white, colframe=TutInk, coltitle=white, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=3pt, boxrule=1.0pt, left=9pt, right=9pt, top=6pt, bottom=6pt}",
-    "\\newtcolorbox{CoachingBox}[1][Coaching Prompt]{breakable, enhanced, colback=TutCoachBg, colframe=TutAccent, borderline west={3pt}{0pt}{TutAccent}, boxrule=0.4pt, coltitle=TutInk, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=2pt, left=10pt, right=9pt, top=6pt, bottom=6pt}",
-    "\\newtcolorbox{MistakeBox}[1][Common Mistake to Watch For]{breakable, enhanced, colback=TutWarnBg, colframe=TutWarnBorder, borderline west={3pt}{0pt}{TutWarnBorder}, boxrule=0.4pt, coltitle=TutInk, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=2pt, left=10pt, right=9pt, top=6pt, bottom=6pt}",
-    "\\newtcolorbox{ToolkitBox}[1][The Tools You Will Use]{breakable, enhanced, colback=TutPale!60, colframe=TutBorder, coltitle=TutInk, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=3pt, boxrule=0.7pt, left=9pt, right=9pt, top=6pt, bottom=6pt}",
+    "% Pedagogical tcolorbox callout system (breakable across pages, compact print rhythm)",
+    "\\newtcolorbox{SourceBox}[1][Problem as Given]{breakable, enhanced, colback=TutPale, colframe=TutAccent, coltitle=white, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=3pt, boxrule=0.7pt, left=8pt, right=8pt, top=5pt, bottom=5pt, before skip=6pt, after skip=6pt}",
+    "\\newtcolorbox{AnswerBox}[1][Verified Answer]{breakable, enhanced, colback=white, colframe=TutInk, coltitle=white, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=3pt, boxrule=1.0pt, left=8pt, right=8pt, top=5pt, bottom=5pt, before skip=6pt, after skip=6pt}",
+    "\\newtcolorbox{CoachingBox}[1][Coaching Prompt]{breakable, enhanced, colback=TutCoachBg, colframe=TutAccent, borderline west={3pt}{0pt}{TutAccent}, boxrule=0.4pt, coltitle=TutInk, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=2pt, left=9pt, right=8pt, top=5pt, bottom=5pt, before skip=5pt, after skip=5pt}",
+    "\\newtcolorbox{MistakeBox}[1][Common Mistake to Watch For]{breakable, enhanced, colback=TutWarnBg, colframe=TutWarnBorder, borderline west={3pt}{0pt}{TutWarnBorder}, boxrule=0.4pt, coltitle=TutInk, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=2pt, left=9pt, right=8pt, top=5pt, bottom=5pt, before skip=5pt, after skip=6pt}",
+    "\\newtcolorbox{ToolkitBox}[1][The Tools You Will Use]{breakable, enhanced, colback=TutPale!60, colframe=TutBorder, coltitle=TutInk, fonttitle=\\sffamily\\bfseries\\small, title={#1}, arc=3pt, boxrule=0.7pt, left=8pt, right=8pt, top=5pt, bottom=5pt, before skip=6pt, after skip=6pt}",
     "",
     "\\begin{document}",
     "\\thispagestyle{empty}",
@@ -651,12 +701,17 @@ export function renderTutorialGuideToTex(
     tex.push("\\end{longtable}");
   }
 
-  // Worked Problems
-  for (const prob of guide.problems) {
+  // Worked Problems (use smart \needspace after the first problem so short trailing boxes never create 90% blank pages)
+  guide.problems.forEach((prob, probIdx) => {
     const lbl = `prob:${safeSeg(prob.id, "p")}`;
-    tex.push("\\clearpage");
+    if (probIdx === 0) {
+      tex.push("\\clearpage");
+    } else {
+      tex.push("\\vspace{10pt}");
+      tex.push("\\needspace{0.34\\textheight}");
+    }
     tex.push(`\\phantomsection\\label{${lbl}}`);
-    tex.push(`\\section*{${escapePlainTexText(prob.numberLabel)}: ${escapePlainTexText(prob.shortTitle)}}`);
+    tex.push(`\\section*{${escapePlainTexText(prob.numberLabel)}: ${renderMixedProseToTex(prob.shortTitle, { plainFallbackMath: plainMath })}}`);
     tex.push(`\\addcontentsline{toc}{section}{${escapePlainTexText(`${prob.numberLabel}: ${prob.shortTitle}`)}}`);
 
     const sourceHeader = prob.sourceRef
@@ -676,7 +731,7 @@ export function renderTutorialGuideToTex(
 
     tex.push("\\subsection*{Step-by-Step Solution}");
     for (const step of prob.steps) {
-      tex.push(`\\par\\vspace{4pt}\\textbf{\\sffamily\\color{TutInk}Step ${step.stepNumber} — ${renderMixedProseToTex(step.title, { plainFallbackMath: plainMath })}}`);
+      tex.push(`\\par\\vspace{3pt}\\needspace{4\\baselineskip}\\textbf{\\sffamily\\color{TutInk}Step ${step.stepNumber} — ${renderMixedProseToTex(step.title, { plainFallbackMath: plainMath })}}`);
       tex.push(`\\par ${renderMixedProseToTex(step.explanation, { plainFallbackMath: plainMath })}`);
       if (step.mathLatex) {
         tex.push(renderDisplayMathBlockTex(step.mathLatex, plainMath));
@@ -694,11 +749,11 @@ export function renderTutorialGuideToTex(
       const colSpec = Array.from({ length: cols }, () => "l").join(" ");
       tex.push("\\begin{center}");
       if (prob.table.caption) {
-        tex.push(`{\\small\\bfseries\\color{TutInk}${escapePlainTexText(prob.table.caption)}}\\par\\vspace{3pt}`);
+        tex.push(`{\\small\\bfseries\\color{TutInk}${renderMixedProseToTex(prob.table.caption, { plainFallbackMath: plainMath })}}\\par\\vspace{3pt}`);
       }
       tex.push(`\\begin{tabular}{@{} ${colSpec} @{}}`);
       tex.push("\\toprule");
-      tex.push(`${prob.table.headers.slice(0, cols).map(h => `\\textbf{${escapePlainTexText(h)}}`).join(" & ")} \\\\`);
+      tex.push(`${prob.table.headers.slice(0, cols).map(h => `\\textbf{${renderMixedProseToTex(h, { plainFallbackMath: plainMath })}}`).join(" & ")} \\\\`);
       tex.push("\\midrule");
       for (const row of prob.table.rows) {
         const padded = Array.from({ length: cols }, (_, idx) => renderMixedProseToTex(row[idx] ?? "", { plainFallbackMath: plainMath }));
@@ -709,9 +764,10 @@ export function renderTutorialGuideToTex(
       tex.push("\\end{center}");
     }
 
-    // Exact pgfplots coordinate-plane figures
+    // Exact pgfplots coordinate-plane figures (compact height when a problem has multiple graphs)
+    const compactPlots = (prob.plots?.length || 0) >= 2;
     for (const plot of prob.plots || []) {
-      tex.push(renderPlotToPgfplotsTex(plot));
+      tex.push(renderPlotToPgfplotsTex(plot, { compactHeight: compactPlots }));
     }
 
     if (prob.checkWork) {
@@ -746,27 +802,25 @@ export function renderTutorialGuideToTex(
       tex.push(renderMixedProseToTex(prob.commonMistake, { plainFallbackMath: plainMath }));
       tex.push("\\end{MistakeBox}");
     }
-  }
+  });
 
   // Quick Answer Key with exact clickable page cross-references
   if (guide.problems.length > 0) {
-    tex.push("\\clearpage");
+    tex.push("\\vspace{10pt}\\needspace{0.34\\textheight}");
     tex.push("\\section*{Quick Answer Key}");
     tex.push("\\addcontentsline{toc}{section}{Quick Answer Key}");
-    tex.push("\\renewcommand{\\arraystretch}{1.32}");
-    tex.push("\\begin{longtable}{@{} >{\\sffamily\\bfseries\\color{TutAccent}}p{0.15\\linewidth} p{0.44\\linewidth} p{0.28\\linewidth} >{\\raggedleft\\arraybackslash}p{0.08\\linewidth} @{}}");
+    tex.push("\\renewcommand{\\arraystretch}{1.28}");
+    tex.push("\\begin{longtable}{@{} >{\\sffamily\\bfseries\\color{TutAccent}\\raggedright\\arraybackslash}p{0.14\\linewidth} >{\\raggedright\\arraybackslash}p{0.46\\linewidth} >{\\raggedright\\arraybackslash}p{0.27\\linewidth} >{\\raggedleft\\arraybackslash}p{0.08\\linewidth} @{}}");
     tex.push("\\toprule");
     tex.push("\\textbf{Problem} & \\textbf{Exact Answer} & \\textbf{Plain-Text Entry} & \\textbf{Page} \\\\");
     tex.push("\\midrule\\endhead");
     for (const p of guide.problems) {
       const lbl = `prob:${safeSeg(p.id, "p")}`;
       const ansCell = p.exactAnswerLatex
-        ? (plainMath
-            ? `\\texttt{${escapePlainTexText(sanitizeLatexMathFragment(p.exactAnswerLatex))}}`
-            : `$\\displaystyle ${sanitizeLatexMathFragment(p.exactAnswerLatex)}$`)
+        ? renderAnswerCellTex(p.exactAnswerLatex, plainMath)
         : renderMixedProseToTex(p.exactAnswerText, { plainFallbackMath: plainMath });
       const entryCell = p.entrySyntax
-        ? `{\\ttfamily\\footnotesize ${escapePlainTexText(p.entrySyntax)}}`
+        ? `{\\ttfamily\\scriptsize ${escapePlainTexText(p.entrySyntax)}}`
         : "{\\footnotesize\\color{TutMuted}—}";
       tex.push(
         `\\hyperref[${lbl}]{${escapePlainTexText(p.numberLabel)}} & ${ansCell} & ${entryCell} & \\hyperref[${lbl}]{p.~\\pageref*{${lbl}}} \\\\`,
@@ -822,6 +876,16 @@ function parseXeLaTeXLog(logText: string): { pageCount: number; warnings: string
   return { pageCount, warnings };
 }
 
+function extractXeLaTeXErrorExcerpt(err: any, logText = ""): string {
+  const combined = `${logText}\n${String(err?.stdout || "")}\n${String(err?.stderr || "")}`;
+  const lines = combined.split(/\r?\n/);
+  const hitIdx = lines.findIndex(l => l.startsWith("!") || /Fatal error|Not reading from|File .* not found/i.test(l));
+  if (hitIdx >= 0) {
+    return lines.slice(Math.max(0, hitIdx - 1), hitIdx + 6).join(" | ").slice(0, 600);
+  }
+  return String(err?.message || err).slice(0, 400);
+}
+
 async function runXeLaTeXPasses(texSource: string): Promise<{ pdfBuffer: Buffer; pageCount: number; warnings: string[] }> {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "meeker-tut-tex-"));
   const texPath = path.join(tmpDir, "tutorial.tex");
@@ -829,27 +893,35 @@ async function runXeLaTeXPasses(texSource: string): Promise<{ pdfBuffer: Buffer;
   const logPath = path.join(tmpDir, "tutorial.log");
   try {
     await fs.writeFile(texPath, texSource, "utf8");
+    // Security: openout_any=p forbids writing outside cwd; openin_any=r (restricted) forbids reading
+    // arbitrary system files while still permitting TeX Live packages/fonts and relative cwd inputs.
     const env = {
       ...process.env,
       openout_any: "p",
-      openin_any: "p",
+      openin_any: "r",
       TEXMFVAR: path.join(tmpDir, "texmf-var"),
     };
     const args = [
       "-no-shell-escape",
       "-interaction=nonstopmode",
       "-halt-on-error",
-      `-output-directory=${tmpDir}`,
-      texPath,
+      "-output-directory=.",
+      "tutorial.tex",
     ];
     // 3 passes settle TOC bookmarks, \pageref* Problem Locator / Quick Key page numbers, and LastPage
     for (let pass = 1; pass <= 3; pass++) {
-      await execFileAsync(XELATEX_BIN, args, {
-        cwd: tmpDir,
-        env,
-        timeout: XELATEX_PASS_TIMEOUT_MS,
-        maxBuffer: 8 * 1024 * 1024,
-      });
+      try {
+        await execFileAsync(XELATEX_BIN, args, {
+          cwd: tmpDir,
+          env,
+          timeout: XELATEX_PASS_TIMEOUT_MS,
+          maxBuffer: 8 * 1024 * 1024,
+        });
+      } catch (err: any) {
+        const partialLog = await fs.readFile(logPath, "utf8").catch(() => "");
+        const detail = extractXeLaTeXErrorExcerpt(err, partialLog);
+        throw new Error(`XeLaTeX pass ${pass} failed: ${detail}`);
+      }
     }
     const [pdfBuffer, logText] = await Promise.all([
       fs.readFile(pdfPath),
@@ -940,7 +1012,7 @@ export function renderTutorialGuideToHtml(opts: {
           ${guide.problems.map(p => `
             <a class="tut-locator-pill" href="#prob-${escapeHtml(safeSeg(p.id, "p"))}">
               <span class="tut-loc-num">${escapeHtml(p.numberLabel)}</span>
-              <span class="tut-loc-title">${escapeHtml(p.shortTitle)}</span>
+              <span class="tut-loc-title">${renderMathProseToHtml(p.shortTitle)}</span>
               <span class="tut-loc-topic">${escapeHtml(p.topicTag)}</span>
             </a>`).join("")}
         </div>
@@ -967,9 +1039,9 @@ export function renderTutorialGuideToHtml(opts: {
 
       const tableHtml = p.table && p.table.headers.length > 0 && p.table.rows.length > 0
         ? `<div class="tut-table-wrap tut-prob-table">
-            ${p.table.caption ? `<div class="tut-table-cap">${escapeHtml(p.table.caption)}</div>` : ""}
+            ${p.table.caption ? `<div class="tut-table-cap">${renderMathProseToHtml(p.table.caption)}</div>` : ""}
             <table class="tut-table">
-              <thead><tr>${p.table.headers.map(h => `<th>${escapeHtml(h)}</th>`).join("")}</tr></thead>
+              <thead><tr>${p.table.headers.map(h => `<th>${renderMathProseToHtml(h)}</th>`).join("")}</tr></thead>
               <tbody>
                 ${p.table.rows.map(row => `<tr>${row.map(cell => `<td>${renderMathProseToHtml(cell)}</td>`).join("")}</tr>`).join("")}
               </tbody>
@@ -982,7 +1054,7 @@ export function renderTutorialGuideToHtml(opts: {
           <figure class="tut-figure">
             ${renderPlotToSvg(plot, palette)}
             ${plot.caption || plot.outOfWindowNote
-              ? `<figcaption>${escapeHtml([plot.caption, plot.outOfWindowNote].filter(Boolean).join(" "))}</figcaption>`
+              ? `<figcaption>${renderMathProseToHtml([plot.caption, plot.outOfWindowNote].filter(Boolean).join(" "))}</figcaption>`
               : ""}
           </figure>`)
         .join("");
@@ -991,7 +1063,7 @@ export function renderTutorialGuideToHtml(opts: {
         <article class="tut-problem" id="${escapeHtml(anchor)}" data-problem-id="${escapeHtml(anchor)}">
           <header class="tut-prob-header">
             <div class="tut-prob-kicker">${escapeHtml(p.numberLabel)} · ${escapeHtml(p.topicTag)}${p.sourceRef ? ` · ${escapeHtml(p.sourceRef)}` : ""}</div>
-            <h2 class="tut-prob-title">${escapeHtml(p.shortTitle)}</h2>
+            <h2 class="tut-prob-title">${renderMathProseToHtml(p.shortTitle)}</h2>
           </header>
 
           <div class="tut-box tut-box-source">
@@ -1077,6 +1149,7 @@ export function renderTutorialGuideToHtml(opts: {
                 <summary>Target insight</summary>
                 <div>${renderMathProseToHtml(fc.expectedInsight)}</div>
               </details>
+              <div class="tut-fc-print-only"><strong>Target insight:</strong> ${renderMathProseToHtml(fc.expectedInsight)}</div>
             </li>`).join("")}
         </ol>
       </section>`
@@ -1372,12 +1445,15 @@ export function renderTutorialGuideToHtml(opts: {
   .tut-loc-num { font-size: 12px; font-weight: 800; color: var(--accent); }
   .tut-loc-title { font-size: 13.5px; font-weight: 650; }
   .tut-loc-topic { font-size: 11.5px; color: var(--muted); }
-  .tut-key-link { color: var(--accent); font-weight: 700; text-decoration: none; }
+  .tut-key-link { color: var(--accent); font-weight: 700; text-decoration: none; white-space: nowrap; }
+  .tut-quick-key td:first-child { white-space: nowrap; width: 1%; }
+  .tut-quick-key td { overflow-wrap: anywhere; }
   .tut-final-list { padding-left: 20px; margin: 0; }
   .tut-final-list li { margin-bottom: 12px; }
   .tut-fc-q { font-weight: 650; margin-bottom: 4px; }
   .tut-fc-ans summary { cursor: pointer; font-size: 13px; font-weight: 650; color: var(--accent); }
   .tut-fc-ans div { margin-top: 6px; font-size: 14px; color: var(--muted); }
+  .tut-fc-print-only { display: none; margin-top: 4px; font-size: 13.5px; color: var(--muted); }
   .tut-spoiler-hint { display: none; font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--muted); }
 
   /* Interactive Tutoring Modes */
@@ -1395,13 +1471,63 @@ export function renderTutorialGuideToHtml(opts: {
   body.step-mode .tut-mini-btn { display: inline-flex; }
 
   @media print {
-    @page { size: letter portrait; margin: 0.7in; }
-    body { background: #fff; }
-    .tut-shell { max-width: none; padding: 0; }
+    @page { size: letter portrait; margin: 0.65in; }
+    * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+    body { background: #fff !important; font-size: 10.5pt; line-height: 1.5; }
+    .tut-shell { max-width: none; padding: 0; margin: 0; }
     .tut-toolbar, .tut-mini-btn { display: none !important; }
-    .tut-problem { page-break-before: always; border: none; box-shadow: none; padding: 4px 0; }
-    .tut-card { border-color: #CBD5E1; box-shadow: none; }
-    .tut-box, .tut-figure, .tut-step { break-inside: avoid; }
+    .tut-hero {
+      background: var(--pale) !important;
+      color: var(--ink) !important;
+      border: 1.5px solid var(--border);
+      border-top: 4px solid var(--accent);
+      border-radius: 10px;
+      padding: 16px 18px;
+      margin-bottom: 14px;
+      break-inside: avoid;
+    }
+    .tut-hero-kicker { color: var(--accent) !important; }
+    .tut-hero h1 { color: var(--ink) !important; font-size: 20pt; }
+    .tut-hero-sub { color: var(--muted) !important; font-size: 10.5pt; }
+    .tut-hero-meta { color: var(--ink) !important; }
+    .tut-badge { background: #fff !important; border-color: var(--border) !important; color: var(--ink) !important; }
+    .tut-card {
+      border: none;
+      border-radius: 0;
+      box-shadow: none;
+      padding: 8px 0 12px;
+      margin-bottom: 10px;
+    }
+    .tut-problem {
+      break-before: auto;
+      page-break-before: auto;
+      border: none;
+      border-top: 1.5px solid var(--border);
+      border-radius: 0;
+      box-shadow: none;
+      padding: 14px 0 6px;
+      margin: 14px 0 6px;
+    }
+    .tut-h2, .tut-prob-header, .tut-subsection h3, .tut-steps-bar {
+      break-after: avoid;
+      page-break-after: avoid;
+    }
+    .tut-box, .tut-figure, .tut-step, .tut-locator-pill {
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    .tut-table thead { display: table-header-group; }
+    .tut-table tr { break-inside: avoid; page-break-inside: avoid; }
+    .tut-table-wrap { overflow: visible !important; }
+    .tut-math-display, .tut-math-block {
+      overflow: visible !important;
+      font-size: 0.96em;
+      padding: 8px 10px;
+    }
+    .tut-figure svg { max-height: 290px; width: auto; max-width: 100%; }
+    .tut-fc-ans { display: none !important; }
+    .tut-fc-print-only { display: block !important; }
+    .tut-final-list li { break-inside: avoid; page-break-inside: avoid; }
     body.hide-answers .tut-spoiler-body, body.hide-answers .tut-spoiler-cell { filter: none !important; opacity: 1 !important; }
     body.step-mode .tut-step-collapsible { display: block !important; }
     body.hide-coaching .tut-box-coach { display: block !important; }
@@ -1850,11 +1976,12 @@ async function authorTutorialGuideStage(params: {
     "1. Cover EVERY problem and subpart in the Source Ledger. Never skip, merge silently, or drop a problem.",
     "2. Trust the Verification Dossier for every numerical value, exact radical/fraction, domain, unit conversion, and coordinate.",
     "3. Show EVERY intermediate algebraic or logical move as its own numbered step — NEVER jump from setup to final answer.",
-    "4. Explain WHY each move works in calm, plain English beside clean LaTeX math (use $...$ inline inside prose, and raw LaTeX without outer $$ in `mathLatex` / `exactAnswerLatex` / `formulaLatex`).",
-    "5. Use true stacked fractions (\\dfrac{a}{b}), scoped radicals (\\sqrt{...}), and clear aligned steps — never ugly inline slash fractions in display math.",
-    "6. For `plots`, ONLY emit plots when a graph, coordinate plane, or number line genuinely illuminates the problem (quadratics, parabolas, trig functions, rational asymptotes, inequalities, systems, kinematics, supply/demand). Every curve `expr` MUST be pure safe math syntax in variable `x` (e.g. `-2*(x - 45)^2 + 25`, `2*sin(2*x)`, `1/(x - 2)`, `sqrt(x + 3)`) using `*`, `/`, `^`, `pi`, `sin`, `cos`, `tan`, `sqrt`, `abs`, `ln`, `exp` — NO LaTeX backslashes inside `plot.curves[].expr`! Use `piTicksX: true` for trigonometry plots. Include verified labeled `points` (vertices, intercepts, open holes) and `verticalLines`/`horizontalLines` (axes of symmetry, asymptotes). If an intercept lies outside a zoomed window, explain it in `outOfWindowNote`.",
-    `7. Every problem MUST include \`coachingPrompt\` (${isTutor ? `a Socratic question to ask ${learnerRef} aloud before showing the answer` : "a 'Pause & Try' self-check question"}) and \`listenFor\` (${isTutor ? "what conceptual understanding to listen for in their explanation" : "what to confirm before moving on"}) plus \`commonMistake\`.`,
-    "8. Include `vocabulary` (3–6 plain-language terms), `toolkit` (3–6 reusable formulas/methods), and `finalCheckQuestions` (3–5 capstone synthesis questions).",
+    "4. Explain WHY each move works in calm, plain English beside clean LaTeX math (use $...$ inline inside prose, step titles, table headers/cells, and captions; use raw LaTeX without outer $$ in `mathLatex` / `exactAnswerLatex` / `formulaLatex`). NEVER write raw ASCII math like `x^2`, `log_4(x)`, `log_{1/4}(x)`, `(-oo, 3]`, `>=`, `<=`, or `sqrt(x)` outside `$...$` in prose, titles, or tables (only `entrySyntax` should be plain-text homework entry syntax).",
+    "5. Use true stacked fractions (\\dfrac{a}{b}), scoped radicals (\\sqrt{...}), \\Rightarrow for implication arrows, and clear aligned steps — never ugly inline slash fractions in display math, never use `\\overline{)...}` hacks for polynomial long division (show clean aligned quotient/subtraction steps instead), and ALWAYS include spaces inside `\\text{ ... }` so words never glue to math.",
+    "6. For multi-part problems with 3 or more parts (a)-(f), stack `exactAnswerLatex` across multiple lines using `\\begin{aligned}` (or `\\\\`) rather than cramming all parts onto one wide line. Keep `exactAnswerLatex` pure concise math (put full English sentences in `exactAnswerText`, NOT wrapped in `\\text{...}` inside `exactAnswerLatex`).",
+    "7. For `plots`, ONLY emit plots when a graph, coordinate plane, or number line genuinely illuminates the problem — AND when a problem asks to sketch multiple subparts (e.g., parts (a), (b), (c), and (d)), emit a separate plot for EVERY SINGLE graphing subpart (up to 8 plots per problem, NEVER drop the last subpart!). Every curve `expr` MUST be pure safe math syntax in variable `x` (e.g. `-2*(x - 45)^2 + 25`, `2*sin(2*x)`, `1/(x - 2)`, `sqrt(x + 3)`, `ln(x)/ln(4)`, `-ln(x)/ln(4)`) using `*`, `/`, `^`, `pi`, `sin`, `cos`, `tan`, `sqrt`, `abs`, `ln`, `log`, `log2`, `exp` — NO LaTeX backslashes inside `plot.curves[].expr`! Keep `curve.label` concise (e.g., `y = 2x + 9`) so legends stay tidy. Use `piTicksX: true` for trigonometry plots. Include verified labeled `points` (vertices, intercepts, open holes) and `verticalLines`/`horizontalLines` (axes of symmetry, asymptotes). If an intercept lies outside a zoomed window, explain it in `outOfWindowNote`.",
+    `8. Every problem MUST include \`coachingPrompt\` (${isTutor ? `a Socratic question to ask ${learnerRef} aloud before showing the answer` : "a 'Pause & Try' self-check question"}) and \`listenFor\` (${isTutor ? "what conceptual understanding to listen for in their explanation" : "what to confirm before moving on"}) plus \`commonMistake\`.`,
+    "9. Include `vocabulary` (3–6 plain-language terms), `toolkit` (3–6 reusable formulas/methods), and `finalCheckQuestions` (3–5 capstone synthesis questions).",
     "",
     "Return ONLY valid JSON matching this exact shape:",
     `{
@@ -1922,6 +2049,7 @@ async function authorTutorialGuideStage(params: {
   ].filter(Boolean).join("\n");
 
   const modelOrder = Array.from(new Set([WHITEPAPER_AUTHOR_MODEL, WHITEPAPER_FAST_MODEL]));
+  const authorThinking = ledger.problems.length >= 10 ? ThinkingLevel.MEDIUM : ThinkingLevel.HIGH;
   let lastErr: unknown;
   for (const model of modelOrder) {
     try {
@@ -1932,11 +2060,11 @@ async function authorTutorialGuideStage(params: {
             contents: prompt,
             config: {
               responseMimeType: "application/json",
-              thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+              thinkingConfig: { thinkingLevel: authorThinking },
               maxOutputTokens: 65_536,
             },
           }),
-        { maxAttempts: 2, baseDelayMs: 900, maxDelayMs: 6_000, timeoutMs: 180_000, label: `tutorial-author-${model}` },
+        { maxAttempts: 2, baseDelayMs: 900, maxDelayMs: 6_000, timeoutMs: 270_000, label: `tutorial-author-${model}` },
       );
       const raw = JSON.parse(cleanJsonString(res.text || "{}")) as Record<string, any>;
       return normalizeTutorialGuide(raw, ledger, { learnerName, coachingMode, verifiedMath });
@@ -2070,7 +2198,7 @@ function normalizeTutorialGuide(
         ];
 
     const plots = Array.isArray(p?.plots)
-      ? p.plots.map((pl: any, plIdx: number) => sanitizePlotSpec(pl, plIdx)).filter((x: TutorialPlotSpec | null): x is TutorialPlotSpec => Boolean(x)).slice(0, 3)
+      ? p.plots.map((pl: any, plIdx: number) => sanitizePlotSpec(pl, plIdx)).filter((x: TutorialPlotSpec | null): x is TutorialPlotSpec => Boolean(x)).slice(0, 8)
       : undefined;
 
     let table: TutorialTable | undefined;
@@ -2800,23 +2928,62 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     // 1. Verify TeX injection safety & structural generation
     const hostileGuide: TutorialGuide = {
       ...sampleGuide,
-      scopeSummary: "Check \\write18{rm -rf /} and $x + \\input{/etc/passwd} = 5$",
+      title: "Math 22 Sample Final Exam A — Complete Solution Guide With Extra Words For Boundary Check",
+      scopeSummary: "Check \\write18{rm -rf /} and *decays* and $x + \\input{/etc/passwd} = 5$",
     };
     const safeTex = renderTutorialGuideToTex(hostileGuide);
     assert.ok(!safeTex.includes("\\write18{"), "Raw TeX shell-escape commands in prose must be escaped");
     assert.ok(!safeTex.includes("\\input{/etc/passwd}"), "Disallowed TeX file primitives in math must be stripped");
+    assert.ok(safeTex.includes("\\textit{decays}"), "Markdown *italic* must render to \\textit in TeX");
+    assert.ok(safeTex.includes("\\tcbuselibrary{breakable,skins}") && safeTex.includes("\\usepackage{needspace}"), "TeX preamble must load compact breakable/skins tcolorbox and needspace");
+    assert.ok(!safeTex.includes("Complete Solution Guid}"), "Running header must truncate at word boundary with ellipsis, never mid-word");
     assert.ok(safeTex.includes("\\pageref*{prob:p1}"), "Problem locator and Quick Answer Key must use clickable pageref");
     assert.ok(safeTex.includes("\\begin{axis}"), "Coordinate plot must render pgfplots block");
     // Escaped currency \$ inside inline math must stay within one math span without desynchronizing subsequent math
     const currencyTex = renderMixedProseToTex("Profit is $\\$25{,}000$ between $45 - \\frac{5\\sqrt{2}}{2}$ and $45 + \\frac{5\\sqrt{2}}{2}$.");
     assert.ok(currencyTex.includes("$\\$25{,}000$") && currencyTex.includes("$45 - \\frac{5\\sqrt{2}}{2}$"), "Escaped currency inside inline math must not desync math delimiters");
 
-    // 2. Verify Interactive HTML + MathML + SVG generation
+    // 2. Verify Interactive HTML + MathML + SVG generation (including print-expanded target insights)
     const html = renderTutorialGuideToHtml({ guide: sampleGuide, cspNonce: "nonce123" });
     assert.ok(html.includes("<math xmlns=\"http://www.w3.org/1998/Math/MathML\""), "HTML must contain native MathML Core");
     assert.ok(html.includes("<svg xmlns=\"http://www.w3.org/2000/svg\""), "HTML must contain deterministic coordinate SVG");
     assert.ok(html.includes("Ask Alexander"), "Tutor mode must personalize learner name");
+    assert.ok(html.includes('class="tut-fc-print-only"'), "Final Understanding Check must include print-expanded target insight block");
+    assert.ok(!html.includes(".tut-problem { page-break-before: always;"), "Print CSS must not force unconditional page breaks that leave blank pages");
     assert.ok(html.includes('nonce="nonce123"'), "Interactive toolbar script must honor CSP nonce");
+
+    // Verify 4+ plots per problem are preserved (e.g. Problem 11 parts (a)-(d))
+    const fourPlotGuide = normalizeTutorialGuide(
+      {
+        title: "Four Graphs",
+        problems: [
+          {
+            id: "p11",
+            numberLabel: "Problem 11",
+            shortTitle: "Four Exp & Log Graphs",
+            statement: "Sketch (a)-(d)",
+            steps: [{ stepNumber: 1, title: "Graph all 4", explanation: "Plot each curve." }],
+            exactAnswerText: "See four graphs.",
+            plots: [
+              { kind: "coordinate", title: "11(a)", xMin: -4, xMax: 7, yMin: -4, yMax: 7, curves: [{ expr: "4^x", label: "4^x" }] },
+              { kind: "coordinate", title: "11(b)", xMin: -4, xMax: 7, yMin: -4, yMax: 7, curves: [{ expr: "(1/4)^x", label: "(1/4)^x" }] },
+              { kind: "coordinate", title: "11(c)", xMin: -4, xMax: 7, yMin: -4, yMax: 7, curves: [{ expr: "ln(x)/ln(4)", label: "log_4(x)" }] },
+              { kind: "coordinate", title: "11(d)", xMin: -4, xMax: 7, yMin: -4, yMax: 7, curves: [{ expr: "-ln(x)/ln(4)", label: "log_{1/4}(x)" }] },
+            ],
+          },
+        ],
+      },
+      {
+        detectedSubject: "math",
+        assignmentTitle: "Four Graphs",
+        assignmentSubtitle: "Test",
+        scopeSummary: "Test",
+        sourceNotes: [],
+        problems: [{ numberLabel: "Problem 11", sourceRef: "p7", verbatimStatement: "Sketch (a)-(d)", subparts: [], needsGraph: true }],
+      },
+      { coachingMode: "tutor", verifiedMath: true },
+    );
+    assert.equal(fourPlotGuide.problems[0].plots?.length, 4, "All 4 graphing subparts must be preserved without truncating at 3");
 
     // 3. End-to-end persistence & stored HTML re-rendering via MemoryStore
     const res = await generateTutorialForReport({

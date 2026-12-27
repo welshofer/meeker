@@ -498,13 +498,104 @@ function escapeXml(raw: string): string {
 }
 
 function escapeTexPlotText(raw: string): string {
-  return String(raw || "")
-    .replace(/\\/g, "\\textbackslash{}")
-    .replace(/([#$%&_{}])/g, "\\$1")
-    .replace(/\^/g, "\\textasciicircum{}")
-    .replace(/~/g, "\\textasciitilde{}")
+  const clean = String(raw || "")
+    .replace(/\$/g, "")
     .replace(/−|–|—/g, "-")
-    .replace(/π/g, "$\\pi$");
+    .replace(/≥/g, ">=")
+    .replace(/≤/g, "<=")
+    .replace(/∞/g, "oo");
+
+  // Format clean algebraic tokens like 4^x, log_4(x), log_{1/4}(x), x^3 nicely for pgfplots titles/legends
+  const parts = clean.split(/(\blog_\{[^}]+\}\([^)]*\)|\blog_[a-zA-Z0-9]+\([^)]*\)|[a-zA-Z0-9)]+\^\{[^}]+\}|[a-zA-Z0-9)]+\^[a-zA-Z0-9+-]+)/g);
+  return parts
+    .map((part, idx) => {
+      if (idx % 2 === 1) {
+        const mathFrag = part
+          .replace(/^log_\{([^}]+)\}\(([^)]*)\)$/, "\\log_{$1}($2)")
+          .replace(/^log_([a-zA-Z0-9]+)\(([^)]*)\)$/, "\\log_{$1}($2)")
+          .replace(/\^([a-zA-Z0-9+-]+)$/, "^{$1}");
+        return `$${mathFrag}$`;
+      }
+      return part
+        .replace(/\\/g, "\\textbackslash{}")
+        .replace(/([#$%&_{}])/g, "\\$1")
+        .replace(/\^/g, "\\textasciicircum{}")
+        .replace(/~/g, "\\textasciitilde{}")
+        .replace(/π/g, "$\\pi$")
+        .replace(/\boo\b/g, "$\\infty$")
+        .replace(/>=/g, "$\\ge$")
+        .replace(/<=/g, "$\\le$");
+    })
+    .join("");
+}
+
+const SUPERSCRIPT_MAP: Record<string, string> = {
+  "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
+  "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹",
+  "+": "⁺", "-": "⁻", "(": "⁽", ")": "⁾",
+  "x": "ˣ", "n": "ⁿ", "k": "ᵏ", "t": "ᵗ",
+};
+
+const SUBSCRIPT_MAP: Record<string, string> = {
+  "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄",
+  "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉",
+  "+": "₊", "-": "₋", "(": "₍", ")": "₎",
+  "a": "ₐ", "e": "ₑ", "x": "ₓ", "n": "ₙ",
+};
+
+function toUnicodeSuper(s: string): string | null {
+  let out = "";
+  for (const ch of s) {
+    if (!(ch in SUPERSCRIPT_MAP)) return null;
+    out += SUPERSCRIPT_MAP[ch];
+  }
+  return out;
+}
+
+function toUnicodeSub(s: string): string | null {
+  let out = "";
+  for (const ch of s) {
+    if (!(ch in SUBSCRIPT_MAP)) return null;
+    out += SUBSCRIPT_MAP[ch];
+  }
+  return out;
+}
+
+/** Formats plain ASCII math strings cleanly for SVG plot titles, legends, and point callouts. */
+export function formatPrettyPlotText(raw: string): string {
+  return String(raw || "")
+    .replace(/\$/g, "")
+    .replace(/\\(?:left|right)\b/g, "")
+    .replace(/\\infty\b/g, "∞")
+    .replace(/\\pi\b/g, "π")
+    .replace(/\\ge\b|\\geq\b/g, "≥")
+    .replace(/\\le\b|\\leq\b/g, "≤")
+    .replace(/\\ne\b|\\neq\b/g, "≠")
+    .replace(/\\approx\b/g, "≈")
+    .replace(/\\pm\b/g, "±")
+    .replace(/\\times\b/g, "×")
+    .replace(/\\cdot\b/g, "·")
+    .replace(/\\log\b/g, "log")
+    .replace(/\\ln\b/g, "ln")
+    .replace(/-oo\b/g, "−∞")
+    .replace(/\boo\b/g, "∞")
+    .replace(/>=/g, "≥")
+    .replace(/<=/g, "≤")
+    .replace(/!=/g, "≠")
+    .replace(/\blog_\{([^}]+)\}/g, (_m, base: string) => {
+      const sub = toUnicodeSub(base.trim());
+      return sub ? `log${sub}` : `log_(${base.trim()})`;
+    })
+    .replace(/\blog_([0-9a-zA-Z]+)/g, (_m, base: string) => {
+      const sub = toUnicodeSub(base);
+      return sub ? `log${sub}` : `log_${base}`;
+    })
+    .replace(/\^\{([^}]+)\}/g, (m, exp: string) => toUnicodeSuper(exp.trim()) ?? m)
+    .replace(/\^(\(-?[0-9a-zA-Z]+\)|-?[0-9]+|[xntk])\b/g, (m, exp: string) => toUnicodeSuper(exp) ?? m)
+    .replace(/(\s)-(\s)/g, "$1−$2")
+    .replace(/\(-/g, "(−")
+    .replace(/,\s*-/g, ", −")
+    .replace(/^-/g, "−");
 }
 
 function safeHex(hex: string | undefined, fallback: string): string {
@@ -686,21 +777,52 @@ export function renderPlotToSvg(
   }
 
   const width = 640;
-  const height = 400;
   const padL = 62;
-  const padR = 28;
-  const padT = 36;
-  const padB = 52;
+  const padR = 26;
   const plotW = width - padL - padR;
-  const plotH = height - padT - padB;
-  const clipId = `plot-clip-${Math.abs(hashString(`${spec.title}:${bounds.xMin}:${bounds.xMax}`)).toString(36)}`;
+  const plotH = 304;
+  const padB = 50;
+  const curveColors = [palette.accentHex, palette.secondaryHex, "#4F46E5", "#0F766E", "#BE123C"];
+
+  // Pre-compute wrapped legend rows ABOVE the plot frame (below the title) so title and legend NEVER collide!
+  const rawLegendEntries: Array<{ label: string; color: string }> = [];
+  (spec.curves || []).forEach((curve, idx) => {
+    if (!compileSafeMathFunction(curve.expr)) return;
+    if (curve.label) {
+      rawLegendEntries.push({
+        label: formatPrettyPlotText(curve.label),
+        color: safeHex(curve.color, curveColors[idx % curveColors.length]),
+      });
+    }
+  });
+
+  const legendRows: Array<Array<{ label: string; color: string; x: number; width: number }>> = [];
+  if (rawLegendEntries.length > 0) {
+    let currentRow: Array<{ label: string; color: string; x: number; width: number }> = [];
+    let cursorX = padL;
+    for (const entry of rawLegendEntries) {
+      const displayLabel = entry.label.length > 34 ? `${entry.label.slice(0, 33)}…` : entry.label;
+      const itemWidth = Math.ceil(displayLabel.length * 6.4 + 28);
+      if (currentRow.length > 0 && cursorX + itemWidth > padL + plotW) {
+        legendRows.push(currentRow);
+        currentRow = [];
+        cursorX = padL;
+      }
+      currentRow.push({ label: displayLabel, color: entry.color, x: cursorX, width: itemWidth });
+      cursorX += itemWidth + 12;
+    }
+    if (currentRow.length > 0) legendRows.push(currentRow);
+  }
+
+  const padT = legendRows.length === 0 ? 40 : 42 + legendRows.length * 19;
+  const height = padT + plotH + padB;
+  const clipId = `plot-clip-${Math.abs(hashString(`${spec.title}:${bounds.xMin}:${bounds.xMax}:${padT}`)).toString(36)}`;
 
   const toX = (x: number) => padL + ((x - bounds.xMin) / (bounds.xMax - bounds.xMin)) * plotW;
   const toY = (y: number) => padT + ((bounds.yMax - y) / (bounds.yMax - bounds.yMin)) * plotH;
 
   const xTicks = buildTicks(bounds.xMin, bounds.xMax, Boolean(spec.piTicksX));
   const yTicks = buildTicks(bounds.yMin, bounds.yMax, false);
-  const curveColors = [palette.accentHex, palette.secondaryHex, "#4F46E5", "#0F766E", "#BE123C"];
 
   const parts: string[] = [
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="100%" role="img" aria-label="${escapeXml(spec.title)}" style="display:block;max-width:640px;margin:0 auto;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','Inter',sans-serif;">`,
@@ -722,14 +844,17 @@ export function renderPlotToSvg(
   }
 
   // Primary axes (x=0, y=0 when inside frame, else frame border)
-  const axisXZero = bounds.yMin <= 0 && bounds.yMax >= 0 ? toY(0) : padT + plotH;
-  const axisYZero = bounds.xMin <= 0 && bounds.xMax >= 0 ? toX(0) : padL;
+  const hasZeroXAxis = bounds.yMin <= 0 && bounds.yMax >= 0;
+  const hasZeroYAxis = bounds.xMin <= 0 && bounds.xMax >= 0;
+  const axisXZero = hasZeroXAxis ? toY(0) : padT + plotH;
+  const axisYZero = hasZeroYAxis ? toX(0) : padL;
   parts.push(`<line x1="${padL}" y1="${axisXZero.toFixed(1)}" x2="${padL + plotW}" y2="${axisXZero.toFixed(1)}" stroke="${palette.inkHex}" stroke-width="1.5"/>`);
   parts.push(`<line x1="${axisYZero.toFixed(1)}" y1="${padT}" x2="${axisYZero.toFixed(1)}" y2="${padT + plotH}" stroke="${palette.inkHex}" stroke-width="1.5"/>`);
-  // Outer plot border
   parts.push(`<rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="none" stroke="${palette.borderHex}" stroke-width="1"/>`);
 
   // Clipped data layer
+  const sampledPixelPoints: Array<{ x: number; y: number }> = [];
+  const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
   parts.push(`<g clip-path="url(#${clipId})">`);
 
   // Guide lines (axes of symmetry & asymptotes)
@@ -739,7 +864,14 @@ export function renderPlotToSvg(
     const col = safeHex(vl.color, palette.mutedHex);
     parts.push(`<line x1="${px.toFixed(1)}" y1="${padT}" x2="${px.toFixed(1)}" y2="${padT + plotH}" stroke="${col}" stroke-width="1.4"${strokeDashArray(vl.style || "dashed")}/>`);
     if (vl.label) {
-      parts.push(`<text x="${Math.min(padL + plotW - 6, px + 5).toFixed(1)}" y="${padT + 15}" font-size="11" font-weight="600" fill="${col}">${escapeXml(vl.label)}</text>`);
+      const text = formatPrettyPlotText(vl.label);
+      const tw = Math.ceil(text.length * 6.3 + 8);
+      const placeLeft = px + 6 + tw > padL + plotW - 4;
+      const bx = placeLeft ? Math.max(padL + 4, px - 6 - tw) : px + 5;
+      const by = padT + 6;
+      placedBoxes.push({ x1: bx, y1: by, x2: bx + tw, y2: by + 16 });
+      parts.push(`<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${tw}" height="16" rx="3" fill="${palette.canvasHex}" fill-opacity="0.9"/>`);
+      parts.push(`<text x="${(bx + 4).toFixed(1)}" y="${(by + 12).toFixed(1)}" font-size="10.5" font-weight="650" fill="${col}">${escapeXml(text)}</text>`);
     }
   }
   for (const hl of spec.horizontalLines || []) {
@@ -748,12 +880,17 @@ export function renderPlotToSvg(
     const col = safeHex(hl.color, palette.mutedHex);
     parts.push(`<line x1="${padL}" y1="${py.toFixed(1)}" x2="${padL + plotW}" y2="${py.toFixed(1)}" stroke="${col}" stroke-width="1.4"${strokeDashArray(hl.style || "dashed")}/>`);
     if (hl.label) {
-      parts.push(`<text x="${padL + 8}" y="${Math.max(padT + 14, py - 6).toFixed(1)}" font-size="11" font-weight="600" fill="${col}">${escapeXml(hl.label)}</text>`);
+      const text = formatPrettyPlotText(hl.label);
+      const tw = Math.ceil(text.length * 6.3 + 8);
+      const bx = padL + 6;
+      const by = py - 20 >= padT + 4 ? py - 20 : Math.min(padT + plotH - 20, py + 4);
+      placedBoxes.push({ x1: bx, y1: by, x2: bx + tw, y2: by + 16 });
+      parts.push(`<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${tw}" height="16" rx="3" fill="${palette.canvasHex}" fill-opacity="0.9"/>`);
+      parts.push(`<text x="${(bx + 4).toFixed(1)}" y="${(by + 12).toFixed(1)}" font-size="10.5" font-weight="650" fill="${col}">${escapeXml(text)}</text>`);
     }
   }
 
   // Curves + optional shading
-  const legendEntries: Array<{ label: string; color: string }> = [];
   (spec.curves || []).forEach((curve, idx) => {
     const fn = compileSafeMathFunction(curve.expr);
     if (!fn) return;
@@ -784,40 +921,108 @@ export function renderPlotToSvg(
 
     for (const seg of segments) {
       const d = seg
-        .map((p, k) => `${k === 0 ? "M" : "L"}${toX(p.x).toFixed(1)},${toY(p.y).toFixed(1)}`)
+        .map((p, k) => {
+          const sx = toX(p.x);
+          const sy = toY(p.y);
+          if (k % 4 === 0 && sy >= padT && sy <= padT + plotH) {
+            sampledPixelPoints.push({ x: sx, y: sy });
+          }
+          return `${k === 0 ? "M" : "L"}${sx.toFixed(1)},${sy.toFixed(1)}`;
+        })
         .join(" ");
       parts.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"${strokeDashArray(curve.style)}/>`);
-    }
-
-    if (curve.label) {
-      legendEntries.push({ label: curve.label, color });
     }
   });
 
   parts.push(`</g>`);
 
-  // Highlighted key points (vertices, intercepts, open holes) rendered above clip border for clear callouts
-  for (const pt of spec.points || []) {
-    if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
-    if (pt.x < bounds.xMin - 1e-6 || pt.x > bounds.xMax + 1e-6 || pt.y < bounds.yMin - 1e-6 || pt.y > bounds.yMax + 1e-6) {
-      continue;
-    }
-    const px = toX(pt.x);
-    const py = toY(pt.y);
+  // Collect all visible key points first so labels avoid colliding with any dot
+  const visiblePoints = (spec.points || [])
+    .filter(pt =>
+      Number.isFinite(pt.x) && Number.isFinite(pt.y)
+      && pt.x >= bounds.xMin - 1e-6 && pt.x <= bounds.xMax + 1e-6
+      && pt.y >= bounds.yMin - 1e-6 && pt.y <= bounds.yMax + 1e-6,
+    )
+    .map(pt => ({ pt, px: toX(pt.x), py: toY(pt.y) }));
+
+  // Draw dots first, then collision-avoidant pill-backed labels on top
+  for (const { pt, px, py } of visiblePoints) {
     const col = safeHex(pt.color, palette.inkHex);
     if (pt.style === "open") {
       parts.push(`<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="4.8" fill="${palette.canvasHex}" stroke="${col}" stroke-width="2.2"/>`);
     } else {
       parts.push(`<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="4.6" fill="${col}" stroke="${palette.canvasHex}" stroke-width="1.5"/>`);
     }
-    if (pt.label) {
-      const { dx, dy, textAnchor } = resolvePointLabelOffset(pt.anchor, px, py, padL, padL + plotW, padT, padT + plotH);
-      const lx = Math.max(padL + 4, Math.min(padL + plotW - 4, px + dx));
-      const ly = Math.max(padT + 13, Math.min(padT + plotH - 4, py + dy));
-      parts.push(
-        `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="${textAnchor}" font-size="11.5" font-weight="700" fill="${palette.inkHex}" stroke="${palette.canvasHex}" stroke-width="3.2" paint-order="stroke">${escapeXml(pt.label)}</text>`,
-      );
+  }
+
+  const allAnchors: PlotLabelAnchor[] = [
+    "above_right", "above_left", "below_right", "below_left",
+    "above", "below", "right", "left",
+  ];
+  for (const { pt, px, py } of visiblePoints) {
+    if (!pt.label) continue;
+    const text = formatPrettyPlotText(pt.label);
+    const boxW = Math.max(26, Math.ceil(text.length * 6.7 + 10));
+    const boxH = 17;
+
+    const orderedAnchors = pt.anchor
+      ? [pt.anchor, ...allAnchors.filter(a => a !== pt.anchor)]
+      : allAnchors;
+
+    let bestChoice = { bx: px + 8, by: py - boxH - 6, score: Number.POSITIVE_INFINITY };
+    for (let rank = 0; rank < orderedAnchors.length; rank++) {
+      const anchor = orderedAnchors[rank];
+      const { bx, by } = computeLabelBoxForAnchor(anchor, px, py, boxW, boxH);
+      const box = { x1: bx, y1: by, x2: bx + boxW, y2: by + boxH };
+
+      let score = rank * 1.2; // mild preference for preferred anchor
+      // Penalize clipping outside plot bounds heavily
+      if (box.x1 < padL + 4) score += 200 + (padL + 4 - box.x1) * 4;
+      if (box.x2 > padL + plotW - 4) score += 200 + (box.x2 - (padL + plotW - 4)) * 4;
+      if (box.y1 < padT + 4) score += 200 + (padT + 4 - box.y1) * 4;
+      if (box.y2 > padT + plotH - 4) score += 200 + (box.y2 - (padT + plotH - 4)) * 4;
+
+      // Penalize overlap with already-placed labels heavily
+      for (const prev of placedBoxes) {
+        const ox = Math.max(0, Math.min(box.x2 + 3, prev.x2 + 3) - Math.max(box.x1 - 3, prev.x1 - 3));
+        const oy = Math.max(0, Math.min(box.y2 + 2, prev.y2 + 2) - Math.max(box.y1 - 2, prev.y1 - 2));
+        if (ox > 0 && oy > 0) score += 160 + ox * oy * 0.25;
+      }
+
+      // Penalize covering any plotted point dot
+      for (const other of visiblePoints) {
+        if (other.px >= box.x1 - 7 && other.px <= box.x2 + 7 && other.py >= box.y1 - 7 && other.py <= box.y2 + 7) {
+          score += 90;
+        }
+      }
+
+      // Penalize crossing primary axes or sampled curve points
+      if (hasZeroXAxis && axisXZero >= box.y1 - 2 && axisXZero <= box.y2 + 2) score += 18;
+      if (hasZeroYAxis && axisYZero >= box.x1 - 2 && axisYZero <= box.x2 + 2) score += 18;
+      let curveHits = 0;
+      for (const sp of sampledPixelPoints) {
+        if (sp.x >= box.x1 - 2 && sp.x <= box.x2 + 2 && sp.y >= box.y1 - 2 && sp.y <= box.y2 + 2) {
+          curveHits++;
+          if (curveHits >= 6) break;
+        }
+      }
+      score += curveHits * 14;
+
+      if (score < bestChoice.score) {
+        bestChoice = { bx, by, score };
+      }
     }
+
+    const clampedBx = Math.max(padL + 3, Math.min(padL + plotW - boxW - 3, bestChoice.bx));
+    const clampedBy = Math.max(padT + 3, Math.min(padT + plotH - boxH - 3, bestChoice.by));
+    placedBoxes.push({ x1: clampedBx, y1: clampedBy, x2: clampedBx + boxW, y2: clampedBy + boxH });
+
+    parts.push(
+      `<rect x="${clampedBx.toFixed(1)}" y="${clampedBy.toFixed(1)}" width="${boxW}" height="${boxH}" rx="4" fill="${palette.canvasHex}" fill-opacity="0.92" stroke="${palette.borderHex}" stroke-opacity="0.55" stroke-width="0.6"/>`,
+    );
+    parts.push(
+      `<text x="${(clampedBx + boxW / 2).toFixed(1)}" y="${(clampedBy + 12.2).toFixed(1)}" text-anchor="middle" font-size="11" font-weight="700" fill="${palette.inkHex}">${escapeXml(text)}</text>`,
+    );
   }
 
   // Axis tick labels
@@ -834,28 +1039,50 @@ export function renderPlotToSvg(
     parts.push(`<text x="${padL - 8}" y="${(py + 3.5).toFixed(1)}" text-anchor="end" font-size="10.5" fill="${palette.mutedHex}">${escapeXml(t.label)}</text>`);
   }
 
-  // Title, axis labels & compact legend
-  parts.push(`<text x="${padL}" y="22" font-size="13" font-weight="700" fill="${palette.inkHex}">${escapeXml(spec.title)}</text>`);
+  // Title (Row 1) — dedicated row, never overlaps legend!
+  const prettyTitle = formatPrettyPlotText(spec.title);
+  parts.push(`<text x="${padL}" y="24" font-size="13" font-weight="750" fill="${palette.inkHex}">${escapeXml(prettyTitle)}</text>`);
+
+  // Legend (Rows 2+) — left-aligned below title, multi-row wrapped with zero overlap or right-edge clip
+  legendRows.forEach((row, rowIdx) => {
+    const ly = 44 + rowIdx * 19;
+    for (const item of row) {
+      parts.push(`<line x1="${item.x.toFixed(1)}" y1="${(ly - 3.5).toFixed(1)}" x2="${(item.x + 15).toFixed(1)}" y2="${(ly - 3.5).toFixed(1)}" stroke="${item.color}" stroke-width="2.6" stroke-linecap="round"/>`);
+      parts.push(`<text x="${(item.x + 20).toFixed(1)}" y="${ly.toFixed(1)}" font-size="10.5" font-weight="600" fill="${palette.inkHex}">${escapeXml(item.label)}</text>`);
+    }
+  });
+
   if (spec.xLabel) {
-    parts.push(`<text x="${(padL + plotW / 2).toFixed(1)}" y="${height - 10}" text-anchor="middle" font-size="11.5" font-weight="600" fill="${palette.inkHex}">${escapeXml(spec.xLabel)}</text>`);
+    parts.push(`<text x="${(padL + plotW / 2).toFixed(1)}" y="${height - 10}" text-anchor="middle" font-size="11.5" font-weight="600" fill="${palette.inkHex}">${escapeXml(formatPrettyPlotText(spec.xLabel))}</text>`);
   }
   if (spec.yLabel) {
-    parts.push(`<text x="16" y="${(padT + plotH / 2).toFixed(1)}" text-anchor="middle" font-size="11.5" font-weight="600" fill="${palette.inkHex}" transform="rotate(-90 16 ${(padT + plotH / 2).toFixed(1)})">${escapeXml(spec.yLabel)}</text>`);
-  }
-  if (legendEntries.length > 0) {
-    let lx = padL + plotW;
-    for (let i = legendEntries.length - 1; i >= 0; i--) {
-      const entry = legendEntries[i];
-      const estW = Math.min(180, entry.label.length * 6.5 + 24);
-      lx -= estW;
-      parts.push(`<line x1="${lx.toFixed(1)}" y1="18" x2="${(lx + 14).toFixed(1)}" y2="18" stroke="${entry.color}" stroke-width="2.6"/>`);
-      parts.push(`<text x="${(lx + 18).toFixed(1)}" y="21.5" font-size="10.5" font-weight="600" fill="${palette.inkHex}">${escapeXml(entry.label.slice(0, 26))}</text>`);
-      lx -= 10;
-    }
+    parts.push(`<text x="16" y="${(padT + plotH / 2).toFixed(1)}" text-anchor="middle" font-size="11.5" font-weight="600" fill="${palette.inkHex}" transform="rotate(-90 16 ${(padT + plotH / 2).toFixed(1)})">${escapeXml(formatPrettyPlotText(spec.yLabel))}</text>`);
   }
 
   parts.push(`</svg>`);
   return parts.join("");
+}
+
+function computeLabelBoxForAnchor(
+  anchor: PlotLabelAnchor,
+  px: number,
+  py: number,
+  boxW: number,
+  boxH: number,
+): { bx: number; by: number } {
+  const gap = 9;
+  switch (anchor) {
+    case "above": return { bx: px - boxW / 2, by: py - boxH - gap };
+    case "below": return { bx: px - boxW / 2, by: py + gap };
+    case "left": return { bx: px - boxW - gap, by: py - boxH / 2 };
+    case "right": return { bx: px + gap, by: py - boxH / 2 };
+    case "above_left": return { bx: px - boxW - 7, by: py - boxH - 7 };
+    case "below_left": return { bx: px - boxW - 7, by: py + 7 };
+    case "below_right": return { bx: px + 7, by: py + 7 };
+    case "above_right":
+    default:
+      return { bx: px + 7, by: py - boxH - 7 };
+  }
 }
 
 function renderNumberLineSvg(
@@ -938,34 +1165,6 @@ function renderNumberLineSvg(
   return parts.join("");
 }
 
-function resolvePointLabelOffset(
-  anchor: PlotLabelAnchor | undefined,
-  px: number,
-  py: number,
-  _left: number,
-  right: number,
-  top: number,
-  _bottom: number,
-): { dx: number; dy: number; textAnchor: "start" | "middle" | "end" } {
-  const effective: PlotLabelAnchor = anchor || (
-    py < top + 34
-      ? (px > right - 95 ? "below_left" : "below_right")
-      : (px > right - 95 ? "above_left" : "above_right")
-  );
-  switch (effective) {
-    case "above": return { dx: 0, dy: -11, textAnchor: "middle" };
-    case "below": return { dx: 0, dy: 18, textAnchor: "middle" };
-    case "left": return { dx: -9, dy: 4, textAnchor: "end" };
-    case "right": return { dx: 9, dy: 4, textAnchor: "start" };
-    case "above_left": return { dx: -8, dy: -10, textAnchor: "end" };
-    case "below_left": return { dx: -8, dy: 17, textAnchor: "end" };
-    case "below_right": return { dx: 8, dy: 17, textAnchor: "start" };
-    case "above_right":
-    default:
-      return { dx: 8, dy: -10, textAnchor: "start" };
-  }
-}
-
 function hashString(input: string): number {
   let h = 0;
   for (let i = 0; i < input.length; i++) {
@@ -995,7 +1194,10 @@ function pgfAnchor(anchor?: PlotLabelAnchor): string {
   }
 }
 
-export function renderPlotToPgfplotsTex(spec: TutorialPlotSpec): string {
+export function renderPlotToPgfplotsTex(
+  spec: TutorialPlotSpec,
+  opts?: { compactHeight?: boolean },
+): string {
   const bounds = resolvePlotBounds(spec);
   if (spec.kind === "number_line") {
     return renderNumberLinePgfTex(spec, bounds.xMin, bounds.xMax);
@@ -1003,13 +1205,16 @@ export function renderPlotToPgfplotsTex(spec: TutorialPlotSpec): string {
 
   const xTicks = buildTicks(bounds.xMin, bounds.xMax, Boolean(spec.piTicksX));
   const yTicks = buildTicks(bounds.yMin, bounds.yMax, false);
+  const labeledCurves = (spec.curves || []).filter(c => Boolean(c.label && compileSafeMathFunction(c.expr)));
+  const legendBelow = labeledCurves.length >= 2 || labeledCurves.some(c => (c.label || "").length > 18);
+  const axisHeight = opts?.compactHeight ? "4.8cm" : "5.6cm";
   const lines: string[] = [];
 
   lines.push("\\begin{center}");
   lines.push("\\begin{tikzpicture}");
   lines.push("\\begin{axis}[");
-  lines.push("  width=0.88\\linewidth,");
-  lines.push("  height=6.2cm,");
+  lines.push("  width=0.86\\linewidth,");
+  lines.push(`  height=${axisHeight},`);
   lines.push(`  title={\\textbf{${escapeTexPlotText(spec.title)}}},`);
   lines.push(`  xmin=${bounds.xMin}, xmax=${bounds.xMax},`);
   lines.push(`  ymin=${bounds.yMin}, ymax=${bounds.yMax},`);
@@ -1021,9 +1226,13 @@ export function renderPlotToPgfplotsTex(spec: TutorialPlotSpec): string {
   lines.push("  axis line style={draw=TutInk!70},");
   lines.push("  tick label style={font=\\scriptsize, text=TutMuted},");
   lines.push("  label style={font=\\footnotesize\\bfseries, text=TutInk},");
-  lines.push("  title style={font=\\small, text=TutInk},");
-  lines.push("  legend pos=north east,");
-  lines.push("  legend style={font=\\scriptsize, fill=white, fill opacity=0.9, draw=TutBorder},");
+  lines.push("  title style={font=\\small, text=TutInk, yshift=2pt},");
+  if (legendBelow) {
+    lines.push("  legend style={at={(0.5,-0.24)}, anchor=north, legend columns=2, column sep=8pt, font=\\scriptsize, fill=white, draw=TutBorder},");
+  } else {
+    lines.push("  legend pos=north east,");
+    lines.push("  legend style={font=\\scriptsize, fill=white, fill opacity=0.92, draw=TutBorder},");
+  }
   lines.push("  trig format plots=rad,");
   lines.push("  clip=true,");
   if (spec.piTicksX && xTicks.length >= 2) {
@@ -1188,16 +1397,34 @@ const LATEX_SYMBOLS: Record<string, string> = {
   lambda: "λ", mu: "μ", nu: "ν", xi: "ξ", pi: "π", varpi: "ϖ", rho: "ρ",
   sigma: "σ", tau: "τ", upsilon: "υ", phi: "φ", varphi: "φ", chi: "χ", psi: "ψ", omega: "ω",
   Gamma: "Γ", Delta: "Δ", Theta: "Θ", Lambda: "Λ", Xi: "Ξ", Pi: "Π", Sigma: "Σ", Phi: "Φ", Psi: "Ψ", Omega: "Ω",
-  pm: "±", mp: "∓", times: "×", cdot: "·", div: "÷", ast: "∗", star: "⋆",
-  le: "≤", leq: "≤", ge: "≥", geq: "≥", ne: "≠", neq: "≠", approx: "≈", equiv: "≡", sim: "∼",
+  pm: "±", mp: "∓", times: "×", cdot: "·", div: "÷", ast: "∗", star: "⋆", bullet: "•",
+  le: "≤", leq: "≤", ge: "≥", geq: "≥", ne: "≠", neq: "≠", approx: "≈", equiv: "≡", sim: "∼", simeq: "≃", cong: "≅",
   propto: "∝", infty: "∞", partial: "∂", nabla: "∇", forall: "∀", exists: "∃",
   in: "∈", notin: "∉", subset: "⊂", subseteq: "⊆", supset: "⊃", supseteq: "⊇",
-  cup: "∪", cap: "∩", emptyset: "∅", varnothing: "∅",
-  to: "→", rightarrow: "→", leftarrow: "←", Rightarrow: "⇒", Leftarrow: "⇐", iff: "⇔", Leftrightarrow: "⇔",
-  mapsto: "↦", therefore: "∴", because: "∵", deg: "°", circ: "∘",
-  ldots: "…", cdots: "⋯", vdots: "⋮", ddots: "⋱",
-  quad: "\u2001", qquad: "\u2001\u2001", ",": "\u2009", ";": "\u2005", "!": "", " ": "\u00A0",
+  cup: "∪", cap: "∩", setminus: "∖", emptyset: "∅", varnothing: "∅",
+  mid: "∣", parallel: "∥", perp: "⊥", angle: "∠", triangle: "△",
+  neg: "¬", land: "∧", lor: "∨", oplus: "⊕", otimes: "⊗",
+  to: "→", rightarrow: "→", leftarrow: "←", longrightarrow: "⟶", longleftarrow: "⟵",
+  Rightarrow: "⇒", Leftarrow: "⇐", implies: "⇒", impliedby: "⇐",
+  Longrightarrow: "⟹", Longleftarrow: "⟸", iff: "⇔", Leftrightarrow: "⇔", Longleftrightarrow: "⟺",
+  mapsto: "↦", longmapsto: "⟼", therefore: "∴", because: "∵", deg: "°", circ: "∘",
+  ell: "ℓ", hbar: "ℏ", Re: "ℜ", Im: "ℑ", aleph: "ℵ", prime: "′", colon: ":",
+  ldots: "…", cdots: "⋯", dots: "…", dotsb: "⋯", dotsc: "…", dotsi: "⋯", vdots: "⋮", ddots: "⋱",
+  quad: "\u2001", qquad: "\u2001\u2001", enspace: "\u2002", thinspace: "\u2009", medspace: "\u2005", thickspace: "\u2004",
+  ",": "\u2009", ":": "\u2005", ";": "\u2004", "!": "", " ": "\u00A0",
   "{": "{", "}": "}", "%": "%", "$": "$", "&": "&", "#": "#", "_": "_",
+};
+
+const WIDE_ARROW_COMMANDS = new Set([
+  "implies", "impliedby", "iff", "Rightarrow", "Leftarrow", "Leftrightarrow",
+  "Longrightarrow", "Longleftarrow", "Longleftrightarrow",
+]);
+
+const DELIMITER_SIZE_COMMANDS: Record<string, string> = {
+  big: "1.2em", bigl: "1.2em", bigr: "1.2em", bigm: "1.2em",
+  Big: "1.5em", Bigl: "1.5em", Bigr: "1.5em", Bigm: "1.5em",
+  bigg: "1.85em", biggl: "1.85em", biggr: "1.85em", biggm: "1.85em",
+  Bigg: "2.25em", Biggl: "2.25em", Biggr: "2.25em", Biggm: "2.25em",
 };
 
 const LATEX_OPERATORS = new Set([
@@ -1251,11 +1478,76 @@ function readOptionalBracketArg(s: string, pos: number): { content: string; next
   return null;
 }
 
+function readDelimiterToken(s: string, pos: number): { sym: string; next: number } {
+  while (pos < s.length && /\s/.test(s[pos])) pos++;
+  if (pos >= s.length) return { sym: "", next: pos };
+  if (s[pos] === ".") return { sym: "", next: pos + 1 };
+  if (s[pos] === "\\") {
+    const delim = readBracedArg(s, pos);
+    const map: Record<string, string> = {
+      "\\{": "{", "\\}": "}", "\\|": "‖", "\\langle": "⟨", "\\rangle": "⟩",
+      "\\lfloor": "⌊", "\\rfloor": "⌋", "\\lceil": "⌈", "\\rceil": "⌉",
+      "\\lvert": "|", "\\rvert": "|", "\\lVert": "‖", "\\rVert": "‖",
+      "\\vert": "|", "\\Vert": "‖",
+    };
+    return { sym: map[delim.content] ?? delim.content.replace(/^\\/, ""), next: delim.next };
+  }
+  return { sym: s[pos], next: pos + 1 };
+}
+
+function renderLatexTextContentToMathML(rawText: string, bold = false): string {
+  const unescaped = rawText.replace(/\\([%$&#_{}])/g, "$1");
+  // Handle occasional inline $...$ nested inside \text{...}
+  if (/(?<!\\)\$[^$\n]+\$/.test(unescaped)) {
+    const parts = unescaped.split(/(?<!\\)\$([^$\n]+)(?<!\\)\$/g);
+    const out: string[] = [];
+    parts.forEach((p, idx) => {
+      if (!p) return;
+      if (idx % 2 === 1) {
+        out.push(`<mrow>${renderLatexInnerToMathML(p)}</mrow>`);
+      } else {
+        const preserved = p.replace(/^ +| +$/g, m => "\u00A0".repeat(m.length));
+        out.push(`<mtext${bold ? ' mathvariant="bold"' : ""}>${escapeXml(preserved)}</mtext>`);
+      }
+    });
+    return `<mrow>${out.join("")}</mrow>`;
+  }
+  const preserved = unescaped.replace(/^ +| +$/g, m => "\u00A0".repeat(m.length));
+  return `<mtext${bold ? ' mathvariant="bold"' : ""}>${escapeXml(preserved)}</mtext>`;
+}
+
 function renderLatexInnerToMathML(raw: string): string {
   const s = raw.trim();
-  const nodes: string[] = [];
-  let i = 0;
+  const stack: Array<{ openSym?: string; nodes: string[]; kinds: string[] }> = [{ nodes: [], kinds: [] }];
+  const current = () => stack[stack.length - 1];
 
+  const pushNode = (html: string, kind: "atom" | "text" | "op" | "open" | "close" | "punct" | "space") => {
+    const frame = current();
+    const prevKind = frame.kinds[frame.kinds.length - 1];
+    // Prevent glued text+math like "ifu >= 0", "ory = 6x-1", "Domain:[-4,-1)", "(a)5", "37ln(5)minutes"
+    if (
+      (prevKind === "text" && (kind === "atom" || kind === "open" || kind === "op"))
+      || ((prevKind === "atom" || prevKind === "close") && kind === "text")
+    ) {
+      const prevHtml = frame.nodes[frame.nodes.length - 1] || "";
+      const hasTrailingNbsp = prevKind === "text" && prevHtml.includes("\u00A0</mtext>");
+      const hasLeadingNbsp = kind === "text" && html.includes(">\u00A0");
+      if (!hasTrailingNbsp && !hasLeadingNbsp) {
+        frame.nodes.push(`<mspace width="0.26em"/>`);
+        frame.kinds.push("space");
+      }
+    }
+    frame.nodes.push(html);
+    frame.kinds.push(kind);
+  };
+
+  const popLastNode = (): string => {
+    const frame = current();
+    frame.kinds.pop();
+    return frame.nodes.pop() || "<mrow></mrow>";
+  };
+
+  let i = 0;
   while (i < s.length) {
     const ch = s[i];
     if (/\s/.test(ch)) {
@@ -1266,14 +1558,14 @@ function renderLatexInnerToMathML(raw: string): string {
     // Group { ... }
     if (ch === "{") {
       const grp = readBracedArg(s, i);
-      nodes.push(`<mrow>${renderLatexInnerToMathML(grp.content)}</mrow>`);
+      pushNode(`<mrow>${renderLatexInnerToMathML(grp.content)}</mrow>`, "atom");
       i = grp.next;
       continue;
     }
 
     // Superscript / subscript attached to previous atom
     if (ch === "^" || ch === "_") {
-      const base = nodes.pop() || "<mrow></mrow>";
+      const base = popLastNode();
       const firstKind = ch;
       const firstArg = readBracedArg(s, i + 1);
       let nextPos = firstArg.next;
@@ -1286,13 +1578,13 @@ function renderLatexInnerToMathML(raw: string): string {
         const secondArg = readBracedArg(s, nextPos + 1);
         const subContent = firstKind === "_" ? firstArg.content : secondArg.content;
         const supContent = firstKind === "^" ? firstArg.content : secondArg.content;
-        nodes.push(`<msubsup>${base}<mrow>${renderLatexInnerToMathML(subContent)}</mrow><mrow>${renderLatexInnerToMathML(supContent)}</mrow></msubsup>`);
+        pushNode(`<msubsup>${base}<mrow>${renderLatexInnerToMathML(subContent)}</mrow><mrow>${renderLatexInnerToMathML(supContent)}</mrow></msubsup>`, "atom");
         i = secondArg.next;
       } else if (firstKind === "^") {
-        nodes.push(`<msup>${base}<mrow>${renderLatexInnerToMathML(firstArg.content)}</mrow></msup>`);
+        pushNode(`<msup>${base}<mrow>${renderLatexInnerToMathML(firstArg.content)}</mrow></msup>`, "atom");
         i = firstArg.next;
       } else {
-        nodes.push(`<msub>${base}<mrow>${renderLatexInnerToMathML(firstArg.content)}</mrow></msub>`);
+        pushNode(`<msub>${base}<mrow>${renderLatexInnerToMathML(firstArg.content)}</mrow></msub>`, "atom");
         i = firstArg.next;
       }
       continue;
@@ -1301,8 +1593,7 @@ function renderLatexInnerToMathML(raw: string): string {
     // LaTeX command
     if (ch === "\\") {
       if (s[i + 1] === "\\") {
-        // Row break inside align/cases when not handled by env splitter
-        nodes.push(`<mspace linebreak="newline"/>`);
+        pushNode(`<mspace linebreak="newline"/>`, "space");
         i += 2;
         continue;
       }
@@ -1322,14 +1613,14 @@ function renderLatexInnerToMathML(raw: string): string {
         const endIdx = s.indexOf(endMarker, i);
         const body = endIdx >= 0 ? s.slice(i, endIdx) : s.slice(i);
         i = endIdx >= 0 ? endIdx + endMarker.length : s.length;
-        nodes.push(renderLatexEnvironmentToMathML(envArg.content, body));
+        pushNode(renderLatexEnvironmentToMathML(envArg.content, body), "atom");
         continue;
       }
       if (cmd === "frac" || cmd === "dfrac" || cmd === "tfrac") {
         const num = readBracedArg(s, i);
         const den = readBracedArg(s, num.next);
         i = den.next;
-        nodes.push(`<mfrac><mrow>${renderLatexInnerToMathML(num.content)}</mrow><mrow>${renderLatexInnerToMathML(den.content)}</mrow></mfrac>`);
+        pushNode(`<mfrac><mrow>${renderLatexInnerToMathML(num.content)}</mrow><mrow>${renderLatexInnerToMathML(den.content)}</mrow></mfrac>`, "atom");
         continue;
       }
       if (cmd === "sqrt") {
@@ -1337,19 +1628,24 @@ function renderLatexInnerToMathML(raw: string): string {
         if (opt) {
           const rad = readBracedArg(s, opt.next);
           i = rad.next;
-          nodes.push(`<mroot><mrow>${renderLatexInnerToMathML(rad.content)}</mrow><mrow>${renderLatexInnerToMathML(opt.content)}</mrow></mroot>`);
+          pushNode(`<mroot><mrow>${renderLatexInnerToMathML(rad.content)}</mrow><mrow>${renderLatexInnerToMathML(opt.content)}</mrow></mroot>`, "atom");
         } else {
           const rad = readBracedArg(s, i);
           i = rad.next;
-          nodes.push(`<msqrt><mrow>${renderLatexInnerToMathML(rad.content)}</mrow></msqrt>`);
+          pushNode(`<msqrt><mrow>${renderLatexInnerToMathML(rad.content)}</mrow></msqrt>`, "atom");
         }
         continue;
       }
-      if (cmd === "text" || cmd === "textrm" || cmd === "mathrm" || cmd === "operatorname" || cmd === "textbf") {
+      if (cmd === "text" || cmd === "textrm" || cmd === "mathrm" || cmd === "operatorname" || cmd === "textbf" || cmd === "textit") {
         const arg = readBracedArg(s, i);
         i = arg.next;
-        const cleanText = arg.content.replace(/\\([%$&#_{}])/g, "$1");
-        nodes.push(`<mtext>${escapeXml(cleanText)}</mtext>`);
+        const isOpName = cmd === "operatorname" || cmd === "mathrm";
+        if (isOpName) {
+          const clean = arg.content.replace(/\\([%$&#_{}])/g, "$1");
+          pushNode(`<mi mathvariant="normal">${escapeXml(clean)}</mi>`, "atom");
+        } else {
+          pushNode(renderLatexTextContentToMathML(arg.content, cmd === "textbf"), "text");
+        }
         continue;
       }
       if (cmd === "mathbf" || cmd === "boldsymbol" || cmd === "mathbb" || cmd === "mathcal") {
@@ -1358,67 +1654,117 @@ function renderLatexInnerToMathML(raw: string): string {
         if (cmd === "mathbb") {
           const bbMap: Record<string, string> = { R: "ℝ", Z: "ℤ", N: "ℕ", Q: "ℚ", C: "ℂ" };
           const mapped = bbMap[arg.content.trim()] || arg.content;
-          nodes.push(`<mi mathvariant="normal">${escapeXml(mapped)}</mi>`);
+          pushNode(`<mi mathvariant="normal">${escapeXml(mapped)}</mi>`, "atom");
         } else {
-          nodes.push(`<mrow mathvariant="bold">${renderLatexInnerToMathML(arg.content)}</mrow>`);
+          pushNode(`<mrow mathvariant="bold">${renderLatexInnerToMathML(arg.content)}</mrow>`, "atom");
         }
         continue;
       }
       if (cmd === "boxed") {
         const arg = readBracedArg(s, i);
         i = arg.next;
-        nodes.push(`<mrow style="border:1.5px solid currentColor;padding:2px 6px;border-radius:4px;">${renderLatexInnerToMathML(arg.content)}</mrow>`);
+        pushNode(`<mrow style="border:1.5px solid currentColor;padding:2px 6px;border-radius:4px;">${renderLatexInnerToMathML(arg.content)}</mrow>`, "atom");
         continue;
       }
       if (cmd === "overline" || cmd === "bar") {
         const arg = readBracedArg(s, i);
         i = arg.next;
-        nodes.push(`<mover accent="true"><mrow>${renderLatexInnerToMathML(arg.content)}</mrow><mo>‾</mo></mover>`);
+        pushNode(`<mover accent="true"><mrow>${renderLatexInnerToMathML(arg.content)}</mrow><mo>‾</mo></mover>`, "atom");
         continue;
       }
       if (cmd === "vec") {
         const arg = readBracedArg(s, i);
         i = arg.next;
-        nodes.push(`<mover accent="true"><mrow>${renderLatexInnerToMathML(arg.content)}</mrow><mo>→</mo></mover>`);
+        pushNode(`<mover accent="true"><mrow>${renderLatexInnerToMathML(arg.content)}</mrow><mo>→</mo></mover>`, "atom");
         continue;
       }
-      if (cmd === "left" || cmd === "right") {
-        while (i < s.length && /\s/.test(s[i])) i++;
-        if (s[i] === ".") {
-          i++;
-        } else if (s[i] === "\\") {
-          const delim = readBracedArg(s, i);
-          i = delim.next;
-          const sym = delim.content === "\\{" ? "{" : delim.content === "\\}" ? "}" : delim.content === "\\|" ? "‖" : delim.content.replace(/^\\/, "");
-          nodes.push(`<mo stretchy="true">${escapeXml(sym)}</mo>`);
-        } else if (i < s.length) {
-          nodes.push(`<mo stretchy="true">${escapeXml(s[i])}</mo>`);
-          i++;
+      // Scoped \left ... \right wrapped in its own <mrow> so delimiters NEVER stretch to sibling cases/matrices!
+      if (cmd === "left") {
+        const delim = readDelimiterToken(s, i);
+        i = delim.next;
+        stack.push({ openSym: delim.sym, nodes: [], kinds: [] });
+        continue;
+      }
+      if (cmd === "right") {
+        const delim = readDelimiterToken(s, i);
+        i = delim.next;
+        if (stack.length > 1) {
+          const closed = stack.pop()!;
+          const openTag = closed.openSym ? `<mo stretchy="true" form="prefix">${escapeXml(closed.openSym)}</mo>` : "";
+          const closeTag = delim.sym ? `<mo stretchy="true" form="postfix">${escapeXml(delim.sym)}</mo>` : "";
+          pushNode(`<mrow>${openTag}${closed.nodes.join("")}${closeTag}</mrow>`, "atom");
+        } else if (delim.sym) {
+          pushNode(`<mo stretchy="false">${escapeXml(delim.sym)}</mo>`, "close");
+        }
+        continue;
+      }
+      if (cmd === "middle") {
+        const delim = readDelimiterToken(s, i);
+        i = delim.next;
+        if (delim.sym) {
+          pushNode(`<mo stretchy="true">${escapeXml(delim.sym)}</mo>`, "op");
+        }
+        continue;
+      }
+      if (cmd in DELIMITER_SIZE_COMMANDS) {
+        const delim = readDelimiterToken(s, i);
+        i = delim.next;
+        if (delim.sym) {
+          const sz = DELIMITER_SIZE_COMMANDS[cmd];
+          const isOpen = "([{⟨⌊⌈".includes(delim.sym);
+          const isClose = ")]}⟩⌋⌉".includes(delim.sym);
+          pushNode(
+            `<mo stretchy="true" minsize="${sz}" maxsize="${sz}">${escapeXml(delim.sym)}</mo>`,
+            isOpen ? "open" : isClose ? "close" : "op",
+          );
         }
         continue;
       }
       if (cmd === "sum" || cmd === "prod" || cmd === "int") {
         const opChar = cmd === "sum" ? "∑" : cmd === "prod" ? "∏" : "∫";
-        nodes.push(`<mo largeop="true">${opChar}</mo>`);
+        pushNode(`<mo largeop="true">${opChar}</mo>`, "op");
         continue;
       }
       if (LATEX_OPERATORS.has(cmd)) {
-        nodes.push(`<mi mathvariant="normal">${cmd}</mi><mo>\u2061</mo>`);
+        pushNode(`<mi mathvariant="normal">${cmd}</mi><mo>\u2061</mo>`, "atom");
         continue;
       }
       if (cmd in LATEX_SYMBOLS) {
         const sym = LATEX_SYMBOLS[cmd];
         if (sym) {
           const isGreek = /^[α-ωΑ-Ω]$/.test(sym);
-          nodes.push(isGreek ? `<mi>${sym}</mi>` : `<mo>${escapeXml(sym)}</mo>`);
+          const isSpace = /^\s+$/.test(sym);
+          if (isSpace) {
+            pushNode(`<mspace width="${cmd === "qquad" ? "2em" : cmd === "quad" ? "1em" : "0.22em"}"/>`, "space");
+          } else if (WIDE_ARROW_COMMANDS.has(cmd)) {
+            pushNode(`<mo lspace="0.38em" rspace="0.38em">${escapeXml(sym)}</mo>`, "op");
+          } else if (isGreek) {
+            pushNode(`<mi>${sym}</mi>`, "atom");
+          } else {
+            const isDelim = "{}|".includes(sym);
+            pushNode(
+              `<mo${isDelim ? ' stretchy="false"' : ""}>${escapeXml(sym)}</mo>`,
+              sym === "{" ? "open" : sym === "}" ? "close" : "op",
+            );
+          }
         }
         continue;
       }
-      if (cmd === "displaystyle" || cmd === "textstyle" || cmd === "scriptstyle" || cmd === "nolimits" || cmd === "limits") {
+      if (cmd === "displaystyle" || cmd === "textstyle" || cmd === "scriptstyle" || cmd === "nolimits" || cmd === "limits" || cmd === "phantom") {
+        if (cmd === "phantom") {
+          const arg = readBracedArg(s, i);
+          i = arg.next;
+        }
+        continue;
+      }
+      if (cmd === "hspace" || cmd === "vspace") {
+        const arg = readBracedArg(s, i);
+        i = arg.next;
+        pushNode(`<mspace width="0.5em"/>`, "space");
         continue;
       }
       // Safe fallback for unknown command
-      nodes.push(`<mtext>${escapeXml(cmd)}</mtext>`);
+      pushNode(`<mtext>${escapeXml(cmd)}</mtext>`, "text");
       continue;
     }
 
@@ -1426,26 +1772,26 @@ function renderLatexInnerToMathML(raw: string): string {
     if (/[0-9]/.test(ch)) {
       let j = i;
       while (j < s.length && /[0-9.]/.test(s[j])) j++;
-      nodes.push(`<mn>${escapeXml(s.slice(i, j))}</mn>`);
+      pushNode(`<mn>${escapeXml(s.slice(i, j))}</mn>`, "atom");
       i = j;
       continue;
     }
 
     // Variables
     if (/[a-zA-Z]/.test(ch)) {
-      nodes.push(`<mi>${ch}</mi>`);
+      pushNode(`<mi>${ch}</mi>`, "atom");
       i++;
       continue;
     }
 
-    // Operators & punctuation
+    // Operators, delimiters & punctuation — bare delimiters get stretchy="false" so they NEVER blow up next to cases!
     if (ch === "-") {
-      nodes.push("<mo>−</mo>");
+      pushNode("<mo>−</mo>", "op");
       i++;
       continue;
     }
     if (ch === "'") {
-      nodes.push("<mo>ʹ</mo>");
+      pushNode("<mo>ʹ</mo>", "atom");
       i++;
       continue;
     }
@@ -1453,11 +1799,68 @@ function renderLatexInnerToMathML(raw: string): string {
       i++;
       continue;
     }
-    nodes.push(`<mo>${escapeXml(ch)}</mo>`);
+    if ("([".includes(ch)) {
+      pushNode(`<mo stretchy="false">${escapeXml(ch)}</mo>`, "open");
+      i++;
+      continue;
+    }
+    if (")]".includes(ch)) {
+      pushNode(`<mo stretchy="false">${escapeXml(ch)}</mo>`, "close");
+      i++;
+      continue;
+    }
+    if (ch === "|") {
+      pushNode(`<mo stretchy="false">|</mo>`, "op");
+      i++;
+      continue;
+    }
+    if (",;.:!".includes(ch)) {
+      pushNode(`<mo>${escapeXml(ch)}</mo>`, "punct");
+      i++;
+      continue;
+    }
+    pushNode(`<mo>${escapeXml(ch)}</mo>`, "op");
     i++;
   }
 
-  return nodes.join("");
+  // Unwind any unclosed \left cleanly
+  while (stack.length > 1) {
+    const unclosed = stack.pop()!;
+    const openTag = unclosed.openSym ? `<mo stretchy="false">${escapeXml(unclosed.openSym)}</mo>` : "";
+    current().nodes.push(`<mrow>${openTag}${unclosed.nodes.join("")}</mrow>`);
+  }
+
+  return stack[0].nodes.join("");
+}
+
+/**
+ * Splits overly wide single-line multi-part answers like "(a) ...; (b) ...; (c) ...; (d) ..."
+ * into clean lines so neither MathML boxes nor XeLaTeX equations ever overflow horizontally.
+ */
+export function splitWideMultiPartLatex(latex: string, maxSingleLineChars = 76): string[] | null {
+  const trimmed = String(latex || "").trim();
+  if (trimmed.length <= maxSingleLineChars) return null;
+  if (/\\begin\{|\\\\/.test(trimmed)) return null;
+
+  // Split at semicolon/quad boundaries immediately preceding subpart labels (a)-(h)
+  const splitRe = /(?:;\s*(?:\\q?quad\s*)?|\\q?quad\s+)(?=(?:\\text\{)?\([a-h]\))/g;
+  const parts = trimmed.split(splitRe).map(p => p.trim()).filter(Boolean);
+  if (parts.length < 2) return null;
+
+  // Group into balanced lines of <= ~68 raw chars each
+  const lines: string[] = [];
+  let cur = "";
+  for (const part of parts) {
+    const candidate = cur ? `${cur}; \\quad ${part}` : part;
+    if (cur && candidate.length > maxSingleLineChars) {
+      lines.push(cur);
+      cur = part;
+    } else {
+      cur = candidate;
+    }
+  }
+  if (cur) lines.push(cur);
+  return lines.length >= 2 ? lines : null;
 }
 
 function renderLatexEnvironmentToMathML(env: string, body: string): string {
@@ -1492,6 +1895,16 @@ function renderLatexEnvironmentToMathML(env: string, body: string): string {
 export function renderLatexToMathML(latex: string, display = false): string {
   const trimmed = String(latex || "").trim();
   if (!trimmed) return "";
+
+  const wrappedLines = splitWideMultiPartLatex(trimmed, display ? 74 : 62);
+  if (wrappedLines) {
+    const mtrRows = wrappedLines
+      .map(line => `<mtr><mtd style="text-align:left;">${renderLatexInnerToMathML(line)}</mtd></mtr>`)
+      .join("");
+    const displayAttr = display ? ' display="block"' : "";
+    return `<math xmlns="http://www.w3.org/1998/Math/MathML"${displayAttr}><mtable>${mtrRows}</mtable></math>`;
+  }
+
   const inner = renderLatexInnerToMathML(trimmed);
   const displayAttr = display ? ' display="block"' : "";
   return `<math xmlns="http://www.w3.org/1998/Math/MathML"${displayAttr}><mrow>${inner}</mrow></math>`;
@@ -1532,14 +1945,44 @@ export function renderMathProseToHtml(raw: string): string {
 }
 
 function formatSafeProseFragment(text: string): string {
-  let escaped = escapeXml(text.replace(/\\\$/g, "$"));
-  // Inline code `...`
-  escaped = escaped.replace(/`([^`\n]+)`/g, '<code class="tut-code">$1</code>');
-  // Bold **...**
-  escaped = escaped.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-  // Line breaks
-  escaped = escaped.replace(/\n/g, "<br/>");
-  return escaped;
+  // Split around inline code spans first so asterisks/operators inside code stay literal
+  const segments = text.replace(/\\\$/g, "$").split(/(`[^`\n]+`)/g);
+  return segments
+    .map((seg, idx) => {
+      if (idx % 2 === 1 && seg.startsWith("`") && seg.endsWith("`")) {
+        return `<code class="tut-code">${escapeXml(seg.slice(1, -1))}</code>`;
+      }
+      let escaped = escapeXml(seg);
+      // Bold **...**
+      escaped = escaped.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+      // Italic *...* (only word/phrase emphasis, never bare multiplication like 6 * x)
+      escaped = escaped.replace(/(^|[\s([{"'—–-])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?=$|[\s.,;:!?)\]}"'—–-])/g, "$1<em>$2</em>");
+      // Clean ASCII math punctuation in non-code prose/tables
+      escaped = escaped
+        .replace(/(-)?\boo\b/g, (_m, neg) => (neg ? "−∞" : "∞"))
+        .replace(/&gt;=/g, "≥")
+        .replace(/&lt;=/g, "≤")
+        .replace(/\blog_\{([^}]+)\}/g, (_m, base: string) => {
+          const sub = toUnicodeSub(base.trim());
+          return sub ? `log${sub}` : `log_(${base.trim()})`;
+        })
+        .replace(/\blog_([0-9a-zA-Z]+)/g, (_m, base: string) => {
+          const sub = toUnicodeSub(base);
+          return sub ? `log${sub}` : `log_${base}`;
+        })
+        .replace(/([a-zA-Z0-9)])\^\{([^}]+)\}/g, (m, lhs: string, exp: string) => {
+          const sup = toUnicodeSuper(exp.trim());
+          return sup ? `${lhs}${sup}` : m;
+        })
+        .replace(/([a-zA-Z0-9)])\^(-?[0-9]+|[xntk])\b/g, (m, lhs: string, exp: string) => {
+          const sup = toUnicodeSuper(exp);
+          return sup ? `${lhs}${sup}` : m;
+        });
+      // Line breaks
+      escaped = escaped.replace(/\n/g, "<br/>");
+      return escaped;
+    })
+    .join("");
 }
 
 // ---- 7. Offline Self-Check -------------------------------------------------
@@ -1623,8 +2066,44 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   // 3. Zero-JS LaTeX -> MathML Core compiler tests
   const quadFormula = renderLatexToMathML("x = \\dfrac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", true);
   assert.ok(quadFormula.includes("<mfrac>") && quadFormula.includes("<msqrt>") && quadFormula.includes("±"));
-  const prose = renderMathProseToHtml("Since $x \\ge 0$ and $$f(x) = \\frac{1}{x-2}$$ <script>alert(1)</script>");
+  const prose = renderMathProseToHtml("Since $x \\ge 0$ and *decays* with `a*b` and $$f(x) = \\frac{1}{x-2}$$ <script>alert(1)</script>");
   assert.ok(prose.includes("<math") && !prose.includes("<script>"), "XSS tags must be escaped");
+  assert.ok(prose.includes("<em>decays</em>") && prose.includes('<code class="tut-code">a*b</code>'), "Italic markdown must render without touching code spans");
+
+  // Regression tests from real 17-problem Math 22 exam QA:
+  const impliesMl = renderLatexToMathML("x - 5 = 10 \\implies x = 15 \\iff x - 15 = 0", true);
+  assert.ok(impliesMl.includes("⇒") && impliesMl.includes("⇔") && !impliesMl.includes(">implies<"), "\\implies and \\iff must render as arrows, never literal words");
+
+  const bigDelimsMl = renderLatexToMathML("\\frac{1}{2}\\Big(\\log_7(x+49) - \\log_7(y)\\Big) + x\\big(\\ln(2)\\big)", true);
+  assert.ok(!bigDelimsMl.includes(">Big<") && !bigDelimsMl.includes(">big<"), "\\Big and \\big must render as sized delimiters, never literal text");
+
+  const piecewiseMl = renderLatexToMathML("f(x) = \\begin{cases} 2x+9 & \\text{if } x \\le -2 \\\\ -x+3 & \\text{if } x > -2 \\end{cases}", true);
+  assert.ok(piecewiseMl.includes('<mo stretchy="false">(</mo>') && piecewiseMl.includes("if\u00A0</mtext>"), "Bare parens next to cases must not stretch and \\text trailing spaces must be preserved");
+
+  const absCasesMl = renderLatexToMathML("\\sqrt{u^2} = |u| = \\begin{cases} u & \\text{if } u \\ge 0 \\\\ -u & \\text{if } u < 0 \\end{cases}", true);
+  assert.ok(absCasesMl.includes('<mo stretchy="false">|</mo>'), "Bare abs bars next to cases must not stretch to cases height");
+
+  const multiPartAnswer = renderLatexToMathML("\\text{(a) } 5; \\quad \\text{(b) } [-4,-1)\\cup(-1,3); \\quad \\text{(c) } (-3,-1)\\cup[1,5]; \\quad \\text{(d) } (0,-\\frac{5}{2}); \\quad \\text{(e) } (-4,-2),(-1,3); \\quad \\text{(f) } (-2,5)", true);
+  assert.ok(multiPartAnswer.includes("<mtable>") && multiPartAnswer.includes("(f)"), "Wide multi-part answers must auto-wrap into multi-row mtable");
+
+  const piecewiseSvg = renderPlotToSvg({
+    kind: "coordinate",
+    title: "Problem 2: Graph of Piecewise Function y = f(x)",
+    xMin: -5,
+    xMax: 5,
+    yMin: -4,
+    yMax: 6,
+    curves: [
+      { expr: "2*x + 9", label: "f(x) = 2x + 9 on [-4, -2]", domainMin: -4, domainMax: -2 },
+      { expr: "-x + 3", label: "f(x) = -x + 3 on (-2, -1)", domainMin: -2, domainMax: -1 },
+      { expr: "0.5*x - 2.5", label: "f(x) = 0.5x - 2.5 on (-1, 3)", domainMin: -1, domainMax: 3 },
+    ],
+    points: [
+      { x: -1, y: 0.25, label: "(-1, 1/4)" },
+      { x: 0, y: 1, label: "(0, 1)" },
+    ],
+  });
+  assert.ok(piecewiseSvg.includes('y="24"') && piecewiseSvg.includes('y="44.0"'), "SVG title row and legend rows must occupy distinct y coordinates");
 
   console.log("tutorial-math self-check ✓");
 }
