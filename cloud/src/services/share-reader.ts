@@ -20,6 +20,7 @@ import type { DataStore } from "./firebase";
 import { renderWhitePaperStandaloneHTML, normalizeReportStyle } from "./report-html";
 import { sanitizeBrandKit } from "./brand-kit";
 import { getParallaxStoryVariant } from "./parallax-studio";
+import { getTutorialVariant } from "./tutorial-studio";
 
 const DEFAULT_SHARE_TTL_DAYS = 14;
 const MAX_SHARE_TTL_DAYS = 90;
@@ -229,8 +230,36 @@ export function renderShareableReaderHTML(opts: {
   const activeParallaxStory = shareLink.includeParallaxStory !== false
     ? getParallaxStoryVariant(report)
     : undefined;
+  const activeTutorial = shareLink.includeTutorial !== false
+    ? getTutorialVariant(report)
+    : undefined;
 
   const mediaBarParts: string[] = [];
+  if (activeTutorial) {
+    const tutHref = `/r/${encodeURIComponent(shareLink.token)}/tutorial`;
+    const tutPdfHref = activeTutorial.pdfAssetId
+      ? `/r/${encodeURIComponent(shareLink.token)}/tutorial.pdf`
+      : null;
+    const tutMeta = [
+      `${activeTutorial.problemCount} ${activeTutorial.problemCount === 1 ? "problem" : "problems"}`,
+      activeTutorial.plotCount > 0 ? `${activeTutorial.plotCount} ${activeTutorial.plotCount === 1 ? "graph" : "graphs"}` : "",
+      activeTutorial.pageCount ? `${activeTutorial.pageCount}-page PDF` : "",
+      activeTutorial.learnerName ? `For ${activeTutorial.learnerName}` : "",
+    ].filter(Boolean).join(" · ");
+    const tutTitle = activeTutorial.title || report.tutorialTitle || report.title;
+    mediaBarParts.push(`
+      <div class="share-media-card share-story-row">
+        <div>
+          <div class="share-pill share-pill-story" style="background:#EDF4F4;color:#176D73;border-color:#C7D8D9;">STEP-BY-STEP TUTORIAL GUIDE</div>
+          <div class="share-story-title">${escapeHtml(tutTitle)}</div>
+          <div class="share-story-sub">${escapeHtml(tutMeta || "Verified step-by-step coaching guide")}</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <a class="share-cta share-cta-story" style="background:#176D73;" href="${escapeHtml(tutHref)}">Open Tutorial →</a>
+          ${tutPdfHref ? `<a class="share-cta" style="background:#213743;color:#fff;" href="${escapeHtml(tutPdfHref)}">Download PDF</a>` : ""}
+        </div>
+      </div>`);
+  }
   if (activeParallaxStory) {
     const storyHref = `/r/${encodeURIComponent(shareLink.token)}/story`;
     const sceneCount = activeParallaxStory.sceneCount || activeParallaxStory.scenes?.length || 0;

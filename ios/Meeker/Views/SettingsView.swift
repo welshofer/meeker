@@ -803,6 +803,28 @@ private struct SettingsDetail: View {
                     .foregroundStyle(.secondary)
             }
         }
+
+        HStack {
+            Text("Tutorial student")
+            Spacer(minLength: 12)
+            TextField("e.g. Alexander", text: Binding(
+                get: { model.preferences.defaultTutorialLearnerName ?? "" },
+                set: { raw in
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    model.updatePreferences { $0.defaultTutorialLearnerName = trimmed.isEmpty ? nil : trimmed }
+                }
+            ))
+            .multilineTextAlignment(.trailing)
+            .foregroundStyle(.secondary)
+        }
+        Picker("Tutorial mode", selection: Binding(
+            get: { model.preferences.defaultTutorialCoachingMode ?? .tutor },
+            set: { mode in model.updatePreferences { $0.defaultTutorialCoachingMode = mode } }
+        )) {
+            ForEach(TutorialCoachingMode.allCases) { mode in
+                Text(mode.displayName).tag(mode)
+            }
+        }
     }
 
     @ViewBuilder private var notifications: some View {

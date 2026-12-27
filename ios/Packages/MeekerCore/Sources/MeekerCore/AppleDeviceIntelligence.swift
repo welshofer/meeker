@@ -1419,6 +1419,8 @@ public struct ExternalStoreChangeScope: Equatable, Sendable {
         let googleDocVariantCount: Int?
         let parallaxStoryStatus: String?
         let parallaxStoryCount: Int?
+        let tutorialStatus: String?
+        let tutorialCount: Int?
         let fullAudioStatus: WhitePaperAudioStatus?
     }
 
@@ -1457,6 +1459,8 @@ public struct ExternalStoreChangeScope: Equatable, Sendable {
                 googleDocVariantCount: item.googleDocVariantCount,
                 parallaxStoryStatus: item.parallaxStoryStatus,
                 parallaxStoryCount: item.parallaxStoryCount,
+                tutorialStatus: item.tutorialStatus,
+                tutorialCount: item.tutorialCount,
                 fullAudioStatus: item.fullAudioStatus
             )
         }

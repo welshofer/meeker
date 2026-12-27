@@ -1548,6 +1548,107 @@ public struct MeekerAPIClient: Sendable {
         return try await performDataGet(req, defaultErrorMessage: "Could not download parallax story layer")
     }
 
+    // MARK: - Tutorial Studio (AlexTutor-Grade Multimodal Step-by-Step Guides)
+
+    /// Starts (or retrieves a cached) step-by-step Tutorial generation job for a project.
+    public func generateTutorial(
+        reportId: String,
+        style: String? = nil,
+        visualThemeId: String? = nil,
+        learnerName: String? = nil,
+        subject: TutorialSubject? = nil,
+        coachingMode: TutorialCoachingMode? = nil,
+        instructions: String? = nil,
+        forceRegenerate: Bool = false
+    ) async throws -> TutorialGenerateResponse {
+        struct Req: Encodable {
+            let style: String?
+            let visualThemeId: String?
+            let learnerName: String?
+            let subject: String?
+            let coachingMode: String?
+            let instructions: String?
+            let forceRegenerate: Bool
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                style: cleanOptionalString(style),
+                visualThemeId: cleanOptionalString(visualThemeId),
+                learnerName: cleanOptionalString(learnerName),
+                subject: subject?.rawValue,
+                coachingMode: coachingMode?.rawValue,
+                instructions: cleanOptionalString(instructions),
+                forceRegenerate: forceRegenerate
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/tutorial",
+            method: "POST",
+            body: body,
+            timeout: 60
+        )
+        return try await perform(req, as: TutorialGenerateResponse.self)
+    }
+
+    /// Downloads the interactive MathML + SVG Tutorial HTML document for native WKWebView rendering.
+    public func downloadTutorialHTML(
+        reportId: String,
+        variantId: String? = nil,
+        embedded: Bool = true
+    ) async throws -> Data {
+        var queryItems: [String] = ["embedded=\(embedded ? "1" : "0")"]
+        if let cleanVariant = cleanOptionalString(variantId) {
+            queryItems.append("variantId=\(encodeQueryValue(cleanVariant))")
+        }
+        let path = "/api/research/reports/\(encodePathSegment(reportId))/tutorial/html?\(queryItems.joined(separator: "&"))"
+        var req = try makeRequest(path: path, timeout: 60)
+        req.setValue("text/html, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not download tutorial HTML")
+    }
+
+    /// Downloads the publication-grade Cloud-compiled XeLaTeX PDF for a Tutorial variant.
+    public func downloadTutorialPDF(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> Data {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/tutorial/pdf"
+        if let cleanVariant = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(cleanVariant))"
+        }
+        var req = try makeRequest(path: path, timeout: 90)
+        req.setValue("application/pdf, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not download tutorial PDF")
+    }
+
+    /// Downloads a Tutorial cover thumbnail asset (PNG/SVG) for workspace shelf previews.
+    public func downloadTutorialThumbnail(
+        reportId: String,
+        assetId: String
+    ) async throws -> Data {
+        let path = "/api/research/reports/\(encodePathSegment(reportId))/tutorial/thumb/\(encodePathSegment(assetId))"
+        var req = try makeRequest(path: path, timeout: 45)
+        req.setValue("image/*, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not download tutorial thumbnail")
+    }
+
+    /// Uploads a Tutorial PDF (or HTML fallback) directly into the user's "Meeker Tutorials" folder in Google Drive.
+    public func exportTutorialToGoogleDrive(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> TutorialDriveExportResponse {
+        struct Req: Encodable {
+            let variantId: String?
+        }
+        let body = try JSONEncoder().encode(Req(variantId: cleanOptionalString(variantId)))
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/tutorial/drive",
+            method: "POST",
+            body: body,
+            timeout: 90
+        )
+        return try await perform(req, as: TutorialDriveExportResponse.self)
+    }
+
     // MARK: - Unified White Paper Variants & Project Enrichment (v2.8.0)
 
     /// Authors (or retrieves a cached) White Paper variant from a project's unified knowledge base.
@@ -1631,7 +1732,11 @@ public struct MeekerAPIClient: Sendable {
         dataBase64: String? = nil,
         text: String? = nil,
         title: String? = nil,
-        instructions: String? = nil
+        instructions: String? = nil,
+        autoLaunchArtifact: String? = nil,
+        tutorialLearnerName: String? = nil,
+        tutorialSubject: TutorialSubject? = nil,
+        tutorialCoachingMode: TutorialCoachingMode? = nil
     ) async throws -> IngestSourceResponse {
         struct Req: Encodable {
             let kind: String?
@@ -1642,6 +1747,10 @@ public struct MeekerAPIClient: Sendable {
             let text: String?
             let title: String?
             let instructions: String?
+            let autoLaunchArtifact: String?
+            let tutorialLearnerName: String?
+            let tutorialSubject: String?
+            let tutorialCoachingMode: String?
         }
         let nonEmptyText: String? = {
             guard let raw = text, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -1658,7 +1767,11 @@ public struct MeekerAPIClient: Sendable {
                 dataBase64: cleanOptionalString(dataBase64),
                 text: nonEmptyText,
                 title: cleanOptionalString(title),
-                instructions: cleanOptionalString(instructions)
+                instructions: cleanOptionalString(instructions),
+                autoLaunchArtifact: cleanOptionalString(autoLaunchArtifact),
+                tutorialLearnerName: cleanOptionalString(tutorialLearnerName),
+                tutorialSubject: tutorialSubject?.rawValue,
+                tutorialCoachingMode: tutorialCoachingMode?.rawValue
             )
         )
         let req = try makeRequest(

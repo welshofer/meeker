@@ -60,7 +60,7 @@ export interface CaptureAssistantDeps {
   }) => Promise<string>;
 }
 
-const ACTION_OR_PROJECT_RE = /\b(?:remind\s+me|add\s+(?:a\s+)?(?:reminder|task|todo|to-do|event)|schedule\s+(?:a|an|my|the)?|book\s+(?:a|an|my|the)?|put\s+(?:this|that|it)\s+on\s+my\s+calendar|on\s+my\s+(?:calendar|to-?do)|move\s+(?:the\s+)?\w+\s+to\s+\d|reschedule\b|research\b|deep\s+dive\b|write\s+(?:a\s+)?white\s*paper|white\s*paper\b|slide\s*deck|google\s+slides?\b|make\s+(?:\d+\s+|six\s+|ten\s+)?slides\b|create\s+(?:a\s+)?(?:presentation|deck|spreadsheet|google\s+sheet|infographic|video\s+overview|explainer\s+video|parallax\s+story)|look\s+up\b|investigate\b)\b/i;
+const ACTION_OR_PROJECT_RE = /\b(?:remind\s+me|add\s+(?:a\s+)?(?:reminder|task|todo|to-do|event)|schedule\s+(?:a|an|my|the)?|book\s+(?:a|an|my|the)?|put\s+(?:this|that|it)\s+on\s+my\s+calendar|on\s+my\s+(?:calendar|to-?do)|move\s+(?:the\s+)?\w+\s+to\s+\d|reschedule\b|research\b|deep\s+dive\b|write\s+(?:a\s+)?white\s*paper|white\s*paper\b|slide\s*deck|google\s+slides?\b|make\s+(?:\d+\s+|six\s+|ten\s+)?slides\b|create\s+(?:a\s+)?(?:presentation|deck|spreadsheet|google\s+sheet|infographic|video\s+overview|explainer\s+video|parallax\s+story|tutorial|study\s+guide)|tutor\s+these\b|make\s+(?:a\s+)?tutorial\b|look\s+up\b|investigate\b)\b/i;
 
 const VISUAL_GRAPH_RE = /\b(?:graph|chart|plot|visualize|visualise|sketch\s+(?:the\s+)?(?:graph|curve|parabola|function)|draw\s+(?:the\s+)?(?:graph|curve|parabola|function|chart|plot|diagram|picture|image|illustration)|generate\s+(?:an?\s+)?(?:image|picture|photo|illustration|diagram|chart|graph)|create\s+(?:an?\s+)?(?:image|picture|illustration|diagram|chart|graph)|render\s+(?:an?\s+)?(?:image|picture|graph|chart)|turn\s+(?:this|it|that)\s+into\s+(?:manga|anime|cartoon|black\s+and\s+white|sketch|watercolor|pixel\s+art))\b/i;
 
@@ -87,7 +87,7 @@ export function classifyCaptureAssistantIntent(
   if (opts.preferredMode === "math") return "math";
   if (opts.preferredMode === "chat") return "chat";
 
-  const isStudioDeliverable = /\b(?:google\s+slides?|slide\s*deck|white\s*paper|infographic|video\s+overview|spreadsheet|google\s+sheet)\b/i.test(text);
+  const isStudioDeliverable = /\b(?:google\s+slides?|slide\s*deck|white\s*paper|infographic|video\s+overview|spreadsheet|google\s+sheet|tutorial|study\s+guide|tutor\s+these)\b/i.test(text);
   const wantsVisual = !isStudioDeliverable && VISUAL_GRAPH_RE.test(text);
   const wantsMath = MATH_VERB_RE.test(text)
     || MATH_SYMBOL_RE.test(text)

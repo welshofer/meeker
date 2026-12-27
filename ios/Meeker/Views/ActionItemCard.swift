@@ -844,6 +844,8 @@ private struct ResearchLiveProgressBannerView: View {
             return Color(red: 0.78, green: 0.22, blue: 0.44)
         case .parallaxStory:
             return Color(red: 0.44, green: 0.30, blue: 0.86)
+        case .tutorial:
+            return TutorialStudioPalette.teal
         case .audio:
             return MeekerTheme.sage
         }
@@ -946,6 +948,7 @@ private struct DeliverableQuickLaunchPill: View {
     private var tint: Color {
         switch artifact.kind {
         case .whitePaper: return MeekerTheme.amber
+        case .tutorial: return TutorialStudioPalette.teal
         case .video: return Color(red: 0.78, green: 0.22, blue: 0.44)
         case .parallaxStory: return Color(red: 0.44, green: 0.30, blue: 0.86)
         case .audio: return MeekerTheme.sage

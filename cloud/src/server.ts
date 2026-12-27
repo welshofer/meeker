@@ -159,6 +159,15 @@ import {
   renderParallaxStoryHTML,
 } from "./services/parallax-studio";
 import {
+  briefTutorialReportIdForItem,
+  cleanLearnerName,
+  exportTutorialPdfToGoogleDrive,
+  generateTutorialForReport,
+  getAllowedTutorialAssetIds,
+  getTutorialVariant,
+  renderStoredTutorialHtml,
+} from "./services/tutorial-studio";
+import {
   SourceIngestionError,
   attachUserSourceToReport,
   deleteUserSourceFromReport,
@@ -791,6 +800,94 @@ app.get("/r/:token/story", shareReaderRateLimit, asyncHandler(async (req, res) =
   } catch (err: any) {
     console.warn("[share-reader] 2.5D story render failed:", err?.message || err);
     res.status(500).send("Could not render shared 2.5D story.");
+  }
+}));
+
+app.get("/r/:token/tutorial", shareReaderRateLimit, asyncHandler(async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).send("Shared tutorial not found or link expired.");
+    return;
+  }
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || shareLink.includeTutorial === false) {
+      res.status(404).send("This shared tutorial link has expired or been revoked.");
+      return;
+    }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    if (!report || report.status !== "completed") {
+      res.status(404).send("Shared tutorial is no longer available.");
+      return;
+    }
+    const nonce = crypto.randomBytes(16).toString("base64");
+    const rendered = await renderStoredTutorialHtml({
+      store,
+      userId: shareLink.userId,
+      report,
+      cspNonce: nonce,
+      pdfDownloadUrl: `/r/${encodeURIComponent(token)}/tutorial.pdf`,
+    });
+    if (!rendered) {
+      res.status(404).send("Tutorial is not available for this report.");
+      return;
+    }
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader(
+      "Content-Security-Policy",
+      `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+    );
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    res.status(200).send(rendered.html);
+  } catch (err: any) {
+    console.warn("[share-reader] Tutorial render failed:", err?.message || err);
+    res.status(500).send("Could not render shared tutorial.");
+  }
+}));
+
+app.get("/r/:token/tutorial.pdf", shareReaderRateLimit, asyncHandler(async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).end();
+    return;
+  }
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || shareLink.includeTutorial === false) {
+      res.status(404).end();
+      return;
+    }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    if (!report || report.status !== "completed") {
+      res.status(404).end();
+      return;
+    }
+    const variant = getTutorialVariant(report);
+    if (!variant?.pdfAssetId) {
+      res.status(404).send("Compiled PDF is not available for this tutorial.");
+      return;
+    }
+    const descriptor = await store.openWhitePaperAssetStream(shareLink.userId, shareLink.reportId, variant.pdfAssetId);
+    if (!descriptor || !descriptor.byteSize) {
+      res.status(404).end();
+      return;
+    }
+    await streamAssetDescriptor(req, res, descriptor, {
+      defaultMimeType: "application/pdf",
+      cacheControl: "private, no-store",
+      disposition: "inline",
+      extraHeaders: {
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "X-Robots-Tag": "noindex, nofollow",
+      },
+    });
+  } catch (err: any) {
+    console.warn("[share-reader] Tutorial PDF stream failed:", err?.message || err);
+    res.status(500).end();
   }
 }));
 
@@ -2655,6 +2752,250 @@ api.get("/research/reports/:reportId/story/layer/:assetId", asyncHandler(async (
   });
 }));
 
+// ---- Tutorial Studio (AlexTutor-Grade Multimodal Step-by-Step Guides) ------
+
+const TutorialJobSchema = z.object({
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
+  visualThemeId: z.string().max(64).optional(),
+  visualTheme: z.string().max(64).optional(),
+  learnerName: z.string().max(64).optional(),
+  subject: z.enum(["auto", "math", "stem", "coding", "humanities"]).optional(),
+  coachingMode: z.enum(["tutor", "self_study"]).optional(),
+  instructions: z.string().max(1_500).optional(),
+  forceRegenerate: z.boolean().optional(),
+  force: z.boolean().optional(),
+  fallbackReport: FallbackWhitePaperSchema.optional(),
+});
+
+api.post("/research/reports/:reportId/tutorial", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(TutorialJobSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const existing = await store.getWhitePaperReport(userId, reportId);
+    if (!existing && data.fallbackReport) {
+      const now = new Date().toISOString();
+      const fb = data.fallbackReport;
+      const words = fb.wordCount || Math.max(1, fb.markdown.trim().split(/\s+/).filter(Boolean).length);
+      await store.upsertWhitePaperReport({
+        id: reportId,
+        userId,
+        actionItemId: fb.actionItemId || "",
+        query: fb.query || fb.title,
+        title: fb.title,
+        subtitle: fb.subtitle,
+        abstract: fb.abstract || fb.title,
+        keyMetrics: fb.keyMetrics,
+        markdown: fb.markdown,
+        sources: fb.sources || [],
+        assets: [],
+        style: fb.style || data.style || "academic",
+        engine: "tutorial-fallback",
+        status: "completed",
+        stageLabel: "Complete",
+        progressPercent: 100,
+        wordCount: words,
+        estimatedReadMinutes: fb.estimatedReadMinutes || Math.max(1, Math.round(words / 220)),
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    const result = await generateTutorialForReport({
+      store,
+      userId,
+      reportId,
+      style: data.style,
+      visualThemeId: data.visualThemeId || data.visualTheme,
+      learnerName: data.learnerName,
+      subject: data.subject,
+      coachingMode: data.coachingMode,
+      instructions: data.instructions,
+      forceRegenerate: data.forceRegenerate ?? data.force,
+      googleAccessToken: googleAccessToken && googleAccessToken !== "sandbox" ? googleAccessToken : undefined,
+    });
+    const httpStatus = result.cached || result.status === "completed" ? 200 : 202;
+    res.status(httpStatus).json({
+      ok: true,
+      report: result.report,
+      status: result.status,
+      variantId: result.variantId,
+      cached: Boolean(result.cached),
+    });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not start Tutorial Studio");
+    console.warn(`[tutorial-studio] Failed for ${reportId} (user=${userId}):`, msg);
+    const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
+    res.status(status).json({ error: msg });
+  }
+}));
+
+api.get("/research/reports/:reportId/tutorial/html", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const embeddedIOS = req.query.embedded === "1" || req.query.embedded === "true";
+
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "White paper report not found" });
+    return;
+  }
+  const nonce = crypto.randomBytes(16).toString("base64");
+  const rendered = await renderStoredTutorialHtml({
+    store,
+    userId,
+    report,
+    variantId,
+    cspNonce: nonce,
+    embeddedIOS,
+    pdfDownloadUrl: `/api/research/reports/${encodeURIComponent(reportId)}/tutorial/pdf${variantId ? `?variantId=${encodeURIComponent(variantId)}` : ""}`,
+  });
+  if (!rendered) {
+    res.status(404).json({ error: "Tutorial has not been generated for this report" });
+    return;
+  }
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader(
+    "Content-Security-Policy",
+    `default-src 'none'; img-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+  );
+  res.status(200).send(rendered.html);
+}));
+
+api.get("/research/reports/:reportId/tutorial/pdf", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Research report not found" });
+    return;
+  }
+  const variant = getTutorialVariant(report, variantId);
+  if (!variant?.pdfAssetId) {
+    res.status(404).json({ error: "Compiled PDF is not available for this tutorial" });
+    return;
+  }
+  const descriptor = await store.openWhitePaperAssetStream(userId, reportId, variant.pdfAssetId);
+  if (!descriptor || !descriptor.byteSize) {
+    res.status(404).json({ error: "Tutorial PDF asset not found" });
+    return;
+  }
+  const wantDownload = req.query.download === "1" || req.query.download === "true";
+  await streamAssetDescriptor(req, res, descriptor, {
+    defaultMimeType: "application/pdf",
+    cacheControl: "private, max-age=604800, immutable",
+    disposition: wantDownload ? "attachment" : "inline",
+    extraHeaders: { "X-Content-Type-Options": "nosniff" },
+  });
+}));
+
+api.get("/research/reports/:reportId/tutorial/tex", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Research report not found" });
+    return;
+  }
+  const variant = getTutorialVariant(report, variantId);
+  if (!variant?.texAssetId) {
+    res.status(404).json({ error: "LaTeX source is not available for this tutorial" });
+    return;
+  }
+  const descriptor = await store.openWhitePaperAssetStream(userId, reportId, variant.texAssetId);
+  if (!descriptor || !descriptor.byteSize) {
+    res.status(404).json({ error: "Tutorial LaTeX asset not found" });
+    return;
+  }
+  await streamAssetDescriptor(req, res, descriptor, {
+    defaultMimeType: "text/plain; charset=utf-8",
+    cacheControl: "private, max-age=604800, immutable",
+    disposition: "attachment",
+    extraHeaders: { "X-Content-Type-Options": "nosniff" },
+  });
+}));
+
+api.get("/research/reports/:reportId/tutorial/thumb/:assetId", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const rawAssetId = String(req.params.assetId || "").trim();
+  const assetId = safeSeg(rawAssetId, "");
+  if (!assetId || assetId !== rawAssetId) {
+    res.status(404).json({ error: "Tutorial asset not found" });
+    return;
+  }
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Research report not found" });
+    return;
+  }
+  const allowed = new Set<string>();
+  for (const v of report.tutorialVariants || []) {
+    for (const id of getAllowedTutorialAssetIds(v)) allowed.add(id);
+  }
+  if (!allowed.has(assetId)) {
+    res.status(404).json({ error: "Tutorial asset not found" });
+    return;
+  }
+  const descriptor = await store.openWhitePaperAssetStream(userId, reportId, assetId);
+  if (!descriptor || !descriptor.byteSize) {
+    res.status(404).json({ error: "Tutorial asset not ready" });
+    return;
+  }
+  await streamAssetDescriptor(req, res, descriptor, {
+    defaultMimeType: "image/png",
+    cacheControl: "private, max-age=604800, immutable",
+    disposition: "inline",
+    extraHeaders: { "X-Content-Type-Options": "nosniff" },
+  });
+}));
+
+const ExportTutorialDriveSchema = z.object({
+  variantId: z.string().max(64).optional(),
+  accessToken: z.string().min(10).optional(),
+});
+
+api.post("/research/reports/:reportId/tutorial/drive", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(ExportTutorialDriveSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const token = data.accessToken || googleAccessToken;
+  if (!token || token === "sandbox") {
+    res.status(401).json({
+      error: "Connect your Google account in Meeker Settings to save Tutorials to Google Drive.",
+      code: "GOOGLE_AUTH_REQUIRED",
+    });
+    return;
+  }
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const out = await exportTutorialPdfToGoogleDrive({
+      store,
+      userId,
+      reportId,
+      variantId: data.variantId,
+      googleAccessToken: token,
+    });
+    res.status(200).json({ ok: true, ...out });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not save tutorial to Google Drive");
+    const status = /not found|not been generated/i.test(msg) ? 404 : 500;
+    res.status(status).json({ error: msg });
+  }
+}));
+
 // ---- Bring Your Own Sources (BYOS: URL, YouTube, PDF, Image, Text) ---------
 
 const IngestSourceSchema = z.object({
@@ -2666,8 +3007,11 @@ const IngestSourceSchema = z.object({
   text: z.string().max(120_000).optional(),
   title: z.string().max(300).optional(),
   instructions: z.string().max(1_500).optional(),
-  autoLaunchArtifact: z.enum(["research", "whitepaper", "slides", "sheet", "infographic", "video", "parallax_story", "audio"]).optional(),
+  autoLaunchArtifact: z.enum(["research", "whitepaper", "slides", "sheet", "infographic", "video", "parallax_story", "tutorial", "audio"]).optional(),
   visualThemeId: z.string().max(64).optional(),
+  tutorialLearnerName: z.string().max(64).optional(),
+  tutorialSubject: z.enum(["auto", "math", "stem", "coding", "humanities"]).optional(),
+  tutorialCoachingMode: z.enum(["tutor", "self_study"]).optional(),
 });
 
 api.post("/sources/ingest", aiRateLimit, asyncHandler(async (req, res) => {
@@ -3718,6 +4062,59 @@ async function executeActionItemRecordImpl(
         return await store.getActionItem(item.userId, item.id);
       }
 
+      if (effectiveArtifact === "tutorial" && (!item.tutorialStatus || item.tutorialStatus === "failed" || isRetry)) {
+        const prefs = await store.getPreferences(item.userId).catch(() => null);
+        const reportId = item.whitePaperId || briefTutorialReportIdForItem(item.id);
+        let targetReport = await store.getWhitePaperReport(item.userId, reportId).catch(() => null);
+        if (!targetReport) {
+          const markdown = [
+            `# ${item.title}`,
+            item.notes ? `## Notes\n${item.notes}` : "",
+            item.detailedAnswer || item.condensedAnswer || "",
+          ].filter(Boolean).join("\n\n").padEnd(32, " ");
+          const words = Math.max(1, markdown.trim().split(/\s+/).filter(Boolean).length);
+          const nowIso = new Date().toISOString();
+          targetReport = await store.upsertWhitePaperReport({
+            id: reportId,
+            userId: item.userId,
+            actionItemId: item.id,
+            query: item.title,
+            title: item.title,
+            abstract: item.condensedAnswer || item.notes || item.title,
+            markdown,
+            sources: item.sources || [],
+            assets: [],
+            style: prefs?.reportStyle || "academic",
+            engine: "tutorial-grounded",
+            status: "completed",
+            stageLabel: "Complete",
+            progressPercent: 100,
+            wordCount: words,
+            estimatedReadMinutes: Math.max(1, Math.round(words / 220)),
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+          await store.updateActionItem(item.userId, item.id, {
+            status: "completed",
+            whitePaperId: reportId,
+            error: undefined,
+          });
+        }
+        await generateTutorialForReport({
+          store,
+          userId: item.userId,
+          reportId: targetReport.id,
+          style: prefs?.reportStyle,
+          visualThemeId: prefs?.defaultTutorialThemeId,
+          learnerName: prefs?.defaultTutorialLearnerName,
+          coachingMode: prefs?.defaultTutorialCoachingMode,
+          instructions: item.deliverableInstructions || item.notes || undefined,
+          forceRegenerate: isRetry || item.tutorialStatus === "failed",
+          googleAccessToken: !isSandbox ? googleAccessToken : undefined,
+        });
+        return await store.getActionItem(item.userId, item.id);
+      }
+
       if (effectiveArtifact === "whitepaper" && (!item.whitePaperId || isRetry)) {
         const prefs = await store.getPreferences(item.userId).catch(() => null);
         const started = await startWhitePaperJob({
@@ -4071,7 +4468,7 @@ api.get("/actions/:id", asyncHandler(async (req, res) => {
 }));
 
 const RequestedArtifactSchema = z.enum([
-  "research", "whitepaper", "slides", "sheet", "infographic", "video", "parallax_story",
+  "research", "whitepaper", "slides", "sheet", "infographic", "video", "parallax_story", "tutorial",
 ]);
 
 // Manual entries and Siri Quick Add bypass the Capture pipeline. Give them a
@@ -4583,6 +4980,9 @@ const PreferencesPatchSchema = z.object({
   defaultVideoMode: z.enum(["explainer", "parallax", "cinematic"]).optional(),
   defaultVideoAspectRatio: z.enum(["landscape", "portrait"]).optional(),
   defaultVideoBurnCaptions: z.boolean().optional(),
+  defaultTutorialLearnerName: z.string().max(64).nullable().optional(),
+  defaultTutorialCoachingMode: z.enum(["tutor", "self_study"]).optional(),
+  defaultTutorialThemeId: z.string().max(64).nullable().optional(),
   timeZone: z
     .string()
     .min(1)
@@ -4601,6 +5001,8 @@ api.put("/preferences", asyncHandler(async (req, res) => {
     defaultSlidesThemeId: rawSlidesTheme,
     defaultDocThemeId: rawDocTheme,
     defaultVideoThemeId: rawVideoTheme,
+    defaultTutorialThemeId: rawTutorialTheme,
+    defaultTutorialLearnerName: rawTutorialLearner,
     ...rest
   } = data;
   const sanitizedPatch = {
@@ -4610,6 +5012,8 @@ api.put("/preferences", asyncHandler(async (req, res) => {
     ...(rawSlidesTheme !== undefined ? { defaultSlidesThemeId: rawSlidesTheme ? normalizeVisualThemeId(rawSlidesTheme) : undefined } : {}),
     ...(rawDocTheme !== undefined ? { defaultDocThemeId: rawDocTheme ? normalizeVisualThemeId(rawDocTheme) : undefined } : {}),
     ...(rawVideoTheme !== undefined ? { defaultVideoThemeId: rawVideoTheme ? normalizeVisualThemeId(rawVideoTheme) : undefined } : {}),
+    ...(rawTutorialTheme !== undefined ? { defaultTutorialThemeId: rawTutorialTheme ? normalizeVisualThemeId(rawTutorialTheme) : undefined } : {}),
+    ...(rawTutorialLearner !== undefined ? { defaultTutorialLearnerName: rawTutorialLearner ? cleanLearnerName(rawTutorialLearner) : undefined } : {}),
   };
   const updated = await store.updatePreferences(userId, sanitizedPatch);
   // Propagate morning briefing schedule updates to all registered user push devices

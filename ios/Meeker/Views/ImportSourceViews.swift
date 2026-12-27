@@ -31,6 +31,7 @@ private enum ImportSourceMode: String, CaseIterable, Identifiable {
 
 private enum PostImportStudioAction: String, CaseIterable, Identifiable {
     case importOnly
+    case tutorial
     case video
     case parallaxStory = "parallax_story"
     case infographic
@@ -43,6 +44,7 @@ private enum PostImportStudioAction: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .importOnly: return "Brief only"
+        case .tutorial: return "Tutorial"
         case .video: return "Video"
         case .parallaxStory: return "Interactive story"
         case .infographic: return "Infographic"
@@ -55,6 +57,7 @@ private enum PostImportStudioAction: String, CaseIterable, Identifiable {
     var iconName: String {
         switch self {
         case .importOnly: return "tray.and.arrow.down.fill"
+        case .tutorial: return "graduationcap.fill"
         case .video: return "film.stack.fill"
         case .parallaxStory: return "square.3.layers.3d.top.filled"
         case .infographic: return "rectangle.3.group.fill"
@@ -840,6 +843,16 @@ struct ImportSourceSheet: View {
                 switch action {
                 case .importOnly:
                     return
+                case .tutorial:
+                    await model.generateTutorial(
+                        for: report.id,
+                        style: ReportStyle.academic.rawValue,
+                        visualThemeId: model.preferences.defaultTutorialThemeId,
+                        learnerName: model.preferences.defaultTutorialLearnerName,
+                        subject: .auto,
+                        coachingMode: model.preferences.defaultTutorialCoachingMode,
+                        forceRegenerate: false
+                    )
                 case .video:
                     _ = try await model.startVideo(for: item)
                 case .parallaxStory:
@@ -1201,11 +1214,11 @@ private struct PageComposer: View {
                     if let message { Text(message).foregroundStyle(.secondary) }
                 } footer: {
                     if available == 0 {
-                        Text("All eight pages are in use. Remove a page to add another.")
+                        Text("All \(PageDocument.limit) pages are in use. Remove a page to add another.")
                     } else if replacing {
                         Text("Your current file stays selected until you tap Replace File.")
                     } else {
-                        Text("Choose up to eight pages in reading order. Review them here before importing.")
+                        Text("Choose up to \(PageDocument.limit) pages in reading order. Review them here before importing.")
                     }
                 }
 
