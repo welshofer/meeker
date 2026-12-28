@@ -1795,6 +1795,78 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: TutorialDiagramRegenerateResponse.self)
     }
 
+    /// Generates a condensed 2-column US Letter Exam Cram Sheet PDF across tutorials in a project or subject.
+    public func generateTutorialExamCramSheet(
+        reportId: String,
+        scope: String = "project",
+        learnerName: String? = nil,
+        visualThemeId: String? = nil
+    ) async throws -> TutorialGenerateResponse {
+        struct Req: Encodable {
+            let scope: String
+            let learnerName: String?
+            let visualThemeId: String?
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                scope: scope,
+                learnerName: cleanOptionalString(learnerName),
+                visualThemeId: cleanOptionalString(visualThemeId)
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/tutorial/cram-sheet",
+            method: "POST",
+            body: body,
+            timeout: 60
+        )
+        return try await perform(req, as: TutorialGenerateResponse.self)
+    }
+
+    /// Generates or fetches metadata for a Tutorial Commute Audio Review walkthrough.
+    public func generateTutorialAudioWalkthrough(
+        reportId: String,
+        variantId: String? = nil,
+        focusWeakSpots: Bool = true,
+        voiceName: String? = nil,
+        forceRegenerate: Bool = false
+    ) async throws -> TutorialAudioWalkthroughResponse {
+        struct Req: Encodable {
+            let variantId: String?
+            let focusWeakSpots: Bool
+            let voiceName: String?
+            let forceRegenerate: Bool
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                variantId: cleanOptionalString(variantId),
+                focusWeakSpots: focusWeakSpots,
+                voiceName: cleanOptionalString(voiceName),
+                forceRegenerate: forceRegenerate
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/tutorial/audio",
+            method: "POST",
+            body: body,
+            timeout: 180
+        )
+        return try await perform(req, as: TutorialAudioWalkthroughResponse.self)
+    }
+
+    /// Downloads the cached Commute Audio Review file (.m4a/.wav) for a Tutorial variant.
+    public func downloadTutorialAudioWalkthrough(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> Data {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/tutorial/audio"
+        if let vid = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(vid))"
+        }
+        let req = try makeRequest(path: path, method: "GET", timeout: 120)
+        return try await performDataGet(req, defaultErrorMessage: "Could not download Tutorial Commute Audio")
+    }
+
     /// Runs live grounded step coaching or handwritten scratch-work photo diagnosis against the verified solution.
     public func coachTutorialProblem(
         reportId: String,

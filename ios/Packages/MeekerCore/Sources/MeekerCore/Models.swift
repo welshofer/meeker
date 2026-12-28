@@ -1511,6 +1511,10 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
     public let isPracticeSet: Bool?
     public let isWeakSpotDrill: Bool?
     public let drillSourceSummary: String?
+    public let isCramSheet: Bool?
+    public let cramSourceCount: Int?
+    public let audioWalkthroughAssetId: String?
+    public let audioWalkthroughDurationSeconds: Int?
     public let sourceVariantId: String?
     public let createdAt: String
 
@@ -1546,6 +1550,10 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
         isPracticeSet: Bool? = nil,
         isWeakSpotDrill: Bool? = nil,
         drillSourceSummary: String? = nil,
+        isCramSheet: Bool? = nil,
+        cramSourceCount: Int? = nil,
+        audioWalkthroughAssetId: String? = nil,
+        audioWalkthroughDurationSeconds: Int? = nil,
         sourceVariantId: String? = nil,
         createdAt: String = DateFormatting.isoString()
     ) {
@@ -1580,6 +1588,10 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
         self.isPracticeSet = isPracticeSet
         self.isWeakSpotDrill = isWeakSpotDrill
         self.drillSourceSummary = drillSourceSummary
+        self.isCramSheet = isCramSheet
+        self.cramSourceCount = cramSourceCount
+        self.audioWalkthroughAssetId = audioWalkthroughAssetId
+        self.audioWalkthroughDurationSeconds = audioWalkthroughDurationSeconds
         self.sourceVariantId = sourceVariantId
         self.createdAt = createdAt
     }
@@ -1590,7 +1602,9 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
         case problemCount, plotCount, pageCount, verifiedMath, mathQa, visualQa, pdfEngine
         case pdfAssetId, worksheetPdfAssetId, worksheetTexAssetId, worksheetPageCount, worksheetDriveUrl
         case htmlAssetId, texAssetId, jsonAssetId, thumbnailAssetId
-        case driveUrl, byteSize, problemProgress, isPracticeSet, isWeakSpotDrill, drillSourceSummary, sourceVariantId, createdAt
+        case driveUrl, byteSize, problemProgress, isPracticeSet, isWeakSpotDrill, drillSourceSummary
+        case isCramSheet, cramSourceCount, audioWalkthroughAssetId, audioWalkthroughDurationSeconds
+        case sourceVariantId, createdAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -1633,6 +1647,10 @@ public struct TutorialVariant: Codable, Identifiable, Sendable, Hashable {
         self.isPracticeSet = try? c.decodeIfPresent(Bool.self, forKey: .isPracticeSet)
         self.isWeakSpotDrill = try? c.decodeIfPresent(Bool.self, forKey: .isWeakSpotDrill)
         self.drillSourceSummary = try? c.decodeIfPresent(String.self, forKey: .drillSourceSummary)
+        self.isCramSheet = try? c.decodeIfPresent(Bool.self, forKey: .isCramSheet)
+        self.cramSourceCount = try? c.decodeIfPresent(Int.self, forKey: .cramSourceCount)
+        self.audioWalkthroughAssetId = try? c.decodeIfPresent(String.self, forKey: .audioWalkthroughAssetId)
+        self.audioWalkthroughDurationSeconds = try? c.decodeIfPresent(Int.self, forKey: .audioWalkthroughDurationSeconds)
         self.sourceVariantId = try? c.decodeIfPresent(String.self, forKey: .sourceVariantId)
         let rawCreated = (try? c.decodeIfPresent(String.self, forKey: .createdAt))?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.createdAt = (rawCreated?.isEmpty == false) ? rawCreated! : DateFormatting.isoString()
@@ -1763,6 +1781,93 @@ public struct TutorialDiagramRegenerateResponse: Codable, Sendable {
     public let report: WhitePaperReport
     public let variant: TutorialVariant
     public let diagram: TutorialDiagramQaEntry
+}
+
+public struct TutorialAudioWalkthroughResponse: Codable, Sendable {
+    public let report: WhitePaperReport
+    public let variant: TutorialVariant
+    public let assetId: String
+    public let mimeType: String
+    public let durationSeconds: Int
+    public let cached: Bool
+}
+
+public struct ProjectTutorialMasterySnapshot: Sendable, Hashable {
+    public let tutorialCount: Int
+    public let totalProblems: Int
+    public let mastered: Int
+    public let revisit: Int
+    public let stuck: Int
+    public let unreviewed: Int
+    public let hasCramSheet: Bool
+    public let primarySubject: TutorialSubject
+    public let learnerName: String?
+    public let latestVariantId: String?
+
+    public var weakSpotCount: Int { revisit + stuck }
+    public var readinessPercent: Int {
+        guard totalProblems > 0 else { return 0 }
+        return Int((Double(mastered) / Double(totalProblems) * 100.0).rounded())
+    }
+}
+
+public struct LiveTutorialContext: Codable, Sendable, Hashable {
+    public let reportId: String
+    public let variantId: String?
+    public let problemId: String?
+    public let tutorialTitle: String
+    public let problemLabel: String?
+    public let problemTitle: String?
+    public let autoStartCamera: Bool
+
+    public init(
+        reportId: String,
+        variantId: String? = nil,
+        problemId: String? = nil,
+        tutorialTitle: String,
+        problemLabel: String? = nil,
+        problemTitle: String? = nil,
+        autoStartCamera: Bool = true
+    ) {
+        self.reportId = reportId
+        self.variantId = variantId
+        self.problemId = problemId
+        self.tutorialTitle = tutorialTitle
+        self.problemLabel = problemLabel
+        self.problemTitle = problemTitle
+        self.autoStartCamera = autoStartCamera
+    }
+}
+
+public struct LiveTutorialFocusUpdate: Sendable, Hashable {
+    public let reportId: String
+    public let variantId: String
+    public let problemId: String
+    public let numberLabel: String
+    public let shortTitle: String
+    public let topicTag: String
+    public let status: TutorialProblemMasteryStatus
+    public let note: String?
+
+    public init(
+        reportId: String,
+        variantId: String,
+        problemId: String,
+        numberLabel: String,
+        shortTitle: String,
+        topicTag: String,
+        status: TutorialProblemMasteryStatus,
+        note: String? = nil
+    ) {
+        self.reportId = reportId
+        self.variantId = variantId
+        self.problemId = problemId
+        self.numberLabel = numberLabel
+        self.shortTitle = shortTitle
+        self.topicTag = topicTag
+        self.status = status
+        self.note = note
+    }
 }
 
 public struct TutorialGuideOutlineResponse: Codable, Sendable {
@@ -3973,6 +4078,46 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         }
     }
 
+    public func tutorialMasterySnapshot() -> ProjectTutorialMasterySnapshot? {
+        let all = tutorialVariants ?? []
+        guard !all.isEmpty else { return nil }
+        let studyVariants = all.filter { $0.isCramSheet != true }
+        let hasCram = all.contains { $0.isCramSheet == true }
+        guard !studyVariants.isEmpty else { return nil }
+
+        var totalProblems = 0
+        var mastered = 0
+        var revisit = 0
+        var stuck = 0
+
+        for variant in studyVariants {
+            let count = max(variant.problemCount, variant.problemProgress?.count ?? 0)
+            totalProblems += count
+            for entry in (variant.problemProgress ?? [:]).values {
+                switch entry.status {
+                case .mastered: mastered += 1
+                case .revisit: revisit += 1
+                case .stuck: stuck += 1
+                case .unreviewed: break
+                }
+            }
+        }
+        let unreviewed = max(0, totalProblems - mastered - revisit - stuck)
+        let primary = studyVariants.last ?? all.last
+        return ProjectTutorialMasterySnapshot(
+            tutorialCount: studyVariants.count,
+            totalProblems: totalProblems,
+            mastered: mastered,
+            revisit: revisit,
+            stuck: stuck,
+            unreviewed: unreviewed,
+            hasCramSheet: hasCram,
+            primarySubject: primary?.parsedSubject ?? .math,
+            learnerName: primary?.learnerName,
+            latestVariantId: primary?.id
+        )
+    }
+
     public func unifiedArtifacts() -> [UnifiedArtifactDescriptor] {
         var items: [UnifiedArtifactDescriptor] = []
 
@@ -4032,7 +4177,11 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
             let resolvedTitle = trimmedTitle.isEmpty ? title : trimmedTitle
             let probLabel = v.problemCount == 1 ? "1 problem" : "\(v.problemCount) problems"
             let badge: String
-            if let pages = v.pageCount, pages > 0 {
+            if v.isCramSheet == true {
+                badge = v.pageCount.map { "\($0)p Cram" } ?? "Cram Sheet"
+            } else if v.isWeakSpotDrill == true {
+                badge = v.pageCount.map { "\($0)p Drill" } ?? "Weak-Spot Drill"
+            } else if let pages = v.pageCount, pages > 0 {
                 badge = "\(pages)p PDF"
             } else if v.problemCount > 0 {
                 badge = "\(v.problemCount) prob"

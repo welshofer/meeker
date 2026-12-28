@@ -2870,6 +2870,10 @@ private struct WorkspaceBriefTabView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         ProjectStudyButton(snapshot: snapshot)
 
+                        if let reportId = snapshot.reportId {
+                            WorkspaceCourseMasteryCard(reportId: reportId, projectTitle: snapshot.title)
+                        }
+
                         if !snapshot.keyMetrics.isEmpty {
                             WorkspaceKeyMetricsGrid(metrics: snapshot.keyMetrics, adaptiveWide: false)
                         }
@@ -2944,6 +2948,10 @@ private struct WorkspaceBriefTabView: View {
                     statusAndErrors
 
                     ProjectStudyButton(snapshot: snapshot)
+
+                    if let reportId = snapshot.reportId {
+                        WorkspaceCourseMasteryCard(reportId: reportId, projectTitle: snapshot.title)
+                    }
 
                     takeawaysSection
 
@@ -3823,6 +3831,10 @@ private struct WorkspaceArtifactsTabView: View {
 
                 if let errorBanner, !errorBanner.isEmpty {
                     WorkspaceInlineErrorBanner(message: errorBanner)
+                }
+
+                if let reportId = snapshot.reportId {
+                    WorkspaceCourseMasteryCard(reportId: reportId, projectTitle: snapshot.title)
                 }
 
                 ForEach(failedKinds) { kind in
@@ -5524,6 +5536,25 @@ private struct WorkspaceShareSheet: View {
                             Text("Expires \(String(expires.prefix(10)))")
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
+                        }
+
+                        if appModel?.whitePaperReports[reportId]?.tutorialMasterySnapshot() != nil {
+                            Button {
+                                let base = shareURL.absoluteString.hasSuffix("/")
+                                    ? String(shareURL.absoluteString.dropLast())
+                                    : shareURL.absoluteString
+                                UIPasteboard.general.string = "\(base)/tutorial?mode=student"
+                                MeekerHaptics.actionApproved()
+                                appModel?.showToast("Spoiler-Free Student Study Link copied!")
+                            } label: {
+                                Label("Copy Student Study Portal Link (Spoiler-Free)", systemImage: "person.badge.shield.checkmark.fill")
+                                    .font(.caption.weight(.bold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(TutorialStudioPalette.teal.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                    .foregroundStyle(TutorialStudioPalette.teal)
+                            }
+                            .buttonStyle(.plain)
                         }
 
                         HStack(spacing: 8) {

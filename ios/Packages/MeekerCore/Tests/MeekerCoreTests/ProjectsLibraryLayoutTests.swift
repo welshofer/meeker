@@ -120,4 +120,73 @@ struct ProjectsLibraryLayoutTests {
         let priorYearText = DateFormatting.compactRelativeDate("2025-11-04T10:00:00Z", now: now, calendar: cal, locale: locale)
         #expect(priorYearText == "Nov 4, 2025")
     }
+
+    @Test func tutorialMasterySnapshotAggregatesProgressAndExcludesCramSheets() {
+        let nowISO = "2026-12-27T12:00:00Z"
+        let tut1 = TutorialVariant(
+            id: "tut_1",
+            title: "Homework 1",
+            learnerName: "Alex",
+            subject: "math",
+            problemCount: 4,
+            problemProgress: [
+                "p1": TutorialProblemProgressEntry(status: .mastered, updatedAt: nowISO),
+                "p2": TutorialProblemProgressEntry(status: .mastered, updatedAt: nowISO),
+                "p3": TutorialProblemProgressEntry(status: .revisit, updatedAt: nowISO),
+                "p4": TutorialProblemProgressEntry(status: .stuck, updatedAt: nowISO),
+            ]
+        )
+        let tut2 = TutorialVariant(
+            id: "tut_2",
+            title: "Sample Exam",
+            learnerName: "Alex",
+            subject: "math",
+            problemCount: 2,
+            problemProgress: [
+                "p1": TutorialProblemProgressEntry(status: .mastered, updatedAt: nowISO),
+            ]
+        )
+        let cram = TutorialVariant(
+            id: "cram_1",
+            title: "Exam Cram Sheet",
+            subject: "math",
+            problemCount: 12,
+            isCramSheet: true,
+            cramSourceCount: 2
+        )
+        let report = WhitePaperReport(
+            id: "wp_math",
+            userId: "u1",
+            actionItemId: "act1",
+            query: "Math 22",
+            title: "Math 22",
+            abstract: "Course hub",
+            markdown: "# Math 22",
+            sources: [],
+            assets: [],
+            style: .academic,
+            engine: "tutorial-standalone",
+            status: .completed,
+            stageLabel: "Complete",
+            progressPercent: 100,
+            wordCount: 50,
+            estimatedReadMinutes: 1,
+            tutorialVariants: [tut1, tut2, cram],
+            createdAt: nowISO,
+            updatedAt: nowISO
+        )
+
+        let snap = report.tutorialMasterySnapshot()
+        #expect(snap != nil)
+        #expect(snap?.tutorialCount == 2)
+        #expect(snap?.totalProblems == 6)
+        #expect(snap?.mastered == 3)
+        #expect(snap?.revisit == 1)
+        #expect(snap?.stuck == 1)
+        #expect(snap?.unreviewed == 1)
+        #expect(snap?.weakSpotCount == 2)
+        #expect(snap?.readinessPercent == 50)
+        #expect(snap?.hasCramSheet == true)
+        #expect(snap?.learnerName == "Alex")
+    }
 }

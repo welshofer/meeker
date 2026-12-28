@@ -376,6 +376,7 @@ final class LiveCompanionEngine {
     var interimUserText: String = ""
     var activeToolLabel: String?
     var liveActions: [ActionItem] = []
+    var tutorialFocus: LiveTutorialFocusUpdate?
     var cameraEnabled = false
 
     var onActionUpsert: (@MainActor (ActionItem) -> Void)?
@@ -444,6 +445,7 @@ final class LiveCompanionEngine {
         deviceReminders: [[String: Any]] = [],
         deviceReminderLists: [[String: Any]] = [],
         defaultReminderListName: String? = nil,
+        tutorialContext: LiveTutorialContext? = nil,
         preserveTurns: Bool = false
     ) async {
         // Always tear down any prior stale/wedged connection cleanly before starting fresh.
@@ -504,6 +506,16 @@ final class LiveCompanionEngine {
         }
         if let defaultReminderListName, !defaultReminderListName.isEmpty {
             startPayload["defaultReminderListName"] = defaultReminderListName
+        }
+        if let tutorialContext {
+            var tutObj: [String: Any] = ["reportId": tutorialContext.reportId]
+            if let vid = tutorialContext.variantId, !vid.isEmpty {
+                tutObj["variantId"] = vid
+            }
+            if let pid = tutorialContext.problemId, !pid.isEmpty {
+                tutObj["problemId"] = pid
+            }
+            startPayload["tutorialContext"] = tutObj
         }
 
         await openWebSocket(
@@ -1652,6 +1664,29 @@ final class LiveCompanionEngine {
                 clearActiveToolLabel()
             }
 
+        case "tutorial_focus":
+            let rId = (obj["reportId"] as? String) ?? ""
+            let vId = (obj["variantId"] as? String) ?? ""
+            let pId = (obj["problemId"] as? String) ?? ""
+            let numLabel = (obj["numberLabel"] as? String) ?? "Problem"
+            let shortTitle = (obj["shortTitle"] as? String) ?? ""
+            let topicTag = (obj["topicTag"] as? String) ?? ""
+            let rawStatus = (obj["status"] as? String) ?? "unreviewed"
+            let parsedStatus = TutorialProblemMasteryStatus(rawValue: rawStatus) ?? .unreviewed
+            let noteStr = (obj["note"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !pId.isEmpty {
+                tutorialFocus = LiveTutorialFocusUpdate(
+                    reportId: rId,
+                    variantId: vId,
+                    problemId: pId,
+                    numberLabel: numLabel,
+                    shortTitle: shortTitle,
+                    topicTag: topicTag,
+                    status: parsedStatus,
+                    note: (noteStr?.isEmpty == false) ? noteStr : nil
+                )
+            }
+
         case "action_upsert":
             if let itemObj = obj["item"],
                let itemData = try? JSONSerialization.data(withJSONObject: itemObj),
@@ -1792,6 +1827,9 @@ final class LiveCompanionEngine {
         case "refine_google_slides": return "Refining Google Slides in place..."
         case "refine_google_sheet": return "Updating Google Sheet in place..."
         case "refine_white_paper": return "Refining White Paper..."
+        case "create_tutorial": return "Building Tutorial Guide..."
+        case "update_tutorial_mastery": return "Saving problem mastery..."
+        case "focus_tutorial_problem": return "Switching active problem..."
         case "list_apple_reminders": return "Reading Apple Reminders..."
         case "create_apple_reminders": return "Adding to Apple Reminders..."
         case "complete_apple_reminder": return "Checking off Apple Reminder..."

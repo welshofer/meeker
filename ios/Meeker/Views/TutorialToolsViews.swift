@@ -144,6 +144,7 @@ struct TutorialProblemNavigatorSheet: View {
     let onOpenCoach: (TutorialGuideProblemOutline) -> Void
     let onOpenPracticeGenerator: ([String]) -> Void
     var onOpenWeakSpotDrill: (() -> Void)? = nil
+    var onOpenLiveTutor: ((TutorialGuideProblemOutline) -> Void)? = nil
 
     private enum FilterScope: String, CaseIterable, Identifiable {
         case all = "All"
@@ -334,6 +335,22 @@ struct TutorialProblemNavigatorSheet: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+
+                if let onOpenLiveTutor {
+                    Button {
+                        MeekerHaptics.lightTap()
+                        dismiss()
+                        onOpenLiveTutor(prob)
+                    } label: {
+                        Image(systemName: "video.bubble.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(TutorialStudioPalette.teal, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Start Live Camera Tutor for \(prob.numberLabel)")
+                }
 
                 Button {
                     MeekerHaptics.lightTap()

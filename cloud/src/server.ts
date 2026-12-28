@@ -164,7 +164,9 @@ import {
   coachTutorialProblem,
   ensureTutorialWorksheetPdf,
   exportTutorialPdfToGoogleDrive,
+  generateExamCramSheet,
   generatePracticeTwinTutorial,
+  generateTutorialAudioWalkthrough,
   generateTutorialForReport,
   generateWeakSpotsDrillTutorial,
   getAllowedTutorialAssetIds,
@@ -829,12 +831,15 @@ app.get("/r/:token/tutorial", shareReaderRateLimit, asyncHandler(async (req, res
       return;
     }
     const nonce = crypto.randomBytes(16).toString("base64");
+    const studentMode = String(req.query.mode || "").trim().toLowerCase() === "student";
     const rendered = await renderStoredTutorialHtml({
       store,
       userId: shareLink.userId,
       report,
       cspNonce: nonce,
       pdfDownloadUrl: `/r/${encodeURIComponent(token)}/tutorial.pdf`,
+      worksheetPdfUrl: `/r/${encodeURIComponent(token)}/tutorial-worksheet.pdf`,
+      studentMode,
     });
     if (!rendered) {
       res.status(404).send("Tutorial is not available for this report.");
@@ -3253,6 +3258,119 @@ api.post("/research/reports/:reportId/tutorial/diagrams/:diagramId/regenerate", 
     const status = /not found|not been generated/i.test(msg) ? 404 : 500;
     res.status(status).json({ error: msg });
   }
+}));
+
+const ExamCramSheetSchema = z.object({
+  scope: z.enum(["project", "subject"]).optional(),
+  learnerName: z.string().max(64).optional(),
+  visualThemeId: z.string().max(64).optional(),
+});
+
+api.post("/research/reports/:reportId/tutorial/cram-sheet", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(ExamCramSheetSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const out = await generateExamCramSheet({
+      store,
+      userId,
+      reportId,
+      scope: data.scope,
+      learnerName: data.learnerName,
+      visualThemeId: data.visualThemeId,
+      googleAccessToken: googleAccessToken && googleAccessToken !== "sandbox" ? googleAccessToken : undefined,
+    });
+    res.status(202).json({
+      ok: true,
+      report: out.report,
+      status: out.status,
+      variantId: out.variantId,
+    });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not start Exam Cram Sheet generation");
+    const status = /not found|generate at least one/i.test(msg) ? 404 : 500;
+    res.status(status).json({ error: msg });
+  }
+}));
+
+const TutorialAudioWalkthroughSchema = z.object({
+  variantId: z.string().max(64).optional(),
+  focusWeakSpots: z.boolean().optional(),
+  voiceName: z.string().max(48).optional(),
+  forceRegenerate: z.boolean().optional(),
+});
+
+api.post("/research/reports/:reportId/tutorial/audio", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(TutorialAudioWalkthroughSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const out = await generateTutorialAudioWalkthrough({
+      store,
+      userId,
+      reportId,
+      variantId: data.variantId,
+      focusWeakSpots: data.focusWeakSpots,
+      voiceName: data.voiceName,
+      forceRegenerate: data.forceRegenerate,
+    });
+    res.status(200).json({
+      ok: true,
+      report: out.report,
+      variant: out.variant,
+      assetId: out.assetId,
+      mimeType: out.mimeType,
+      durationSeconds: out.durationSeconds,
+      cached: out.cached,
+    });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not generate Tutorial Commute Audio Review");
+    const status = /not found|not been generated/i.test(msg) ? 404 : 500;
+    res.status(status).json({ error: msg });
+  }
+}));
+
+api.get("/research/reports/:reportId/tutorial/audio", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Research report not found" });
+    return;
+  }
+  const variant = getTutorialVariant(report, variantId);
+  if (!variant || !variant.audioWalkthroughAssetId) {
+    res.status(404).json({ error: "Commute Audio Review has not been generated for this tutorial yet" });
+    return;
+  }
+  const blob = await store.getWhitePaperAssetBlob(userId, reportId, variant.audioWalkthroughAssetId);
+  if (!blob || !blob.data.byteLength) {
+    res.status(404).json({ error: "Audio walkthrough file not found" });
+    return;
+  }
+  const total = blob.data.byteLength;
+  const mime = blob.mimeType || "audio/mp4";
+  res.setHeader("Accept-Ranges", "bytes");
+  res.setHeader("Content-Type", mime);
+  res.setHeader("Cache-Control", "private, max-age=3600");
+  const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : "";
+  const match = rangeHeader.match(/bytes=(\d*)-(\d*)/);
+  if (match) {
+    const start = match[1] ? Math.min(total - 1, Math.max(0, Number(match[1]))) : 0;
+    const end = match[2] ? Math.min(total - 1, Math.max(start, Number(match[2]))) : total - 1;
+    res.status(206);
+    res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
+    res.setHeader("Content-Length", String(end - start + 1));
+    res.send(blob.data.subarray(start, end + 1));
+    return;
+  }
+  res.setHeader("Content-Length", String(total));
+  res.status(200).send(blob.data);
 }));
 
 const TutorialCoachSchema = z.object({

@@ -177,6 +177,8 @@ struct TutorialReaderSheet: View {
     @State private var showQualitySheet = false
     @State private var showCoachSheet = false
     @State private var coachInitialProblemId: String?
+    @State private var liveTutorContext: LiveTutorialContext?
+    @State private var isLoadingAudioWalkthrough = false
     @State private var showRetypesetSheet = false
     @State private var draftCoachingMode: TutorialCoachingMode
     @State private var draftLearnerName: String
@@ -248,7 +250,9 @@ struct TutorialReaderSheet: View {
 
     private var subtitleMeta: String {
         var bits: [String] = []
-        if activeVariant.isWeakSpotDrill == true {
+        if activeVariant.isCramSheet == true {
+            bits.append("Exam Cram Sheet")
+        } else if activeVariant.isWeakSpotDrill == true {
             bits.append("Weak-Spot Drill")
         } else if activeVariant.isPracticeSet == true {
             bits.append("Practice Set")
@@ -332,6 +336,18 @@ struct TutorialReaderSheet: View {
                     }
                     .accessibilityLabel("Problems and Mastery Tracker")
 
+                    // Wave 3 (#1): Live Camera + Voice Socratic Tutor
+                    if activeVariant.jsonAssetId != nil && activeVariant.isCramSheet != true {
+                        Button {
+                            MeekerHaptics.lightTap()
+                            openLiveTutor(problem: outline?.problems.first)
+                        } label: {
+                            Image(systemName: "video.bubble.fill")
+                                .foregroundStyle(TutorialStudioPalette.teal)
+                        }
+                        .accessibilityLabel("Start Live Camera and Voice Socratic Tutor")
+                    }
+
                     // Feature #5: Live Tutor Coach / Check Scratch Work
                     Button {
                         MeekerHaptics.lightTap()
@@ -398,6 +414,28 @@ struct TutorialReaderSheet: View {
 
                         if activeVariant.jsonAssetId != nil {
                             Button {
+                                openLiveTutor(problem: outline?.problems.first)
+                            } label: {
+                                Label("Live Camera + Voice Tutor", systemImage: "video.bubble.fill")
+                            }
+
+                            Button {
+                                Task { await toggleCommuteAudioReview() }
+                            } label: {
+                                let audioId = "tut-audio-\(activeVariant.id)"
+                                let playing = AudioBriefPlayer.shared.isCurrentlyPlaying(id: audioId)
+                                Label(
+                                    isLoadingAudioWalkthrough
+                                        ? "Preparing Commute Audio…"
+                                        : (playing ? "Pause Commute Audio" : "Listen: Commute Audio Review"),
+                                    systemImage: playing ? "pause.circle.fill" : "headphones"
+                                )
+                            }
+                            .disabled(isLoadingAudioWalkthrough)
+
+                            Divider()
+
+                            Button {
                                 showDrillSheet = true
                                 if outline == nil {
                                     Task { await loadOutline(force: false) }
@@ -409,6 +447,12 @@ struct TutorialReaderSheet: View {
                                         : "Drill Weak Spots (Spaced Repetition)…",
                                     systemImage: "flame.fill"
                                 )
+                            }
+
+                            Button {
+                                Task { await launchExamCramSheet() }
+                            } label: {
+                                Label("Build Exam Cram Sheet (2-Col PDF)", systemImage: "doc.plaintext.fill")
                             }
 
                             Button {
@@ -489,6 +533,12 @@ struct TutorialReaderSheet: View {
                                 Label("Share Web Link", systemImage: "link")
                             }
                         }
+
+                        Button {
+                            Task { await copyStudentStudyPortalLink() }
+                        } label: {
+                            Label("Copy Student Study Link (Spoiler-Free)", systemImage: "person.badge.shield.checkmark.fill")
+                        }
                     } label: {
                         Image(systemName: "ellipsis.circle")
                     }
@@ -540,8 +590,21 @@ struct TutorialReaderSheet: View {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                             showDrillSheet = true
                         }
+                    },
+                    onOpenLiveTutor: { prob in
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            openLiveTutor(problem: prob)
+                        }
                     }
                 )
+            }
+            .fullScreenCover(item: Binding(
+                get: { liveTutorContext.map { IdentifiableLiveTutorContext(context: $0) } },
+                set: { if $0 == nil { liveTutorContext = nil } }
+            )) { wrapped in
+                if let appModel {
+                    LiveCompanionSheet(model: appModel, tutorialContext: wrapped.context)
+                }
             }
             .sheet(isPresented: $showDrillSheet) {
                 TutorialWeakSpotDrillSheet(
@@ -1119,6 +1182,71 @@ struct TutorialReaderSheet: View {
         await loadOutline(force: true)
         await ensureLoaded(for: mode)
         MeekerHaptics.actionApproved()
+    }
+
+    private func openLiveTutor(problem: TutorialGuideProblemOutline?) {
+        liveTutorContext = LiveTutorialContext(
+            reportId: reportId,
+            variantId: activeVariant.id,
+            problemId: problem?.id,
+            tutorialTitle: activeVariant.title,
+            problemLabel: problem?.numberLabel,
+            problemTitle: problem?.shortTitle,
+            autoStartCamera: true
+        )
+    }
+
+    private func launchExamCramSheet() async {
+        guard let appModel else { return }
+        do {
+            _ = try await appModel.generateTutorialExamCramSheet(
+                reportId: reportId,
+                scope: "project",
+                learnerName: activeVariant.learnerName,
+                visualThemeId: activeVariant.visualThemeId
+            )
+            MeekerHaptics.actionApproved()
+        } catch {
+            MeekerHaptics.warning()
+            appModel.showToast("Cram sheet failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func toggleCommuteAudioReview() async {
+        guard let appModel else { return }
+        let audioId = "tut-audio-\(activeVariant.id)"
+        let player = AudioBriefPlayer.shared
+        if player.isActive(id: audioId) {
+            player.togglePlayFile(id: audioId) {
+                try await appModel.prepareLocalTutorialAudioWalkthrough(reportId: reportId, variant: activeVariant)
+            }
+            return
+        }
+        isLoadingAudioWalkthrough = true
+        defer { isLoadingAudioWalkthrough = false }
+        let targetReportId = reportId
+        let targetVariant = activeVariant
+        player.togglePlayFile(id: audioId) {
+            try await appModel.prepareLocalTutorialAudioWalkthrough(
+                reportId: targetReportId,
+                variant: targetVariant,
+                focusWeakSpots: true
+            )
+        }
+        appModel.showToast("Playing Commute Audio Review…")
+    }
+
+    private func copyStudentStudyPortalLink() async {
+        guard let appModel else { return }
+        do {
+            let url = try await appModel.ensureStudentStudyPortalURL(reportId: reportId)
+            UIPasteboard.general.string = url.absoluteString
+            MeekerHaptics.actionApproved()
+            appModel.showToast("Spoiler-Free Student Study Link copied!")
+        } catch {
+            MeekerHaptics.warning()
+            appModel.showToast("Could not create student link: \(error.localizedDescription)")
+        }
     }
 
     private func loadInteractiveHTML(force: Bool) async {
