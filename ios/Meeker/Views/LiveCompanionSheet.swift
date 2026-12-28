@@ -10,6 +10,7 @@ struct LiveCompanionSheet: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var model: MeekerAppModel
+    var tutorialContext: LiveTutorialContext? = nil
 
     @State private var engine = LiveCompanionEngine()
     @State private var camera = LiveCameraCaptureBridge()
@@ -51,7 +52,7 @@ struct LiveCompanionSheet: View {
             .frame(maxWidth: fixtureWidth ?? .infinity)
             #endif
             .background(MeekerTheme.canvas.ignoresSafeArea())
-            .navigationTitle(hasConversation ? "Live conversation" : "Talk live")
+            .navigationTitle(tutorialContext != nil ? "Live Socratic Tutor" : (hasConversation ? "Live conversation" : "Talk live"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 #if DEBUG
@@ -173,6 +174,10 @@ struct LiveCompanionSheet: View {
                 camera.onJPEGFrame = { [weak engineRef] jpeg in
                     engineRef?.sendVideoFrame(jpeg)
                 }
+                if tutorialContext?.autoStartCamera == true && !camera.isRunning {
+                    let started = await camera.start()
+                    engine.cameraEnabled = started
+                }
                 startConnect(preserveTurns: false)
             }
             .onDisappear {
@@ -250,10 +255,98 @@ struct LiveCompanionSheet: View {
         .accessibilityHint("Changing a setting reconnects the conversation.")
     }
 
+    @ViewBuilder
+    private var tutorialFocusBanner: some View {
+        if let ctx = tutorialContext {
+            let focus = engine.tutorialFocus
+            let label = focus?.numberLabel ?? ctx.problemLabel ?? "Active Tutorial"
+            let title = focus?.shortTitle.isEmpty == false ? focus!.shortTitle : (ctx.problemTitle ?? ctx.tutorialTitle)
+            let activeStatus = focus?.status ?? .unreviewed
+            let activeProblemId = focus?.problemId ?? ctx.problemId
+            let activeVariantId = focus?.variantId.isEmpty == false ? focus?.variantId : ctx.variantId
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "graduationcap.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(TutorialStudioPalette.teal)
+                    Text(label)
+                        .font(.caption.weight(.heavy))
+                        .foregroundStyle(TutorialStudioPalette.teal)
+                    Text("· \(title)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button {
+                        MeekerHaptics.lightTap()
+                        engine.sendTextNudge("Let's move to the next problem in this tutorial.")
+                    } label: {
+                        Text("Next")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(TutorialStudioPalette.teal.opacity(0.14), in: Capsule())
+                            .foregroundStyle(TutorialStudioPalette.teal)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if let activeProblemId, !activeProblemId.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach([TutorialProblemMasteryStatus.mastered, .revisit, .stuck], id: \.self) { st in
+                            let selected = activeStatus == st
+                            let tint: Color = st == .mastered ? .green : (st == .revisit ? .orange : .red)
+                            Button {
+                                MeekerHaptics.lightTap()
+                                let nextStatus: TutorialProblemMasteryStatus = selected ? .unreviewed : st
+                                Task {
+                                    _ = try? await model.updateTutorialProblemProgress(
+                                        reportId: ctx.reportId,
+                                        variantId: activeVariantId,
+                                        problemId: activeProblemId,
+                                        status: nextStatus
+                                    )
+                                    engine.tutorialFocus = LiveTutorialFocusUpdate(
+                                        reportId: ctx.reportId,
+                                        variantId: activeVariantId ?? "",
+                                        problemId: activeProblemId,
+                                        numberLabel: label,
+                                        shortTitle: title,
+                                        topicTag: focus?.topicTag ?? "",
+                                        status: nextStatus,
+                                        note: focus?.note
+                                    )
+                                }
+                            } label: {
+                                Label(st.label, systemImage: st.iconName)
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(selected ? tint : tint.opacity(0.12), in: Capsule())
+                                    .foregroundStyle(selected ? .white : tint)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(TutorialStudioPalette.teal.opacity(0.28), lineWidth: 1)
+            )
+        }
+    }
+
     private func portrait(height: CGFloat) -> some View {
         VStack(spacing: 10) {
             if height > 310 { voiceMenu }
             connectionStatus
+            tutorialFocusBanner
             GeometryReader { available in
                 let room = available.size.height
                 VStack(spacing: 10) {
@@ -295,6 +388,7 @@ struct LiveCompanionSheet: View {
                     VStack(spacing: 8) {
                         voiceMenu
                         connectionStatus
+                        tutorialFocusBanner
                         if showingCamera {
                             liveCameraPreviewSection(height: max(112, height * (compact ? 0.45 : 0.54)))
                         } else {
@@ -661,6 +755,7 @@ struct LiveCompanionSheet: View {
                 deviceReminders: remSnapshot.reminders,
                 deviceReminderLists: remSnapshot.lists,
                 defaultReminderListName: remSnapshot.defaultListName,
+                tutorialContext: tutorialContext,
                 preserveTurns: preserveTurns
             )
         }

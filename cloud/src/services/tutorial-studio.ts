@@ -87,6 +87,8 @@ import {
   type TutorialPlotSpec,
 } from "./tutorial-math";
 import { gdriveCreateFolder, gdriveUploadBinaryFile } from "./workspace-tools";
+import { ensureWavBuffer, extractPcmFromWav, synthesizeSpeechWav } from "./tts";
+import { scrubForSpokenAudio } from "./whitepaper-extras";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
 import { emitUserSyncEvent } from "./sync-events";
 import { notifyUserJobCompletePush } from "./push-notifications";
@@ -95,6 +97,7 @@ const execFileAsync = promisify(execFile);
 
 const XELATEX_BIN = process.env.XELATEX_PATH || "xelatex";
 const RSVG_CONVERT_BIN = process.env.RSVG_CONVERT_PATH || "rsvg-convert";
+const FFMPEG_BIN = process.env.FFMPEG_PATH || "ffmpeg";
 const MAX_TUTORIAL_VARIANTS = 8;
 const MAX_MULTIMODAL_SOURCES = 25;
 const XELATEX_PASS_TIMEOUT_MS = 60_000;
@@ -297,6 +300,7 @@ export function getAllowedTutorialAssetIds(variant: TutorialVariant): string[] {
     variant.texAssetId,
     variant.jsonAssetId,
     variant.thumbnailAssetId,
+    variant.audioWalkthroughAssetId,
   ].filter((x): x is string => Boolean(x && x.trim()));
 }
 
@@ -1527,12 +1531,14 @@ export function renderTutorialGuideToHtml(opts: {
   palette?: TutorialPalette;
   cspNonce?: string;
   pdfDownloadUrl?: string;
+  worksheetPdfUrl?: string;
+  studentMode?: boolean;
   embeddedIOS?: boolean;
   diagramAssets?: TutorialDiagramAssetMap;
 }): string {
-  const { guide, cspNonce, pdfDownloadUrl, embeddedIOS, diagramAssets } = opts;
+  const { guide, cspNonce, pdfDownloadUrl, worksheetPdfUrl, studentMode, embeddedIOS, diagramAssets } = opts;
   const palette = opts.palette || ALEX_TUTOR_PALETTE;
-  const isTutorMode = guide.coachingMode === "tutor";
+  const isTutorMode = !studentMode && guide.coachingMode === "tutor";
   const labels = subjectCopyLabels(guide.subject);
   const askLabel = isTutorMode
     ? (guide.learnerName ? `Ask ${guide.learnerName}` : "Ask the Student")
@@ -1635,11 +1641,23 @@ export function renderTutorialGuideToHtml(opts: {
       })();
 
       const cleanRefHtml = formatSourceRefLabel(p.sourceRef);
+      const selfCheckHtml = !embeddedIOS
+        ? `<div class="tut-self-check" data-prob-key="${escapeHtml(anchor)}" role="group" aria-label="Self-check status">
+            <button type="button" class="tut-sc-pill" data-sc="mastered">Got It</button>
+            <button type="button" class="tut-sc-pill" data-sc="revisit">Revisit</button>
+            <button type="button" class="tut-sc-pill" data-sc="stuck">Stuck</button>
+          </div>`
+        : "";
       return `
         <article class="tut-problem" id="${escapeHtml(anchor)}" data-problem-id="${escapeHtml(anchor)}">
           <header class="tut-prob-header">
-            <div class="tut-prob-kicker">${escapeHtml(p.numberLabel)} · ${escapeHtml(p.topicTag)}${cleanRefHtml ? ` · ${escapeHtml(cleanRefHtml)}` : ""}</div>
-            <h2 class="tut-prob-title">${renderMathProseToHtml(p.shortTitle)}</h2>
+            <div class="tut-prob-header-row">
+              <div>
+                <div class="tut-prob-kicker">${escapeHtml(p.numberLabel)} · ${escapeHtml(p.topicTag)}${cleanRefHtml ? ` · ${escapeHtml(cleanRefHtml)}` : ""}</div>
+                <h2 class="tut-prob-title">${renderMathProseToHtml(p.shortTitle)}</h2>
+              </div>
+              ${selfCheckHtml}
+            </div>
           </header>
 
           <div class="tut-box tut-box-source">
@@ -2034,6 +2052,37 @@ export function renderTutorialGuideToHtml(opts: {
   .tut-spoiler-hint { display: none; font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--muted); }
 
   /* Interactive Tutoring Modes */
+  .tut-prob-header-row { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .tut-self-check { display: inline-flex; gap: 5px; flex-shrink: 0; }
+  .tut-sc-pill {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: #fff;
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 4px 9px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .tut-sc-pill[data-sc="mastered"].active { background: #15803D; border-color: #15803D; color: #fff; }
+  .tut-sc-pill[data-sc="revisit"].active { background: #D97706; border-color: #D97706; color: #fff; }
+  .tut-sc-pill[data-sc="stuck"].active { background: #DC2626; border-color: #DC2626; color: #fff; }
+  .tut-student-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 11px 14px;
+    margin-bottom: 14px;
+    border-radius: 12px;
+    background: var(--pale);
+    border: 1px solid var(--border);
+    font-size: 13.5px;
+    color: var(--ink);
+  }
   body.hide-answers .tut-spoiler:not(.revealed) .tut-spoiler-body,
   body.hide-answers .tut-quick-key:not(.revealed) .tut-spoiler-cell {
     filter: blur(8px);
@@ -2052,7 +2101,7 @@ export function renderTutorialGuideToHtml(opts: {
     * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
     body { background: #fff !important; font-size: 10.5pt; line-height: 1.5; }
     .tut-shell { max-width: none; padding: 0; margin: 0; }
-    .tut-toolbar, .tut-mini-btn { display: none !important; }
+    .tut-toolbar, .tut-mini-btn, .tut-self-check, .tut-student-banner { display: none !important; }
     .tut-hero {
       background: var(--pale) !important;
       color: var(--ink) !important;
@@ -2111,24 +2160,31 @@ export function renderTutorialGuideToHtml(opts: {
   }
 </style>
 </head>
-<body>
+<body${studentMode ? ' class="hide-answers step-mode"' : ""}>
 <main class="tut-shell">
   <header class="tut-hero">
-    <div class="tut-hero-kicker">${escapeHtml(subjectDisplayLabel(guide.subject))} · ${isTutorMode ? "Side-by-Side Tutor Guide" : "Self-Study Walkthrough"}${guide.learnerName ? ` · For ${escapeHtml(guide.learnerName)}` : ""}</div>
+    <div class="tut-hero-kicker">${escapeHtml(subjectDisplayLabel(guide.subject))} · ${studentMode ? "Spoiler-Free Student Study Portal" : isTutorMode ? "Side-by-Side Tutor Guide" : "Self-Study Walkthrough"}${guide.learnerName ? ` · For ${escapeHtml(guide.learnerName)}` : ""}</div>
     <h1>${escapeHtml(guide.title)}</h1>
     <p class="tut-hero-sub">${escapeHtml(guide.subtitle)}</p>
     <div class="tut-hero-meta">
       <span class="tut-badge">${guide.problems.length} ${guide.problems.length === 1 ? "Problem" : "Problems"}</span>
       ${guide.verifiedMath ? `<span class="tut-badge">Symbolically Verified</span>` : ""}
+      ${studentMode ? `<span class="tut-badge">Student Practice Mode</span>` : ""}
     </div>
   </header>
 
+  ${studentMode ? `<div class="tut-student-banner">
+    <div><strong>Spoiler-Free Mode:</strong> Answers are hidden and steps reveal one move at a time. Tap any blurred box or click <em>Reveal Next Step</em> when ready.</div>
+    <span id="tut-progress-summary" style="font-weight:700;color:var(--accent);white-space:nowrap;"></span>
+  </div>` : ""}
+
   <div class="tut-toolbar" role="toolbar" aria-label="Tutoring controls">
-    <button type="button" class="tut-btn" id="btn-hide-answers" aria-pressed="false">Hide Answers</button>
-    <button type="button" class="tut-btn" id="btn-step-mode" aria-pressed="false">Step-by-Step Mode</button>
+    <button type="button" class="tut-btn" id="btn-hide-answers" aria-pressed="${studentMode ? "true" : "false"}">${studentMode ? "Reveal All Answers" : "Hide Answers"}</button>
+    <button type="button" class="tut-btn" id="btn-step-mode" aria-pressed="${studentMode ? "true" : "false"}">Step-by-Step Mode</button>
     <button type="button" class="tut-btn" id="btn-toggle-coach" aria-pressed="true">${escapeHtml(isTutorMode ? "Coaching Cues" : "Hints")}</button>
     <a class="tut-btn" href="#quick-answer-key">Answer Key</a>
-    ${pdfDownloadUrl ? `<a class="tut-btn tut-btn-primary" href="${escapeHtml(pdfDownloadUrl)}" target="_blank" rel="noopener">Download PDF</a>` : ""}
+    ${worksheetPdfUrl ? `<a class="tut-btn" href="${escapeHtml(worksheetPdfUrl)}" target="_blank" rel="noopener">Printable Worksheet PDF</a>` : ""}
+    ${pdfDownloadUrl ? `<a class="tut-btn tut-btn-primary" href="${escapeHtml(pdfDownloadUrl)}" target="_blank" rel="noopener">${studentMode ? "Solution Key PDF" : "Download PDF"}</a>` : ""}
   </div>
 
   <section class="tut-card">
@@ -2196,6 +2252,44 @@ export function renderTutorialGuideToHtml(opts: {
       }
     });
   });
+
+  // Local browser self-check mastery tracker (persisted in sessionStorage for Student Mode)
+  var storageKey = "meeker_tut_sc_" + (document.title || "guide").slice(0, 48);
+  var savedState = {};
+  try { savedState = JSON.parse(sessionStorage.getItem(storageKey) || "{}"); } catch(e) {}
+  function refreshProgressBanner() {
+    var summaryEl = document.getElementById("tut-progress-summary");
+    if (!summaryEl) return;
+    var groups = document.querySelectorAll(".tut-self-check");
+    var mastered = 0, weak = 0;
+    groups.forEach(function(g) {
+      var st = savedState[g.getAttribute("data-prob-key")];
+      if (st === "mastered") mastered++;
+      else if (st === "revisit" || st === "stuck") weak++;
+    });
+    summaryEl.textContent = mastered + "/" + groups.length + " Got It" + (weak > 0 ? " · " + weak + " to review" : "");
+  }
+  document.querySelectorAll(".tut-self-check").forEach(function(group) {
+    var key = group.getAttribute("data-prob-key");
+    var current = savedState[key];
+    group.querySelectorAll(".tut-sc-pill").forEach(function(pill) {
+      var val = pill.getAttribute("data-sc");
+      if (val === current) pill.classList.add("active");
+      pill.addEventListener("click", function() {
+        var wasActive = pill.classList.contains("active");
+        group.querySelectorAll(".tut-sc-pill").forEach(function(p){ p.classList.remove("active"); });
+        if (wasActive) {
+          delete savedState[key];
+        } else {
+          pill.classList.add("active");
+          savedState[key] = val;
+        }
+        try { sessionStorage.setItem(storageKey, JSON.stringify(savedState)); } catch(e) {}
+        refreshProgressBanner();
+      });
+    });
+  });
+  refreshProgressBanner();
 })();
 </script>
 </body>
@@ -3997,13 +4091,21 @@ export async function renderStoredTutorialHtml(opts: {
   variantId?: string;
   cspNonce?: string;
   pdfDownloadUrl?: string;
+  worksheetPdfUrl?: string;
+  studentMode?: boolean;
   embeddedIOS?: boolean;
 }): Promise<{ html: string; variant: TutorialVariant } | null> {
-  const { store, userId, report, variantId, cspNonce, pdfDownloadUrl, embeddedIOS } = opts;
+  const { store, userId, report, variantId, cspNonce, pdfDownloadUrl, worksheetPdfUrl, studentMode, embeddedIOS } = opts;
   const variant = getTutorialVariant(report, variantId);
   if (!variant) return null;
 
-  // Prefer re-rendering from stored JSON IR so per-request CSP nonces and PDF URLs stay exact
+  // Cram Sheets store their own self-contained 2-column HTML directly in htmlAssetId
+  if (variant.isCramSheet) {
+    const cramHtml = await store.getWhitePaperAssetBlob(userId, report.id, variant.htmlAssetId);
+    if (cramHtml) return { html: cramHtml.data.toString("utf8"), variant };
+  }
+
+  // Prefer re-rendering from stored JSON IR so per-request CSP nonces, Student Mode, and PDF URLs stay exact
   if (variant.jsonAssetId) {
     const jsonBlob = await store.getWhitePaperAssetBlob(userId, report.id, variant.jsonAssetId);
     if (jsonBlob && jsonBlob.data.byteLength > 0) {
@@ -4023,6 +4125,8 @@ export async function renderStoredTutorialHtml(opts: {
           cspNonce,
           diagramAssets,
           pdfDownloadUrl: variant.pdfAssetId ? pdfDownloadUrl : undefined,
+          worksheetPdfUrl: variant.worksheetPdfAssetId ? worksheetPdfUrl : undefined,
+          studentMode,
           embeddedIOS,
         });
         return { html, variant };
@@ -5736,6 +5840,877 @@ export async function regenerateTutorialDiagram(opts: {
   };
 }
 
+// ---- Project-Wide "Exam Cram Sheet" PDF (Wave 1, Feature #2b) --------------
+
+export interface ExamCramSectionItem {
+  name: string;
+  formulaLatex?: string;
+  note: string;
+}
+
+export interface ExamCramSection {
+  heading: string;
+  items: ExamCramSectionItem[];
+}
+
+export interface ExamCramTrapItem {
+  topic: string;
+  trap: string;
+  fix: string;
+  isWeakSpot?: boolean;
+}
+
+export interface ExamCramSheetData {
+  title: string;
+  subtitle: string;
+  subject: Exclude<TutorialSubject, "auto">;
+  learnerName?: string;
+  scopeSummary: string;
+  highPriorityTraps: ExamCramTrapItem[];
+  sections: ExamCramSection[];
+  quickChecklist: string[];
+  sourceCount: number;
+}
+
+export function renderExamCramSheetToTex(
+  cram: ExamCramSheetData,
+  palette: TutorialPalette = ALEX_TUTOR_PALETTE,
+  opts?: { plainFallbackMath?: boolean },
+): string {
+  const plain = Boolean(opts?.plainFallbackMath);
+  const inkRgb = hexToTexRgb(palette.inkHex);
+  const accentRgb = hexToTexRgb(palette.accentHex);
+  const secondaryRgb = hexToTexRgb(palette.secondaryHex);
+  const paleRgb = hexToTexRgb(palette.paleHex);
+  const mutedRgb = hexToTexRgb(palette.mutedHex);
+  const titleObj = formatHeroTitleTex(cram.title);
+
+  const tex: string[] = [
+    "\\documentclass[8.5pt,letterpaper]{extarticle}",
+    "\\usepackage[margin=0.45in,top=0.42in,bottom=0.45in]{geometry}",
+    "\\usepackage{fontspec}",
+    "\\usepackage{amsmath,amssymb}",
+    "\\usepackage{xcolor}",
+    "\\usepackage{multicol}",
+    "\\usepackage[most]{tcolorbox}",
+    "\\usepackage{enumitem}",
+    "\\usepackage{microtype}",
+    "\\usepackage[hidelinks]{hyperref}",
+    "\\IfFontExistsTF{Liberation Sans}{\\setsansfont{Liberation Sans}}{}",
+    "\\IfFontExistsTF{Liberation Serif}{\\setmainfont{Liberation Serif}}{}",
+    "\\renewcommand{\\familydefault}{\\sfdefault}",
+    `\\definecolor{CramInk}{HTML}{${inkRgb}}`,
+    `\\definecolor{CramAccent}{HTML}{${accentRgb}}`,
+    `\\definecolor{CramSecondary}{HTML}{${secondaryRgb}}`,
+    `\\definecolor{CramPale}{HTML}{${paleRgb}}`,
+    `\\definecolor{CramMuted}{HTML}{${mutedRgb}}`,
+    "\\definecolor{CramWarnBg}{HTML}{FFF7ED}",
+    "\\definecolor{CramWarnBorder}{HTML}{D97706}",
+    "\\pagestyle{empty}",
+    "\\setlength{\\parindent}{0pt}",
+    "\\setlength{\\parskip}{2pt}",
+    "\\setlength{\\columnsep}{11pt}",
+    "\\setlist[itemize]{leftmargin=11pt,itemsep=1.5pt,topsep=1pt,parsep=0pt}",
+    "\\tcbset{cramcard/.style={enhanced,breakable,colback=white,colframe=CramAccent!45,boxrule=0.6pt,arc=3pt,left=6pt,right=6pt,top=4pt,bottom=4pt,coltitle=white,colbacktitle=CramAccent,fonttitle=\\bfseries\\small,toptitle=2.5pt,bottomtitle=2.5pt}}",
+    "\\tcbset{trapcard/.style={enhanced,breakable,colback=CramWarnBg,colframe=CramWarnBorder,boxrule=0.7pt,arc=3pt,left=6pt,right=6pt,top=4pt,bottom=4pt,coltitle=white,colbacktitle=CramWarnBorder,fonttitle=\\bfseries\\small,toptitle=2.5pt,bottomtitle=2.5pt}}",
+    "\\begin{document}",
+    "\\begin{tcolorbox}[enhanced,colback=CramInk,colframe=CramInk,arc=4pt,left=10pt,right=10pt,top=7pt,bottom=7pt]",
+    `{\\color{CramPale}\\scriptsize\\bfseries EXAM CRAM SHEET · ${escapePlainTexText(subjectDisplayLabel(cram.subject).toUpperCase())}${cram.learnerName ? ` · FOR ${escapePlainTexText(cram.learnerName.toUpperCase())}` : ""} · ${cram.sourceCount} ${cram.sourceCount === 1 ? "TUTORIAL" : "TUTORIALS"}}\\par\\vspace{2pt}`,
+    `{\\color{white}\\large\\bfseries\\raggedright ${titleObj.tex}}\\par\\vspace{1pt}`,
+    `{\\color{CramPale!90}\\footnotesize ${escapePlainTexText(cram.subtitle)}}`,
+    "\\end{tcolorbox}",
+    "\\vspace{4pt}",
+    "\\begin{multicols}{2}",
+  ];
+
+  for (const sec of cram.sections) {
+    tex.push(`\\begin{tcolorbox}[cramcard,title={${escapePlainTexText(sec.heading)}}]`);
+    tex.push("\\begin{itemize}");
+    for (const item of sec.items) {
+      const cleanFormula = item.formulaLatex ? sanitizeLatexMathFragment(item.formulaLatex) : "";
+      const formulaPiece = cleanFormula
+        ? (plain ? ` — \\texttt{${escapePlainTexText(cleanFormula)}}` : `:\\; $${cleanFormula}$`)
+        : "";
+      const notePiece = item.note ? `\\\\ {\\color{CramMuted}\\scriptsize ${renderMixedProseToTex(item.note, { plainFallbackMath: plain })}}` : "";
+      tex.push(`\\item \\textbf{\\color{CramInk}${escapePlainTexText(item.name)}}${formulaPiece}${notePiece}`);
+    }
+    tex.push("\\end{itemize}");
+    tex.push("\\end{tcolorbox}\\vspace{4pt}");
+  }
+
+  if (cram.highPriorityTraps.length > 0) {
+    tex.push("\\begin{tcolorbox}[trapcard,title={High-Priority Exam Traps \\& Weak Spots}]");
+    tex.push("\\begin{itemize}");
+    for (const trap of cram.highPriorityTraps) {
+      const badge = trap.isWeakSpot ? "\\textbf{\\color{CramSecondary}[FOCUS]} " : "";
+      tex.push(
+        `\\item ${badge}\\textbf{${escapePlainTexText(trap.topic)}}: ${renderMixedProseToTex(trap.trap, { plainFallbackMath: plain })}${trap.fix ? ` $\\Rightarrow$ \\textbf{Fix:} ${renderMixedProseToTex(trap.fix, { plainFallbackMath: plain })}` : ""}`,
+      );
+    }
+    tex.push("\\end{itemize}");
+    tex.push("\\end{tcolorbox}\\vspace{4pt}");
+  }
+
+  if (cram.quickChecklist.length > 0) {
+    tex.push("\\begin{tcolorbox}[cramcard,colback=CramPale,colbacktitle=CramInk,title={Final 60-Second Exam Checklist}]");
+    tex.push("\\begin{itemize}");
+    for (const check of cram.quickChecklist) {
+      tex.push(`\\item ${renderMixedProseToTex(check, { plainFallbackMath: plain })}`);
+    }
+    tex.push("\\end{itemize}");
+    tex.push("\\end{tcolorbox}");
+  }
+
+  tex.push("\\end{multicols}");
+  tex.push("\\end{document}");
+  return tex.join("\n");
+}
+
+export function renderExamCramSheetToHtml(
+  cram: ExamCramSheetData,
+  palette: TutorialPalette = ALEX_TUTOR_PALETTE,
+  pdfDownloadUrl?: string,
+): string {
+  const sectionsHtml = cram.sections
+    .map(sec => `
+      <section class="cram-card">
+        <div class="cram-card-head">${escapeHtml(sec.heading)}</div>
+        <ul>
+          ${sec.items.map(it => `
+            <li>
+              <div class="cram-item-head"><strong>${escapeHtml(it.name)}</strong>${it.formulaLatex ? `<span class="cram-formula">${renderLatexToMathML(it.formulaLatex, false)}</span>` : ""}</div>
+              ${it.note ? `<div class="cram-note">${renderMathProseToHtml(it.note)}</div>` : ""}
+            </li>`).join("")}
+        </ul>
+      </section>`)
+    .join("");
+
+  const trapsHtml = cram.highPriorityTraps.length > 0
+    ? `<section class="cram-card cram-trap">
+        <div class="cram-card-head">High-Priority Exam Traps &amp; Weak Spots</div>
+        <ul>
+          ${cram.highPriorityTraps.map(t => `
+            <li>
+              ${t.isWeakSpot ? `<span class="cram-focus-tag">FOCUS</span>` : ""}
+              <strong>${escapeHtml(t.topic)}:</strong> ${renderMathProseToHtml(t.trap)}
+              ${t.fix ? `<div class="cram-fix"><strong>Fix:</strong> ${renderMathProseToHtml(t.fix)}</div>` : ""}
+            </li>`).join("")}
+        </ul>
+      </section>`
+    : "";
+
+  const checklistHtml = cram.quickChecklist.length > 0
+    ? `<section class="cram-card cram-check">
+        <div class="cram-card-head">Final 60-Second Exam Checklist</div>
+        <ul>${cram.quickChecklist.map(c => `<li>${renderMathProseToHtml(c)}</li>`).join("")}</ul>
+      </section>`
+    : "";
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escapeHtml(cram.title)}</title>
+<style>
+  :root { --ink:${palette.inkHex}; --accent:${palette.accentHex}; --secondary:${palette.secondaryHex}; --pale:${palette.paleHex}; --border:${palette.borderHex}; --muted:${palette.mutedHex}; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; color: var(--ink); background: #F8FAFC; line-height: 1.45; }
+  .shell { max-width: 1020px; margin: 0 auto; padding: 16px; }
+  .hero { background: var(--ink); color: #fff; padding: 18px 20px; border-radius: 14px; margin-bottom: 14px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
+  .kicker { font-size: 11px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: var(--pale); }
+  .hero h1 { margin: 4px 0 3px; font-size: 22px; line-height: 1.2; }
+  .hero p { margin: 0; font-size: 13px; opacity: 0.86; }
+  .dl-btn { background: var(--accent); color: #fff; text-decoration: none; font-size: 13px; font-weight: 700; padding: 9px 14px; border-radius: 999px; white-space: nowrap; }
+  .grid { column-count: 2; column-gap: 14px; }
+  @media (max-width: 720px) { .grid { column-count: 1; } }
+  .cram-card { break-inside: avoid; background: #fff; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; margin-bottom: 14px; }
+  .cram-card-head { background: var(--accent); color: #fff; font-size: 13px; font-weight: 800; padding: 8px 12px; }
+  .cram-trap { border-color: #F59E0B; background: #FFFBF5; }
+  .cram-trap .cram-card-head { background: #D97706; }
+  .cram-check { background: var(--pale); }
+  .cram-check .cram-card-head { background: var(--ink); }
+  .cram-card ul { margin: 0; padding: 10px 14px 12px 24px; font-size: 13.5px; }
+  .cram-card li { margin-bottom: 8px; }
+  .cram-formula { display: inline-block; margin-left: 6px; padding: 1px 6px; background: #F1F5F9; border-radius: 5px; }
+  .cram-note, .cram-fix { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+  .cram-focus-tag { display: inline-block; font-size: 10px; font-weight: 800; background: #DC2626; color: #fff; padding: 1px 5px; border-radius: 4px; margin-right: 5px; vertical-align: middle; }
+</style>
+</head>
+<body>
+<main class="shell">
+  <header class="hero">
+    <div>
+      <div class="kicker">Exam Cram Sheet · ${escapeHtml(subjectDisplayLabel(cram.subject))}${cram.learnerName ? ` · For ${escapeHtml(cram.learnerName)}` : ""} · ${cram.sourceCount} ${cram.sourceCount === 1 ? "Tutorial" : "Tutorials"}</div>
+      <h1>${escapeHtml(cram.title)}</h1>
+      <p>${escapeHtml(cram.subtitle)}</p>
+    </div>
+    ${pdfDownloadUrl ? `<a class="dl-btn" href="${escapeHtml(pdfDownloadUrl)}" target="_blank" rel="noopener">Download 2-Col PDF</a>` : ""}
+  </header>
+  <div class="grid">
+    ${sectionsHtml}
+    ${trapsHtml}
+    ${checklistHtml}
+  </div>
+</main>
+</body>
+</html>`;
+}
+
+export async function compileExamCramSheetToPdf(
+  cram: ExamCramSheetData,
+  palette: TutorialPalette,
+): Promise<XeLaTeXCompileResult | null> {
+  if (!(await isXeLaTeXAvailable())) return null;
+  const primaryTex = renderExamCramSheetToTex(cram, palette, { plainFallbackMath: false });
+  try {
+    const res = await runXeLaTeXPasses(primaryTex);
+    return { ...res, usedFallbackSanitizer: false };
+  } catch (err: any) {
+    console.warn(`[tutorial-studio] Primary cram sheet XeLaTeX compile failed; retrying fallback:`, err?.message || err);
+    try {
+      const fallbackTex = renderExamCramSheetToTex(cram, palette, { plainFallbackMath: true });
+      const res = await runXeLaTeXPasses(fallbackTex);
+      return { ...res, usedFallbackSanitizer: true };
+    } catch (fallbackErr: any) {
+      console.warn(`[tutorial-studio] Fallback cram sheet XeLaTeX compile failed:`, fallbackErr?.message || fallbackErr);
+      return null;
+    }
+  }
+}
+
+export async function generateExamCramSheet(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  scope?: "project" | "subject";
+  learnerName?: string;
+  visualThemeId?: string;
+  googleAccessToken?: string;
+}): Promise<{ report: WhitePaperReport; status: WhitePaperTutorialStatus; variantId: string }> {
+  const { store, userId, reportId, scope = "project", googleAccessToken } = opts;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) throw new Error("Research report not found");
+  const baseVariant = getTutorialVariant(report);
+  if (!baseVariant) throw new Error("Generate at least one tutorial in this project before building an Exam Cram Sheet.");
+
+  const jobKey = `${userId}::${reportId}`;
+  const inFlight = activeTutorialJobs.get(jobKey);
+  if (inFlight) {
+    return { report, status: report.tutorialStatus || ("running" as WhitePaperTutorialStatus), variantId: inFlight.runId };
+  }
+
+  const runId = `cram_${crypto.randomBytes(5).toString("hex")}`;
+  const effectiveLearner = cleanLearnerName(opts.learnerName ?? baseVariant.learnerName);
+  const style = normalizeReportStyle(baseVariant.style || report.style);
+  const theme = resolveVisualTheme(normalizeVisualThemeId(opts.visualThemeId || baseVariant.visualThemeId), style);
+  const now = new Date().toISOString();
+
+  const queuedReport = await store.upsertWhitePaperReport({
+    ...report,
+    tutorialStatus: "queued",
+    tutorialProgress: 10,
+    tutorialStage: "Distilling formulas, theorems & weak-spot traps into Exam Cram Sheet...",
+    tutorialError: undefined,
+    updatedAt: now,
+  });
+  if (queuedReport.actionItemId) {
+    await store.updateActionItem(userId, queuedReport.actionItemId, {
+      tutorialStatus: "queued",
+      tutorialProgress: 10,
+    }).catch(() => {});
+  }
+  emitUserSyncEvent(userId, { type: "report_update", report: queuedReport });
+
+  const jobPromise = (async () => {
+    const reg = registerStudioJob({
+      kind: "tutorial",
+      userId,
+      reportId,
+      label: "Exam Cram Sheet PDF",
+    });
+    const updateProgress = async (status: WhitePaperTutorialStatus, progress: number, stage: string) => {
+      reg.touch();
+      const cur = await store.getWhitePaperReport(userId, reportId);
+      if (!cur) return;
+      const next = await store.upsertWhitePaperReport({
+        ...cur,
+        tutorialStatus: status,
+        tutorialProgress: progress,
+        tutorialStage: stage,
+        updatedAt: new Date().toISOString(),
+      });
+      emitUserSyncEvent(userId, { type: "report_update", report: next });
+    };
+
+    try {
+      await STUDIO_RENDER_SEMAPHORE.withPermit(async () => {
+        await updateProgress("analyzing", 26, "Gathering formulas, vocab & flagged traps across tutorials...");
+
+        const sourcePairs: Array<{ rep: WhitePaperReport; v: TutorialVariant }> = [];
+        if (scope === "subject") {
+          const allReports = await store.listWhitePaperReports(userId, 40);
+          const seen = new Set<string>();
+          for (const r of [report, ...allReports]) {
+            if (seen.has(r.id)) continue;
+            seen.add(r.id);
+            for (const v of r.tutorialVariants || []) {
+              if (!v.isCramSheet && v.subject === baseVariant.subject) {
+                sourcePairs.push({ rep: r, v });
+              }
+            }
+          }
+        } else {
+          for (const v of report.tutorialVariants || []) {
+            if (!v.isCramSheet) sourcePairs.push({ rep: report, v });
+          }
+        }
+
+        const rawTools: Array<{ name: string; formulaLatex?: string; whenToUse: string }> = [];
+        const rawVocab: Array<{ term: string; meaning: string }> = [];
+        const rawTraps: ExamCramTrapItem[] = [];
+        const topicsSeen = new Set<string>();
+        let loadedGuides = 0;
+
+        for (const { rep, v } of sourcePairs.slice(0, 12)) {
+          if (!v.jsonAssetId) continue;
+          const blob = await store.getWhitePaperAssetBlob(userId, rep.id, v.jsonAssetId).catch(() => null);
+          if (!blob || !blob.data.byteLength) continue;
+          let g: TutorialGuide;
+          try {
+            g = JSON.parse(blob.data.toString("utf8")) as TutorialGuide;
+          } catch {
+            continue;
+          }
+          loadedGuides++;
+          for (const t of g.toolkit || []) rawTools.push(t);
+          for (const voc of g.vocabulary || []) rawVocab.push(voc);
+          const prog = v.problemProgress || {};
+          for (const p of g.problems || []) {
+            if (p.topicTag) topicsSeen.add(p.topicTag);
+            const st = prog[p.id]?.status;
+            const isWeak = st === "stuck" || st === "revisit";
+            if (p.commonMistake) {
+              rawTraps.push({
+                topic: p.topicTag || p.shortTitle,
+                trap: p.commonMistake,
+                fix: prog[p.id]?.note || p.checkWork || p.methodChoice,
+                isWeakSpot: isWeak,
+              });
+            }
+          }
+        }
+        if (loadedGuides === 0) {
+          throw new Error("Could not read stored tutorial JSON to build an Exam Cram Sheet.");
+        }
+
+        await updateProgress("authoring", 56, "Organizing condensed 2-column formula & trap reference sheet...");
+        const ai = createGenAIClient();
+        const cramTitle = `${report.title.slice(0, 68)} — Exam Cram Sheet`;
+        let cram: ExamCramSheetData;
+        try {
+          const synthPrompt = [
+            "You are AlexTutor designing a razor-sharp, 1-to-2 page 2-column Exam Cram Sheet PDF.",
+            `Subject: ${subjectDisplayLabel(baseVariant.subject)}`,
+            `Source tutorials distilled: ${loadedGuides}`,
+            "Group and deduplicate ALL formulas, identities, definitions, and high-yield traps below into 4 to 6 tight thematic sections (3 to 6 concise bullets per section).",
+            "Rules:",
+            "1. Keep every bullet crisp and scannable so the entire sheet fits cleanly on 1–2 pages in 2-column US Letter print.",
+            "2. Put pure LaTeX without outer `$` in `formulaLatex` (e.g. `x = \\dfrac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}`). Use inline `$...$` inside `note`, `trap`, `fix`, and `quickChecklist`.",
+            "3. Prioritize any trap marked `isWeakSpot: true` at the top of `highPriorityTraps` (max 6 traps).",
+            "Return ONLY valid JSON:",
+            `{
+  "title": "${cramTitle}",
+  "subtitle": "High-Yield Formulas, Key Rules & Exam Pitfalls (${loadedGuides} ${loadedGuides === 1 ? "Tutorial" : "Tutorials"})",
+  "scopeSummary": "...",
+  "sections": [
+    { "heading": "Topic Group", "items": [{ "name": "Rule / Formula", "formulaLatex": "...", "note": "When to use / quick cue" }] }
+  ],
+  "highPriorityTraps": [
+    { "topic": "...", "trap": "...", "fix": "...", "isWeakSpot": true }
+  ],
+  "quickChecklist": ["Check domain restrictions before boxing final answers.", "..."]
+}`,
+            "",
+            "HARVESTED TOOLKIT & VOCAB:",
+            JSON.stringify({ toolkit: rawTools.slice(0, 40), vocab: rawVocab.slice(0, 24), topics: Array.from(topicsSeen).slice(0, 20) }),
+            "",
+            "HARVESTED TRAPS (WEAK SPOTS FIRST):",
+            JSON.stringify(
+              rawTraps.sort((a, b) => Number(Boolean(b.isWeakSpot)) - Number(Boolean(a.isWeakSpot))).slice(0, 20),
+            ),
+          ].join("\n");
+
+          const res = await withRetry(
+            () =>
+              ai.models.generateContent({
+                model: WHITEPAPER_FAST_MODEL,
+                contents: synthPrompt,
+                config: {
+                  responseMimeType: "application/json",
+                  thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                  maxOutputTokens: 8_192,
+                },
+              }),
+            { maxAttempts: 2, baseDelayMs: 600, maxDelayMs: 3_000, timeoutMs: 90_000, label: "tutorial-cram-sheet" },
+          );
+          const parsed = JSON.parse(cleanJsonString(res.text || "{}")) as Record<string, any>;
+          const sections: ExamCramSection[] = Array.isArray(parsed.sections)
+            ? parsed.sections
+                .slice(0, 7)
+                .map((s: any) => ({
+                  heading: cleanLine(s?.heading, 72) || "Key Formulas",
+                  items: Array.isArray(s?.items)
+                    ? s.items.slice(0, 8).map((it: any) => ({
+                        name: cleanLine(it?.name, 80) || "Rule",
+                        ...(cleanLine(it?.formulaLatex, 280) ? { formulaLatex: cleanLine(it.formulaLatex, 280) } : {}),
+                        note: cleanLine(it?.note, 200),
+                      }))
+                    : [],
+                }))
+                .filter(s => s.items.length > 0)
+            : [];
+          cram = {
+            title: cleanLine(parsed.title, 120) || cramTitle,
+            subtitle: cleanLine(parsed.subtitle, 160) || `Condensed Formula & Pitfall Reference (${loadedGuides} ${loadedGuides === 1 ? "Tutorial" : "Tutorials"})`,
+            subject: baseVariant.subject,
+            ...(effectiveLearner ? { learnerName: effectiveLearner } : {}),
+            scopeSummary: cleanLine(parsed.scopeSummary, 400) || `Exam quick-reference covering ${Array.from(topicsSeen).slice(0, 5).join(", ")}.`,
+            sections: sections.length > 0
+              ? sections
+              : [{
+                  heading: "Core Formulas & Rules",
+                  items: rawTools.slice(0, 10).map(t => ({ name: t.name, formulaLatex: t.formulaLatex, note: t.whenToUse })),
+                }],
+            highPriorityTraps: Array.isArray(parsed.highPriorityTraps)
+              ? parsed.highPriorityTraps.slice(0, 7).map((t: any) => ({
+                  topic: cleanLine(t?.topic, 72) || "Watch Out",
+                  trap: cleanLine(t?.trap, 200),
+                  fix: cleanLine(t?.fix, 200),
+                  isWeakSpot: Boolean(t?.isWeakSpot),
+                })).filter(t => Boolean(t.trap))
+              : rawTraps.slice(0, 6),
+            quickChecklist: Array.isArray(parsed.quickChecklist)
+              ? parsed.quickChecklist.map((c: any) => cleanLine(c, 160)).filter(Boolean).slice(0, 6)
+              : ["Re-check signs, domain restrictions, and units on every final answer."],
+            sourceCount: loadedGuides,
+          };
+        } catch {
+          // Deterministic zero-failure fallback
+          cram = {
+            title: cramTitle,
+            subtitle: `Condensed Formula & Pitfall Reference (${loadedGuides} ${loadedGuides === 1 ? "Tutorial" : "Tutorials"})`,
+            subject: baseVariant.subject,
+            ...(effectiveLearner ? { learnerName: effectiveLearner } : {}),
+            scopeSummary: `Compiled from ${loadedGuides} tutorials.`,
+            sections: [
+              {
+                heading: "Core Formulas & Toolkit",
+                items: rawTools.slice(0, 12).map(t => ({ name: t.name, formulaLatex: t.formulaLatex, note: t.whenToUse })),
+              },
+              ...(rawVocab.length > 0
+                ? [{ heading: "Key Terms", items: rawVocab.slice(0, 8).map(v => ({ name: v.term, note: v.meaning })) }]
+                : []),
+            ],
+            highPriorityTraps: rawTraps.sort((a, b) => Number(Boolean(b.isWeakSpot)) - Number(Boolean(a.isWeakSpot))).slice(0, 6),
+            quickChecklist: [
+              "Substitute final values back into the original equation.",
+              "Verify open vs. closed interval endpoints and domain restrictions.",
+              "Check units and rounding format requested by the prompt.",
+            ],
+            sourceCount: loadedGuides,
+          };
+        }
+
+        await updateProgress("rendering", 82, "Typesetting 2-column US Letter Exam Cram Sheet PDF...");
+        const palette = resolveTutorialPalette(theme);
+        const texSource = renderExamCramSheetToTex(cram, palette);
+        const compiledPdf = await compileExamCramSheetToPdf(cram, palette);
+        const pdfEngine: TutorialPdfEngine = compiledPdf ? "xelatex" : "html";
+        const pdfAssetId = compiledPdf ? `tut-${runId}-pdf` : undefined;
+        const htmlAssetId = `tut-${runId}-html`;
+        const texAssetId = `tut-${runId}-tex`;
+        const thumbnailAssetId = `tut-${runId}-thumb`;
+        const htmlDoc = renderExamCramSheetToHtml(
+          cram,
+          palette,
+          pdfAssetId ? `/api/research/reports/${encodeURIComponent(reportId)}/tutorial/pdf?variantId=${encodeURIComponent(runId)}` : undefined,
+        );
+        const thumbGuideProxy: TutorialGuide = {
+          title: cram.title,
+          subtitle: cram.subtitle,
+          subject: cram.subject,
+          learnerName: cram.learnerName,
+          coachingMode: "self_study",
+          scopeSummary: cram.scopeSummary,
+          sourceLedgerNotes: [],
+          vocabulary: [],
+          toolkit: [],
+          problems: [],
+          finalCheckQuestions: [],
+          verifiedMath: true,
+        };
+        const thumbRendered = await rasterizeSvgToPngIfAvailable(renderTutorialThumbnailSvg(thumbGuideProxy, palette));
+        const fileSlug = safeSeg(cram.title.toLowerCase().replace(/\s+/g, "-"), "exam-cram-sheet").slice(0, 48);
+
+        const saves: Array<Promise<void>> = [
+          store.saveWhitePaperAssetBlob(userId, reportId, {
+            assetId: htmlAssetId,
+            fileName: `${fileSlug}.html`,
+            mimeType: "text/html; charset=utf-8",
+            data: Buffer.from(htmlDoc, "utf8"),
+          }),
+          store.saveWhitePaperAssetBlob(userId, reportId, {
+            assetId: texAssetId,
+            fileName: `${fileSlug}.tex`,
+            mimeType: "text/plain; charset=utf-8",
+            data: Buffer.from(texSource, "utf8"),
+          }),
+          store.saveWhitePaperAssetBlob(userId, reportId, {
+            assetId: thumbnailAssetId,
+            fileName: `${fileSlug}-thumb.${thumbRendered.ext}`,
+            mimeType: thumbRendered.mimeType,
+            data: thumbRendered.data,
+          }),
+        ];
+        if (compiledPdf && pdfAssetId) {
+          saves.push(
+            store.saveWhitePaperAssetBlob(userId, reportId, {
+              assetId: pdfAssetId,
+              fileName: `${fileSlug}.pdf`,
+              mimeType: "application/pdf",
+              data: compiledPdf.pdfBuffer,
+            }),
+          );
+        }
+        await Promise.all(saves);
+
+        let driveUrl: string | undefined;
+        if (compiledPdf && googleAccessToken && googleAccessToken !== "sandbox") {
+          try {
+            const uploaded = await gdriveUploadBinaryFile(googleAccessToken, {
+              fileName: `${cram.title.slice(0, 90)}.pdf`,
+              mimeType: "application/pdf",
+              data: compiledPdf.pdfBuffer,
+            });
+            driveUrl = uploaded.webViewLink;
+          } catch {}
+        }
+
+        const createdAt = new Date().toISOString();
+        const variant: TutorialVariant = {
+          id: runId,
+          title: cram.title,
+          subtitle: cram.subtitle,
+          ...(cram.learnerName ? { learnerName: cram.learnerName } : {}),
+          subject: cram.subject,
+          coachingMode: "self_study",
+          style,
+          visualThemeId: theme.id,
+          visualThemeName: theme.name,
+          problemCount: cram.sections.reduce((s, sec) => s + sec.items.length, 0),
+          plotCount: 0,
+          ...(compiledPdf ? { pageCount: compiledPdf.pageCount } : {}),
+          verifiedMath: true,
+          pdfEngine,
+          ...(pdfAssetId ? { pdfAssetId } : {}),
+          htmlAssetId,
+          texAssetId,
+          thumbnailAssetId,
+          ...(driveUrl ? { driveUrl } : {}),
+          byteSize: compiledPdf ? compiledPdf.pdfBuffer.byteLength : Buffer.byteLength(htmlDoc, "utf8"),
+          isCramSheet: true,
+          cramSourceCount: loadedGuides,
+          createdAt,
+        };
+
+        const latest = await store.getWhitePaperReport(userId, reportId);
+        if (!latest) return;
+        const nextVariants = [...(latest.tutorialVariants || []), variant].slice(-MAX_TUTORIAL_VARIANTS);
+        const stageSummary = compiledPdf ? `${compiledPdf.pageCount}p Cram Sheet PDF` : "Exam Cram Sheet";
+        const finalReport = await store.upsertWhitePaperReport({
+          ...latest,
+          tutorialStatus: "completed",
+          tutorialProgress: 100,
+          tutorialStage: `Exam Cram Sheet ready (${stageSummary})`,
+          tutorialActiveVariantId: variant.id,
+          tutorialVariants: nextVariants,
+          tutorialError: undefined,
+          updatedAt: createdAt,
+        });
+        if (finalReport.actionItemId) {
+          const updatedItem = await store.updateActionItem(userId, finalReport.actionItemId, {
+            tutorialStatus: "completed",
+            tutorialProgress: 100,
+            tutorialCount: nextVariants.length,
+          });
+          if (updatedItem) emitUserSyncEvent(userId, { type: "action_upsert", item: updatedItem });
+        }
+        emitUserSyncEvent(userId, { type: "report_update", report: finalReport });
+        void notifyUserJobCompletePush(store, userId, {
+          title: "Exam Cram Sheet Ready",
+          body: `${cram.title} (${stageSummary})`,
+          deepLink: `meeker://research/${encodeURIComponent(reportId)}`,
+          threadId: "meeker-studio-tutorial",
+          category: "MEEKER_STUDIO",
+        }).catch(() => {});
+      });
+    } catch (err: any) {
+      const errMsg = String(err?.message || "Exam Cram Sheet generation failed").slice(0, 260);
+      console.warn(`[tutorial-studio] Exam Cram Sheet failed for ${reportId}:`, errMsg);
+      const cur = await store.getWhitePaperReport(userId, reportId).catch(() => null);
+      if (cur) {
+        const failed = await store.upsertWhitePaperReport({
+          ...cur,
+          tutorialStatus: "completed",
+          tutorialProgress: 100,
+          tutorialStage: "Cram sheet generation failed — existing tutorials intact",
+          tutorialError: errMsg,
+          updatedAt: new Date().toISOString(),
+        });
+        emitUserSyncEvent(userId, { type: "report_update", report: failed });
+      }
+    } finally {
+      reg.finish();
+    }
+  })().finally(() => {
+    if (activeTutorialJobs.get(jobKey)?.runId === runId) {
+      activeTutorialJobs.delete(jobKey);
+    }
+  });
+
+  activeTutorialJobs.set(jobKey, { promise: jobPromise, signature: `cram::${runId}`, runId });
+  return { report: queuedReport, status: "queued", variantId: runId };
+}
+
+// ---- Tutorial "Commute Audio Review" (Wave 2, Feature #4) ------------------
+
+export function buildTutorialSpokenScriptFallback(
+  guide: TutorialGuide,
+  progressMap?: Record<string, TutorialProblemProgressEntry>,
+): string {
+  const learner = guide.learnerName ? `${guide.learnerName}, ` : "";
+  const weakProblems = guide.problems.filter(p => {
+    const st = progressMap?.[p.id]?.status;
+    return st === "stuck" || st === "revisit";
+  });
+  const chosen = (weakProblems.length > 0 ? weakProblems : guide.problems).slice(0, 6);
+  const parts: string[] = [
+    `Quick audio review for ${guide.title}. ${learner}here is how to spot each problem type fast, reach for the right first move, and dodge the classic traps.`,
+  ];
+  for (const p of chosen) {
+    parts.push(
+      `${p.numberLabel}, ${p.shortTitle}. First move: ${p.methodChoice}. Watch out for the classic trap: ${p.commonMistake}. Final quick check: ${p.checkWork}.`,
+    );
+  }
+  parts.push("Review those first moves once more before your exam — you've got this.");
+  return scrubForSpokenAudio(parts.join(" ")).slice(0, 4_200);
+}
+
+async function encodeWavToWalkthroughAudio(wav: Buffer): Promise<{ data: Buffer; mimeType: string; ext: string; durationSeconds: number }> {
+  const { pcm, sampleRate, channels } = extractPcmFromWav(wav);
+  const estimatedDuration = Math.max(1, Math.round(pcm.byteLength / Math.max(1, sampleRate * channels * 2)));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "meeker-tut-audio-"));
+  const inPath = path.join(tmpDir, "in.wav");
+  const outPath = path.join(tmpDir, "out.m4a");
+  try {
+    await fs.writeFile(inPath, wav);
+    await execFileAsync(
+      FFMPEG_BIN,
+      ["-y", "-i", inPath, "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", outPath],
+      { timeout: 30_000 },
+    );
+    const encoded = await fs.readFile(outPath);
+    if (encoded.byteLength > 256) {
+      return { data: encoded, mimeType: "audio/mp4", ext: "m4a", durationSeconds: estimatedDuration };
+    }
+  } catch {
+    // Fallback cleanly to WAV if ffmpeg AAC encoding isn't available
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+  return { data: wav, mimeType: "audio/wav", ext: "wav", durationSeconds: estimatedDuration };
+}
+
+function splitSpokenChunks(script: string, maxChunkChars = 1_250, maxChunks = 4): string[] {
+  const sentences = script.split(/(?<=[.!?])\s+/).filter(Boolean);
+  const chunks: string[] = [];
+  let cur = "";
+  for (const s of sentences) {
+    if (cur.length + s.length + 1 > maxChunkChars && cur.length > 0) {
+      chunks.push(cur.trim());
+      cur = s;
+      if (chunks.length >= maxChunks - 1) break;
+    } else {
+      cur = cur ? `${cur} ${s}` : s;
+    }
+  }
+  if (cur.trim() && chunks.length < maxChunks) {
+    chunks.push(cur.trim());
+  }
+  return chunks.length > 0 ? chunks : [script.slice(0, maxChunkChars)];
+}
+
+export async function generateTutorialAudioWalkthrough(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId?: string;
+  focusWeakSpots?: boolean;
+  voiceName?: string;
+  forceRegenerate?: boolean;
+}): Promise<{
+  report: WhitePaperReport;
+  variant: TutorialVariant;
+  assetId: string;
+  mimeType: string;
+  durationSeconds: number;
+  cached: boolean;
+}> {
+  const { store, userId, reportId, variantId, focusWeakSpots = true, voiceName, forceRegenerate = false } = opts;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) throw new Error("Research report not found");
+  const variant = getTutorialVariant(report, variantId);
+  if (!variant) throw new Error("Tutorial has not been generated for this project");
+
+  if (!forceRegenerate && variant.audioWalkthroughAssetId) {
+    const existing = await store.openWhitePaperAssetStream(userId, reportId, variant.audioWalkthroughAssetId);
+    if (existing && existing.byteSize > 256) {
+      return {
+        report,
+        variant,
+        assetId: variant.audioWalkthroughAssetId,
+        mimeType: existing.mimeType || "audio/mp4",
+        durationSeconds: variant.audioWalkthroughDurationSeconds || 120,
+        cached: true,
+      };
+    }
+  }
+
+  if (!variant.jsonAssetId) {
+    throw new Error("Structured tutorial JSON is required to generate an Audio Walkthrough");
+  }
+  const jsonBlob = await store.getWhitePaperAssetBlob(userId, reportId, variant.jsonAssetId);
+  if (!jsonBlob || !jsonBlob.data.byteLength) {
+    throw new Error("Stored tutorial JSON could not be read");
+  }
+  const guide = JSON.parse(jsonBlob.data.toString("utf8")) as TutorialGuide;
+  const progressMap = variant.problemProgress || {};
+
+  // Build concise, naturally spoken commute study script (zero raw LaTeX!)
+  let spokenScript = "";
+  try {
+    const ai = createGenAIClient();
+    const weakList = guide.problems.filter(p => {
+      const st = progressMap[p.id]?.status;
+      return st === "stuck" || st === "revisit";
+    });
+    const selectedProblems = (focusWeakSpots && weakList.length > 0 ? weakList : guide.problems).slice(0, 7);
+    const scriptPrompt = [
+      "You are AlexTutor recording a crisp, encouraging 3-to-5 minute Commute Audio Study Review for a college student listening with headphones or in the car.",
+      `Tutorial: ${guide.title} (${subjectDisplayLabel(guide.subject)})${guide.learnerName ? ` for ${guide.learnerName}` : ""}`,
+      focusWeakSpots && weakList.length > 0
+        ? `Focusing specifically on ${weakList.length} flagged weak-spot problems (Stuck / Revisit).`
+        : `Covering the key problem types across ${selectedProblems.length} problems.`,
+      "STRICT SPOKEN-AUDIO RULES:",
+      "1. Write pure natural spoken English prose ONLY — NO markdown, NO bullet symbols, NO LaTeX backslashes, NO dollar signs, NO stage directions.",
+      "2. Spell out ALL math naturally as a human tutor speaks aloud (e.g., 'x squared minus four', 'the square root of x plus one', 'pi over three', 'greater than or equal to zero').",
+      "3. For each problem, cover in 3–4 punchy spoken sentences: (a) how to recognize the problem type on an exam, (b) the exact first move or formula to reach for, (c) the classic trap to watch out for, and (d) one quick mental check.",
+      "4. Keep total length between 420 and 720 words so it flows briskly without dragging.",
+      "",
+      "VERIFIED PROBLEMS:",
+      JSON.stringify(
+        selectedProblems.map(p => ({
+          numberLabel: p.numberLabel,
+          shortTitle: p.shortTitle,
+          topicTag: p.topicTag,
+          methodChoice: p.methodChoice,
+          exactAnswerText: p.exactAnswerText,
+          commonMistake: p.commonMistake,
+          checkWork: p.checkWork,
+          status: progressMap[p.id]?.status || "unreviewed",
+          note: progressMap[p.id]?.note || "",
+        })),
+      ),
+    ].join("\n");
+
+    const res = await withRetry(
+      () =>
+        ai.models.generateContent({
+          model: WHITEPAPER_FAST_MODEL,
+          contents: scriptPrompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            maxOutputTokens: 4_096,
+          },
+        }),
+      { maxAttempts: 2, baseDelayMs: 600, maxDelayMs: 3_000, timeoutMs: 75_000, label: "tutorial-audio-script" },
+    );
+    spokenScript = scrubForSpokenAudio(res.text || "").trim();
+  } catch (err: any) {
+    console.warn(`[tutorial-studio] Audio walkthrough script fell back to deterministic builder:`, String(err?.message || err).slice(0, 140));
+  }
+
+  if (spokenScript.length < 120) {
+    spokenScript = buildTutorialSpokenScriptFallback(guide, progressMap);
+  }
+
+  const chunks = splitSpokenChunks(spokenScript);
+  const pcmBuffers: Buffer[] = [];
+  let sampleRate = 24_000;
+  let channels = 1;
+  for (const chunk of chunks) {
+    const synth = await synthesizeSpeechWav({
+      text: chunk,
+      voiceName,
+      style: "research",
+      delivery: "Warm, crisp college tutor speaking clearly at a confident study pace.",
+    });
+    const extracted = extractPcmFromWav(synth.wav);
+    sampleRate = extracted.sampleRate;
+    channels = extracted.channels;
+    pcmBuffers.push(extracted.pcm);
+  }
+
+  const mergedWav = ensureWavBuffer(Buffer.concat(pcmBuffers), sampleRate, channels);
+  const encoded = await encodeWavToWalkthroughAudio(mergedWav);
+  const revTag = crypto.randomBytes(4).toString("hex");
+  const audioAssetId = `tut-${variant.id}-audio-${revTag}`;
+  const fileSlug = safeSeg(guide.title.toLowerCase().replace(/\s+/g, "-"), "tutorial-review").slice(0, 44);
+
+  await store.saveWhitePaperAssetBlob(userId, reportId, {
+    assetId: audioAssetId,
+    fileName: `${fileSlug}-review.${encoded.ext}`,
+    mimeType: encoded.mimeType,
+    data: encoded.data,
+  });
+
+  const updatedVariant: TutorialVariant = {
+    ...variant,
+    audioWalkthroughAssetId: audioAssetId,
+    audioWalkthroughDurationSeconds: encoded.durationSeconds,
+  };
+  const latest = (await store.getWhitePaperReport(userId, reportId)) || report;
+  const nextVariants = (latest.tutorialVariants || []).map(v =>
+    v.id === variant.id ? updatedVariant : v,
+  );
+  const updatedReport = await store.upsertWhitePaperReport({
+    ...latest,
+    tutorialVariants: nextVariants,
+    updatedAt: new Date().toISOString(),
+  });
+  emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
+
+  return {
+    report: updatedReport,
+    variant: updatedVariant,
+    assetId: audioAssetId,
+    mimeType: encoded.mimeType,
+    durationSeconds: encoded.durationSeconds,
+    cached: false,
+  };
+}
+
 export async function exportTutorialPdfToGoogleDrive(opts: {
   store: DataStore;
   userId: string;
@@ -6234,6 +7209,33 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     const bioHtml = renderTutorialGuideToHtml({ guide: bioGuide, diagramAssets: fakeDiagAssets });
     assert.ok(bioTex.includes("\\usepackage{graphicx}") && bioTex.includes("\\includegraphics[width=0.84\\linewidth,height=7.4cm,keepaspectratio]{diag_tut-bio-diag-1.png}"), "XeLaTeX must embed conceptual PaperViz diagram via graphicx");
     assert.ok(bioHtml.includes("data:image/png;base64,") && bioHtml.includes("tut-concept-diagram"), "Offline HTML must inline conceptual PaperViz diagram as base64 data URI");
+
+    // Wave 1 & Wave 2 assertions: Student Study Portal HTML, Exam Cram Sheet TeX, and Commute Audio script
+    const studentHtml = renderTutorialGuideToHtml({
+      guide: sampleGuide,
+      studentMode: true,
+      worksheetPdfUrl: "/r/tok123/tutorial-worksheet.pdf",
+      pdfDownloadUrl: "/r/tok123/tutorial.pdf",
+    });
+    assert.ok(studentHtml.includes('<body class="hide-answers step-mode">'), "Student mode HTML must boot spoiler-free in step-by-step mode");
+    assert.ok(studentHtml.includes("Printable Worksheet PDF") && studentHtml.includes("/r/tok123/tutorial-worksheet.pdf"), "Student mode HTML must link printable worksheet PDF");
+    assert.ok(studentHtml.includes("tut-self-check") && studentHtml.includes("tut-student-banner"), "Student mode HTML must include self-check pills and banner");
+
+    const sampleCram: ExamCramSheetData = {
+      title: "Math 22 — Exam Cram Sheet",
+      subtitle: "High-Yield Formulas & Traps",
+      subject: "math",
+      learnerName: "Alex",
+      scopeSummary: "Vertex form, factoring, and domain restrictions.",
+      sections: [{ heading: "Quadratics", items: [{ name: "Vertex Form", formulaLatex: "y = a(x-h)^2 + k", note: "Vertex is at $(h, k)$." }] }],
+      highPriorityTraps: [{ topic: "Vertex Sign", trap: "Confusing $(x-h)$ sign.", fix: "Set $x-h = 0$ to read $h$.", isWeakSpot: true }],
+      quickChecklist: ["Substitute final roots back into original equation."],
+      sourceCount: 3,
+    };
+    const cramTex = renderExamCramSheetToTex(sampleCram);
+    assert.ok(cramTex.includes("\\begin{multicols}{2}") && cramTex.includes("EXAM CRAM SHEET") && cramTex.includes("[FOCUS]"), "Cram sheet TeX must emit 2-column layout with weak-spot focus marker");
+    const spoken = buildTutorialSpokenScriptFallback(sampleGuide, { p1: { status: "stuck", updatedAt: new Date().toISOString() } });
+    assert.ok(spoken.length > 60 && !spoken.includes("\\dfrac"), "Commute audio fallback script must be clean spoken English with zero LaTeX commands");
 
     console.log("tutorial-studio self-check ✓");
   })().catch(err => {

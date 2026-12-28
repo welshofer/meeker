@@ -50,9 +50,13 @@ import {
   briefTutorialReportIdForItem,
   cleanLearnerName,
   generateTutorialForReport,
+  getTutorialVariant,
   normalizeTutorialCoachingMode,
   normalizeTutorialSubject,
+  updateTutorialProblemProgress,
+  type TutorialGuide,
 } from "./tutorial-studio";
+import { ingestUserSourceToNewResearch } from "./source-ingestion";
 import { emitUserSyncEvent } from "./sync-events";
 import {
   createGenAIClient,
@@ -158,6 +162,7 @@ export async function cleanupActionLinkedReports(
     reportIds.add(briefInfographicReportIdForItem(item.id));
     reportIds.add(briefVideoReportIdForItem(item.id));
     reportIds.add(briefParallaxStoryReportIdForItem(item.id));
+    reportIds.add(briefTutorialReportIdForItem(item.id));
   }
   for (const reportId of reportIds) {
     await store.deleteWhitePaperReport(userId, reportId).catch(() => {});
@@ -1003,7 +1008,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "create_tutorial",
     description:
-      "Create a verified, publication-grade step-by-step Tutorial Guide & PDF (with exact math derivations, coordinate-plane graphs, coaching prompts, and a Quick Answer Key) from an existing uploaded assignment/project or a brand-new study topic. Call whenever the user says 'Alex, tutor these for me', 'create a tutorial', or asks for a step-by-step study walkthrough. Runs in the background.",
+      "Create a verified, publication-grade step-by-step Tutorial Guide & PDF (with exact math derivations, coordinate-plane graphs, coaching prompts, and a Quick Answer Key) from an existing uploaded assignment/project, a live camera frame of a homework page, or a brand-new study topic. Call whenever the user says 'Alex, tutor these for me', 'tutor this page', 'create a tutorial', or asks for a step-by-step study walkthrough. Runs in the background.",
     behavior: Behavior.NON_BLOCKING,
     parameters: {
       type: Type.OBJECT,
@@ -1032,10 +1037,81 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
           type: Type.STRING,
           description: "Optional specific study focus, course level, or instructions.",
         },
+        use_camera_frame: {
+          type: Type.BOOLEAN,
+          description: "Set true when the user points the live camera at a worksheet, homework page, or textbook problem and says 'tutor this page' or 'turn this into a tutorial'. Captures the current live camera image directly into Tutorial Studio.",
+        },
       },
     },
   },
+  {
+    name: "update_tutorial_mastery",
+    description:
+      "Update the student's synced mastery status (mastered, revisit, stuck, or unreviewed) and optional tutor note on a problem during a Live Socratic Tutor session.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        problemId: {
+          type: Type.STRING,
+          description: "Problem ID or number label (e.g. 'p3' or 'Problem 3'). Defaults to the currently focused problem.",
+        },
+        status: {
+          type: Type.STRING,
+          description: "Mastery status: 'mastered' (got it), 'revisit' (review again), 'stuck' (needs drill), or 'unreviewed'.",
+        },
+        note: {
+          type: Type.STRING,
+          description: "Optional brief note about what tripped them up or what clicked.",
+        },
+      },
+      required: ["status"],
+    },
+  },
+  {
+    name: "focus_tutorial_problem",
+    description:
+      "Switch the Live Socratic Tutor's active focus to another problem in the current Tutorial Guide (e.g. when the user says 'let's move to problem 4' or 'next problem').",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        problem: {
+          type: Type.STRING,
+          description: "Problem number, ID, or 'next' / 'previous' (e.g. '4', 'Problem 4', 'p4', 'next').",
+        },
+      },
+      required: ["problem"],
+    },
+  },
 ];
+
+export interface LiveTutorialProblemSnapshot {
+  id: string;
+  numberLabel: string;
+  shortTitle: string;
+  topicTag: string;
+  statement: string;
+  methodChoice: string;
+  steps: Array<{ stepNumber: number; title: string; explanation: string; mathLatex?: string }>;
+  exactAnswerText: string;
+  exactAnswerLatex?: string;
+  coachingPrompt: string;
+  listenFor: string;
+  commonMistake: string;
+  status: "unreviewed" | "mastered" | "revisit" | "stuck";
+  note?: string;
+}
+
+export interface LiveTutorialSessionState {
+  reportId: string;
+  variantId: string;
+  title: string;
+  subject: string;
+  learnerName?: string;
+  activeProblemId: string;
+  problems: LiveTutorialProblemSnapshot[];
+}
 
 export interface DeviceReminderSummary {
   id: string;
@@ -1371,6 +1447,7 @@ export function buildLiveSystemInstruction(opts: {
   defaultReminderListName?: string;
   recentResearchTitles?: string[];
   cameraEnabled: boolean;
+  tutorialSession?: LiveTutorialSessionState;
 }): string {
   const tz = opts.timeZone || "UTC";
   const nowDate = new Date(opts.nowISO);
@@ -1504,7 +1581,7 @@ export function buildLiveSystemInstruction(opts: {
     "- INFOGRAPHIC STUDIO (PORTRAIT 3:4 OR LANDSCAPE 16:9): Whenever the user asks for an infographic or visual one-page poster (portrait/vertical or landscape/widescreen), call `create_infographic` immediately with `topic_query`, `orientation`, and any `instructions`. To revise or flip an existing infographic between Portrait and Landscape, call `refine_infographic`. Confirm aloud that it's queued in Projects and safe to leave the conversation.",
     "- VIDEO STUDIO (EXPLAINER, 2.5D PARALLAX, OR CINEMATIC VEO 3.1 HYBRID): Whenever the user asks to turn a research paper into a video, make a video overview, explainer video, 3-plane 2.5D parallax depth video, or cinematic Veo video (16:9 landscape or 9:16 portrait, 2-host dialogue or single narrator, clean video with toggleable CC by default or burned-in captions), call `create_video_overview` immediately with `topic_query`, `mode` ('explainer', 'parallax', or 'cinematic'), `aspect_ratio`, `narration_format`, `visual_theme`, `burn_captions`, and any `instructions`. Confirm receipt aloud and reassure them it is rendering in the background in Projects and safe to leave the app.",
     "- 2.5D PARALLAX STORY STUDIO (INTERACTIVE MULTI-PLANE STORY): Whenever the user asks for an interactive 2.5D parallax story, depth-layered visual story, or gyroscope story from an existing report or new topic, call `create_parallax_story` immediately with `topic` (or `reportId`), optional `visualTheme`, and optional `style`. Confirm receipt aloud in 1–2 crisp sentences and reassure them it is rendering in the background in Projects so they can end the call or leave the app immediately.",
-    "- TUTORIAL STUDIO (STEP-BY-STEP TUTOR GUIDE & PDF): Whenever the user asks to tutor an assignment, says 'Alex, tutor these for me', or asks for a step-by-step tutorial or study guide (from uploaded homework/PDFs or any subject/topic), call `create_tutorial` immediately with `topic` (or `reportId`), optional `learnerName`, `subject`, `coachingMode`, and `instructions`. Confirm receipt aloud and reassure them it is verifying solutions and compiling the PDF in Projects in the background.",
+    "- TUTORIAL STUDIO (STEP-BY-STEP TUTOR GUIDE & PDF): Whenever the user asks to tutor an assignment, says 'Alex, tutor these for me', 'tutor this page', or asks for a step-by-step tutorial or study guide (from uploaded homework/PDFs, the live camera frame, or any subject/topic), call `create_tutorial` immediately with `topic` (or `reportId`), `use_camera_frame: true` whenever they are pointing the camera at a worksheet/textbook page, optional `learnerName`, `subject`, `coachingMode`, and `instructions`. Confirm receipt aloud and reassure them it is verifying solutions and compiling the PDF in Projects in the background.",
     "- ITERATIVE REFINEMENT (SLIDES / SHEETS / WHITE PAPERS / INFOGRAPHICS): Whenever the user asks to tweak, improve, expand, add a slide/column/section, or change the tone of an EXISTING Google Slides deck, Google Sheet, White Paper, or Infographic (e.g. 'make slide 12 more visual', 'add a 2027 forecast column to my EV sheet', 'add a nuclear fusion section to my paper', 'switch my infographic to landscape'), call `refine_google_slides`, `refine_google_sheet`, `refine_white_paper`, or `refine_infographic` immediately! Confirm aloud that Meeker is updating it in place and it's safe to close the app.",
     opts.cameraEnabled
       ? "- CAMERA IS LIVE: The user is streaming live camera frames (math problems and equations, whiteboards, flyers, flight confirmations, receipts, notes). Whenever you see a math problem or equation, you MUST call `display_math` with `problem_latex`, line-by-line `steps`, and `result_latex` so real MathML renders on screen while you explain concisely aloud. Read dates, times, flight numbers, and action items directly from what you see, proactively mention anything ambiguous, and offer to schedule events or create tasks."
@@ -1521,6 +1598,27 @@ export function buildLiveSystemInstruction(opts: {
     "",
     "USER'S RECENT RESEARCH PAPERS & BRIEFS (READY FOR GOOGLE SLIDES):",
     recentResearchSummary,
+    ...(opts.tutorialSession
+      ? (() => {
+          const ts = opts.tutorialSession!;
+          const activeProb = ts.problems.find(p => p.id === ts.activeProblemId) || ts.problems[0];
+          const learnerLabel = ts.learnerName || "the student";
+          const outlineList = ts.problems
+            .map(p => `${p.numberLabel} (${p.id}): ${p.shortTitle} [${p.status}]`)
+            .join(" | ");
+          return [
+            "",
+            `ACTIVE LIVE SOCRATIC TUTOR SESSION ("${ts.title}" · ${ts.subject.toUpperCase()} · Coaching ${learnerLabel}):`,
+            "- SOCRATIC COACHING RULES: Coach warmly, concisely, and one step at a time. NEVER blurt out the final answer immediately unless explicitly asked to reveal it — ask a brief guiding question first or pinpoint the exact line/sign in their handwritten work seen on camera.",
+            "- GROUND TRUTH: Rely strictly on the SymPy-verified solution below so every arithmetic/algebraic check is 100% accurate. Never contradict the verified steps.",
+            "- LIVE TOOLS: Call `display_math` whenever showing a clean intermediate step helps; call `generate_image(mode='graph')` if plotting a function clarifies geometry/roots; call `update_tutorial_mastery` whenever the student gets it ('mastered') or wants to mark it 'revisit'/'stuck'; call `focus_tutorial_problem` whenever moving to another problem.",
+            activeProb
+              ? `CURRENT ACTIVE PROBLEM (${activeProb.numberLabel} · ${activeProb.topicTag} · status=${activeProb.status}):\nStatement: ${activeProb.statement}\nMethod: ${activeProb.methodChoice}\nVerified Steps:\n${activeProb.steps.map(s => `  ${s.stepNumber}. ${s.title}: ${s.explanation}${s.mathLatex ? ` [$${s.mathLatex}$]` : ""}`).join("\n")}\nVerified Exact Answer: ${activeProb.exactAnswerText}${activeProb.exactAnswerLatex ? ` ($${activeProb.exactAnswerLatex}$)` : ""}\nCommon Mistake to Watch For: ${activeProb.commonMistake}\nSuggested Socratic Question: ${activeProb.coachingPrompt}\nListen For: ${activeProb.listenFor}`
+              : "",
+            `ALL PROBLEMS IN THIS TUTORIAL: ${outlineList}`,
+          ];
+        })()
+      : []),
     "",
     "LANGUAGE RULE: Stay in English unless the user explicitly asks you to speak a different language. Even if the entire question is in another language, answer it in English. Never infer a language change from the input language, background audio, names, camera text or saved content. For example, answer ‘¿Qué hora es?’ with ‘It is ...’ in English. Translate on request, then resume the conversation language.",
   ].join("\n");
@@ -1606,6 +1704,7 @@ interface LiveToolContext {
   generateLiveImage?: typeof generateLiveImageAsset;
   onMathDisplayed?: (expression: NormalizedLiveMathExpression) => void;
   onImageGenerated?: (image: NormalizedLiveGeneratedImage) => void;
+  tutorialSession?: LiveTutorialSessionState;
 }
 
 export async function executeLiveToolCall(
@@ -3430,6 +3529,55 @@ export async function executeLiveToolCall(
     const instructions = typeof args.instructions === "string" && args.instructions.trim()
       ? args.instructions.trim().slice(0, 1_200)
       : undefined;
+    const explicitCamera = args.use_camera_frame === true || args.useCameraFrame === true;
+    const recentFrame = ctx.getLatestVideoFrame?.();
+    const hasFreshFrame = Boolean(recentFrame && recentFrame.data && Date.now() - recentFrame.receivedAt <= 30_000);
+    const impliedCameraPhrase =
+      !rawReportId
+      && hasFreshFrame
+      && (explicitCamera || !rawTopic || /\b(this\s+(page|sheet|worksheet|homework|problem|assignment|book)|what\s+i'?m\s+showing|on\s+(?:the\s+)?camera)\b/i.test(rawTopic));
+
+    if (impliedCameraPhrase && recentFrame) {
+      const titleHint = rawTopic && !/\b(this\s+(page|sheet|worksheet|homework|problem|assignment|book)|latest|these)\b/i.test(rawTopic)
+        ? rawTopic
+        : `Camera Assignment${learnerName ? ` (${learnerName})` : ""}`;
+      const ingested = await ingestUserSourceToNewResearch({
+        store: ctx.store,
+        userId: ctx.userId,
+        input: {
+          kind: "image",
+          fileName: "live-camera-assignment.jpg",
+          mimeType: recentFrame.mimeType || "image/jpeg",
+          dataBase64: recentFrame.data,
+          title: titleHint,
+          instructions,
+        },
+        googleAccessToken: ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox" ? ctx.googleAccessToken : undefined,
+        publicBaseUrl: ctx.publicBaseUrl,
+      });
+      ctx.emitToClient({ type: "action_upsert", item: ingested.item });
+      void generateTutorialForReport({
+        store: ctx.store,
+        userId: ctx.userId,
+        reportId: ingested.report.id,
+        visualThemeId: ctx.prefs.defaultTutorialThemeId,
+        learnerName,
+        subject,
+        coachingMode,
+        instructions,
+        googleAccessToken: ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox" ? ctx.googleAccessToken : undefined,
+      }).catch(err => console.warn(`[live-companion] Camera snap create_tutorial failed:`, err?.message || err));
+      return {
+        ok: true,
+        status: "queued",
+        mode: "camera_snap_tutorial",
+        id: ingested.item.id,
+        reportId: ingested.report.id,
+        title: ingested.report.title,
+        safeToLeave: true,
+        message: `Snapped the page from your camera and started a verified step-by-step Tutorial Guide${learnerName ? ` for ${learnerName}` : ""} in Projects right now.`,
+      };
+    }
 
     let matchedReport: WhitePaperReport | null = null;
     if (rawReportId) {
@@ -3543,6 +3691,115 @@ export async function executeLiveToolCall(
       title: rawTopic,
       safeToLeave: true,
       message: `Queued your step-by-step Tutorial Guide on "${rawTopic}"${learnerName ? ` for ${learnerName}` : ""}. Meeker is verifying worked examples and compiling the PDF in Projects right now.`,
+    };
+  }
+
+  if (name === "update_tutorial_mastery") {
+    const ts = ctx.tutorialSession;
+    if (!ts) {
+      return { ok: false, error: "No tutorial is linked to this live session yet." };
+    }
+    const rawStatus = String(args.status || "").trim().toLowerCase();
+    const status =
+      rawStatus === "mastered" || rawStatus === "got_it" || rawStatus === "got it" ? "mastered"
+      : rawStatus === "revisit" || rawStatus === "review" ? "revisit"
+      : rawStatus === "stuck" || rawStatus === "struggling" ? "stuck"
+      : rawStatus === "unreviewed" || rawStatus === "clear" ? "unreviewed"
+      : null;
+    if (!status) {
+      return { ok: false, error: "Status must be mastered, revisit, stuck, or unreviewed." };
+    }
+    const requestedProb = String(args.problemId || args.problem_id || "").trim().toLowerCase();
+    const targetProb = requestedProb
+      ? ts.problems.find(p =>
+          p.id.toLowerCase() === requestedProb
+          || p.numberLabel.toLowerCase() === requestedProb
+          || p.numberLabel.toLowerCase().endsWith(` ${requestedProb}`),
+        ) || ts.problems.find(p => p.id === ts.activeProblemId)
+      : ts.problems.find(p => p.id === ts.activeProblemId) || ts.problems[0];
+    if (!targetProb) {
+      return { ok: false, error: "Could not locate that problem in the tutorial." };
+    }
+    const note = typeof args.note === "string" && args.note.trim() ? args.note.trim().slice(0, 300) : undefined;
+    await updateTutorialProblemProgress({
+      store: ctx.store,
+      userId: ctx.userId,
+      reportId: ts.reportId,
+      variantId: ts.variantId,
+      problemId: targetProb.id,
+      status,
+      note,
+    });
+    targetProb.status = status;
+    if (note !== undefined) targetProb.note = note;
+    ctx.emitToClient({
+      type: "tutorial_focus",
+      reportId: ts.reportId,
+      variantId: ts.variantId,
+      problemId: targetProb.id,
+      numberLabel: targetProb.numberLabel,
+      shortTitle: targetProb.shortTitle,
+      topicTag: targetProb.topicTag,
+      status: targetProb.status,
+      note: targetProb.note || "",
+    });
+    return {
+      ok: true,
+      problemId: targetProb.id,
+      numberLabel: targetProb.numberLabel,
+      status,
+      message: `Marked ${targetProb.numberLabel} as ${status}.`,
+    };
+  }
+
+  if (name === "focus_tutorial_problem") {
+    const ts = ctx.tutorialSession;
+    if (!ts || ts.problems.length === 0) {
+      return { ok: false, error: "No tutorial is linked to this live session." };
+    }
+    const rawTarget = String(args.problem || "").trim().toLowerCase();
+    const curIdx = Math.max(0, ts.problems.findIndex(p => p.id === ts.activeProblemId));
+    let nextProb: LiveTutorialProblemSnapshot | undefined;
+    if (rawTarget === "next") {
+      nextProb = ts.problems[Math.min(ts.problems.length - 1, curIdx + 1)];
+    } else if (rawTarget === "previous" || rawTarget === "prev" || rawTarget === "back") {
+      nextProb = ts.problems[Math.max(0, curIdx - 1)];
+    } else {
+      const digits = rawTarget.replace(/[^0-9]/g, "");
+      nextProb = ts.problems.find(p =>
+        p.id.toLowerCase() === rawTarget
+        || p.numberLabel.toLowerCase() === rawTarget
+        || (digits && p.numberLabel.replace(/[^0-9]/g, "") === digits)
+        || p.shortTitle.toLowerCase().includes(rawTarget),
+      );
+    }
+    if (!nextProb) {
+      return { ok: false, error: `Could not find "${args.problem}" in this tutorial.` };
+    }
+    ts.activeProblemId = nextProb.id;
+    ctx.emitToClient({
+      type: "tutorial_focus",
+      reportId: ts.reportId,
+      variantId: ts.variantId,
+      problemId: nextProb.id,
+      numberLabel: nextProb.numberLabel,
+      shortTitle: nextProb.shortTitle,
+      topicTag: nextProb.topicTag,
+      status: nextProb.status,
+      note: nextProb.note || "",
+    });
+    return {
+      ok: true,
+      problemId: nextProb.id,
+      numberLabel: nextProb.numberLabel,
+      shortTitle: nextProb.shortTitle,
+      statement: nextProb.statement,
+      methodChoice: nextProb.methodChoice,
+      steps: nextProb.steps,
+      exactAnswerText: nextProb.exactAnswerText,
+      commonMistake: nextProb.commonMistake,
+      coachingPrompt: nextProb.coachingPrompt,
+      status: nextProb.status,
     };
   }
 
@@ -4508,6 +4765,7 @@ export function attachLiveCompanionWebSocket(
         deviceReminders?: unknown;
         deviceReminderLists?: unknown;
         defaultReminderListName?: string;
+        tutorialContext?: { reportId?: string; variantId?: string; problemId?: string };
       }) => {
         if (liveSession || startingUpstream || isClosing || stopping) return;
         startingUpstream = true;
@@ -4607,6 +4865,76 @@ export function attachLiveCompanionWebSocket(
           }
           connectedCalendarSources.push("Meeker Agenda");
 
+          // Load optional Tutorial Studio session context for Live Socratic Tutor mode
+          let tutorialSession: LiveTutorialSessionState | undefined;
+          const tutCtx = startOpts.tutorialContext;
+          if (tutCtx && typeof tutCtx.reportId === "string" && tutCtx.reportId.trim()) {
+            try {
+              const tutReport = await store.getWhitePaperReport(auth.userId, tutCtx.reportId.trim());
+              const tutVariant = tutReport ? getTutorialVariant(tutReport, tutCtx.variantId?.trim() || undefined) : undefined;
+              if (tutReport && tutVariant && tutVariant.jsonAssetId) {
+                const jsonBlob = await store.getWhitePaperAssetBlob(auth.userId, tutReport.id, tutVariant.jsonAssetId);
+                if (jsonBlob && jsonBlob.data.byteLength > 0) {
+                  const parsedGuide = JSON.parse(jsonBlob.data.toString("utf8")) as TutorialGuide;
+                  const progressMap = tutVariant.problemProgress || {};
+                  const problems: LiveTutorialProblemSnapshot[] = (parsedGuide.problems || []).map(p => {
+                    const entry = progressMap[p.id];
+                    const st = entry?.status === "mastered" || entry?.status === "revisit" || entry?.status === "stuck"
+                      ? entry.status
+                      : "unreviewed";
+                    return {
+                      id: p.id,
+                      numberLabel: p.numberLabel,
+                      shortTitle: p.shortTitle,
+                      topicTag: p.topicTag,
+                      statement: p.statement,
+                      methodChoice: p.methodChoice,
+                      steps: (p.steps || []).map(s => ({
+                        stepNumber: s.stepNumber,
+                        title: s.title,
+                        explanation: s.explanation,
+                        ...(s.mathLatex ? { mathLatex: s.mathLatex } : {}),
+                      })),
+                      exactAnswerText: p.exactAnswerText,
+                      ...(p.exactAnswerLatex ? { exactAnswerLatex: p.exactAnswerLatex } : {}),
+                      coachingPrompt: p.coachingPrompt,
+                      listenFor: p.listenFor,
+                      commonMistake: p.commonMistake,
+                      status: st,
+                      ...(entry?.note ? { note: entry.note } : {}),
+                    };
+                  });
+                  if (problems.length > 0) {
+                    const requestedId = tutCtx.problemId?.trim();
+                    const initialProb = (requestedId ? problems.find(p => p.id === requestedId) : undefined) || problems[0];
+                    tutorialSession = {
+                      reportId: tutReport.id,
+                      variantId: tutVariant.id,
+                      title: parsedGuide.title || tutVariant.title,
+                      subject: parsedGuide.subject || tutVariant.subject,
+                      learnerName: parsedGuide.learnerName || tutVariant.learnerName,
+                      activeProblemId: initialProb.id,
+                      problems,
+                    };
+                    emitToClient({
+                      type: "tutorial_focus",
+                      reportId: tutorialSession.reportId,
+                      variantId: tutorialSession.variantId,
+                      problemId: initialProb.id,
+                      numberLabel: initialProb.numberLabel,
+                      shortTitle: initialProb.shortTitle,
+                      topicTag: initialProb.topicTag,
+                      status: initialProb.status,
+                      note: initialProb.note || "",
+                    });
+                  }
+                }
+              }
+            } catch (tutErr: any) {
+              console.warn("[live-companion] Could not load tutorialContext:", String(tutErr?.message || tutErr).slice(0, 140));
+            }
+          }
+
           const systemInstruction = buildLiveSystemInstruction({
             nowISO: new Date().toISOString(),
             timeZone,
@@ -4620,6 +4948,7 @@ export function attachLiveCompanionWebSocket(
             defaultReminderListName,
             recentResearchTitles,
             cameraEnabled: currentCameraEnabled,
+            tutorialSession,
           });
 
           const connectLiveUpstream = async (useVertexFallback: boolean): Promise<void> => {
@@ -4697,6 +5026,7 @@ export function attachLiveCompanionWebSocket(
                 transcript.recordVisual(img);
                 transcript.checkpointIfDue();
               },
+              tutorialSession,
             };
 
             let session: Session | undefined;
@@ -5308,6 +5638,13 @@ export function attachLiveCompanionWebSocket(
             deviceReminders: msg.deviceReminders,
             deviceReminderLists: msg.deviceReminderLists,
             defaultReminderListName: msg.defaultReminderListName,
+            tutorialContext: msg.tutorialContext && typeof msg.tutorialContext === "object"
+              ? {
+                  reportId: typeof msg.tutorialContext.reportId === "string" ? msg.tutorialContext.reportId : undefined,
+                  variantId: typeof msg.tutorialContext.variantId === "string" ? msg.tutorialContext.variantId : undefined,
+                  problemId: typeof msg.tutorialContext.problemId === "string" ? msg.tutorialContext.problemId : undefined,
+                }
+              : undefined,
           }).catch(failSetup);
           return;
         }
@@ -5440,14 +5777,17 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(normalizeThinkingLevel("bogus"), DEFAULT_LIVE_THINKING_LEVEL);
 
     // Verify all declared tools are NON_BLOCKING (required for gemini-4-live thinking levels).
-    assert.equal(LIVE_TOOL_DECLARATIONS.length, 26);
+    assert.equal(LIVE_TOOL_DECLARATIONS.length, 28);
     for (const fn of LIVE_TOOL_DECLARATIONS) {
       assert.equal(fn.behavior, Behavior.NON_BLOCKING, `${fn.name} must be NON_BLOCKING`);
     }
     const parallaxDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "create_parallax_story");
     assert.ok(parallaxDecl, "create_parallax_story must be declared as a Live Companion tool");
     const tutorialDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "create_tutorial");
-    assert.ok(tutorialDecl, "create_tutorial must be declared as the 26th Live Companion tool");
+    assert.ok(tutorialDecl, "create_tutorial must be declared as a Live Companion tool");
+    assert.ok(tutorialDecl?.parameters?.properties?.use_camera_frame, "create_tutorial must support use_camera_frame for Snap & Tutor");
+    assert.ok(LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "update_tutorial_mastery"), "update_tutorial_mastery must be declared");
+    assert.ok(LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "focus_tutorial_problem"), "focus_tutorial_problem must be declared");
     const mathDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "display_math");
     assert.ok(mathDecl, "display_math must be declared as a Live Companion tool");
     const imageDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "generate_image");

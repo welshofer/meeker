@@ -303,6 +303,10 @@ export interface TutorialVariant {
   isPracticeSet?: boolean;
   isWeakSpotDrill?: boolean;
   drillSourceSummary?: string;
+  isCramSheet?: boolean;
+  cramSourceCount?: number;
+  audioWalkthroughAssetId?: string;
+  audioWalkthroughDurationSeconds?: number;
   sourceVariantId?: string;
   createdAt: string;
 }

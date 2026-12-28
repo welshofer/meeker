@@ -8771,6 +8771,102 @@ final class MeekerAppModel {
         return response
     }
 
+    func generateTutorialExamCramSheet(
+        reportId: String,
+        scope: String = "project",
+        learnerName: String? = nil,
+        visualThemeId: String? = nil
+    ) async throws -> TutorialGenerateResponse {
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+        let response = try await performAuthedCloudCall {
+            try await self.api.generateTutorialExamCramSheet(
+                reportId: reportId,
+                scope: scope,
+                learnerName: learnerName,
+                visualThemeId: visualThemeId
+            )
+        }
+        let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: response.report.actionItemId)?.id
+        applyTutorialReport(response.report, itemId: matchedItemId, isStandaloneBrief: false)
+        startPollingTutorial(reportId: response.report.id, itemId: matchedItemId, isStandaloneBrief: false)
+        showToast("Building 2-column Exam Cram Sheet PDF…")
+        return response
+    }
+
+    func prepareLocalTutorialAudioWalkthrough(
+        reportId: String,
+        variant: TutorialVariant,
+        focusWeakSpots: Bool = true,
+        forceRegenerate: Bool = false
+    ) async throws -> URL {
+        let extHint = "m4a"
+        if !forceRegenerate,
+           let existingAsset = variant.audioWalkthroughAssetId, !existingAsset.isEmpty,
+           let cached = ParallaxStoryCache.shared.cachedTutorialFileURL(reportId: reportId, variantId: existingAsset, ext: extHint) {
+            return cached
+        }
+        await ensureFirebaseAuthSession()
+        let meta = try await performAuthedCloudCall {
+            try await self.api.generateTutorialAudioWalkthrough(
+                reportId: reportId,
+                variantId: variant.id,
+                focusWeakSpots: focusWeakSpots,
+                voiceName: self.preferences.voiceName,
+                forceRegenerate: forceRegenerate
+            )
+        }
+        let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: meta.report.actionItemId)?.id
+        applyTutorialReport(meta.report, itemId: matchedItemId, isStandaloneBrief: false)
+
+        let audioBytes = try await performAuthedCloudCall {
+            try await self.api.downloadTutorialAudioWalkthrough(reportId: reportId, variantId: meta.variant.id)
+        }
+        let ext = meta.mimeType.lowercased().contains("wav") ? "wav" : "m4a"
+        return try await Task.detached(priority: .userInitiated) {
+            try ParallaxStoryCache.shared.writeTutorialFile(
+                reportId: reportId,
+                variantId: meta.assetId,
+                ext: ext,
+                data: audioBytes
+            )
+        }.value
+    }
+
+    func ensureStudentStudyPortalURL(reportId: String) async throws -> URL {
+        await ensureFirebaseAuthSession()
+        let report: WhitePaperReport
+        if let existing = whitePaperReports[reportId] {
+            report = existing
+        } else {
+            report = try await performAuthedCloudCall {
+                try await self.api.fetchWhitePaperReport(reportId: reportId)
+            }
+            whitePaperReports[reportId] = report
+        }
+
+        let baseShareUrl: String
+        if let existingUrl = report.shareUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !existingUrl.isEmpty,
+           !(report.shareExpiresAt.flatMap(DateFormatting.parseISO).map { $0 <= Date() } ?? false) {
+            baseShareUrl = existingUrl
+        } else {
+            let created = try await createShareLink(for: report)
+            guard let createdUrl = created.shareUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !createdUrl.isEmpty else {
+                throw URLError(.badURL)
+            }
+            baseShareUrl = createdUrl
+        }
+        let trimmedBase = baseShareUrl.hasSuffix("/") ? String(baseShareUrl.dropLast()) : baseShareUrl
+        guard let url = URL(string: "\(trimmedBase)/tutorial?mode=student") else {
+            throw URLError(.badURL)
+        }
+        return url
+    }
+
     func coachTutorialProblem(
         reportId: String,
         variantId: String? = nil,

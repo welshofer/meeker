@@ -698,3 +698,211 @@ struct TutorialWeakSpotDrillSheet: View {
         .presentationDetents([.large])
     }
 }
+
+// MARK: - Course Mastery Hub Card (Wave 2, Feature #3)
+
+struct IdentifiableLiveTutorContext: Identifiable {
+    let context: LiveTutorialContext
+    var id: String { "\(context.reportId)::\(context.variantId ?? "active")::\(context.problemId ?? "p0")" }
+}
+
+struct WorkspaceCourseMasteryCard: View {
+    @Environment(MeekerAppModel.self) private var appModel: MeekerAppModel?
+
+    let reportId: String
+    let projectTitle: String
+
+    @State private var showDrillSheet = false
+    @State private var liveTutorContext: LiveTutorialContext?
+    @State private var isLaunchingCramSheet = false
+
+    private var report: WhitePaperReport? {
+        appModel?.whitePaperReports[reportId]
+    }
+
+    private var snapshot: ProjectTutorialMasterySnapshot? {
+        report?.tutorialMasterySnapshot()
+    }
+
+    var body: some View {
+        if let snap = snapshot {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "graduationcap.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(TutorialStudioPalette.teal, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(snap.learnerName.map { "\($0)’s Course Mastery" } ?? "Course Mastery Hub")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.primary)
+                        Text("\(snap.tutorialCount) \(snap.tutorialCount == 1 ? "tutorial" : "tutorials") · \(snap.mastered)/\(snap.totalProblems) Got It")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Text("\(snap.readinessPercent)%")
+                        .font(.subheadline.monospacedDigit().bold())
+                        .foregroundStyle(snap.readinessPercent >= 80 ? MeekerTheme.sage : TutorialStudioPalette.teal)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(TutorialStudioPalette.teal.opacity(0.12), in: Capsule())
+                }
+
+                // Segmented Mastery Progress Bar
+                GeometryReader { geo in
+                    let total = max(1, snap.totalProblems)
+                    let mW = geo.size.width * CGFloat(snap.mastered) / CGFloat(total)
+                    let rW = geo.size.width * CGFloat(snap.revisit) / CGFloat(total)
+                    let sW = geo.size.width * CGFloat(snap.stuck) / CGFloat(total)
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.primary.opacity(0.08))
+                        HStack(spacing: 1) {
+                            if mW > 0 { Rectangle().fill(MeekerTheme.sage).frame(width: mW) }
+                            if rW > 0 { Rectangle().fill(Color.orange).frame(width: rW) }
+                            if sW > 0 { Rectangle().fill(Color.red).frame(width: sW) }
+                        }
+                        .clipShape(Capsule())
+                    }
+                }
+                .frame(height: 8)
+
+                HStack(spacing: 10) {
+                    legendDot(color: MeekerTheme.sage, text: "\(snap.mastered) Got It")
+                    legendDot(color: .orange, text: "\(snap.revisit) Revisit")
+                    legendDot(color: .red, text: "\(snap.stuck) Stuck")
+                    Spacer()
+                }
+
+                // Quick-Launch Study Actions
+                HStack(spacing: 8) {
+                    Button {
+                        MeekerHaptics.lightTap()
+                        showDrillSheet = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "flame.fill")
+                            Text(snap.weakSpotCount > 0 ? "Drill (\(snap.weakSpotCount))" : "Drill")
+                                .lineLimit(1)
+                        }
+                        .font(.caption.weight(.bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8.5)
+                        .background(
+                            (snap.weakSpotCount > 0 ? Color.orange : Color.secondary).opacity(snap.weakSpotCount > 0 ? 0.16 : 0.1),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                        .foregroundStyle(snap.weakSpotCount > 0 ? Color.orange : Color.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(snap.weakSpotCount == 0)
+
+                    Button {
+                        MeekerHaptics.lightTap()
+                        isLaunchingCramSheet = true
+                        Task {
+                            defer { isLaunchingCramSheet = false }
+                            _ = try? await appModel?.generateTutorialExamCramSheet(
+                                reportId: reportId,
+                                scope: "project",
+                                learnerName: snap.learnerName
+                            )
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isLaunchingCramSheet {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "doc.plaintext.fill")
+                            }
+                            Text(snap.hasCramSheet ? "Update Cram" : "Cram Sheet")
+                                .lineLimit(1)
+                        }
+                        .font(.caption.weight(.bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8.5)
+                        .background(TutorialStudioPalette.teal.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .foregroundStyle(TutorialStudioPalette.teal)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isLaunchingCramSheet)
+
+                    Button {
+                        MeekerHaptics.lightTap()
+                        liveTutorContext = LiveTutorialContext(
+                            reportId: reportId,
+                            variantId: snap.latestVariantId,
+                            problemId: nil,
+                            tutorialTitle: projectTitle,
+                            autoStartCamera: true
+                        )
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "video.bubble.fill")
+                            Text("Live Tutor")
+                                .lineLimit(1)
+                        }
+                        .font(.caption.weight(.bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8.5)
+                        .background(TutorialStudioPalette.teal, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(14)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(TutorialStudioPalette.teal.opacity(0.24), lineWidth: 1)
+            )
+            .sheet(isPresented: $showDrillSheet) {
+                let pool = TutorialWeakSpotPoolSummary(
+                    variantWeakCount: snap.weakSpotCount,
+                    projectWeakCount: snap.weakSpotCount,
+                    subjectWeakCount: snap.weakSpotCount,
+                    stuckCount: snap.stuck,
+                    revisitCount: snap.revisit
+                )
+                TutorialWeakSpotDrillSheet(
+                    subjectName: snap.primarySubject.shortName,
+                    pool: pool,
+                    defaultLearnerName: snap.learnerName,
+                    defaultCoachingMode: .tutor
+                ) { scope, maxProblems, difficulty, learner, coaching in
+                    _ = try? await appModel?.generateTutorialWeakSpotsDrill(
+                        reportId: reportId,
+                        variantId: snap.latestVariantId,
+                        scope: scope,
+                        maxProblems: maxProblems,
+                        difficulty: difficulty,
+                        learnerName: learner,
+                        coachingMode: coaching
+                    )
+                }
+            }
+            .fullScreenCover(item: Binding(
+                get: { liveTutorContext.map { IdentifiableLiveTutorContext(context: $0) } },
+                set: { if $0 == nil { liveTutorContext = nil } }
+            )) { wrapped in
+                if let appModel {
+                    LiveCompanionSheet(model: appModel, tutorialContext: wrapped.context)
+                }
+            }
+        }
+    }
+
+    private func legendDot(color: Color, text: String) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 6.5, height: 6.5)
+            Text(text)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+        }
+    }
+}
