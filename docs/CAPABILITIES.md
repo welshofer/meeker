@@ -7,7 +7,7 @@ This guide documents **every single capability** built into Meeker through **v2.
 ## 1. Voice Capture Studio (`Capture` Tab)
 
 <p align="center">
-  <img src="screenshots/capture-studio.png" alt="Capture Studio" width="280" />
+  <img src="screenshots/capture.png" alt="Capture Studio" width="260" />
 </p>
 
 - **One-Tap Streaming Dictation:** Tap the central orb (or launch via Widget, Control Center, Action Button, or Siri) to speak naturally without structure.
@@ -182,9 +182,9 @@ Turn any White Paper, Research Brief, BYOS source bundle, or brand-new topic int
 ## 8. Publication White Paper Studio & Multi-Variant Editions (`WhitePaperReaderSheet`)
 
 <p align="center">
-  <img src="screenshots/whitepaper-studio.png" alt="White Paper Studio" width="260" />
+  <img src="screenshots/project-artifacts-grid.png" alt="Project Artifacts Studio" width="240" />
   &nbsp;&nbsp;
-  <img src="screenshots/whitepaper-slides-docs.png" alt="White Paper Google Slides and Docs Studio" width="420" />
+  <img src="screenshots/project-studio.png" alt="Project Studio Creator" width="240" />
 </p>
 
 Start with fast grounded search (`Brief`, `Deep Dive`, or `Compare` modes) — or attach strictly private BYOS sources — then author one or multiple styled executive White Paper editions on demand as first-class peer artifacts in **`Studio`**:
@@ -319,14 +319,14 @@ Open a project and choose **Studio → Create → Audio → Immersive**. Meeker 
 ## 12. Daily Command Center (`Today` Tab), 1-Tap Artifact Return, Focus Timer & Memory (`Memory` Tab)
 
 <p align="center">
-  <img src="screenshots/today-tasks.png" alt="Today Hub" width="220" />
+  <img src="screenshots/today.png" alt="Today Hub" width="215" />
   &nbsp;
-  <img src="screenshots/schedule-timeline.png" alt="Smart Daily Agenda" width="220" />
+  <img src="screenshots/projects.png" alt="Projects Library" width="215" />
   &nbsp;
-  <img src="screenshots/memory-hub.png" alt="Memory Bank Hub" width="220" />
+  <img src="screenshots/memory.png" alt="Memory Hub" width="215" />
 </p>
 <p align="center">
-  <img src="screenshots/split-today-research.png" alt="Adaptive Split-Screen Today and Research Library" width="680" />
+  <img src="screenshots/project-tutoring-mastery.png" alt="Course Mastery Hub and Tutoring Artifacts" width="230" />
 </p>
 
 - **Collapsible "Jump Back Into Artifacts" Shelf (`RecentArtifactsShelfView` — New in v2.8.0):** A visual, horizontally scrollable shelf right on `Today` (remembering your collapse state via `@AppStorage`) for **1-tap return** straight into any recent White Paper, Video, 2.5D Story, Audiobook/Podcast, 4K Poster, Google Slides deck, Google Doc, or Google Sheet across all projects.
