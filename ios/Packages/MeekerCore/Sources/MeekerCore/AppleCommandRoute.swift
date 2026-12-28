@@ -10,6 +10,7 @@ public enum AppleCommandRoute: String, CaseIterable, Codable, Sendable, Equatabl
     case newCaptureSession
     case toggleVoiceCapture
     case openLiveCompanion
+    case openSnapTutor
     case openMeetingMode
     case toggleFocusTimer
     case searchMemory
@@ -24,6 +25,7 @@ public enum AppleCommandRoute: String, CaseIterable, Codable, Sendable, Equatabl
         case .newCaptureSession: URL(string: "meeker://capture?action=new")!
         case .toggleVoiceCapture: URL(string: "meeker://capture?action=toggle-voice")!
         case .openLiveCompanion: URL(string: "meeker://capture?action=live")!
+        case .openSnapTutor: URL(string: "meeker://capture?action=snap-tutor")!
         case .openMeetingMode: URL(string: "meeker://capture?action=meeting")!
         case .toggleFocusTimer: URL(string: "meeker://focus?action=toggle")!
         case .searchMemory: URL(string: "meeker://memory?focus=search")!
@@ -40,6 +42,7 @@ public enum AppleCommandRoute: String, CaseIterable, Codable, Sendable, Equatabl
         case .newCaptureSession: "New Capture"
         case .toggleVoiceCapture: "Start or Stop Dictation"
         case .openLiveCompanion: "Talk Live"
+        case .openSnapTutor: "Snap & Tutor"
         case .openMeetingMode: "Start Meeting Mode"
         case .toggleFocusTimer: "Pause or Resume Focus"
         case .searchMemory: "Search Memory"
@@ -73,6 +76,7 @@ public enum AppleCommandRoute: String, CaseIterable, Codable, Sendable, Equatabl
             case "new": return .newCaptureSession
             case "toggle-voice": return .toggleVoiceCapture
             case "live": return .openLiveCompanion
+            case "snap-tutor": return .openSnapTutor
             case "meeting": return .openMeetingMode
             case nil: return .openCapture
             default: return nil

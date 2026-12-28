@@ -1,11 +1,11 @@
-# Meeker — System Architecture & API Reference (v2.8.0)
+# Meeker — System Architecture & API Reference (v2.9.1)
 
 Meeker builds directly upon the clean multi-agent architecture introduced in [`milesLV/Scribant-Agent`](https://github.com/milesLV/Scribant-Agent) and extends it across five coordinated subsystems:
-1. **Streaming ADK Voice-to-Action Capture**
-2. **Bidirectional Gemini Live Voice/Vision (23 Non-Blocking Tools) + On-Device EventKit RPC**
-3. **Unified Project Knowledge Layer, BYOS Ingestion & 20-Theme Multi-Variant Peer-Artifact Studios** (**`[Brief]` · `[Studio]` · `[Sources]`** hub treating all **8 artifact types** as equal peers: **Multi-Variant White Papers** with `wp-md-<variantId>` blobs & **Web Research Enrichment**, Interactive **2.5D Parallax Story Studio**, **3-Mode Video Studio** — `Explainer`, `2.5D Parallax` & `Cinematic Veo 3.1`, Infographic Studio, Narrative Engine v3 Google Slides with **Native RGBA Transparent-Cutout Visuals**, Themed Google Docs, Google Sheets, Audiobook & 2-Host Podcast)
-4. **Resiliency, Concurrency & Zero-Heap Streaming Infrastructure** (GCS `206` byte-range streaming, Firestore `.select(...)` + `ETag`, `StudioJobRegistry` with `whitepaper_variant` tracking + stale-job reaper + `SIGTERM` drain, `STUDIO_RENDER_SEMAPHORE`)
-5. **Cross-Process & Multi-Instance Single-Source-of-Truth Sync** (Firestore `onSnapshot` SSE bridge, iOS bounded LRU caches including `MeekerCore.ParallaxStoryCache`, POSIX `flock()`, monotonic tombstones)
+1. **Streaming ADK Voice-to-Action Capture & System-Wide File Ingestion** (`Open In Meeker` + Mac Catalyst / iPad Drag-and-Drop)
+2. **Bidirectional Gemini Live Voice/Vision (`28` Non-Blocking Tools) + Live Socratic Tutor + On-Device EventKit RPC**
+3. **Unified Project Workspace, Courses/Collections & 21-Theme Multi-Variant Peer-Artifact Studios** (**`Brief` · `Sources` · `Artifacts` · `Studio`** treating all **9 artifact types** as equal peers: **White Paper**, **Tutorial Studio** with XeLaTeX/SymPy/Worksheets/Weak-Spot Drills/Exam Cram Sheets/Commute Audio/PencilKit "Check My Ink"/Two-Way Student Portal Sync, **Google Slides**, **Google Docs**, **Google Sheets**, **4K Infographic**, **Audio/Immersive Podcast**, **3-Mode Video**, and **2.5D Parallax Story**, audited by the **PaperViz Stylist & Multi-Round Vision Critic**)
+4. **Resiliency, Concurrency & Zero-Heap Streaming Infrastructure** (GCS `206` byte-range streaming, Firestore `.select(...)` + `ETag`, `StudioJobRegistry`, stale-job reaper, `SIGTERM` drain, `STUDIO_RENDER_SEMAPHORE`)
+5. **Cross-Process & Multi-Instance Single-Source-of-Truth Sync** (Firestore `onSnapshot` SSE bridge, `StudyReviewNudge` widget/briefing pipeline, bounded LRU caches, POSIX `flock()`, monotonic tombstones)
 
 ---
 
@@ -13,10 +13,10 @@ Meeker builds directly upon the clean multi-agent architecture introduced in [`m
 
 ```mermaid
 flowchart TB
-    subgraph IOS["iOS 18+ Client (Swift 6 · iPhone / iPad / Duo Landscape)"]
-        APP["Meeker.app<br/>Capture · Today (RecentArtifactsShelfView & Quick-Launch Cards) · Memory · Settings · BYOS"]
-        LIVE["LiveCompanionEngine<br/>16kHz PCM · Proactive Camera · Auto-Reconnect · Ping Watchdog"]
-        STUDIO_UI["Unified Project Workspace (ProjectWorkspaceViews · ArtifactCreatorSheet · WhitePaperReaderSheet)<br/>[Brief] · [Studio] (8 Equal Peer Artifacts) · [Sources] · 2.5D Story · Video · Slides · Audio"]
+    subgraph IOS["Apple Client (Swift 6 · iPhone / iPad / Mac Catalyst)"]
+        APP["Meeker.app<br/>Capture · Today (Study Sprint Nudges) · Projects (Courses & Drop) · Memory · Open In"]
+        LIVE["LiveCompanionEngine<br/>16kHz PCM · Proactive Camera · Live Socratic Tutor · Snap & Tutor"]
+        STUDIO_UI["Unified Project Workspace<br/>Brief · Sources · Artifacts (Grid/List & Sort) · Studio (9 Equal Peer Artifacts) · PencilKit Check Ink"]
         CACHE["MeekerMediaCache · ParallaxStoryCache (150MB LRU) · WhitePaperAssetCache<br/>Bounded NSCache + Off-Main-Thread LRU Disk Pruner"]
         EK["EventKitBridge<br/>Calendar + Multi-List Apple Reminders"]
         STORE["SharedStore (POSIX flock) + KeychainTokenStore"]
@@ -30,9 +30,10 @@ flowchart TB
 
     subgraph CLOUD["Google Cloud Run (cloud/src/) — Express + TypeScript + @google/adk"]
         ORCH["agents/orchestrator.ts<br/>SequentialAgent + ParallelAgent (NDJSON)"]
-        LIVESRV["services/live-companion.ts (/ws/live)<br/>Gemini Live · 23 Tools + EventKit RPC"]
+        LIVESRV["services/live-companion.ts (/ws/live)<br/>Gemini Live · 28 Tools · Live Tutor · Snap & Tutor"]
         BYOS["services/source-ingestion.ts<br/>SSRF Guard · Magic Bytes · Gemini Multimodal Extract · originKind"]
-        THEMES["services/visual-themes.ts<br/>20 Light & Dark Themes · WCAG Tokens"]
+        THEMES["services/visual-themes.ts & paperviz-engine.ts<br/>21 Visual Themes · PaperViz Stylist & Multi-Round Vision Critic"]
+        TUT["services/tutorial-studio.ts & tutorial-math.ts<br/>XeLaTeX PDF · SymPy · Worksheets · Drills · Cram Sheets · Commute Audio"]
         WP["services/whitepaper.ts & whitepaper-extras.ts<br/>5 Voices · Multi-Variant Editions (≤ 6, wp-md-*) · Web Enrichment · Docs · Podcast"]
         PARALLAX["services/parallax-studio.ts<br/>Nano Banana 3 Native RGBA · z-scene/mid/near · Nonce-CSP HTML"]
         SLIDES["services/slides-studio.ts & narrative-engine.ts<br/>13 Arcs · 15 Native Layouts · Native RGBA Cutouts · Vision QA"]
@@ -41,7 +42,7 @@ flowchart TB
         SHEETS["services/sheets-studio.ts<br/>Multi-Tab Workbooks · Live Formulas"]
         RESIL["utils/resilience.ts<br/>StudioJobRegistry · Reaper · SIGTERM · STUDIO_RENDER_SEMAPHORE"]
         SYNC["services/sync-events.ts (/api/events/stream)<br/>Multi-Instance Firestore onSnapshot SSE Bridge"]
-        SHARE["services/share-reader.ts (/r/:token & /r/:token/story)<br/>Zero-JS Reader · Nonce-CSP 2.5D Story · HTML5 Video/Audio"]
+        SHARE["services/share-reader.ts (/r/:token, /story & /tutorial)<br/>Zero-JS Reader · Nonce-CSP 2.5D Story · Two-Way Student Study Sync (/checkin)"]
     end
 
     subgraph GCP["Google Cloud, Vertex AI & Firebase"]

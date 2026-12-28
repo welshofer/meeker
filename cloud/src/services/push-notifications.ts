@@ -428,6 +428,26 @@ export function composeMorningBriefingPush(opts: {
     .sort((a, b) => (a.start || "").localeCompare(b.start || ""));
   const conflicts = todayEvents.filter(e => Boolean(e.conflictWarning));
 
+  // Pillar 4: Upcoming exam / milestone countdowns from Projects & Courses
+  const upcomingStudyMilestones = active
+    .filter(i => i.kind === "searchQuery" && Boolean(i.targetDate))
+    .map(i => {
+      const targetYmd = localYmdForDateValue(i.targetDate, opts.timeZone);
+      if (!targetYmd) return null;
+      const startMs = Date.parse(`${todayYmd}T00:00:00Z`);
+      const targetMs = Date.parse(`${targetYmd}T00:00:00Z`);
+      if (!Number.isFinite(startMs) || !Number.isFinite(targetMs)) return null;
+      const daysUntil = Math.round((targetMs - startMs) / 86_400_000);
+      if (daysUntil < 0 || daysUntil > 14) return null;
+      return {
+        label: i.collectionName?.trim() || i.title.slice(0, 40),
+        milestone: i.targetDateLabel?.trim() || "Target",
+        daysUntil,
+      };
+    })
+    .filter((m): m is { label: string; milestone: string; daysUntil: number } => Boolean(m))
+    .sort((a, b) => a.daysUntil - b.daysUntil);
+
   const bits: string[] = [];
   if (conflicts.length > 0) {
     bits.push(`${conflicts.length} schedule conflict${conflicts.length === 1 ? "" : "s"}`);
@@ -440,6 +460,11 @@ export function composeMorningBriefingPush(opts: {
   }
   if (dueToday.length > 0) {
     bits.push(`${dueToday.length} due today`);
+  }
+  if (upcomingStudyMilestones.length > 0) {
+    const next = upcomingStudyMilestones[0];
+    const when = next.daysUntil === 0 ? "today" : next.daysUntil === 1 ? "tomorrow" : `in ${next.daysUntil}d`;
+    bits.push(`${next.label} ${next.milestone} ${when}`);
   }
 
   const topTitle = openTasks[0]?.title || todayEvents[0]?.title;
@@ -596,6 +621,31 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(payload.body.includes("1 overdue"));
   assert.ok(payload.body.includes("Ship v2.0.0 TestFlight build"));
   assert.equal(payload.interruptionLevel, "time-sensitive");
+
+  // 3b. Verify upcoming exam / study countdown in Morning Briefing push
+  const examPayload = composeMorningBriefingPush({
+    timeZone: "America/Los_Angeles",
+    now: refDate, // 2026-12-14
+    items: [
+      {
+        id: "proj_calc",
+        userId: "u1",
+        sessionId: "s1",
+        kind: "searchQuery",
+        title: "Calculus II Sample Final",
+        notes: "",
+        status: "completed",
+        collectionName: "Math 22",
+        targetDate: "2026-12-18",
+        targetDateLabel: "Final Exam",
+        uncertain: false,
+        explicitCommand: true,
+        createdAt: refDate.toISOString(),
+        updatedAt: refDate.toISOString(),
+      },
+    ],
+  });
+  assert.ok(examPayload.body.includes("Math 22 Final Exam in 4d"), `Expected exam countdown in briefing, got: ${examPayload.body}`);
   assert.equal(
     shouldRetryOppositeApnsEnv({ delivered: false, provider: "apns", statusCode: 400, error: "{\"reason\":\"BadDeviceToken\"}" }),
     true,

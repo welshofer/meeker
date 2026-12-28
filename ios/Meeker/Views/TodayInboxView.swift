@@ -2,6 +2,7 @@ import EventKit
 import MeekerCore
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 // MARK: - Daily plan
 
@@ -490,6 +491,10 @@ struct TodayInboxView: View {
         let tomorrowKey = DateFormatting.ymdString(tomorrow)
         let next = dayPlan.filter { $0.dueDay == tomorrowKey }
         return VStack(alignment: .leading, spacing: 8) {
+            if let topNudge = model.studyReviewNudges.first {
+                TodayStudySprintCard(model: model, nudge: topNudge)
+                    .padding(.bottom, 6)
+            }
             sectionLink("Reminders", .reminders)
             dueRows(due, key: key)
             if !next.isEmpty {
@@ -2036,6 +2041,10 @@ struct ProjectsView: View {
     @State private var pendingModalFollowUp = PendingModalTransition<ProjectsModalFollowUp>()
     @State private var deleting: ActionItem?
     @State private var exporting: String?
+    @State private var selectedCollectionId: String?
+    @State private var editingCollectionItem: ActionItem?
+    @State private var isBuildingCourseCram = false
+    @State private var isDropTargeted = false
     @AppStorage("meeker.projectsViewMode") private var projectsViewModeRaw: String = ArtifactViewLayoutMode.grid.rawValue
     @AppStorage("meeker.projectsSortOrder") private var projectsSortOrderRaw: String = ArtifactDateSortOrder.newestFirst.rawValue
 
@@ -2141,8 +2150,34 @@ struct ProjectsView: View {
                 .scrollDismissesKeyboard(.interactively)
                 .background(MeekerTheme.groupedBackground)
                 .refreshable { await model.checkCloudHealthAndSync(forceIfInFlight: true) }
+                .onDrop(of: [.fileURL, .url], isTargeted: $isDropTargeted) { providers in
+                    MeekerDropReceiver.handleDrop(providers: providers) { urls in
+                        Task { await model.importExternalFileURLs(urls, into: nil) }
+                    }
+                }
+                .overlay {
+                    if isDropTargeted {
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(MeekerTheme.amber, style: StrokeStyle(lineWidth: 3, dash: [8, 6]))
+                            .padding(8)
+                            .allowsHitTesting(false)
+                    }
+                }
             }
             .toolbar(.hidden, for: .navigationBar)
+        }
+        .sheet(item: $editingCollectionItem) { targetItem in
+            ProjectCourseCollectionSheet(
+                item: targetItem,
+                existingCollections: model.courseCollections.map(\.name)
+            ) { name, targetDate, label in
+                model.updateProjectCollection(
+                    itemId: targetItem.id,
+                    collectionName: name,
+                    targetDate: targetDate,
+                    targetDateLabel: label
+                )
+            }
         }
         .sheet(item: $activeSheet, onDismiss: handleModalDismiss) { sheet in
             switch sheet.kind {
@@ -2285,9 +2320,17 @@ struct ProjectsView: View {
 
     @ViewBuilder
     private func library(layout: ProjectsLibraryLayout) -> some View {
-        let candidates = projects.filter(includes)
+        let collections = model.courseCollections
+        let activeCollection = collections.first(where: { $0.id == selectedCollectionId })
+        let candidates = projects.filter { item in
+            guard includes(item) else { return false }
+            if let colId = selectedCollectionId {
+                return item.collectionName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == colId
+            }
+            return true
+        }
         let visible = ActionSyncMerger.filterActions(candidates, query: query)
-        let showFeaturedRecent = projectsViewMode == .grid && query.isEmpty && scope == .all && projectsSortOrder == .newestFirst && !visible.isEmpty
+        let showFeaturedRecent = projectsViewMode == .grid && query.isEmpty && scope == .all && selectedCollectionId == nil && projectsSortOrder == .newestFirst && !visible.isEmpty
         let featuredProject = showFeaturedRecent ? visible.first : nil
         let gridProjects = showFeaturedRecent ? Array(visible.dropFirst()) : visible
         let gridColumns = Array(
@@ -2338,6 +2381,121 @@ struct ProjectsView: View {
                 scopeFilterMenu(wide: false)
                 libraryActionsMenu(visible: visible, wide: false)
             }
+        }
+
+        if !collections.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Button {
+                        MeekerHaptics.lightTap()
+                        selectedCollectionId = nil
+                    } label: {
+                        Text("All Courses")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(selectedCollectionId == nil ? MeekerTheme.amber : Color.primary.opacity(0.06), in: Capsule())
+                            .foregroundStyle(selectedCollectionId == nil ? MeekerTheme.onAccent : .primary)
+                    }
+                    .buttonStyle(.plain)
+
+                    ForEach(collections) { col in
+                        let selected = selectedCollectionId == col.id
+                        Button {
+                            MeekerHaptics.lightTap()
+                            selectedCollectionId = selected ? nil : col.id
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: col.tutorialCount > 0 ? "graduationcap.fill" : "folder.fill")
+                                    .font(.caption2.weight(.bold))
+                                Text(col.name)
+                                    .font(.caption.weight(.semibold))
+                                if let badge = col.countdownBadgeText {
+                                    Text("· \(badge)")
+                                        .font(.caption2.weight(.medium))
+                                        .opacity(selected ? 0.92 : 0.72)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(selected ? TutorialStudioPalette.teal : Color.primary.opacity(0.06), in: Capsule())
+                            .foregroundStyle(selected ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+
+        if let activeCollection {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(activeCollection.name)
+                            .font(.headline)
+                        Text("\(activeCollection.projectCount) \(activeCollection.projectCount == 1 ? "project" : "projects")\(activeCollection.tutorialCount > 0 ? " · \(activeCollection.mastered)/\(activeCollection.totalProblems) Got It" : "")")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if let badge = activeCollection.countdownBadgeText {
+                        Text(badge)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                    }
+                    if activeCollection.totalProblems > 0 {
+                        Text("\(activeCollection.readinessPercent)%")
+                            .font(.caption.monospacedDigit().bold())
+                            .foregroundStyle(TutorialStudioPalette.teal)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(TutorialStudioPalette.teal.opacity(0.14), in: Capsule())
+                    }
+                }
+
+                if activeCollection.tutorialCount > 0, let primaryReportId = activeCollection.primaryReportId {
+                    let extras = Array(activeCollection.reportIds.dropFirst())
+                    Button {
+                        MeekerHaptics.lightTap()
+                        isBuildingCourseCram = true
+                        Task {
+                            defer { isBuildingCourseCram = false }
+                            _ = try? await model.generateTutorialExamCramSheet(
+                                reportId: primaryReportId,
+                                scope: "collection",
+                                extraReportIds: extras,
+                                collectionName: activeCollection.name,
+                                learnerName: activeCollection.learnerName
+                            )
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isBuildingCourseCram {
+                                ProgressView().controlSize(.mini).tint(.white)
+                            } else {
+                                Image(systemName: "doc.plaintext.fill")
+                            }
+                            Text(isBuildingCourseCram ? "Building Course Exam Cram Sheet…" : "Build Course Final Cram Sheet (\(activeCollection.tutorialCount) tutorials)")
+                                .font(.caption.weight(.bold))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(TutorialStudioPalette.teal, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBuildingCourseCram)
+                }
+            }
+            .padding(14)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(TutorialStudioPalette.teal.opacity(0.24), lineWidth: 1)
+            )
         }
 
         if visible.isEmpty {
@@ -2860,6 +3018,12 @@ struct ProjectsView: View {
         }
         Button("Open project", systemImage: "folder") { presentWorkspace(ProjectRequest(item: item)) }
         Button("Create in Studio", systemImage: "sparkles") { presentWorkspace(ProjectRequest(item: item, launch: .tab(.studio))) }
+        Button(
+            item.collectionName != nil ? "Course: \(item.collectionName!)" : "Course & Target Date…",
+            systemImage: "folder.badge.gearshape"
+        ) {
+            editingCollectionItem = item
+        }
         Button("Edit", systemImage: "pencil") { presentEdit(item) }
         Button("Duplicate in Capture", systemImage: "plus.square.on.square") {
             let oldIDs = Set(model.actionItems.map(\.id))

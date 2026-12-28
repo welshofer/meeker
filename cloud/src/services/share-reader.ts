@@ -98,6 +98,7 @@ export async function createOrRefreshShareLink(opts: {
   includeAudio?: boolean;
   includeVideo?: boolean;
   includeParallaxStory?: boolean;
+  allowStudentSync?: boolean;
   regenerate?: boolean;
 }): Promise<ReportShareLink> {
   const { store, userId, reportId, publicBaseUrl } = opts;
@@ -111,6 +112,20 @@ export async function createOrRefreshShareLink(opts: {
   if (!opts.regenerate) {
     const existing = await store.getActiveShareLinkForReport(userId, reportId);
     if (existing) {
+      const wantSync = opts.allowStudentSync !== undefined ? Boolean(opts.allowStudentSync) : Boolean(existing.allowStudentSync);
+      if (wantSync !== Boolean(existing.allowStudentSync)) {
+        const updatedLink = await store.saveReportShareLink({
+          ...existing,
+          allowStudentSync: wantSync,
+          shareUrl: `${cleanBase}/r/${existing.token}`,
+        });
+        await store.upsertWhitePaperReport({
+          ...report,
+          shareAllowStudentSync: wantSync,
+          updatedAt: new Date().toISOString(),
+        });
+        return { ...updatedLink, shareUrl: `${cleanBase}/r/${existing.token}` };
+      }
       return { ...existing, shareUrl: `${cleanBase}/r/${existing.token}` };
     }
   } else {
@@ -122,6 +137,7 @@ export async function createOrRefreshShareLink(opts: {
   const expiresAt = new Date(now.getTime() + ttlDays * 24 * 3_600_000).toISOString();
   const token = crypto.randomBytes(32).toString("hex"); // 256-bit cryptographically random opaque token
   const shareUrl = `${cleanBase}/r/${token}`;
+  const allowStudentSync = Boolean(opts.allowStudentSync);
 
   const saved = await store.saveReportShareLink({
     token,
@@ -135,6 +151,7 @@ export async function createOrRefreshShareLink(opts: {
     includeAudio: opts.includeAudio !== false,
     includeVideo: opts.includeVideo !== false,
     includeParallaxStory: opts.includeParallaxStory ?? true,
+    allowStudentSync,
     shareUrl,
   });
 
@@ -143,6 +160,7 @@ export async function createOrRefreshShareLink(opts: {
     shareToken: token,
     shareUrl,
     shareExpiresAt: expiresAt,
+    shareAllowStudentSync: allowStudentSync,
     updatedAt: now.toISOString(),
   });
 
@@ -163,6 +181,7 @@ export async function revokeReportShareLink(opts: {
       shareToken: undefined,
       shareUrl: undefined,
       shareExpiresAt: undefined,
+      shareAllowStudentSync: undefined,
       updatedAt: new Date().toISOString(),
     });
   }

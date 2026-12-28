@@ -1533,12 +1533,27 @@ export function renderTutorialGuideToHtml(opts: {
   pdfDownloadUrl?: string;
   worksheetPdfUrl?: string;
   studentMode?: boolean;
+  studentSyncUrl?: string;
+  studentSyncVariantId?: string;
+  initialProgress?: Record<string, TutorialProblemProgressEntry>;
   embeddedIOS?: boolean;
   diagramAssets?: TutorialDiagramAssetMap;
 }): string {
-  const { guide, cspNonce, pdfDownloadUrl, worksheetPdfUrl, studentMode, embeddedIOS, diagramAssets } = opts;
+  const {
+    guide,
+    cspNonce,
+    pdfDownloadUrl,
+    worksheetPdfUrl,
+    studentMode,
+    studentSyncUrl,
+    studentSyncVariantId,
+    initialProgress,
+    embeddedIOS,
+    diagramAssets,
+  } = opts;
   const palette = opts.palette || ALEX_TUTOR_PALETTE;
   const isTutorMode = !studentMode && guide.coachingMode === "tutor";
+  const hasTwoWaySync = Boolean(studentMode && studentSyncUrl && !embeddedIOS);
   const labels = subjectCopyLabels(guide.subject);
   const askLabel = isTutorMode
     ? (guide.learnerName ? `Ask ${guide.learnerName}` : "Ask the Student")
@@ -1641,11 +1656,20 @@ export function renderTutorialGuideToHtml(opts: {
       })();
 
       const cleanRefHtml = formatSourceRefLabel(p.sourceRef);
+      const initialEntry = initialProgress?.[p.id];
       const selfCheckHtml = !embeddedIOS
-        ? `<div class="tut-self-check" data-prob-key="${escapeHtml(anchor)}" role="group" aria-label="Self-check status">
+        ? `<div class="tut-self-check" data-prob-key="${escapeHtml(anchor)}" data-prob-id="${escapeHtml(p.id)}" role="group" aria-label="Self-check status">
             <button type="button" class="tut-sc-pill" data-sc="mastered">Got It</button>
             <button type="button" class="tut-sc-pill" data-sc="revisit">Revisit</button>
             <button type="button" class="tut-sc-pill" data-sc="stuck">Stuck</button>
+            ${hasTwoWaySync ? `<button type="button" class="tut-sc-note-toggle" data-action="toggle-note" title="Send a note or question to your tutor">Note</button>` : ""}
+          </div>`
+        : "";
+      const studentNoteBoxHtml = hasTwoWaySync
+        ? `<div class="tut-student-note-box${initialEntry?.note ? " open" : ""}" data-note-for="${escapeHtml(p.id)}">
+            <input type="text" class="tut-student-note-input" maxlength="320" placeholder="Flag a question for your tutor (e.g. Stuck on sign flip in Step 2)..." value="${escapeHtml(initialEntry?.note || "")}" />
+            <button type="button" class="tut-mini-btn tut-student-note-send" data-action="send-note">Send to Tutor</button>
+            <span class="tut-sync-msg" aria-live="polite"></span>
           </div>`
         : "";
       return `
@@ -1658,6 +1682,7 @@ export function renderTutorialGuideToHtml(opts: {
               </div>
               ${selfCheckHtml}
             </div>
+            ${studentNoteBoxHtml}
           </header>
 
           <div class="tut-box tut-box-source">
@@ -2069,6 +2094,40 @@ export function renderTutorialGuideToHtml(opts: {
   .tut-sc-pill[data-sc="mastered"].active { background: #15803D; border-color: #15803D; color: #fff; }
   .tut-sc-pill[data-sc="revisit"].active { background: #D97706; border-color: #D97706; color: #fff; }
   .tut-sc-pill[data-sc="stuck"].active { background: #DC2626; border-color: #DC2626; color: #fff; }
+  .tut-sc-note-toggle {
+    appearance: none;
+    border: 1px dashed var(--border);
+    background: var(--pale);
+    color: var(--accent);
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 4px 9px;
+    border-radius: 999px;
+    cursor: pointer;
+  }
+  .tut-student-note-box {
+    display: none;
+    margin-top: 10px;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--pale);
+    border: 1px solid var(--border);
+  }
+  .tut-student-note-box.open { display: flex; }
+  .tut-student-note-input {
+    flex: 1 1 220px;
+    min-width: 180px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 13px;
+    background: #fff;
+    color: var(--ink);
+  }
+  .tut-sync-msg { font-size: 11.5px; font-weight: 650; color: var(--accent); }
   .tut-student-banner {
     display: flex;
     flex-wrap: wrap;
@@ -2174,7 +2233,7 @@ export function renderTutorialGuideToHtml(opts: {
   </header>
 
   ${studentMode ? `<div class="tut-student-banner">
-    <div><strong>Spoiler-Free Mode:</strong> Answers are hidden and steps reveal one move at a time. Tap any blurred box or click <em>Reveal Next Step</em> when ready.</div>
+    <div><strong>Spoiler-Free Mode:</strong> Answers are hidden and steps reveal one move at a time. Tap any blurred box or click <em>Reveal Next Step</em> when ready.${hasTwoWaySync ? ` <span style="color:var(--accent);font-weight:700;">· Check-ins sync live to your tutor</span>` : ""}</div>
     <span id="tut-progress-summary" style="font-weight:700;color:var(--accent);white-space:nowrap;"></span>
   </div>` : ""}
 
@@ -2200,6 +2259,11 @@ export function renderTutorialGuideToHtml(opts: {
   ${quickKeyHtml}
   ${finalCheckHtml}
 </main>
+<script type="application/json" id="tut-sync-config">${JSON.stringify({
+  syncUrl: hasTwoWaySync ? studentSyncUrl : null,
+  variantId: hasTwoWaySync ? (studentSyncVariantId || null) : null,
+  initialProgress: hasTwoWaySync ? (initialProgress || {}) : {},
+}).replace(/</g, "\\u003c")}</script>
 <script${nonceAttr}>
 (function(){
   var body = document.body;
@@ -2253,10 +2317,49 @@ export function renderTutorialGuideToHtml(opts: {
     });
   });
 
-  // Local browser self-check mastery tracker (persisted in sessionStorage for Student Mode)
+  // Self-check mastery tracker (persisted in sessionStorage + optional live two-way sync to tutor)
+  var syncCfg = { syncUrl: null, variantId: null, initialProgress: {} };
+  try {
+    var cfgEl = document.getElementById("tut-sync-config");
+    if (cfgEl && cfgEl.textContent) syncCfg = JSON.parse(cfgEl.textContent);
+  } catch(e) {}
+
   var storageKey = "meeker_tut_sc_" + (document.title || "guide").slice(0, 48);
   var savedState = {};
   try { savedState = JSON.parse(sessionStorage.getItem(storageKey) || "{}"); } catch(e) {}
+
+  // Seed from server-synced progress when available
+  if (syncCfg && syncCfg.initialProgress) {
+    document.querySelectorAll(".tut-self-check").forEach(function(g) {
+      var pid = g.getAttribute("data-prob-id");
+      var key = g.getAttribute("data-prob-key");
+      var srv = pid ? syncCfg.initialProgress[pid] : null;
+      if (srv && srv.status && srv.status !== "unreviewed") {
+        savedState[key] = srv.status;
+      }
+    });
+  }
+
+  function pushStudentSync(probId, status, note, statusEl) {
+    if (!syncCfg || !syncCfg.syncUrl || !probId) return;
+    if (statusEl) statusEl.textContent = "Syncing…";
+    fetch(syncCfg.syncUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        variantId: syncCfg.variantId || undefined,
+        problemId: probId,
+        status: status || "unreviewed",
+        note: typeof note === "string" ? note : undefined
+      })
+    }).then(function(r) {
+      if (!r.ok) throw new Error("sync failed");
+      if (statusEl) statusEl.textContent = "Synced to tutor ✓";
+    }).catch(function() {
+      if (statusEl) statusEl.textContent = "Saved locally";
+    });
+  }
+
   function refreshProgressBanner() {
     var summaryEl = document.getElementById("tut-progress-summary");
     if (!summaryEl) return;
@@ -2269,25 +2372,57 @@ export function renderTutorialGuideToHtml(opts: {
     });
     summaryEl.textContent = mastered + "/" + groups.length + " Got It" + (weak > 0 ? " · " + weak + " to review" : "");
   }
+
   document.querySelectorAll(".tut-self-check").forEach(function(group) {
     var key = group.getAttribute("data-prob-key");
+    var probId = group.getAttribute("data-prob-id");
     var current = savedState[key];
+    var noteBox = probId ? document.querySelector('.tut-student-note-box[data-note-for="' + probId + '"]') : null;
+    var noteInput = noteBox ? noteBox.querySelector(".tut-student-note-input") : null;
+    var syncMsg = noteBox ? noteBox.querySelector(".tut-sync-msg") : null;
+
     group.querySelectorAll(".tut-sc-pill").forEach(function(pill) {
       var val = pill.getAttribute("data-sc");
       if (val === current) pill.classList.add("active");
       pill.addEventListener("click", function() {
         var wasActive = pill.classList.contains("active");
         group.querySelectorAll(".tut-sc-pill").forEach(function(p){ p.classList.remove("active"); });
+        var nextStatus = wasActive ? "unreviewed" : val;
         if (wasActive) {
           delete savedState[key];
         } else {
           pill.classList.add("active");
           savedState[key] = val;
+          if (val === "stuck" && noteBox) noteBox.classList.add("open");
         }
         try { sessionStorage.setItem(storageKey, JSON.stringify(savedState)); } catch(e) {}
         refreshProgressBanner();
+        pushStudentSync(probId, nextStatus, noteInput ? noteInput.value : undefined, syncMsg);
       });
     });
+
+    var noteToggle = group.querySelector("[data-action='toggle-note']");
+    if (noteToggle && noteBox) {
+      noteToggle.addEventListener("click", function() {
+        noteBox.classList.toggle("open");
+        if (noteBox.classList.contains("open") && noteInput) noteInput.focus();
+      });
+    }
+    var sendBtn = noteBox ? noteBox.querySelector("[data-action='send-note']") : null;
+    if (sendBtn && noteInput) {
+      sendBtn.addEventListener("click", function() {
+        var text = (noteInput.value || "").trim();
+        var activeStatus = savedState[key] || (text ? "stuck" : "unreviewed");
+        if (!savedState[key] && text) {
+          savedState[key] = "stuck";
+          var stuckPill = group.querySelector('.tut-sc-pill[data-sc="stuck"]');
+          if (stuckPill) stuckPill.classList.add("active");
+          try { sessionStorage.setItem(storageKey, JSON.stringify(savedState)); } catch(e) {}
+          refreshProgressBanner();
+        }
+        pushStudentSync(probId, activeStatus, text, syncMsg);
+      });
+    }
   });
   refreshProgressBanner();
 })();
@@ -4093,9 +4228,10 @@ export async function renderStoredTutorialHtml(opts: {
   pdfDownloadUrl?: string;
   worksheetPdfUrl?: string;
   studentMode?: boolean;
+  studentSyncUrl?: string;
   embeddedIOS?: boolean;
 }): Promise<{ html: string; variant: TutorialVariant } | null> {
-  const { store, userId, report, variantId, cspNonce, pdfDownloadUrl, worksheetPdfUrl, studentMode, embeddedIOS } = opts;
+  const { store, userId, report, variantId, cspNonce, pdfDownloadUrl, worksheetPdfUrl, studentMode, studentSyncUrl, embeddedIOS } = opts;
   const variant = getTutorialVariant(report, variantId);
   if (!variant) return null;
 
@@ -4127,6 +4263,9 @@ export async function renderStoredTutorialHtml(opts: {
           pdfDownloadUrl: variant.pdfAssetId ? pdfDownloadUrl : undefined,
           worksheetPdfUrl: variant.worksheetPdfAssetId ? worksheetPdfUrl : undefined,
           studentMode,
+          studentSyncUrl,
+          studentSyncVariantId: variant.id,
+          initialProgress: variant.problemProgress,
           embeddedIOS,
         });
         return { html, variant };
@@ -6083,12 +6222,14 @@ export async function generateExamCramSheet(opts: {
   store: DataStore;
   userId: string;
   reportId: string;
-  scope?: "project" | "subject";
+  scope?: "project" | "subject" | "collection";
+  extraReportIds?: string[];
+  collectionName?: string;
   learnerName?: string;
   visualThemeId?: string;
   googleAccessToken?: string;
 }): Promise<{ report: WhitePaperReport; status: WhitePaperTutorialStatus; variantId: string }> {
-  const { store, userId, reportId, scope = "project", googleAccessToken } = opts;
+  const { store, userId, reportId, scope = "project", extraReportIds, collectionName, googleAccessToken } = opts;
   const report = await store.getWhitePaperReport(userId, reportId);
   if (!report) throw new Error("Research report not found");
   const baseVariant = getTutorialVariant(report);
@@ -6148,7 +6289,22 @@ export async function generateExamCramSheet(opts: {
         await updateProgress("analyzing", 26, "Gathering formulas, vocab & flagged traps across tutorials...");
 
         const sourcePairs: Array<{ rep: WhitePaperReport; v: TutorialVariant }> = [];
-        if (scope === "subject") {
+        if (scope === "collection" || (extraReportIds && extraReportIds.length > 0)) {
+          const seen = new Set<string>([report.id]);
+          const reportsToScan: WhitePaperReport[] = [report];
+          for (const extraId of (extraReportIds || []).slice(0, 10)) {
+            const cleanId = String(extraId || "").trim();
+            if (!cleanId || seen.has(cleanId)) continue;
+            seen.add(cleanId);
+            const extraRep = await store.getWhitePaperReport(userId, cleanId).catch(() => null);
+            if (extraRep) reportsToScan.push(extraRep);
+          }
+          for (const r of reportsToScan) {
+            for (const v of r.tutorialVariants || []) {
+              if (!v.isCramSheet) sourcePairs.push({ rep: r, v });
+            }
+          }
+        } else if (scope === "subject") {
           const allReports = await store.listWhitePaperReports(userId, 40);
           const seen = new Set<string>();
           for (const r of [report, ...allReports]) {
@@ -6206,7 +6362,10 @@ export async function generateExamCramSheet(opts: {
 
         await updateProgress("authoring", 56, "Organizing condensed 2-column formula & trap reference sheet...");
         const ai = createGenAIClient();
-        const cramTitle = `${report.title.slice(0, 68)} — Exam Cram Sheet`;
+        const cleanCollection = (collectionName || "").trim();
+        const cramTitle = cleanCollection
+          ? `${cleanCollection.slice(0, 56)} — Course Exam Cram Sheet`
+          : `${report.title.slice(0, 68)} — Exam Cram Sheet`;
         let cram: ExamCramSheetData;
         try {
           const synthPrompt = [
@@ -7214,12 +7373,16 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     const studentHtml = renderTutorialGuideToHtml({
       guide: sampleGuide,
       studentMode: true,
+      studentSyncUrl: "/r/tok123/tutorial/checkin",
+      studentSyncVariantId: "tut_1",
+      initialProgress: { p1: { status: "stuck", note: "Sign flip on step 2", updatedAt: new Date().toISOString() } },
       worksheetPdfUrl: "/r/tok123/tutorial-worksheet.pdf",
       pdfDownloadUrl: "/r/tok123/tutorial.pdf",
     });
     assert.ok(studentHtml.includes('<body class="hide-answers step-mode">'), "Student mode HTML must boot spoiler-free in step-by-step mode");
     assert.ok(studentHtml.includes("Printable Worksheet PDF") && studentHtml.includes("/r/tok123/tutorial-worksheet.pdf"), "Student mode HTML must link printable worksheet PDF");
     assert.ok(studentHtml.includes("tut-self-check") && studentHtml.includes("tut-student-banner"), "Student mode HTML must include self-check pills and banner");
+    assert.ok(studentHtml.includes('data-prob-id="p1"') && studentHtml.includes("/r/tok123/tutorial/checkin") && studentHtml.includes("Sign flip on step 2"), "Two-way student sync HTML must include data-prob-id, sync config, and pre-hydrated note");
 
     const sampleCram: ExamCramSheetData = {
       title: "Math 22 — Exam Cram Sheet",

@@ -778,6 +778,28 @@ struct WorkspaceCourseMasteryCard: View {
                     Spacer()
                 }
 
+                // Synced student check-in notes from Student Study Portal
+                if !snap.flaggedNotes.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(snap.flaggedNotes.prefix(2)) { noteItem in
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: noteItem.status == .stuck ? "exclamationmark.bubble.fill" : "text.bubble.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(noteItem.status == .stuck ? .red : .orange)
+                                    .padding(.top, 2)
+                                Text("\(noteItem.problemId.uppercased()): \(noteItem.note)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
                 // Quick-Launch Study Actions
                 HStack(spacing: 8) {
                     Button {
@@ -904,5 +926,301 @@ struct WorkspaceCourseMasteryCard: View {
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(.secondary)
         }
+    }
+}
+
+// MARK: - Course / Collection & Exam Countdown Sheet (Pillar 2)
+
+struct ProjectCourseCollectionSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let item: ActionItem
+    let existingCollections: [String]
+    let onSave: (String?, String?, String?) -> Void
+
+    @State private var collectionName: String
+    @State private var hasTargetDate: Bool
+    @State private var targetDate: Date
+    @State private var targetDateLabel: String
+
+    init(
+        item: ActionItem,
+        existingCollections: [String],
+        onSave: @escaping (String?, String?, String?) -> Void
+    ) {
+        self.item = item
+        self.existingCollections = existingCollections
+        self.onSave = onSave
+        _collectionName = State(initialValue: item.collectionName ?? "")
+        if let raw = item.targetDate, let parsed = Self.parseYMD(raw) {
+            _hasTargetDate = State(initialValue: true)
+            _targetDate = State(initialValue: parsed)
+        } else {
+            _hasTargetDate = State(initialValue: false)
+            _targetDate = State(initialValue: Calendar.current.date(byAdding: .day, value: 7, to: Date()) ?? Date())
+        }
+        _targetDateLabel = State(initialValue: item.targetDateLabel ?? "Final Exam")
+    }
+
+    private static func parseYMD(_ raw: String) -> Date? {
+        let parts = raw.prefix(10).split(separator: "-")
+        guard parts.count == 3, let y = Int(parts[0]), let m = Int(parts[1]), let d = Int(parts[2]) else { return nil }
+        return Calendar.current.date(from: DateComponents(year: y, month: m, day: d))
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Course or Collection") {
+                    TextField("e.g. Math 22, Physics 101, Q1 Roadmap", text: $collectionName)
+                        .textInputAutocapitalization(.words)
+                    if !existingCollections.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(existingCollections, id: \.self) { name in
+                                    Button(name) {
+                                        MeekerHaptics.lightTap()
+                                        collectionName = name
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        (collectionName.caseInsensitiveCompare(name) == .orderedSame
+                                         ? TutorialStudioPalette.teal : Color.primary.opacity(0.08)),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(collectionName.caseInsensitiveCompare(name) == .orderedSame ? .white : .primary)
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+
+                Section("Target Date / Exam Countdown") {
+                    Toggle("Track Target Date", isOn: $hasTargetDate)
+                        .tint(TutorialStudioPalette.teal)
+                    if hasTargetDate {
+                        TextField("Label (e.g. Final Exam, Midterm, Launch)", text: $targetDateLabel)
+                            .textInputAutocapitalization(.words)
+                        DatePicker("Target Date", selection: $targetDate, displayedComponents: .date)
+                    }
+                }
+
+                if item.collectionName != nil || item.targetDate != nil {
+                    Section {
+                        Button("Clear Course & Target Date", role: .destructive) {
+                            onSave(nil, nil, nil)
+                            dismiss()
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Course & Target Date")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        let ymd = hasTargetDate ? DateFormatting.ymdString(targetDate) : nil
+                        let label = hasTargetDate ? targetDateLabel.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+                        onSave(collectionName.trimmingCharacters(in: .whitespacesAndNewlines), ymd, label)
+                        MeekerHaptics.actionApproved()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+// MARK: - Today Proactive Study Sprint Card (Pillar 4)
+
+struct TodayStudySprintCard: View {
+    @Bindable var model: MeekerAppModel
+    let nudge: StudyReviewNudge
+
+    @State private var liveTutorContext: LiveTutorialContext?
+    @State private var isLoadingAudio = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(TutorialStudioPalette.teal.opacity(0.14))
+                        .frame(width: 36, height: 36)
+                    Image(systemName: "graduationcap.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(TutorialStudioPalette.teal)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(nudge.collectionName ?? nudge.projectTitle)
+                        .font(.subheadline.weight(.bold))
+                        .lineLimit(1)
+                    Text(nudge.headline)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                if nudge.readinessPercent > 0 {
+                    Text("\(nudge.readinessPercent)%")
+                        .font(.caption.monospacedDigit().bold())
+                        .foregroundStyle(TutorialStudioPalette.teal)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(TutorialStudioPalette.teal.opacity(0.12), in: Capsule())
+                }
+            }
+
+            if let note = nudge.topStudentNote, !note.isEmpty {
+                HStack(spacing: 5) {
+                    Image(systemName: "exclamationmark.bubble.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                    Text("Flagged: \(note)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    MeekerHaptics.lightTap()
+                    if let target = model.actionItems.first(where: { $0.id == nudge.actionItemId }) {
+                        model.openProject(target)
+                    }
+                } label: {
+                    Label("Open Project", systemImage: "folder.fill")
+                        .font(.caption.weight(.bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .foregroundStyle(.primary)
+                }
+                .buttonStyle(.plain)
+
+                if let rid = nudge.reportId,
+                   let variant = model.whitePaperReports[rid]?.tutorialVariants?.first(where: { $0.id == nudge.latestVariantId }) {
+                    Button {
+                        MeekerHaptics.lightTap()
+                        Task {
+                            isLoadingAudio = true
+                            defer { isLoadingAudio = false }
+                            await AudioBriefPlayer.shared.togglePlayFile(
+                                id: "tutorial-audio-\(variant.id)",
+                                loadLocalFile: {
+                                    try await model.prepareLocalTutorialAudioWalkthrough(
+                                        reportId: rid,
+                                        variant: variant,
+                                        focusWeakSpots: true
+                                    )
+                                }
+                            )
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isLoadingAudio {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "headphones")
+                            }
+                            Text("Audio")
+                        }
+                        .font(.caption.weight(.bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(MeekerTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .foregroundStyle(MeekerTheme.amber)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isLoadingAudio)
+                }
+
+                if let rid = nudge.reportId {
+                    Button {
+                        MeekerHaptics.lightTap()
+                        liveTutorContext = LiveTutorialContext(
+                            reportId: rid,
+                            variantId: nudge.latestVariantId,
+                            problemId: nil,
+                            tutorialTitle: nudge.projectTitle,
+                            autoStartCamera: true
+                        )
+                    } label: {
+                        Label("Live Tutor", systemImage: "video.bubble.fill")
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(TutorialStudioPalette.teal, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(13)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(TutorialStudioPalette.teal.opacity(0.22), lineWidth: 1)
+        )
+        .fullScreenCover(item: Binding(
+            get: { liveTutorContext.map { IdentifiableLiveTutorContext(context: $0) } },
+            set: { if $0 == nil { liveTutorContext = nil } }
+        )) { wrapped in
+            LiveCompanionSheet(model: model, tutorialContext: wrapped.context)
+        }
+    }
+}
+
+// MARK: - Cross-Platform File & URL Drop Helper (Pillar 5)
+
+enum MeekerDropReceiver {
+    @MainActor
+    static func handleDrop(
+        providers: [NSItemProvider],
+        onURLs: @escaping @MainActor ([URL]) -> Void
+    ) -> Bool {
+        let supported = providers.filter {
+            $0.hasItemConformingToTypeIdentifier("public.file-url") ||
+            $0.hasItemConformingToTypeIdentifier("public.url")
+        }
+        guard !supported.isEmpty else { return false }
+        for provider in supported.prefix(4) {
+            if provider.hasItemConformingToTypeIdentifier("public.file-url") {
+                provider.loadItem(forTypeIdentifier: "public.file-url", options: nil) { item, _ in
+                    let resolvedURL: URL? = {
+                        if let url = item as? URL { return url }
+                        if let data = item as? Data, let str = String(data: data, encoding: .utf8) { return URL(string: str) }
+                        return nil
+                    }()
+                    guard let resolvedURL else { return }
+                    Task { @MainActor in onURLs([resolvedURL]) }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier("public.url") {
+                provider.loadItem(forTypeIdentifier: "public.url", options: nil) { item, _ in
+                    let resolvedURL: URL? = {
+                        if let url = item as? URL { return url }
+                        if let data = item as? Data, let str = String(data: data, encoding: .utf8) { return URL(string: str) }
+                        return nil
+                    }()
+                    guard let resolvedURL else { return }
+                    Task { @MainActor in onURLs([resolvedURL]) }
+                }
+            }
+        }
+        return true
     }
 }

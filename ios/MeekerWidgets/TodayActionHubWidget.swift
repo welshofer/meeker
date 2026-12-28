@@ -278,6 +278,35 @@ private struct TodayActionHubView: View {
                     .padding(7)
                     .background(WidgetPalette.cobalt.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
             }
+            if let nudge = entry.topStudyNudge,
+               let url = URL(string: "meeker://projects?id=\(nudge.actionItemId)") {
+                Link(destination: url) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "graduationcap.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.teal)
+                            .widgetAccentable()
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(nudge.collectionName ?? nudge.projectTitle)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(nudge.headline)
+                                .font(.caption2)
+                                .foregroundStyle(detail)
+                        }
+                        .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(detail)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(Color.teal.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                }
+                .buttonStyle(.plain)
+                .privacySensitive()
+            }
             if displayedItems.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: entry.snapshot.completedTodayCount > 0 ? "checkmark.seal.fill" : "sun.max")

@@ -189,4 +189,68 @@ struct ProjectsLibraryLayoutTests {
         #expect(snap?.hasCramSheet == true)
         #expect(snap?.learnerName == "Alex")
     }
+
+    @Test func courseCollectionsRollUpMasteryAndExamCountdownsAcrossProjects() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 27, hour: 12))!
+        let nowISO = "2026-12-27T12:00:00Z"
+
+        let proj1 = ActionItem(
+            id: "act_calc_1", kind: .searchQuery, title: "Integration Review", status: .completed,
+            whitePaperId: "wp_c1", collectionName: "Math 22", targetDate: "2026-12-31", targetDateLabel: "Final Exam",
+            updatedAt: "2026-12-27T10:00:00Z"
+        )
+        let proj2 = ActionItem(
+            id: "act_calc_2", kind: .searchQuery, title: "Taylor Series", status: .completed,
+            whitePaperId: "wp_c2", collectionName: "math 22", targetDate: "2027-01-03", targetDateLabel: "Quiz 4",
+            updatedAt: "2026-12-27T11:00:00Z"
+        )
+        let rep1 = WhitePaperReport(
+            id: "wp_c1", actionItemId: "act_calc_1", query: "Int", title: "Integration",
+            status: .completed,
+            tutorialVariants: [
+                TutorialVariant(id: "t1", title: "T1", learnerName: "Alex", problemCount: 4, problemProgress: [
+                    "p1": TutorialProblemProgressEntry(status: .mastered, updatedAt: nowISO),
+                    "p2": TutorialProblemProgressEntry(status: .stuck, note: "Sign flip in u-sub", updatedAt: nowISO),
+                ])
+            ],
+            createdAt: nowISO, updatedAt: nowISO
+        )
+        let rep2 = WhitePaperReport(
+            id: "wp_c2", actionItemId: "act_calc_2", query: "Series", title: "Taylor",
+            status: .completed,
+            tutorialVariants: [
+                TutorialVariant(id: "t2", title: "T2", learnerName: "Alex", problemCount: 2, problemProgress: [
+                    "p1": TutorialProblemProgressEntry(status: .mastered, updatedAt: nowISO),
+                    "p2": TutorialProblemProgressEntry(status: .revisit, updatedAt: nowISO),
+                ], audioWalkthroughAssetId: "aud_1")
+            ],
+            createdAt: nowISO, updatedAt: nowISO
+        )
+
+        let collections = CourseCollectionSummary.summarize(
+            projects: [proj1, proj2],
+            reportsById: ["wp_c1": rep1, "wp_c2": rep2],
+            now: now
+        )
+        #expect(collections.count == 1)
+        #expect(collections[0].projectCount == 2)
+        #expect(collections[0].totalProblems == 6)
+        #expect(collections[0].mastered == 2)
+        #expect(collections[0].weakSpotCount == 2)
+        #expect(collections[0].nearestDaysRemaining == 4)
+        #expect(collections[0].countdownBadgeText == "Final Exam · 4d")
+
+        let nudges = StudyReviewNudge.compute(
+            projects: [proj1, proj2],
+            reportsById: ["wp_c1": rep1, "wp_c2": rep2],
+            now: now
+        )
+        #expect(nudges.count == 2)
+        #expect(nudges[0].actionItemId == "act_calc_1")
+        #expect(nudges[0].topStudentNote == "Sign flip in u-sub")
+        #expect(nudges[0].headline.contains("Final Exam in 4d"))
+        #expect(nudges[1].hasAudioWalkthrough == true)
+    }
 }

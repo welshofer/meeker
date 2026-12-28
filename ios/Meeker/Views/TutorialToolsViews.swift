@@ -128,6 +128,49 @@ final class TutorialAnnotationStore {
             return nil
         }
     }
+
+    /// Composites a single PDF/Worksheet page together with its saved PencilKit strokes into a crisp JPEG
+    /// ready for one-tap "Check My Ink" AI Step Coach diagnosis against SymPy ground truth.
+    func annotatedPageJPEG(
+        sourcePDFURL: URL,
+        reportId: String,
+        docKey: String,
+        pageIndex: Int
+    ) -> Data? {
+        guard let doc = PDFDocument(url: sourcePDFURL),
+              pageIndex >= 0, pageIndex < doc.pageCount,
+              let page = doc.page(at: pageIndex) else {
+            return nil
+        }
+        let pageBounds = page.bounds(for: .mediaBox)
+        let maxDim: CGFloat = 1600
+        let scale = min(2.0, maxDim / max(pageBounds.width, pageBounds.height, 1))
+        let targetSize = CGSize(
+            width: max(1, floor(pageBounds.width * scale)),
+            height: max(1, floor(pageBounds.height * scale))
+        )
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let rendered = UIGraphicsImageRenderer(size: targetSize, format: format).image { ctx in
+            let cg = ctx.cgContext
+            cg.setFillColor(UIColor.white.cgColor)
+            cg.fill(CGRect(origin: .zero, size: targetSize))
+
+            cg.saveGState()
+            cg.translateBy(x: 0, y: targetSize.height)
+            cg.scaleBy(x: scale, y: -scale)
+            page.draw(with: .mediaBox, to: cg)
+            cg.restoreGState()
+
+            let drawing = loadDrawing(reportId: reportId, docKey: docKey, pageIndex: pageIndex)
+            if !drawing.strokes.isEmpty {
+                let inkImage = drawing.image(from: CGRect(origin: .zero, size: pageBounds.size), scale: scale)
+                inkImage.draw(in: CGRect(origin: .zero, size: targetSize))
+            }
+        }
+        return rendered.jpegData(compressionQuality: 0.82)
+    }
 }
 
 // MARK: - Problem Navigator & Session Mastery Sheet (Features #2, #3 & #5 Launchpad)
@@ -618,11 +661,13 @@ struct TutorialCoachSheet: View {
     let variantId: String
     let outline: TutorialGuideOutline?
     let initialProblemId: String?
+    let initialImageData: Data?
     let onCoach: (String, Int?, TutorialCoachMode, String?, Data?, String?) async throws -> TutorialCoachResult
+    let onOpenLiveTutor: ((TutorialGuideProblemOutline?) -> Void)?
 
     @State private var selectedProblemId: String
     @State private var selectedStepNumber: Int?
-    @State private var mode: TutorialCoachMode = .deeper
+    @State private var mode: TutorialCoachMode
     @State private var question: String = ""
     @State private var photoItem: PhotosPickerItem?
     @State private var scratchImageData: Data?
@@ -637,15 +682,22 @@ struct TutorialCoachSheet: View {
         variantId: String,
         outline: TutorialGuideOutline?,
         initialProblemId: String?,
-        onCoach: @escaping (String, Int?, TutorialCoachMode, String?, Data?, String?) async throws -> TutorialCoachResult
+        initialImageData: Data? = nil,
+        onCoach: @escaping (String, Int?, TutorialCoachMode, String?, Data?, String?) async throws -> TutorialCoachResult,
+        onOpenLiveTutor: ((TutorialGuideProblemOutline?) -> Void)? = nil
     ) {
         self.reportId = reportId
         self.variantId = variantId
         self.outline = outline
         self.initialProblemId = initialProblemId
+        self.initialImageData = initialImageData
         self.onCoach = onCoach
+        self.onOpenLiveTutor = onOpenLiveTutor
         let fallbackId = initialProblemId ?? outline?.problems.first?.id ?? "p1"
         _selectedProblemId = State(initialValue: fallbackId)
+        _mode = State(initialValue: initialImageData != nil ? .checkWork : .deeper)
+        _scratchImageData = State(initialValue: initialImageData)
+        _scratchPreview = State(initialValue: initialImageData.flatMap(UIImage.init(data:)))
     }
 
     private var selectedProblem: TutorialGuideProblemOutline? {
@@ -833,6 +885,23 @@ struct TutorialCoachSheet: View {
                             TutorialInlineMathHTMLView(html: result.renderedHtml)
                                 .frame(minHeight: 300)
                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                            if let onOpenLiveTutor {
+                                Button {
+                                    MeekerHaptics.lightTap()
+                                    let prob = selectedProblem
+                                    dismiss()
+                                    onOpenLiveTutor(prob)
+                                } label: {
+                                    Label("Continue in Live Socratic Tutor", systemImage: "video.bubble.fill")
+                                        .font(.caption.weight(.bold))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 9)
+                                        .background(TutorialStudioPalette.teal.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .foregroundStyle(TutorialStudioPalette.teal)
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                         .padding(13)
                         .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))

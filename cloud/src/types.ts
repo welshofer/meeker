@@ -55,6 +55,7 @@ export interface ReportShareLink {
   includeVideo?: boolean;
   includeParallaxStory?: boolean;
   includeTutorial?: boolean;
+  allowStudentSync?: boolean;
   shareUrl?: string;
 }
 
@@ -578,6 +579,7 @@ export interface WhitePaperReport {
   shareToken?: string;
   shareUrl?: string;
   shareExpiresAt?: string;
+  shareAllowStudentSync?: boolean;
   fullAudioStatus?: WhitePaperAudioStatus;
   fullAudioProgress?: number;
   fullAudioStage?: string;
@@ -782,6 +784,9 @@ export interface ActionItemRecord {
   pinned?: boolean;
   priority?: ActionPriority;
   tags?: string[];
+  collectionName?: string;
+  targetDate?: string;
+  targetDateLabel?: string;
   createdAt: string;
   updatedAt: string;
 }

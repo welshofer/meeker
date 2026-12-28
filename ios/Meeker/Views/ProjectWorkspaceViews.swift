@@ -1512,6 +1512,8 @@ struct ProjectWorkspaceSheet: View {
     @State private var audioPlayerPresentation: AudioPlayerPresentation?
     @State private var showImportSourceSheet = false
     @State private var showShareWebReaderSheet = false
+    @State private var showCourseCollectionSheet = false
+    @State private var isDropTargeted = false
     @State private var shareFileURL: URL?
     @State private var parallaxPlayerShareURL: URL?
     @State private var pendingDeleteArtifact: UnifiedArtifactDescriptor?
@@ -1697,6 +1699,16 @@ struct ProjectWorkspaceSheet: View {
                     Menu {
                         Button {
                             MeekerHaptics.lightTap()
+                            showCourseCollectionSheet = true
+                        } label: {
+                            Label(
+                                liveItem.collectionName != nil ? "Course: \(liveItem.collectionName!)" : "Course & Target Date…",
+                                systemImage: "folder.badge.gearshape"
+                            )
+                        }
+
+                        Button {
+                            MeekerHaptics.lightTap()
                             showImportSourceSheet = true
                         } label: {
                             Label("Import Source", systemImage: "paperclip.badge.ellipsis")
@@ -1748,6 +1760,35 @@ struct ProjectWorkspaceSheet: View {
                 }
             } message: {
                 Text("Meeker will search the web for this topic and add citations to the project. Your original sources stay attached. Future work can use both.")
+            }
+            .sheet(isPresented: $showCourseCollectionSheet) {
+                if let appModel {
+                    ProjectCourseCollectionSheet(
+                        item: liveItem,
+                        existingCollections: appModel.courseCollections.map(\.name)
+                    ) { name, targetDate, label in
+                        appModel.updateProjectCollection(
+                            itemId: liveItem.id,
+                            collectionName: name,
+                            targetDate: targetDate,
+                            targetDateLabel: label
+                        )
+                    }
+                }
+            }
+            .onDrop(of: [.fileURL, .url], isTargeted: $isDropTargeted) { providers in
+                let targetItem = liveItem
+                return MeekerDropReceiver.handleDrop(providers: providers) { urls in
+                    Task { await appModel?.importExternalFileURLs(urls, into: targetItem) }
+                }
+            }
+            .overlay {
+                if isDropTargeted {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(MeekerTheme.amber, style: StrokeStyle(lineWidth: 3, dash: [8, 6]))
+                        .padding(8)
+                        .allowsHitTesting(false)
+                }
             }
             .task(id: hydrationTaskId) {
                 await hydrateWorkspace()
@@ -2562,7 +2603,7 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                         reportId: resolvedId,
                         fallbackShareUrl: snapshot.shareUrl,
                         fallbackExpiresAt: snapshot.shareExpiresAt,
-                        onCreateLink: {
+                        onCreateLink: { (allowStudentSync: Bool?) async throws -> ReportShareLinkInfo in
                             let target = WorkspaceReportResolver.resolveOrSynthesizeReport(
                                 for: currentItem,
                                 preferredReportId: resolvedId,
@@ -2572,7 +2613,8 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                                 for: target,
                                 ttlDays: 14,
                                 includeVideo: true,
-                                includeParallaxStory: true
+                                includeParallaxStory: true,
+                                allowStudentSync: allowStudentSync
                             )
                         },
                         onRevokeLink: {
@@ -5483,7 +5525,7 @@ private struct WorkspaceShareSheet: View {
     let reportId: String
     let fallbackShareUrl: String?
     let fallbackExpiresAt: String?
-    let onCreateLink: () async throws -> ReportShareLinkInfo
+    let onCreateLink: (Bool?) async throws -> ReportShareLinkInfo
     let onRevokeLink: () async throws -> Void
     let onOpenArtifacts: () -> Void
     let onPresentSystemShare: (URL) -> Void
@@ -5492,14 +5534,16 @@ private struct WorkspaceShareSheet: View {
     @State private var isCreating = false
     @State private var isRevoking = false
     @State private var copiedLink = false
+    @State private var allowStudentSync = true
+    @State private var isUpdatingStudentSync = false
     @State private var errorMessage: String?
 
     @inline(never)
-    private func resolveShareMeta() -> (urlString: String?, expiresAt: String?) {
+    private func resolveShareMeta() -> (urlString: String?, expiresAt: String?, syncEnabled: Bool?) {
         if let live = appModel?.whitePaperReports[reportId] {
-            return (live.shareUrl, live.shareExpiresAt)
+            return (live.shareUrl, live.shareExpiresAt, live.shareAllowStudentSync)
         }
-        return (fallbackShareUrl, fallbackExpiresAt)
+        return (fallbackShareUrl, fallbackExpiresAt, nil)
     }
 
     var body: some View {
@@ -5507,6 +5551,7 @@ private struct WorkspaceShareSheet: View {
         let shareURLString = meta.urlString?.trimmingCharacters(in: .whitespacesAndNewlines)
         let expired = meta.expiresAt.flatMap(DateFormatting.parseISO).map { $0 <= Date() } ?? false
         let shareURL: URL? = expired ? nil : ExternalWebURL.validated(shareURLString)
+        let hasTutorials = appModel?.whitePaperReports[reportId]?.tutorialMasterySnapshot() != nil
 
         NavigationStack {
             ScrollView {
@@ -5538,23 +5583,47 @@ private struct WorkspaceShareSheet: View {
                                 .foregroundStyle(.tertiary)
                         }
 
-                        if appModel?.whitePaperReports[reportId]?.tutorialMasterySnapshot() != nil {
-                            Button {
-                                let base = shareURL.absoluteString.hasSuffix("/")
-                                    ? String(shareURL.absoluteString.dropLast())
-                                    : shareURL.absoluteString
-                                UIPasteboard.general.string = "\(base)/tutorial?mode=student"
-                                MeekerHaptics.actionApproved()
-                                appModel?.showToast("Spoiler-Free Student Study Link copied!")
-                            } label: {
-                                Label("Copy Student Study Portal Link (Spoiler-Free)", systemImage: "person.badge.shield.checkmark.fill")
-                                    .font(.caption.weight(.bold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 10)
-                                    .background(TutorialStudioPalette.teal.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                    .foregroundStyle(TutorialStudioPalette.teal)
+                        if hasTutorials {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Toggle(isOn: Binding(
+                                    get: { meta.syncEnabled ?? allowStudentSync },
+                                    set: { newVal in
+                                        allowStudentSync = newVal
+                                        isUpdatingStudentSync = true
+                                        Task {
+                                            defer { isUpdatingStudentSync = false }
+                                            _ = try? await onCreateLink(newVal)
+                                        }
+                                    }
+                                )) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Sync student check-ins live")
+                                            .font(.caption.weight(.semibold))
+                                        Text("Updates Course Mastery Hub when the student marks Got It, Revisit, or Stuck in the browser.")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .tint(TutorialStudioPalette.teal)
+                                .disabled(isUpdatingStudentSync)
+
+                                Button {
+                                    let base = shareURL.absoluteString.hasSuffix("/")
+                                        ? String(shareURL.absoluteString.dropLast())
+                                        : shareURL.absoluteString
+                                    UIPasteboard.general.string = "\(base)/tutorial?mode=student"
+                                    MeekerHaptics.actionApproved()
+                                    appModel?.showToast("Spoiler-Free Student Study Link copied!")
+                                } label: {
+                                    Label("Copy Student Study Portal Link (Spoiler-Free)", systemImage: "person.badge.shield.checkmark.fill")
+                                        .font(.caption.weight(.bold))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                        .background(TutorialStudioPalette.teal.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                        .foregroundStyle(TutorialStudioPalette.teal)
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
 
                         HStack(spacing: 8) {
@@ -5686,7 +5755,7 @@ private struct WorkspaceShareSheet: View {
         Task {
             defer { isCreating = false }
             do {
-                let link = try await onCreateLink()
+                let link = try await onCreateLink(allowStudentSync)
                 if let urlStr = link.shareUrl {
                     UIPasteboard.general.string = urlStr
                 }

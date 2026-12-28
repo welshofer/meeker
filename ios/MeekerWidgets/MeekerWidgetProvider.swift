@@ -18,6 +18,7 @@ struct MeekerWidgetEntry: TimelineEntry {
     let schedule: [WidgetAgenda.Event]
     let suggestionCount: Int
     let focusBadge: String?
+    let topStudyNudge: StudyReviewNudge?
     let showCalendarBanner: Bool
     let primaryLockScreenDestination: URL?
     let relevance: TimelineEntryRelevance?
@@ -32,6 +33,7 @@ struct MeekerWidgetEntry: TimelineEntry {
         schedule = agenda.schedule(at: date)
         suggestionCount = agenda.suggestionCount
         focusBadge = agenda.activeFocusBadge
+        topStudyNudge = agenda.topStudyNudge
         self.showCalendarBanner = showCalendarBanner
         primaryLockScreenDestination = agenda.primaryLockScreenDestination(at: date)
         let smartRelevance = agenda.smartStackRelevance(at: date, includeCalendar: showCalendarBanner)
