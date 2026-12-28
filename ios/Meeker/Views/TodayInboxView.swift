@@ -2036,15 +2036,35 @@ struct ProjectsView: View {
     @State private var pendingModalFollowUp = PendingModalTransition<ProjectsModalFollowUp>()
     @State private var deleting: ActionItem?
     @State private var exporting: String?
+    @AppStorage("meeker.projectsViewMode") private var projectsViewModeRaw: String = ArtifactViewLayoutMode.grid.rawValue
+    @AppStorage("meeker.projectsSortOrder") private var projectsSortOrderRaw: String = ArtifactDateSortOrder.newestFirst.rawValue
+
+    private var projectsViewMode: ArtifactViewLayoutMode {
+        ArtifactViewLayoutMode(rawValue: projectsViewModeRaw) ?? .grid
+    }
+
+    private var projectsSortOrder: ArtifactDateSortOrder {
+        ArtifactDateSortOrder(rawValue: projectsSortOrderRaw) ?? .newestFirst
+    }
 
     private var projects: [ActionItem] {
-        model.actionItems.filter { item in
+        let ascending = (projectsSortOrder == .oldestFirst)
+        return model.actionItems.filter { item in
             guard item.kind == .searchQuery && item.status != .dismissed && item.status != .undone else { return false }
             return item.status != .pending || item.isAnyBackgroundJobActive || item.hasCompletedWhitePaper ||
                 item.hasCompletedTutorial || item.hasCompletedInfographic || item.hasCompletedGoogleSheet ||
                 item.hasCompletedGoogleSlides || item.hasCompletedVideo || item.condensedAnswer?.isEmpty == false ||
                 item.detailedAnswer?.isEmpty == false
-        }.sorted { $0.updatedAt > $1.updatedAt }
+        }.sorted { lhs, rhs in
+            let lDate = DateFormatting.parseISO(lhs.updatedAt)
+            let rDate = DateFormatting.parseISO(rhs.updatedAt)
+            switch (lDate, rDate) {
+            case let (ld?, rd?) where ld != rd:
+                return ascending ? (ld < rd) : (ld > rd)
+            default:
+                return ascending ? (lhs.updatedAt < rhs.updatedAt) : (lhs.updatedAt > rhs.updatedAt)
+            }
+        }
     }
 
     private func includes(_ item: ActionItem) -> Bool {
@@ -2179,16 +2199,29 @@ struct ProjectsView: View {
             Picker("Show", selection: $scope) {
                 ForEach(ProjectScope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
+            Picker(
+                "Sort by Date",
+                selection: Binding(
+                    get: { projectsSortOrder },
+                    set: { projectsSortOrderRaw = $0.rawValue }
+                )
+            ) {
+                ForEach(ArtifactDateSortOrder.allCases) { option in
+                    Text(option.label).tag(option)
+                }
+            }
         } label: {
             if wide {
                 HStack(spacing: 6) {
                     Image(systemName: "slider.horizontal.3")
                     if scope != .all {
                         Text(scope.rawValue).lineLimit(1)
+                    } else if projectsSortOrder == .oldestFirst {
+                        Text("Oldest").lineLimit(1)
                     }
                 }
                 .font(.subheadline.weight(.medium))
-                .padding(.horizontal, scope == .all ? 11 : 12)
+                .padding(.horizontal, (scope == .all && projectsSortOrder == .newestFirst) ? 11 : 12)
                 .frame(height: 40)
                 .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .frame(minWidth: 44, minHeight: 44)
@@ -2197,8 +2230,34 @@ struct ProjectsView: View {
                 Image(systemName: "slider.horizontal.3").font(.title3).frame(width: 44, height: 44).contentShape(Rectangle())
             }
         }
-        .tint(scope == .all ? .primary : MeekerTheme.amber)
-        .accessibilityLabel("Filter projects")
+        .tint((scope == .all && projectsSortOrder == .newestFirst) ? .primary : MeekerTheme.amber)
+        .accessibilityLabel("Filter and sort projects")
+    }
+
+    @ViewBuilder
+    private func projectsViewModeToggle(wide: Bool) -> some View {
+        HStack(spacing: 2) {
+            ForEach(ArtifactViewLayoutMode.allCases) { option in
+                let selected = projectsViewMode == option
+                Button {
+                    MeekerHaptics.lightTap()
+                    projectsViewModeRaw = option.rawValue
+                } label: {
+                    Image(systemName: option.iconName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(selected ? MeekerTheme.onAccent : .secondary)
+                        .frame(width: wide ? 34 : 30, height: wide ? 34 : 28)
+                        .background(
+                            selected ? MeekerTheme.amber : Color.clear,
+                            in: RoundedRectangle(cornerRadius: wide ? 9 : 7, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(option.label) view")
+            }
+        }
+        .padding(3)
+        .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: wide ? 12 : 10, style: .continuous))
     }
 
     @ViewBuilder
@@ -2228,7 +2287,7 @@ struct ProjectsView: View {
     private func library(layout: ProjectsLibraryLayout) -> some View {
         let candidates = projects.filter(includes)
         let visible = ActionSyncMerger.filterActions(candidates, query: query)
-        let showFeaturedRecent = query.isEmpty && scope == .all && !visible.isEmpty
+        let showFeaturedRecent = projectsViewMode == .grid && query.isEmpty && scope == .all && projectsSortOrder == .newestFirst && !visible.isEmpty
         let featuredProject = showFeaturedRecent ? visible.first : nil
         let gridProjects = showFeaturedRecent ? Array(visible.dropFirst()) : visible
         let gridColumns = Array(
@@ -2252,6 +2311,7 @@ struct ProjectsView: View {
                 Spacer(minLength: 12)
                 SearchBox(query: $query, hint: "Search projects")
                     .frame(width: layout.searchFieldWidth)
+                projectsViewModeToggle(wide: true)
                 scopeFilterMenu(wide: true)
                 libraryActionsMenu(visible: visible, wide: true)
                 Button { presentComposer() } label: {
@@ -2270,10 +2330,11 @@ struct ProjectsView: View {
         } else {
             PlanHeading("Projects") { presentComposer() }
             SearchBox(query: $query, hint: "Search projects")
-            HStack {
-                Text(scope == .all ? (query.isEmpty ? "Recent" : "Projects") : scope.rawValue)
+            HStack(spacing: 6) {
+                Text(scope == .all ? (query.isEmpty ? (projectsViewMode == .list ? "All projects" : "Recent") : "Projects") : scope.rawValue)
                     .font(.title2.bold()).accessibilityAddTraits(.isHeader)
                 Spacer()
+                projectsViewModeToggle(wide: false)
                 scopeFilterMenu(wide: false)
                 libraryActionsMenu(visible: visible, wide: false)
             }
@@ -2319,9 +2380,17 @@ struct ProjectsView: View {
                         }
                         .padding(.top, 2)
                     }
-                    LazyVGrid(columns: gridColumns, spacing: layout.cardSpacing) {
-                        ForEach(gridProjects) { item in
-                            projectThumbnailCard(item, layout: layout)
+                    if projectsViewMode == .list {
+                        LazyVStack(spacing: 10) {
+                            ForEach(gridProjects) { item in
+                                projectListRow(item, layout: layout)
+                            }
+                        }
+                    } else {
+                        LazyVGrid(columns: gridColumns, spacing: layout.cardSpacing) {
+                            ForEach(gridProjects) { item in
+                                projectThumbnailCard(item, layout: layout)
+                            }
                         }
                     }
                 }
@@ -2684,6 +2753,106 @@ struct ProjectsView: View {
         .contextMenu { projectMenu(item) }
     }
 
+    private func projectListRow(_ item: ActionItem, layout: ProjectsLibraryLayout) -> some View {
+        let files = model.unifiedArtifacts(for: item)
+        let cover = files.first { $0.thumbnailAssetId?.isEmpty == false }
+        let gradient = projectGradientColors(for: item, files: files)
+        let sourceCount = projectSourceCount(for: item)
+        let job = model.activeResearchJobBanner(for: item)
+        let uniqueKinds = Array(NSOrderedSet(array: files.map(\.kind.rawValue)).compactMap { raw in
+            files.first(where: { $0.kind.rawValue == raw as? String })?.kind
+        }.prefix(5))
+        let dateText = DateFormatting.compactRelativeDate(item.updatedAt)
+
+        return HStack(spacing: 12) {
+            Button { presentWorkspace(ProjectRequest(item: item)) } label: {
+                HStack(spacing: 12) {
+                    ProjectCover(
+                        model: model,
+                        file: cover ?? files.first,
+                        gradientColors: gradient,
+                        width: 56,
+                        height: 56,
+                        artifactCount: 0,
+                        isRunning: job != nil,
+                        runningProgress: job?.progress,
+                        formatKinds: []
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(MathMLRenderer.prettyPlainText(for: item.title))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+
+                        if let job {
+                            HStack(spacing: 5) {
+                                ProgressView().controlSize(.mini)
+                                Text(job.stage)
+                                    .font(.caption)
+                                    .foregroundStyle(MeekerTheme.amber)
+                                    .lineLimit(1)
+                            }
+                        } else {
+                            HStack(spacing: 6) {
+                                if !uniqueKinds.isEmpty {
+                                    HStack(spacing: 4) {
+                                        ForEach(uniqueKinds) { kind in
+                                            let accent = PeerArtifactPalette.accent(for: kind)
+                                            Image(systemName: kind.iconName)
+                                                .font(.system(size: 10, weight: .bold))
+                                                .foregroundStyle(.white)
+                                                .frame(width: 19, height: 19)
+                                                .background(accent, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                        }
+                                    }
+                                }
+                                Text(projectMetadataSummary(sourceCount: sourceCount, artifactCount: files.count))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if !dateText.isEmpty {
+                        Text(dateText)
+                            .font(.caption2.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(item.title), \(dateText)")
+
+            if exporting == item.id {
+                ProgressView()
+            } else {
+                Menu { projectMenu(item) } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Actions for \(item.title)")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+        .contextMenu { projectMenu(item) }
+    }
+
     @ViewBuilder
     private func projectMenu(_ item: ActionItem) -> some View {
         if item.status == .failed {
@@ -2792,10 +2961,18 @@ private struct ProjectCover: View {
                     HStack(spacing: 5) {
                         ForEach(formatKinds) { kind in
                             Image(systemName: kind.iconName)
-                                .font(.caption2.weight(.semibold))
+                                .font(.caption2.weight(.bold))
                                 .foregroundStyle(.white)
-                                .frame(width: 22, height: 22)
-                                .background(.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .frame(width: 23, height: 23)
+                                .background(
+                                    PeerArtifactPalette.accent(for: kind).opacity(0.92),
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(Color.white.opacity(0.24), lineWidth: 0.6)
+                                )
+                                .shadow(color: .black.opacity(0.24), radius: 2, y: 1)
                         }
                         Spacer()
                     }

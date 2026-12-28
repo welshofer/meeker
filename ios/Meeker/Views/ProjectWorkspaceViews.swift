@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 // MARK: - Per-Artifact Visual Identity & Formatting Helpers
 
-private enum PeerArtifactPalette {
+enum PeerArtifactPalette {
     static let infographicAccent = Color(red: 0.48, green: 0.32, blue: 0.82)
     static let audioAccent = Color(red: 0.88, green: 0.50, blue: 0.12)
 
@@ -3755,6 +3755,17 @@ private struct WorkspaceArtifactsTabView: View {
     let onDeleteArtifact: (UnifiedArtifactDescriptor) -> Void
     let onOpenAudioPlayer: () -> Void
 
+    @AppStorage("meeker.artifactsViewMode") private var viewModeRaw: String = ArtifactViewLayoutMode.grid.rawValue
+    @AppStorage("meeker.artifactsSortOrder") private var sortOrderRaw: String = ArtifactDateSortOrder.newestFirst.rawValue
+
+    private var viewMode: ArtifactViewLayoutMode {
+        ArtifactViewLayoutMode(rawValue: viewModeRaw) ?? .grid
+    }
+
+    private var sortOrder: ArtifactDateSortOrder {
+        ArtifactDateSortOrder(rawValue: sortOrderRaw) ?? .newestFirst
+    }
+
     private var isWide: Bool { availableWidth >= 680 }
 
     private var gridColumns: [GridItem] {
@@ -3789,8 +3800,8 @@ private struct WorkspaceArtifactsTabView: View {
     }
 
     private var filteredArtifacts: [UnifiedArtifactDescriptor] {
-        guard let selectedFilter else { return artifacts }
-        return artifacts.filter { $0.kind == selectedFilter }
+        let base = selectedFilter.map { kind in artifacts.filter { $0.kind == kind } } ?? artifacts
+        return UnifiedArtifactDescriptor.sortedByDate(base, order: sortOrder)
     }
 
     var body: some View {
@@ -3830,25 +3841,53 @@ private struct WorkspaceArtifactsTabView: View {
                     StudioFilterChipBar(
                         artifacts: artifacts,
                         presentKinds: presentKinds,
-                        selectedFilter: $selectedFilter
+                        selectedFilter: $selectedFilter,
+                        viewMode: Binding(
+                            get: { viewMode },
+                            set: { viewModeRaw = $0.rawValue }
+                        ),
+                        sortOrder: Binding(
+                            get: { sortOrder },
+                            set: { sortOrderRaw = $0.rawValue }
+                        )
                     )
 
-                    LazyVGrid(columns: gridColumns, spacing: isWide ? 14 : 12) {
-                        ForEach(filteredArtifacts) { artifact in
-                            StudioArtifactGridCard(
-                                artifact: artifact,
-                                isLoading: loadingArtifactId == artifact.id,
-                                isPlayingAudio: artifact.kind == .audio
-                                    && AudioBriefPlayer.shared.isCurrentlyPlaying(id: "full-audio-\(artifact.reportId)"),
-                                thumbnailHeight: isWide ? 136 : 108,
-                                loadThumbnail: { await loadThumbnail(artifact) },
-                                onTap: { onOpenArtifact(artifact) },
-                                onCreateAnother: { onCreateArtifact(artifact.kind) },
-                                onRefineVideo: artifact.kind == .video ? { onRefineVideo(artifact) } : nil,
-                                onDeleteVariant: (artifact.kind == .video || artifact.kind == .infographic)
-                                    ? { onDeleteArtifact(artifact) }
-                                    : nil
-                            )
+                    if viewMode == .list {
+                        LazyVStack(spacing: 10) {
+                            ForEach(filteredArtifacts) { artifact in
+                                StudioArtifactListRow(
+                                    artifact: artifact,
+                                    isLoading: loadingArtifactId == artifact.id,
+                                    isPlayingAudio: artifact.kind == .audio
+                                        && AudioBriefPlayer.shared.isCurrentlyPlaying(id: "full-audio-\(artifact.reportId)"),
+                                    loadThumbnail: { await loadThumbnail(artifact) },
+                                    onTap: { onOpenArtifact(artifact) },
+                                    onCreateAnother: { onCreateArtifact(artifact.kind) },
+                                    onRefineVideo: artifact.kind == .video ? { onRefineVideo(artifact) } : nil,
+                                    onDeleteVariant: (artifact.kind == .video || artifact.kind == .infographic)
+                                        ? { onDeleteArtifact(artifact) }
+                                        : nil
+                                )
+                            }
+                        }
+                    } else {
+                        LazyVGrid(columns: gridColumns, spacing: isWide ? 14 : 12) {
+                            ForEach(filteredArtifacts) { artifact in
+                                StudioArtifactGridCard(
+                                    artifact: artifact,
+                                    isLoading: loadingArtifactId == artifact.id,
+                                    isPlayingAudio: artifact.kind == .audio
+                                        && AudioBriefPlayer.shared.isCurrentlyPlaying(id: "full-audio-\(artifact.reportId)"),
+                                    thumbnailHeight: isWide ? 136 : 108,
+                                    loadThumbnail: { await loadThumbnail(artifact) },
+                                    onTap: { onOpenArtifact(artifact) },
+                                    onCreateAnother: { onCreateArtifact(artifact.kind) },
+                                    onRefineVideo: artifact.kind == .video ? { onRefineVideo(artifact) } : nil,
+                                    onDeleteVariant: (artifact.kind == .video || artifact.kind == .infographic)
+                                        ? { onDeleteArtifact(artifact) }
+                                        : nil
+                                )
+                            }
                         }
                     }
                 }
@@ -4143,23 +4182,87 @@ private struct StudioFilterChipBar: View {
     let artifacts: [UnifiedArtifactDescriptor]
     let presentKinds: [PeerArtifactKind]
     @Binding var selectedFilter: PeerArtifactKind?
+    @Binding var viewMode: ArtifactViewLayoutMode
+    @Binding var sortOrder: ArtifactDateSortOrder
 
     var body: some View {
-        HStack {
-            Text("Your work").font(.title2.bold())
-            Spacer()
+        HStack(spacing: 8) {
+            Text("Your work")
+                .font(.title2.bold())
+                .lineLimit(1)
+            Spacer(minLength: 4)
+
             Menu {
-                Picker("Format", selection: $selectedFilter) {
-                    Text("All formats (\(artifacts.count))").tag(PeerArtifactKind?.none)
-                    ForEach(presentKinds) { kind in
-                        let count = artifacts.filter { $0.kind == kind }.count
-                        Text("\(kind.projectLabel) (\(count))").tag(Optional(kind))
+                Picker("Sort by Date", selection: $sortOrder) {
+                    ForEach(ArtifactDateSortOrder.allCases) { option in
+                        Text(option.label).tag(option)
                     }
                 }
             } label: {
-                Label(selectedFilter?.projectLabel ?? "All formats", systemImage: "line.3.horizontal.decrease.circle")
-                    .font(.subheadline.weight(.medium))
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.caption.weight(.semibold))
+                    Text(sortOrder.shortLabel)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(Color.primary.opacity(0.06), in: Capsule())
             }
+            .accessibilityLabel("Sort artifacts by date: \(sortOrder.label)")
+
+            Menu {
+                Picker("Format", selection: $selectedFilter) {
+                    Label("All formats (\(artifacts.count))", systemImage: "square.stack.3d.up")
+                        .tag(PeerArtifactKind?.none)
+                    ForEach(presentKinds) { kind in
+                        let count = artifacts.filter { $0.kind == kind }.count
+                        Label("\(kind.projectLabel) (\(count))", systemImage: kind.iconName)
+                            .tag(Optional(kind))
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: selectedFilter?.iconName ?? "line.3.horizontal.decrease")
+                        .font(.caption.weight(.semibold))
+                    Text(selectedFilter?.shortLabel ?? "All")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(selectedFilter == nil ? Color.primary : PeerArtifactPalette.accent(for: selectedFilter!))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(
+                    (selectedFilter == nil ? Color.primary.opacity(0.06) : PeerArtifactPalette.accent(for: selectedFilter!).opacity(0.14)),
+                    in: Capsule()
+                )
+            }
+            .accessibilityLabel("Filter artifacts by type")
+
+            HStack(spacing: 2) {
+                ForEach(ArtifactViewLayoutMode.allCases) { option in
+                    let selected = viewMode == option
+                    Button {
+                        MeekerHaptics.lightTap()
+                        viewMode = option
+                    } label: {
+                        Image(systemName: option.iconName)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(selected ? .white : .secondary)
+                            .frame(width: 28, height: 26)
+                            .background(
+                                selected ? MeekerTheme.amber : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(option.label) view")
+                }
+            }
+            .padding(2)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
     }
 }
@@ -4178,6 +4281,7 @@ private struct StudioArtifactCardHeader: View {
         let trimmed = badge.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         return trimmed.lowercased() != kind.shortLabel.lowercased()
+            && trimmed.lowercased() != kind.projectLabel.lowercased()
     }
 
     var body: some View {
@@ -4200,9 +4304,9 @@ private struct StudioArtifactCardHeader: View {
 
             LinearGradient(
                 colors: [
-                    Color.black.opacity(0.32),
+                    Color.black.opacity(0.36),
                     Color.black.opacity(0.08),
-                    Color.black.opacity(0.55),
+                    Color.black.opacity(0.58),
                 ],
                 startPoint: .top,
                 endPoint: .bottom
@@ -4225,28 +4329,48 @@ private struct StudioArtifactCardHeader: View {
                     .foregroundStyle(.white.opacity(0.86))
                     .padding(7)
                     .background(Color.black.opacity(0.38), in: Circle())
-            } else if kind == .tutorial {
-                Image(systemName: "graduationcap.fill")
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.90))
-                    .padding(7)
-                    .background(Color.black.opacity(0.38), in: Circle())
             }
 
-            VStack {
-                Spacer()
-                HStack(spacing: 6) {
-                    Text(kind.projectLabel)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                    Spacer(minLength: 0)
-                    if showDistinctBadge {
-                        Text(badge).font(.caption2).lineLimit(1)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 4) {
+                    HStack(spacing: 4) {
+                        Image(systemName: kind.iconName)
+                            .font(.caption2.weight(.bold))
+                        Text(kind.shortLabel)
+                            .font(.caption2.weight(.bold))
+                            .lineLimit(1)
                     }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 3.5)
+                    .background(accent.opacity(0.92), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(Color.white.opacity(0.24), lineWidth: 0.6)
+                    )
+                    .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
+
+                    Spacer(minLength: 36)
                 }
-                .foregroundStyle(.white)
-                .padding(9)
+                .padding(.top, 8)
+                .padding(.horizontal, 8)
+
+                Spacer()
+
+                if showDistinctBadge {
+                    HStack {
+                        Text(badge)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Color.black.opacity(0.54), in: Capsule())
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 8)
+                }
             }
         }
         .frame(maxWidth: .infinity)
@@ -4263,6 +4387,15 @@ private struct StudioArtifactCardSurface: View {
     let isLoading: Bool
     let isPlayingAudio: Bool
     var thumbnailHeight: CGFloat = 108
+
+    private var dateLabel: String {
+        DateFormatting.compactRelativeDate(artifact.createdAt)
+    }
+
+    private var footerLine: String {
+        let base = artifact.subtitle.isEmpty ? artifact.kind.projectLabel : artifact.subtitle
+        return dateLabel.isEmpty ? base : "\(dateLabel) · \(base)"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -4284,7 +4417,7 @@ private struct StudioArtifactCardSurface: View {
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
 
-                Text(artifact.subtitle.isEmpty ? artifact.kind.projectLabel : artifact.subtitle)
+                Text(footerLine)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -4300,6 +4433,187 @@ private struct StudioArtifactCardSurface: View {
                 .stroke(accent.opacity(isPlayingAudio ? 0.65 : 0.20), lineWidth: isPlayingAudio ? 1.8 : 1)
         )
         .shadow(color: Color.black.opacity(0.06), radius: 4, y: 2)
+    }
+}
+
+private struct StudioArtifactListRow: View {
+    let artifact: UnifiedArtifactDescriptor
+    let isLoading: Bool
+    let isPlayingAudio: Bool
+    let loadThumbnail: () async -> UIImage?
+    let onTap: () -> Void
+    let onCreateAnother: () -> Void
+    let onRefineVideo: (() -> Void)?
+    let onDeleteVariant: (() -> Void)?
+
+    @State private var thumbnail: UIImage?
+
+    private var accent: Color {
+        PeerArtifactPalette.accent(for: artifact.kind)
+    }
+
+    private var gradientColors: [Color] {
+        PeerArtifactPalette.gradientColors(for: artifact.kind, visualThemeId: artifact.visualThemeId)
+    }
+
+    private var dateLabel: String {
+        DateFormatting.compactRelativeDate(artifact.createdAt)
+    }
+
+    private var showDistinctBadge: Bool {
+        let trimmed = artifact.badge.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return trimmed.lowercased() != artifact.kind.shortLabel.lowercased()
+            && trimmed.lowercased() != artifact.kind.projectLabel.lowercased()
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button {
+                MeekerHaptics.lightTap()
+                onTap()
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        if let thumbnail {
+                            Image(uiImage: thumbnail)
+                                .resizable()
+                                .scaledToFill()
+                        } else {
+                            LinearGradient(
+                                colors: gradientColors,
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                            Image(systemName: artifact.kind.iconName)
+                                .font(.system(size: 20, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.92))
+                        }
+
+                        if isLoading {
+                            Color.black.opacity(0.45)
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                        } else if isPlayingAudio {
+                            Color.black.opacity(0.35)
+                            Image(systemName: "waveform")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .frame(width: 54, height: 54)
+                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .stroke(accent.opacity(0.28), lineWidth: 1)
+                    )
+                    .overlay(alignment: .bottomTrailing) {
+                        Image(systemName: artifact.kind.iconName)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 21, height: 21)
+                            .background(accent, in: Circle())
+                            .overlay(Circle().stroke(MeekerTheme.cardBackground, lineWidth: 1.8))
+                            .offset(x: 4, y: 4)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(artifact.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+
+                        HStack(spacing: 6) {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: artifact.kind.iconName)
+                                    .font(.caption2.weight(.bold))
+                                Text(artifact.kind.shortLabel)
+                                    .font(.caption2.weight(.bold))
+                            }
+                            .foregroundStyle(accent)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(accent.opacity(0.13), in: Capsule())
+
+                            if showDistinctBadge {
+                                Text(artifact.badge)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            } else if !artifact.subtitle.isEmpty {
+                                Text(artifact.subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if !dateLabel.isEmpty {
+                        Text(dateLabel)
+                            .font(.caption2.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                versionActions
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30, height: 30)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Options for \(artifact.title)")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(accent.opacity(isPlayingAudio ? 0.65 : 0.14), lineWidth: isPlayingAudio ? 1.6 : 1)
+        )
+        .contextMenu { versionActions }
+        .accessibilityLabel("\(artifact.kind.projectLabel). \(artifact.title). \(dateLabel)")
+        .task(id: "\(artifact.id)|\(artifact.thumbnailAssetId ?? "")") {
+            guard let assetId = artifact.thumbnailAssetId, !assetId.isEmpty else {
+                thumbnail = nil
+                return
+            }
+            thumbnail = await loadThumbnail()
+        }
+    }
+
+    @ViewBuilder
+    private var versionActions: some View {
+        Button(action: onTap) {
+            Label("Open \(artifact.kind.displayName)", systemImage: artifact.kind.iconName)
+        }
+        Button(action: onCreateAnother) {
+            Label(
+                artifact.kind == .audio ? "Replace audio" : artifact.kind == .googleSheet ? "Update spreadsheet" : "Create another version",
+                systemImage: "plus.square.on.square"
+            )
+        }
+        if let onRefineVideo {
+            Button(action: onRefineVideo) {
+                Label("Refine video", systemImage: "wand.and.stars")
+            }
+        }
+        if let onDeleteVariant {
+            Divider()
+            Button(role: .destructive, action: onDeleteVariant) {
+                Label("Delete version", systemImage: "trash")
+            }
+        }
     }
 }
 

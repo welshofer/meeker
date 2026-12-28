@@ -2108,6 +2108,78 @@ public struct UnifiedArtifactDescriptor: Codable, Identifiable, Sendable, Hashab
     public static func makeId(reportId: String, kind: PeerArtifactKind, variantId: String) -> String {
         "\(reportId)::\(kind.rawValue)::\(variantId)"
     }
+
+    public static func sortedByDate(
+        _ artifacts: [UnifiedArtifactDescriptor],
+        order: ArtifactDateSortOrder = .newestFirst
+    ) -> [UnifiedArtifactDescriptor] {
+        let keyed = artifacts.map { descriptor in
+            (
+                descriptor: descriptor,
+                parsedDate: DateFormatting.parseISO(descriptor.createdAt)
+            )
+        }
+        return keyed.sorted { lhs, rhs in
+            let ascending = (order == .oldestFirst)
+            switch (lhs.parsedDate, rhs.parsedDate) {
+            case let (lDate?, rDate?) where lDate != rDate:
+                return ascending ? (lDate < rDate) : (lDate > rDate)
+            case (.some, .none):
+                return true
+            case (.none, .some):
+                return false
+            default:
+                if lhs.descriptor.createdAt != rhs.descriptor.createdAt {
+                    return ascending
+                        ? (lhs.descriptor.createdAt < rhs.descriptor.createdAt)
+                        : (lhs.descriptor.createdAt > rhs.descriptor.createdAt)
+                }
+                return lhs.descriptor.id < rhs.descriptor.id
+            }
+        }.map(\.descriptor)
+    }
+}
+
+public enum ArtifactViewLayoutMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case grid
+    case list
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .grid: return "Grid"
+        case .list: return "List"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .grid: return "square.grid.2x2"
+        case .list: return "list.bullet"
+        }
+    }
+}
+
+public enum ArtifactDateSortOrder: String, Codable, CaseIterable, Identifiable, Sendable {
+    case newestFirst = "newest"
+    case oldestFirst = "oldest"
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .newestFirst: return "Newest first"
+        case .oldestFirst: return "Oldest first"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .newestFirst: return "Newest"
+        case .oldestFirst: return "Oldest"
+        }
+    }
 }
 
 public struct WhitePaperVariantGenerateResponse: Codable, Sendable {
@@ -6931,6 +7003,18 @@ public enum DateFormatting {
             return f
         }()
 
+        let monthDay: DateFormatter = {
+            let f = DateFormatter()
+            f.dateFormat = "MMM d"
+            return f
+        }()
+
+        let monthDayYear: DateFormatter = {
+            let f = DateFormatter()
+            f.dateFormat = "MMM d, yyyy"
+            return f
+        }()
+
         func syncTimeZone(_ fmt: DateFormatter, timeZone: TimeZone) {
             if fmt.timeZone != timeZone {
                 fmt.timeZone = timeZone
@@ -7141,6 +7225,40 @@ public enum DateFormatting {
         defer { cache.lock.unlock() }
         cache.syncTimeZone(cache.ymd, timeZone: tz)
         return cache.ymd.string(from: date)
+    }
+
+    /// Concise human-scannable date label for artifact & project cards and list rows
+    /// (e.g. "3:15 PM" today, "Yesterday", "Dec 24", or "Dec 24, 2025").
+    public static func compactRelativeDate(
+        _ iso: String,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        locale: Locale = .current
+    ) -> String {
+        guard let date = parseISO(iso) else { return "" }
+        let tz = calendar.timeZone
+        let cache = FormatterCache.shared
+        cache.lock.lock()
+        defer { cache.lock.unlock() }
+
+        if calendar.isDate(date, inSameDayAs: now) {
+            cache.syncTimeZone(cache.shortTime, timeZone: tz)
+            if cache.shortTime.locale != locale { cache.shortTime.locale = locale }
+            return cache.shortTime.string(from: date)
+        }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday) {
+            return "Yesterday"
+        }
+        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
+        if sameYear {
+            cache.syncTimeZone(cache.monthDay, timeZone: tz)
+            if cache.monthDay.locale != locale { cache.monthDay.locale = locale }
+            return cache.monthDay.string(from: date)
+        }
+        cache.syncTimeZone(cache.monthDayYear, timeZone: tz)
+        if cache.monthDayYear.locale != locale { cache.monthDayYear.locale = locale }
+        return cache.monthDayYear.string(from: date)
     }
 }
 

@@ -62,4 +62,62 @@ struct ProjectsLibraryLayoutTests {
         #expect(ProjectsLibraryLayout.shelfCardSize(scaledWidth: 999, scaledHeight: 500)
                 == ProjectsLibraryLayout.ShelfCardSize(width: 210, height: 128))
     }
+
+    @Test func unifiedArtifactsSortByDateNewestAndOldestDeterministically() {
+        let older = UnifiedArtifactDescriptor(
+            id: "a1",
+            reportId: "r1",
+            actionItemId: "act1",
+            projectTitle: "Math",
+            kind: .whitePaper,
+            variantId: "v1",
+            title: "First",
+            createdAt: "2026-12-20T10:00:00Z"
+        )
+        let middle = UnifiedArtifactDescriptor(
+            id: "a2",
+            reportId: "r1",
+            actionItemId: "act1",
+            projectTitle: "Math",
+            kind: .tutorial,
+            variantId: "v2",
+            title: "Second",
+            createdAt: "2026-12-25T14:30:00.500Z"
+        )
+        let newest = UnifiedArtifactDescriptor(
+            id: "a3",
+            reportId: "r1",
+            actionItemId: "act1",
+            projectTitle: "Math",
+            kind: .slides,
+            variantId: "v3",
+            title: "Third",
+            createdAt: "2026-12-27T09:15:00Z"
+        )
+
+        let newestFirst = UnifiedArtifactDescriptor.sortedByDate([older, newest, middle], order: .newestFirst)
+        #expect(newestFirst.map(\.id) == ["a3", "a2", "a1"])
+
+        let oldestFirst = UnifiedArtifactDescriptor.sortedByDate([newest, middle, older], order: .oldestFirst)
+        #expect(oldestFirst.map(\.id) == ["a1", "a2", "a3"])
+    }
+
+    @Test func compactRelativeDateFormatsTodayYesterdaySameYearAndPriorYear() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let locale = Locale(identifier: "en_US_POSIX")
+        let now = DateFormatting.parseISO("2026-12-27T18:00:00Z")!
+
+        let todayText = DateFormatting.compactRelativeDate("2026-12-27T15:15:00Z", now: now, calendar: cal, locale: locale)
+        #expect(!todayText.isEmpty && todayText != "Yesterday")
+
+        let yesterdayText = DateFormatting.compactRelativeDate("2026-12-26T10:00:00Z", now: now, calendar: cal, locale: locale)
+        #expect(yesterdayText == "Yesterday")
+
+        let sameYearText = DateFormatting.compactRelativeDate("2026-11-04T10:00:00Z", now: now, calendar: cal, locale: locale)
+        #expect(sameYearText == "Nov 4")
+
+        let priorYearText = DateFormatting.compactRelativeDate("2025-11-04T10:00:00Z", now: now, calendar: cal, locale: locale)
+        #expect(priorYearText == "Nov 4, 2025")
+    }
 }
