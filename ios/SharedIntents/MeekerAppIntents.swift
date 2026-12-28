@@ -1260,6 +1260,18 @@ struct StartLiveTalkIntent: AppIntent {
     }
 }
 
+struct StartSnapTutorIntent: AppIntent {
+    static let title: LocalizedStringResource = "Snap & Tutor in Meeker"
+    static let description = IntentDescription("Launch Meeker Live Camera ready to photograph an assignment and build a worked tutorial.")
+    static let openAppWhenRun: Bool = true
+
+    init() {}
+
+    func perform() async throws -> some IntentResult & OpensIntent {
+        return .result(opensIntent: OpenURLIntent(AppleCommandRoute.openSnapTutor.url))
+    }
+}
+
 struct SetFocusRunningControlIntent: SetValueIntent {
     static let title: LocalizedStringResource = "Toggle Meeker Focus Timer"
     static let description = IntentDescription("Start, pause, or resume your Meeker Focus timer from Control Center.")

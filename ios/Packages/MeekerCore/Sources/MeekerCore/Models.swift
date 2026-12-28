@@ -1792,6 +1792,22 @@ public struct TutorialAudioWalkthroughResponse: Codable, Sendable {
     public let cached: Bool
 }
 
+public struct StudentFlaggedProblemNote: Sendable, Hashable, Identifiable {
+    public let id: String
+    public let problemId: String
+    public let status: TutorialProblemMasteryStatus
+    public let note: String
+    public let updatedAt: String
+
+    public init(problemId: String, status: TutorialProblemMasteryStatus, note: String, updatedAt: String) {
+        self.id = "\(problemId)::\(updatedAt)"
+        self.problemId = problemId
+        self.status = status
+        self.note = note
+        self.updatedAt = updatedAt
+    }
+}
+
 public struct ProjectTutorialMasterySnapshot: Sendable, Hashable {
     public let tutorialCount: Int
     public let totalProblems: Int
@@ -1803,11 +1819,198 @@ public struct ProjectTutorialMasterySnapshot: Sendable, Hashable {
     public let primarySubject: TutorialSubject
     public let learnerName: String?
     public let latestVariantId: String?
+    public let flaggedNotes: [StudentFlaggedProblemNote]
 
     public var weakSpotCount: Int { revisit + stuck }
     public var readinessPercent: Int {
         guard totalProblems > 0 else { return 0 }
         return Int((Double(mastered) / Double(totalProblems) * 100.0).rounded())
+    }
+}
+
+public struct CourseCollectionSummary: Sendable, Hashable, Identifiable {
+    public let id: String
+    public let name: String
+    public let projectCount: Int
+    public let reportIds: [String]
+    public let primaryReportId: String?
+    public let nearestDaysRemaining: Int?
+    public let nearestTargetLabel: String?
+    public let tutorialCount: Int
+    public let totalProblems: Int
+    public let mastered: Int
+    public let weakSpotCount: Int
+    public let learnerName: String?
+
+    public var readinessPercent: Int {
+        guard totalProblems > 0 else { return 0 }
+        return Int((Double(mastered) / Double(totalProblems) * 100.0).rounded())
+    }
+
+    public var countdownBadgeText: String? {
+        guard let days = nearestDaysRemaining else { return nil }
+        let label = (nearestTargetLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? nearestTargetLabel!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : "Target"
+        if days < 0 { return "\(label) · Past" }
+        if days == 0 { return "\(label) · Today" }
+        if days == 1 { return "\(label) · Tomorrow" }
+        return "\(label) · \(days)d"
+    }
+
+    public static func summarize(
+        projects: [ActionItem],
+        reportsById: [String: WhitePaperReport],
+        now: Date = Date()
+    ) -> [CourseCollectionSummary] {
+        var grouped: [String: (displayName: String, items: [ActionItem])] = [:]
+        for item in projects where item.kind == .searchQuery && item.status != .dismissed && item.status != .undone {
+            guard let raw = item.collectionName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { continue }
+            let key = raw.lowercased()
+            if var existing = grouped[key] {
+                existing.items.append(item)
+                grouped[key] = existing
+            } else {
+                grouped[key] = (displayName: raw, items: [item])
+            }
+        }
+        return grouped.map { key, group in
+            var reportIds: [String] = []
+            var nearestDays: Int?
+            var nearestLabel: String?
+            var tutorialCount = 0
+            var totalProblems = 0
+            var mastered = 0
+            var weakSpots = 0
+            var learnerName: String?
+
+            let sortedItems = group.items.sorted { $0.updatedAt > $1.updatedAt }
+            for item in sortedItems {
+                if let days = item.daysUntilTargetDate(now: now), days >= 0 {
+                    if nearestDays == nil || days < nearestDays! {
+                        nearestDays = days
+                        nearestLabel = item.targetDateLabel
+                    }
+                }
+                if let rid = item.whitePaperId?.trimmingCharacters(in: .whitespacesAndNewlines), !rid.isEmpty {
+                    if !reportIds.contains(rid) { reportIds.append(rid) }
+                    if let snap = reportsById[rid]?.tutorialMasterySnapshot() {
+                        tutorialCount += snap.tutorialCount
+                        totalProblems += snap.totalProblems
+                        mastered += snap.mastered
+                        weakSpots += snap.weakSpotCount
+                        if learnerName == nil { learnerName = snap.learnerName }
+                    }
+                }
+            }
+            return CourseCollectionSummary(
+                id: key,
+                name: group.displayName,
+                projectCount: group.items.count,
+                reportIds: reportIds,
+                primaryReportId: reportIds.first,
+                nearestDaysRemaining: nearestDays,
+                nearestTargetLabel: nearestLabel,
+                tutorialCount: tutorialCount,
+                totalProblems: totalProblems,
+                mastered: mastered,
+                weakSpotCount: weakSpots,
+                learnerName: learnerName
+            )
+        }
+        .sorted { lhs, rhs in
+            if let ld = lhs.nearestDaysRemaining, let rd = rhs.nearestDaysRemaining, ld != rd {
+                return ld < rd
+            }
+            if lhs.nearestDaysRemaining != nil && rhs.nearestDaysRemaining == nil { return true }
+            if lhs.nearestDaysRemaining == nil && rhs.nearestDaysRemaining != nil { return false }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+    }
+}
+
+public struct StudyReviewNudge: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let actionItemId: String
+    public let reportId: String?
+    public let projectTitle: String
+    public let collectionName: String?
+    public let targetDateLabel: String?
+    public let daysRemaining: Int?
+    public let weakSpotCount: Int
+    public let stuckCount: Int
+    public let readinessPercent: Int
+    public let hasAudioWalkthrough: Bool
+    public let latestVariantId: String?
+    public let topStudentNote: String?
+    public let urgencyScore: Int
+
+    public var headline: String {
+        if let days = daysRemaining, days >= 0 {
+            let label = (targetDateLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? targetDateLabel!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : "Exam"
+            let when = days == 0 ? "today" : (days == 1 ? "tomorrow" : "in \(days)d")
+            if weakSpotCount > 0 {
+                return "\(label) \(when) · \(weakSpotCount) weak \(weakSpotCount == 1 ? "spot" : "spots")"
+            }
+            return "\(label) \(when) · \(readinessPercent)% ready"
+        }
+        return "\(weakSpotCount) weak \(weakSpotCount == 1 ? "spot" : "spots") ready for a 10-min drill"
+    }
+
+    public static func compute(
+        projects: [ActionItem],
+        reportsById: [String: WhitePaperReport],
+        now: Date = Date(),
+        limit: Int = 4
+    ) -> [StudyReviewNudge] {
+        var results: [StudyReviewNudge] = []
+        for item in projects where item.kind == .searchQuery && item.status != .dismissed && item.status != .undone {
+            let reportId = item.whitePaperId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let report = reportId.flatMap { reportsById[$0] }
+            let snap = report?.tutorialMasterySnapshot()
+            let days = item.daysUntilTargetDate(now: now)
+            let isUpcomingExam = days != nil && days! >= 0 && days! <= 14
+            let weakCount = snap?.weakSpotCount ?? 0
+            guard weakCount > 0 || isUpcomingExam else { continue }
+
+            let stuckCount = snap?.stuck ?? 0
+            let hasAudio = (report?.tutorialVariants ?? []).contains { $0.audioWalkthroughAssetId != nil }
+            let staleBoost: Int = {
+                if let latestUpdate = snap?.flaggedNotes.first?.updatedAt,
+                   let d = DateFormatting.parseISO(latestUpdate) {
+                    let hours = now.timeIntervalSince(d) / 3600.0
+                    if hours >= 48 { return 15 }
+                    if hours >= 20 { return 8 }
+                }
+                return 0
+            }()
+            var score = weakCount * 10 + stuckCount * 8 + staleBoost
+            if let days, days >= 0 && days <= 14 {
+                score += max(5, (15 - days) * 4)
+            }
+            results.append(StudyReviewNudge(
+                id: "nudge_\(item.id)",
+                actionItemId: item.id,
+                reportId: reportId,
+                projectTitle: item.title,
+                collectionName: item.collectionName,
+                targetDateLabel: item.targetDateLabel,
+                daysRemaining: days,
+                weakSpotCount: weakCount,
+                stuckCount: stuckCount,
+                readinessPercent: snap?.readinessPercent ?? 0,
+                hasAudioWalkthrough: hasAudio,
+                latestVariantId: snap?.latestVariantId,
+                topStudentNote: snap?.flaggedNotes.first?.note,
+                urgencyScore: score
+            ))
+        }
+        return Array(results.sorted { lhs, rhs in
+            if lhs.urgencyScore != rhs.urgencyScore { return lhs.urgencyScore > rhs.urgencyScore }
+            return lhs.projectTitle.localizedCaseInsensitiveCompare(rhs.projectTitle) == .orderedAscending
+        }.prefix(max(1, limit)))
     }
 }
 
@@ -3403,6 +3606,7 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var shareToken: String?
     public var shareUrl: String?
     public var shareExpiresAt: String?
+    public var shareAllowStudentSync: Bool?
     public var fullAudioStatus: WhitePaperAudioStatus?
     public var fullAudioProgress: Int?
     public var fullAudioStage: String?
@@ -3559,6 +3763,7 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         shareToken: String? = nil,
         shareUrl: String? = nil,
         shareExpiresAt: String? = nil,
+        shareAllowStudentSync: Bool? = nil,
         fullAudioStatus: WhitePaperAudioStatus? = nil,
         fullAudioProgress: Int? = nil,
         fullAudioStage: String? = nil,
@@ -3714,6 +3919,7 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.shareToken = shareToken
         self.shareUrl = shareUrl
         self.shareExpiresAt = shareExpiresAt
+        self.shareAllowStudentSync = shareAllowStudentSync
         self.fullAudioStatus = fullAudioStatus
         self.fullAudioProgress = fullAudioProgress
         self.fullAudioStage = fullAudioStage
@@ -4089,19 +4295,29 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         var mastered = 0
         var revisit = 0
         var stuck = 0
+        var flaggedNotes: [StudentFlaggedProblemNote] = []
 
         for variant in studyVariants {
             let count = max(variant.problemCount, variant.problemProgress?.count ?? 0)
             totalProblems += count
-            for entry in (variant.problemProgress ?? [:]).values {
+            for (probId, entry) in (variant.problemProgress ?? [:]) {
                 switch entry.status {
                 case .mastered: mastered += 1
                 case .revisit: revisit += 1
                 case .stuck: stuck += 1
                 case .unreviewed: break
                 }
+                if let rawNote = entry.note?.trimmingCharacters(in: .whitespacesAndNewlines), !rawNote.isEmpty {
+                    flaggedNotes.append(StudentFlaggedProblemNote(
+                        problemId: probId,
+                        status: entry.status,
+                        note: rawNote,
+                        updatedAt: entry.updatedAt
+                    ))
+                }
             }
         }
+        flaggedNotes.sort { $0.updatedAt > $1.updatedAt }
         let unreviewed = max(0, totalProblems - mastered - revisit - stuck)
         let primary = studyVariants.last ?? all.last
         return ProjectTutorialMasterySnapshot(
@@ -4114,7 +4330,8 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
             hasCramSheet: hasCram,
             primarySubject: primary?.parsedSubject ?? .math,
             learnerName: primary?.learnerName,
-            latestVariantId: primary?.id
+            latestVariantId: primary?.id,
+            flaggedNotes: flaggedNotes
         )
     }
 
@@ -4865,6 +5082,9 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var pinned: Bool?
     public var priority: ActionPriority?
     public var tags: [String]?
+    public var collectionName: String?
+    public var targetDate: String?
+    public var targetDateLabel: String?
     public var recurrence: RecurrenceRule?
     public var createdAt: String
     public var updatedAt: String
@@ -4946,6 +5166,9 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         pinned: Bool? = nil,
         priority: ActionPriority? = nil,
         tags: [String]? = nil,
+        collectionName: String? = nil,
+        targetDate: String? = nil,
+        targetDateLabel: String? = nil,
         recurrence: RecurrenceRule? = nil,
         createdAt: String = DateFormatting.isoString(),
         updatedAt: String = DateFormatting.isoString()
@@ -5026,9 +5249,40 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         self.pinned = pinned
         self.priority = priority
         self.tags = tags
+        self.collectionName = collectionName
+        self.targetDate = targetDate
+        self.targetDateLabel = targetDateLabel
         self.recurrence = recurrence
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+
+    /// Calendar days remaining until `targetDate` (YYYY-MM-DD), or `nil` when unset/unparseable.
+    public func daysUntilTargetDate(now: Date = Date(), calendar: Calendar = .current) -> Int? {
+        guard let raw = targetDate?.trimmingCharacters(in: .whitespacesAndNewlines), raw.count >= 10 else {
+            return nil
+        }
+        let ymd = String(raw.prefix(10))
+        let parts = ymd.split(separator: "-")
+        guard parts.count == 3,
+              let y = Int(parts[0]), let m = Int(parts[1]), let d = Int(parts[2]),
+              let targetDay = calendar.date(from: DateComponents(year: y, month: m, day: d)) else {
+            return nil
+        }
+        let todayStart = calendar.startOfDay(for: now)
+        let targetStart = calendar.startOfDay(for: targetDay)
+        return calendar.dateComponents([.day], from: todayStart, to: targetStart).day
+    }
+
+    public func targetCountdownBadge(now: Date = Date(), calendar: Calendar = .current) -> String? {
+        guard let days = daysUntilTargetDate(now: now, calendar: calendar) else { return nil }
+        let label = (targetDateLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? targetDateLabel!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : "Target"
+        if days < 0 { return "\(label) · Past" }
+        if days == 0 { return "\(label) · Today" }
+        if days == 1 { return "\(label) · Tomorrow" }
+        return "\(label) · \(days)d"
     }
 
     public var effectivePriority: ActionPriority {
@@ -6205,6 +6459,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
     public var includeAudio: Bool
     public var includeVideo: Bool?
     public var includeParallaxStory: Bool?
+    public var allowStudentSync: Bool?
     public var shareUrl: String?
 
     public init(
@@ -6218,6 +6473,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         includeAudio: Bool = true,
         includeVideo: Bool? = nil,
         includeParallaxStory: Bool? = nil,
+        allowStudentSync: Bool? = nil,
         shareUrl: String? = nil
     ) {
         self.token = token
@@ -6230,6 +6486,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         self.includeAudio = includeAudio
         self.includeVideo = includeVideo
         self.includeParallaxStory = includeParallaxStory
+        self.allowStudentSync = allowStudentSync
         self.shareUrl = shareUrl
     }
 }

@@ -52,6 +52,9 @@ public struct ActionItemPatch: Encodable, Sendable {
     public var conflictWarning: String?
     public var priority: ActionPriority?
     public var tags: [String]?
+    public var collectionName: String?
+    public var targetDate: String?
+    public var targetDateLabel: String?
     public var requestedArtifact: RequestedArtifactKind?
 
     public init(
@@ -67,6 +70,9 @@ public struct ActionItemPatch: Encodable, Sendable {
         conflictWarning: String? = nil,
         priority: ActionPriority? = nil,
         tags: [String]? = nil,
+        collectionName: String? = nil,
+        targetDate: String? = nil,
+        targetDateLabel: String? = nil,
         requestedArtifact: RequestedArtifactKind? = nil
     ) {
         self.title = title
@@ -81,6 +87,9 @@ public struct ActionItemPatch: Encodable, Sendable {
         self.conflictWarning = conflictWarning
         self.priority = priority
         self.tags = tags
+        self.collectionName = collectionName
+        self.targetDate = targetDate
+        self.targetDateLabel = targetDateLabel
         self.requestedArtifact = requestedArtifact
     }
 }
@@ -1795,21 +1804,28 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: TutorialDiagramRegenerateResponse.self)
     }
 
-    /// Generates a condensed 2-column US Letter Exam Cram Sheet PDF across tutorials in a project or subject.
+    /// Generates a condensed 2-column US Letter Exam Cram Sheet PDF across tutorials in a project, subject, or course collection.
     public func generateTutorialExamCramSheet(
         reportId: String,
         scope: String = "project",
+        extraReportIds: [String]? = nil,
+        collectionName: String? = nil,
         learnerName: String? = nil,
         visualThemeId: String? = nil
     ) async throws -> TutorialGenerateResponse {
         struct Req: Encodable {
             let scope: String
+            let extraReportIds: [String]?
+            let collectionName: String?
             let learnerName: String?
             let visualThemeId: String?
         }
+        let cleanExtras = extraReportIds?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         let body = try JSONEncoder().encode(
             Req(
                 scope: scope,
+                extraReportIds: (cleanExtras?.isEmpty == false) ? cleanExtras : nil,
+                collectionName: cleanOptionalString(collectionName),
                 learnerName: cleanOptionalString(learnerName),
                 visualThemeId: cleanOptionalString(visualThemeId)
             )
@@ -2953,6 +2969,7 @@ public struct MeekerAPIClient: Sendable {
         includeAudio: Bool = true,
         includeVideo: Bool? = nil,
         includeParallaxStory: Bool? = true,
+        allowStudentSync: Bool? = nil,
         regenerate: Bool = false
     ) async throws -> ReportShareLinkInfo {
         struct Req: Encodable {
@@ -2961,6 +2978,7 @@ public struct MeekerAPIClient: Sendable {
             let includeAudio: Bool
             let includeVideo: Bool?
             let includeParallaxStory: Bool?
+            let allowStudentSync: Bool?
             let regenerate: Bool
         }
         struct Res: Decodable { let shareLink: ReportShareLinkInfo }
@@ -2971,6 +2989,7 @@ public struct MeekerAPIClient: Sendable {
                 includeAudio: includeAudio,
                 includeVideo: includeVideo,
                 includeParallaxStory: includeParallaxStory,
+                allowStudentSync: allowStudentSync,
                 regenerate: regenerate
             )
         )

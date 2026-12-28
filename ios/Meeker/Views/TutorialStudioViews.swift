@@ -177,6 +177,7 @@ struct TutorialReaderSheet: View {
     @State private var showQualitySheet = false
     @State private var showCoachSheet = false
     @State private var coachInitialProblemId: String?
+    @State private var coachInitialImageData: Data?
     @State private var liveTutorContext: LiveTutorialContext?
     @State private var isLoadingAudioWalkthrough = false
     @State private var showRetypesetSheet = false
@@ -645,25 +646,43 @@ struct TutorialReaderSheet: View {
                     )
                 }
             }
-            .sheet(isPresented: $showCoachSheet) {
+            .sheet(isPresented: $showCoachSheet, onDismiss: {
+                coachInitialImageData = nil
+            }) {
                 TutorialCoachSheet(
                     reportId: reportId,
                     variantId: activeVariant.id,
                     outline: outline,
-                    initialProblemId: coachInitialProblemId
-                ) { problemId, stepNumber, coachMode, question, imageData, mime in
-                    guard let appModel else { throw URLError(.unknown) }
-                    return try await appModel.coachTutorialProblem(
-                        reportId: reportId,
-                        variantId: activeVariant.id,
-                        problemId: problemId,
-                        stepNumber: stepNumber,
-                        mode: coachMode,
-                        question: question,
-                        imageData: imageData,
-                        imageMimeType: mime
-                    )
-                }
+                    initialProblemId: coachInitialProblemId,
+                    initialImageData: coachInitialImageData,
+                    onCoach: { problemId, stepNumber, coachMode, question, imageData, mime in
+                        guard let appModel else { throw URLError(.unknown) }
+                        return try await appModel.coachTutorialProblem(
+                            reportId: reportId,
+                            variantId: activeVariant.id,
+                            problemId: problemId,
+                            stepNumber: stepNumber,
+                            mode: coachMode,
+                            question: question,
+                            imageData: imageData,
+                            imageMimeType: mime
+                        )
+                    },
+                    onOpenLiveTutor: { prob in
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(250))
+                            liveTutorContext = LiveTutorialContext(
+                                reportId: reportId,
+                                variantId: activeVariant.id,
+                                problemId: prob?.id,
+                                tutorialTitle: activeVariant.title,
+                                problemLabel: prob?.numberLabel,
+                                problemTitle: prob?.shortTitle,
+                                autoStartCamera: true
+                            )
+                        }
+                    }
+                )
             }
             .sheet(isPresented: $showRetypesetSheet) {
                 retypesetOptionsSheet
@@ -758,6 +777,37 @@ struct TutorialReaderSheet: View {
             .foregroundStyle(TutorialStudioPalette.teal)
 
             Spacer()
+
+            Button {
+                MeekerHaptics.lightTap()
+                let targetPDF = (mode == .worksheet ? worksheetPDFURL : pdfURL)
+                let pageIdx = max(0, currentPDFPage - 1)
+                if let targetPDF,
+                   let inkJPEG = TutorialAnnotationStore.shared.annotatedPageJPEG(
+                       sourcePDFURL: targetPDF,
+                       reportId: reportId,
+                       docKey: activeAnnotationDocKey,
+                       pageIndex: pageIdx
+                   ) {
+                    coachInitialImageData = inkJPEG
+                    coachInitialProblemId = outline?.problems.first?.id
+                    isMarkupActive = false
+                    showCoachSheet = true
+                    if outline == nil {
+                        Task { await loadOutline(force: false) }
+                    }
+                } else {
+                    appModel?.showToast("Draw your work on the page first to grade it.")
+                }
+            } label: {
+                Label("Check Ink", systemImage: "checkmark.seal.fill")
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(MeekerTheme.sage.opacity(0.16), in: Capsule())
+                    .foregroundStyle(MeekerTheme.sage)
+            }
+            .buttonStyle(.plain)
 
             Button("Clear Page") {
                 MeekerHaptics.lightTap()

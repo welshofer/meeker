@@ -28,7 +28,7 @@ settings:
     MEEKER_APP_GROUP_ID: "group.com.meeker.shared"
     "MEEKER_APP_GROUP_ID[sdk=macosx*]": "$(DEVELOPMENT_TEAM).group.com.meeker.shared"
     MARKETING_VERSION: "2.9.1"
-    CURRENT_PROJECT_VERSION: "62"
+    CURRENT_PROJECT_VERSION: "63"
 
 targets:
   Meeker:
@@ -97,6 +97,16 @@ targets:
         NSFaceIDUsageDescription: Meeker uses Face ID or Touch ID to unlock your private notes, memories, and tasks on this device.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        LSSupportsOpeningDocumentsInPlace: true
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: PDF Document
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - com.adobe.pdf
+          - CFBundleTypeName: Image Source
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.image
         CFBundleURLTypes:
           - CFBundleTypeRole: Editor
             CFBundleURLName: com.meeker.deeplink

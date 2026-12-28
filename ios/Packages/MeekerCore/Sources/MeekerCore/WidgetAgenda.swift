@@ -218,6 +218,7 @@ public struct WidgetAgenda: Sendable {
     public let filter: WidgetFilterMode
     public let suggestionCount: Int
     public let activeFocusBadge: String?
+    public let topStudyNudge: StudyReviewNudge?
 
     public init(
         _ state: SharedStore.PersistedState,
@@ -236,6 +237,7 @@ public struct WidgetAgenda: Sendable {
             filter = .all
         }
         suggestionCount = Self.pendingSuggestionCount(in: state.actionItems)
+        topStudyNudge = state.studyNudges.first
         let activeFilter = (focusFilter?.isActive == true) ? focusFilter : nil
         let cleanTag = customTag?
             .trimmingCharacters(in: .whitespacesAndNewlines)

@@ -13,6 +13,7 @@ struct CaptureView: View {
     @State private var exportedPDFURL: URL?
     @State private var isExportingPDF = false
     @State private var showingLiveCompanion = false
+    @State private var liveCompanionAutoCamera = false
     @State private var showingMeetingMode = false
     private enum CaptureTool { case live, meeting, options, compose, scanTutorial, source(ImportSourceSheet.Start) }
     @State private var nextTool: CaptureTool?
@@ -113,7 +114,11 @@ struct CaptureView: View {
             .sheet(isPresented: $editingTranscript) { transcriptEditor }
             .sheet(isPresented: $showingOptions) { conversationOptions }
             .sheet(isPresented: $showingMeetingMode) { MeetingModeSheet(model: model) }
-            .fullScreenCover(isPresented: $showingLiveCompanion) { LiveCompanionSheet(model: model) }
+            .fullScreenCover(isPresented: $showingLiveCompanion, onDismiss: {
+                liveCompanionAutoCamera = false
+            }) {
+                LiveCompanionSheet(model: model, initialAutoStartCamera: liveCompanionAutoCamera)
+            }
             .sheet(isPresented: $importing, onDismiss: {
                 if let item = importedProject {
                     importedProject = nil
@@ -158,6 +163,10 @@ struct CaptureView: View {
                 model.requestedCaptureOverlay = nil
                 switch overlay {
                 case .openLiveCompanion:
+                    liveCompanionAutoCamera = false
+                    showingLiveCompanion = true
+                case .openSnapTutor:
+                    liveCompanionAutoCamera = true
                     showingLiveCompanion = true
                 case .openMeetingMode:
                     showingMeetingMode = true

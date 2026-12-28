@@ -30,6 +30,19 @@ struct LiveTalkControlWidget: ControlWidget {
     }
 }
 
+/// iOS 18+ Control Center / Lock Screen / Action Button widget for instant Snap & Tutor camera capture.
+struct SnapTutorControlWidget: ControlWidget {
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: "com.meeker.control.snaptutor") {
+            ControlWidgetButton(action: StartSnapTutorIntent()) {
+                Label("Snap & Tutor", systemImage: "graduationcap.fill")
+            }
+        }
+        .displayName("Snap & Tutor")
+        .description("Launch Meeker Live Camera immediately to snap a problem and start tutoring.")
+    }
+}
+
 private struct FocusControlValueProvider: ControlValueProvider {
     var previewValue: Bool { false }
 

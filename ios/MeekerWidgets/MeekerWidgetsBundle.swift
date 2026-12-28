@@ -17,6 +17,7 @@ struct MeekerWidgetsBundle: WidgetBundle {
         #if !targetEnvironment(macCatalyst)
         QuickCaptureControlWidget()
         LiveTalkControlWidget()
+        SnapTutorControlWidget()
         FocusTimerControlWidget()
         #endif
     }

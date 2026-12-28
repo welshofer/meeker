@@ -832,6 +832,7 @@ app.get("/r/:token/tutorial", shareReaderRateLimit, asyncHandler(async (req, res
     }
     const nonce = crypto.randomBytes(16).toString("base64");
     const studentMode = String(req.query.mode || "").trim().toLowerCase() === "student";
+    const enableStudentSync = Boolean(studentMode && shareLink.allowStudentSync === true);
     const rendered = await renderStoredTutorialHtml({
       store,
       userId: shareLink.userId,
@@ -840,6 +841,7 @@ app.get("/r/:token/tutorial", shareReaderRateLimit, asyncHandler(async (req, res
       pdfDownloadUrl: `/r/${encodeURIComponent(token)}/tutorial.pdf`,
       worksheetPdfUrl: `/r/${encodeURIComponent(token)}/tutorial-worksheet.pdf`,
       studentMode,
+      studentSyncUrl: enableStudentSync ? `/r/${encodeURIComponent(token)}/tutorial/checkin` : undefined,
     });
     if (!rendered) {
       res.status(404).send("Tutorial is not available for this report.");
@@ -850,7 +852,7 @@ app.get("/r/:token/tutorial", shareReaderRateLimit, asyncHandler(async (req, res
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader(
       "Content-Security-Policy",
-      `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+      `default-src 'none'; ${enableStudentSync ? "connect-src 'self'; " : ""}img-src 'self' data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
     );
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Robots-Tag", "noindex, nofollow");
@@ -858,6 +860,108 @@ app.get("/r/:token/tutorial", shareReaderRateLimit, asyncHandler(async (req, res
   } catch (err: any) {
     console.warn("[share-reader] Tutorial render failed:", err?.message || err);
     res.status(500).send("Could not render shared tutorial.");
+  }
+}));
+
+const StudentPortalCheckinSchema = z.object({
+  variantId: z.string().max(80).optional(),
+  problemId: z.string().min(1).max(64),
+  status: z.enum(["unreviewed", "mastered", "revisit", "stuck"]),
+  note: z.string().max(400).optional(),
+}).strict();
+
+app.post("/r/:token/tutorial/checkin", shareReaderRateLimit, asyncHandler(async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).json({ error: "Shared tutorial not found or link expired." });
+    return;
+  }
+  const data = parseOr400(StudentPortalCheckinSchema, req.body || {}, res);
+  if (!data) return;
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || shareLink.includeTutorial === false) {
+      res.status(404).json({ error: "This shared tutorial link has expired or been revoked." });
+      return;
+    }
+    if (shareLink.allowStudentSync !== true) {
+      res.status(403).json({ error: "Student check-in sync is not enabled for this link." });
+      return;
+    }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    if (!report || report.status !== "completed") {
+      res.status(404).json({ error: "Shared tutorial is no longer available." });
+      return;
+    }
+    const variants = [...(report.tutorialVariants || [])];
+    const targetVariant = getTutorialVariant(report, data.variantId);
+    if (!targetVariant) {
+      res.status(404).json({ error: "Tutorial variant not found." });
+      return;
+    }
+    const idx = variants.findIndex(v => v.id === targetVariant.id);
+    if (idx < 0) {
+      res.status(404).json({ error: "Tutorial variant not found." });
+      return;
+    }
+    const now = new Date().toISOString();
+    const nextProgress = { ...(targetVariant.problemProgress || {}) };
+    const cleanNote = data.note?.trim();
+    if (data.status === "unreviewed" && !cleanNote) {
+      delete nextProgress[data.problemId];
+    } else {
+      nextProgress[data.problemId] = {
+        status: data.status,
+        ...(cleanNote ? { note: cleanNote } : {}),
+        updatedAt: now,
+      };
+    }
+    variants[idx] = { ...targetVariant, problemProgress: nextProgress };
+    const updated = await store.upsertWhitePaperReport({
+      ...report,
+      tutorialVariants: variants,
+      updatedAt: now,
+    });
+    emitUserSyncEvent(shareLink.userId, { type: "report_update", report: updated });
+    res.setHeader("Cache-Control", "private, no-store");
+    res.status(200).json({
+      ok: true,
+      problemId: data.problemId,
+      entry: nextProgress[data.problemId] || { status: "unreviewed", updatedAt: now },
+    });
+  } catch (err: any) {
+    console.warn("[share-reader] Student check-in failed:", err?.message || err);
+    res.status(500).json({ error: "Could not save check-in." });
+  }
+}));
+
+app.get("/r/:token/tutorial/progress", shareReaderRateLimit, asyncHandler(async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).json({ error: "Shared tutorial not found." });
+    return;
+  }
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || shareLink.includeTutorial === false || shareLink.allowStudentSync !== true) {
+      res.status(404).json({ error: "Progress sync is not enabled for this link." });
+      return;
+    }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    const variant = report ? getTutorialVariant(report) : null;
+    if (!variant) {
+      res.status(404).json({ error: "Tutorial not found." });
+      return;
+    }
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json({
+      ok: true,
+      variantId: variant.id,
+      allowStudentSync: true,
+      progress: variant.problemProgress || {},
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: "Could not load progress." });
   }
 }));
 
@@ -1666,6 +1770,7 @@ const CreateShareLinkSchema = z.object({
   includeAudio: z.boolean().optional(),
   includeVideo: z.boolean().optional(),
   includeParallaxStory: z.boolean().optional(),
+  allowStudentSync: z.boolean().optional(),
   regenerate: z.boolean().optional(),
 });
 
@@ -1686,6 +1791,7 @@ api.post("/research/reports/:reportId/share", aiRateLimit, asyncHandler(async (r
       includeAudio: data.includeAudio,
       includeVideo: data.includeVideo,
       includeParallaxStory: data.includeParallaxStory,
+      allowStudentSync: data.allowStudentSync,
       regenerate: data.regenerate,
     });
     res.status(200).json({ ok: true, shareLink: link });
@@ -3261,7 +3367,9 @@ api.post("/research/reports/:reportId/tutorial/diagrams/:diagramId/regenerate", 
 }));
 
 const ExamCramSheetSchema = z.object({
-  scope: z.enum(["project", "subject"]).optional(),
+  scope: z.enum(["project", "subject", "collection"]).optional(),
+  extraReportIds: z.array(z.string().min(1).max(120)).max(10).optional(),
+  collectionName: z.string().max(80).optional(),
   learnerName: z.string().max(64).optional(),
   visualThemeId: z.string().max(64).optional(),
 });
@@ -3277,6 +3385,8 @@ api.post("/research/reports/:reportId/tutorial/cram-sheet", aiRateLimit, asyncHa
       userId,
       reportId,
       scope: data.scope,
+      extraReportIds: data.extraReportIds,
+      collectionName: data.collectionName,
       learnerName: data.learnerName,
       visualThemeId: data.visualThemeId,
       googleAccessToken: googleAccessToken && googleAccessToken !== "sandbox" ? googleAccessToken : undefined,
@@ -4974,6 +5084,9 @@ const CreateActionSchema = z.object({
   sessionId: z.string().max(64).optional(),
   priority: z.enum(["low", "normal", "high", "urgent"]).optional(),
   tags: z.array(z.string().min(1).max(32)).max(12).optional(),
+  collectionName: z.string().max(64).optional(),
+  targetDate: z.string().max(32).optional(),
+  targetDateLabel: z.string().max(48).optional(),
   status: z.enum(["pending", "scheduled", "created", "completed"]).optional(),
 });
 
@@ -5007,6 +5120,9 @@ api.post("/actions", asyncHandler(async (req, res) => {
     requestedArtifact: data.kind === "searchQuery" ? data.requestedArtifact : undefined,
     priority: data.priority,
     tags: data.tags,
+    collectionName: data.collectionName?.trim() || undefined,
+    targetDate: data.targetDate?.trim() || undefined,
+    targetDateLabel: data.targetDateLabel?.trim() || undefined,
     uncertain: false,
     explicitCommand: true,
     createdAt: now,
@@ -5030,6 +5146,9 @@ const PatchActionSchema = z.object({
   pinned: z.boolean().optional(),
   priority: z.enum(["low", "normal", "high", "urgent"]).optional(),
   tags: z.array(z.string().min(1).max(32)).max(12).optional(),
+  collectionName: z.string().max(64).optional(),
+  targetDate: z.string().max(32).optional(),
+  targetDateLabel: z.string().max(48).optional(),
   status: z.enum(["pending", "scheduled", "created", "completed", "undone", "dismissed"]).optional(),
   conflictWarning: z.string().max(500).optional(),
 }).strict();
@@ -5066,6 +5185,9 @@ api.patch("/actions/:id", asyncHandler(async (req, res) => {
   // Empty strings explicitly clear optional values. Omitted keys leave them alone.
   if (data.dueDate === "") patchToApply.dueDate = undefined;
   if (data.conflictWarning === "") patchToApply.conflictWarning = undefined;
+  if (data.collectionName === "") patchToApply.collectionName = undefined;
+  if (data.targetDate === "") patchToApply.targetDate = undefined;
+  if (data.targetDateLabel === "") patchToApply.targetDateLabel = undefined;
 
   if (data.status === "dismissed") {
     await cleanupActionLinkedReports(store, userId, existing);

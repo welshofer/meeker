@@ -68,6 +68,7 @@ public final class SharedStore: @unchecked Sendable {
         public fileprivate(set) var isCorruptSnapshot = false
         public var lastLocalMutationAtISO: String?
         public var lastWidgetCloudFetchISO: String?
+        public var studyNudges: [StudyReviewNudge]
 
         // Legacy snapshots use the original four account names. After a
         // sign-out, new sessions must not reuse slots that failed to delete.
@@ -106,7 +107,8 @@ public final class SharedStore: @unchecked Sendable {
             pendingMutations: [PendingCloudMutation] = [],
             stateVersion: Int = 0,
             lastLocalMutationAtISO: String? = nil,
-            lastWidgetCloudFetchISO: String? = nil
+            lastWidgetCloudFetchISO: String? = nil,
+            studyNudges: [StudyReviewNudge] = []
         ) {
             self.sessions = sessions
             self.actionItems = actionItems
@@ -119,11 +121,12 @@ public final class SharedStore: @unchecked Sendable {
             self.stateVersion = stateVersion
             self.lastLocalMutationAtISO = lastLocalMutationAtISO
             self.lastWidgetCloudFetchISO = lastWidgetCloudFetchISO
+            self.studyNudges = studyNudges
         }
 
         private enum CodingKeys: String, CodingKey {
             case sessions, actionItems, preferences, cloudSettings, widgetFilter, dailyBriefing, hasSeededDemo, pendingMutations
-            case stateVersion, lastLocalMutationAtISO, lastWidgetCloudFetchISO, credentialNamespace, focusCheckpoint
+            case stateVersion, lastLocalMutationAtISO, lastWidgetCloudFetchISO, credentialNamespace, focusCheckpoint, studyNudges
         }
 
         public init(from decoder: Decoder) throws {
@@ -142,6 +145,7 @@ public final class SharedStore: @unchecked Sendable {
             credentialNamespace = try c.decodeIfPresent(UUID.self, forKey: .credentialNamespace)
             // A malformed optional timer must never invalidate a conversation.
             focusCheckpoint = try? c.decodeIfPresent(FocusCheckpoint.self, forKey: .focusCheckpoint)
+            self.studyNudges = (try? c.decodeIfPresent([StudyReviewNudge].self, forKey: .studyNudges)) ?? []
             reconcileFocus()
         }
     }

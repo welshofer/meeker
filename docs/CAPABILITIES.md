@@ -1,6 +1,11 @@
-# Meeker — Complete Capabilities Reference (v2.8.0)
+# Meeker — Complete Capabilities Reference (v2.9.1)
 
-This guide documents **every single capability** built into Meeker through **v2.8.0** across iOS 18+, Widgets, Siri, the **Unified Project Knowledge & Peer-Artifact Studio Hub** (**`[Brief]` · `[Studio]` · `[Sources]`** + all 8 artifact types as 100% equal peers), **Multi-Variant Styled White Papers** (`WhitePaperReaderSheet`, up to 6 rolling editions from Web Research OR strictly private BYOS sources), **1-Tap Return from Today** (`RecentArtifactsShelfView` **"Jump Back Into Artifacts"** shelf + whole-card tappable Research cards with **1-Tap Deliverable Quick-Launch Strip**), **Live Voice & Vision Companion** (**23 non-blocking tools** with auto-reconnect & hardware audio recovery), **Bring Your Own Sources (BYOS)** + **Web Research Enrichment**, the **20 Curated Visual Themes & Multi-Variant Galleries**, the **Interactive 2.5D Parallax Story Studio**, **Video Studio** (`Explainer`, **`2.5D Parallax`**, & `Cinematic Veo 3.1`), **Infographic Studio** (**Portrait `3:4` & Landscape `16:9`**), **Google Slides Studio v3** (**Presentation Narrative Engine v3** + **Native Transparent-Cutout RGBA Visuals**), **Themed Google Docs Export**, **Google Sheets Studio**, **Audiobook & 2-Host Podcast Studio**, Two-Way Apple Reminders & Calendar Sync, Shareable Web Reader & Public 2.5D Story (`/r/:token` & `/r/:token/story`), and the resilient Google Cloud Run + Firebase backend.
+This guide documents **every single capability** built into Meeker through **v2.9.1 (Build 63)** across **iPhone, iPad, Mac Catalyst, Widgets, Control Center, Live Activities, Siri**, and the standalone **Meeker Archive for Mac** reader:
+- **Unified Project Workspace (`Brief` · `Sources` · `Artifacts` · `Studio`)** with **9 equal peer artifact formats** across **21 curated visual themes** (plus synced custom Brand Kit), **Grid/List view toggles**, **Newest/Oldest date sorting**, **color-coded artifact type icon badges**, **Courses / Collections with Exam & Milestone Countdowns**, and **Cross-Project Course Final Exam Cram Sheets**.
+- **Tutorial Studio & Tutoring Suite:** Step-by-step worked tutorials compiled via **XeLaTeX** with **SymPy** math verification, exact plots, **Printable Blank Student Worksheet PDFs**, **PencilKit Worksheet Markup + 1-Tap "Check My Ink"** grading, **AI Step Coach**, **Practice Twins**, **Spaced-Repetition Weak-Spot Drills**, **2-Column Exam Cram Sheet PDFs**, **Commute Audio Review**, **Course Mastery Hub**, and **Two-Way Student Study Portal Sync** (`/r/:token/tutorial?mode=student` + `/r/:token/tutorial/checkin`).
+- **Live Voice & Camera Companion (`28` non-blocking tools):** Auto-reconnecting Gemini Live voice + proactive camera sessions with inline typeset math/graph cards, **Live Camera + Voice Socratic Tutor** (`update_tutorial_mastery`, `focus_tutorial_problem`), hands-free **"Snap & Tutor This"** camera-to-tutorial capture (`create_tutorial` + Control Center shortcut), and on-device EventKit Apple Reminders RPC.
+- **PaperViz Stylist & Multi-Round Vision Critic:** End-to-end visual quality refinement and surfaced **Studio Quality Telemetry** across Infographics, White Paper figures, Tutorial diagrams/SVG plots, Google Slides visuals, Video Overviews, and 2.5D Parallax Stories, with single-asset re-roll.
+- **Proactive Study Nudges, System-Wide File Import & Mac Drag-and-Drop:** Forgetting-curve and exam-countdown **Study Sprint** cards on Today & Widgets, proactive exam countdown alerts in Morning Briefings, system-wide **Open In Meeker** for PDFs/images, and native **Mac Catalyst / iPad drag-and-drop** into Projects.
 
 ---
 
@@ -46,7 +51,12 @@ New calls start in American English. Ask Meeker to switch languages at any time.
   - Streams throttled JPEG frames straight to Gemini Live so you can point at whiteboards, event flyers, conference schedules, receipts, or handwritten lists and say *"Put all of those dates on my calendar"* or *"Add those ingredients to my grocery list"*.
   - Automatic session reconnection and clean teardown when entering/exiting camera mode repeatedly.
 - **Live Text Interjection:** Type silently mid-call when you can't speak aloud.
-- **23 Non-Blocking Live Tools (Cloud + On-Device EventKit RPC):**
+- **28 Non-Blocking Live Tools (Cloud + On-Device EventKit RPC)** — including the 23 core calendar, task, memory, research, Studio create/refine, and Apple Reminders RPC tools below, plus:
+  - `display_math` — Renders structured step-by-step LaTeX/MathML equation cards live inside the call and persisted session archive.
+  - `generate_image` — Generates exact mathematical graphs, diagrams, and camera remixes mid-conversation.
+  - `create_tutorial` — Builds a full worked XeLaTeX Tutorial from voice or a live camera snapshot (`use_camera_frame` — **"Snap & Tutor This"**).
+  - `update_tutorial_mastery` — Marks a tutorial problem `mastered`, `revisit`, or `stuck` live during a Socratic tutoring call and syncs straight to Course Mastery Hub.
+  - `focus_tutorial_problem` — Advances or switches the active tutorial problem banner inside `LiveCompanionSheet` (`tutorial_focus` WS event).
 
 | Tool Name | Where It Runs | What It Does |
 | :--- | :--- | :--- |
@@ -76,9 +86,9 @@ New calls start in American English. Ask Meeker to switch languages at any time.
 
 ---
 
-## 3. Unified Project Knowledge & Peer-Artifact Studio Hub (v2.8.0)
+## 3. Unified Project Knowledge, Courses & Peer-Artifact Studio Hub (v2.9.1)
 
-Every research question and BYOS import opens into a clean, modular **3-Tab Project Workspace** (`ProjectWorkspaceViews.swift`, `ArtifactCreatorSheet.swift`, `WhitePaperReaderSheet.swift`, with a slimmed `ResearchReportSheet.swift` compatibility bridge) that cleanly separates grounded project knowledge from all **8 peer deliverable formats**:
+Every research question, assignment scan, and BYOS import opens into a modular **4-Tab Project Workspace** (`Brief` · `Sources` · `Artifacts` · `Studio`) across iPhone, iPad, and Mac Catalyst, organized by **Courses / Collections** with optional **Exam & Milestone Countdowns**, **Grid/List view toggles**, **Newest/Oldest date sorting**, **color-coded artifact type icon badges**, and **Mac/iPad Drag-and-Drop** source ingestion across all **9 equal peer deliverable formats** and **21 curated visual themes**:
 
 - **`Brief` Tab (Grounded Project Knowledge Layer):**
   - Displays a clear **Project Origin Badge** — **`WEB RESEARCH`**, **`USER SOURCES ONLY · NO WEB RESEARCH`**, or **`RESEARCH + SOURCES`** — so you always know at a glance whether a project is grounded in public web search, strictly private user files, or a hybrid synthesis of both.

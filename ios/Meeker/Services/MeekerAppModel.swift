@@ -1561,6 +1561,7 @@ final class MeekerAppModel {
         let cloudSnap = cloudSettings
         let briefingSnap = dailyBriefing
         let pendingSnap = pendingMutations
+        let studyNudgesSnap = studyReviewNudges
         let nowISO = markLocalMutation ? DateFormatting.isoString() : nil
         let storeRef = store
         let revision = localWriteRevision
@@ -1600,6 +1601,7 @@ final class MeekerAppModel {
             }
             state.preferences = prefsSnap
             state.dailyBriefing = briefingSnap
+            state.studyNudges = studyNudgesSnap
             if let nowISO {
                 state.lastLocalMutationAtISO = nowISO
             }
@@ -2429,6 +2431,10 @@ final class MeekerAppModel {
     // MARK: - Deep Linking (from Interactive Widgets, Lock Screen, Control Center)
 
     func handleDeepLink(_ url: URL) {
+        if url.isFileURL {
+            Task { await importExternalFileURLs([url]) }
+            return
+        }
         guard url.scheme == "meeker" else { return }
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
         func value(_ name: String) -> String? { query?.first { $0.name == name }?.value }
@@ -2451,6 +2457,8 @@ final class MeekerAppModel {
                 }
             } else if action == "live" {
                 requestedCaptureOverlay = .openLiveCompanion
+            } else if action == "snap-tutor" {
+                requestedCaptureOverlay = .openSnapTutor
             } else if action == "meeting" {
                 requestedCaptureOverlay = .openMeetingMode
             } else if action == "stop", speech.isRecording {
@@ -8771,9 +8779,150 @@ final class MeekerAppModel {
         return response
     }
 
+    var courseCollections: [CourseCollectionSummary] {
+        CourseCollectionSummary.summarize(projects: actionItems, reportsById: whitePaperReports)
+    }
+
+    var studyReviewNudges: [StudyReviewNudge] {
+        StudyReviewNudge.compute(projects: actionItems, reportsById: whitePaperReports)
+    }
+
+    /// Updates a project's Course/Collection grouping and optional exam/milestone target date across local state and cloud.
+    func updateProjectCollection(
+        itemId: String,
+        collectionName: String?,
+        targetDate: String?,
+        targetDateLabel: String?
+    ) {
+        guard let idx = actionItems.firstIndex(where: { $0.id == itemId }) else { return }
+        let cleanCollection = collectionName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDate = targetDate?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanLabel = targetDateLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        actionItems[idx].collectionName = (cleanCollection?.isEmpty == false) ? cleanCollection : nil
+        actionItems[idx].targetDate = (cleanDate?.isEmpty == false) ? cleanDate : nil
+        actionItems[idx].targetDateLabel = (cleanDate?.isEmpty == false && cleanLabel?.isEmpty == false) ? cleanLabel : nil
+        actionItems[idx].updatedAt = DateFormatting.isoString()
+        persistAndReloadWidgets(markLocalMutation: true)
+
+        let patch = ActionItemPatch(
+            collectionName: cleanCollection ?? "",
+            targetDate: cleanDate ?? "",
+            targetDateLabel: (cleanDate?.isEmpty == false) ? (cleanLabel ?? "") : ""
+        )
+        Task {
+            await ensureFirebaseAuthSession()
+            _ = try? await performAuthedCloudCall {
+                try await self.api.patchAction(id: itemId, patch: patch)
+            }
+        }
+    }
+
+    /// Imports external files (PDFs, images, Markdown/text) or web URLs from macOS/iPadOS Drag-and-Drop
+    /// or system-wide "Open In Meeker" directly into a new or existing Project.
+    func importExternalFileURLs(_ urls: [URL], into targetItem: ActionItem? = nil) async {
+        guard !urls.isEmpty else { return }
+        var importedProjectItem: ActionItem?
+        for url in urls.prefix(4) {
+            if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                do {
+                    if let target = targetItem, let rid = target.whitePaperId {
+                        _ = try await attachUserSource(to: target, reportId: rid, kind: .url, url: url.absoluteString)
+                        importedProjectItem = target
+                    } else {
+                        let res = try await ingestUserSource(kind: .url, url: url.absoluteString)
+                        importedProjectItem = res.item
+                    }
+                } catch {
+                    showToast("Import failed: \(error.localizedDescription)")
+                }
+                continue
+            }
+
+            guard url.isFileURL else { continue }
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            guard let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= 18 * 1024 * 1024 else {
+                showToast("Could not read file (max 18 MB): \(url.lastPathComponent)")
+                continue
+            }
+            let ext = url.pathExtension.lowercased()
+            let fileName = url.lastPathComponent
+            let title = url.deletingPathExtension().lastPathComponent
+            let kind: UserSourceKind
+            let mimeType: String
+            var plainText: String? = nil
+            var base64Payload: String? = nil
+
+            switch ext {
+            case "pdf":
+                kind = .pdf
+                mimeType = "application/pdf"
+                base64Payload = data.base64EncodedString()
+            case "png":
+                kind = .image
+                mimeType = "image/png"
+                base64Payload = data.base64EncodedString()
+            case "jpg", "jpeg":
+                kind = .image
+                mimeType = "image/jpeg"
+                base64Payload = data.base64EncodedString()
+            case "heic", "heif":
+                kind = .image
+                if let img = UIImage(data: data), let jpg = img.jpegData(compressionQuality: 0.85) {
+                    mimeType = "image/jpeg"
+                    base64Payload = jpg.base64EncodedString()
+                } else {
+                    mimeType = "image/heic"
+                    base64Payload = data.base64EncodedString()
+                }
+            case "md", "markdown":
+                kind = .markdown
+                mimeType = "text/markdown"
+                plainText = String(data: data, encoding: .utf8)
+            default:
+                kind = .text
+                mimeType = "text/plain"
+                plainText = String(data: data, encoding: .utf8)
+            }
+
+            do {
+                if let target = targetItem, let rid = target.whitePaperId {
+                    _ = try await attachUserSource(
+                        to: target,
+                        reportId: rid,
+                        kind: kind,
+                        fileName: fileName,
+                        mimeType: mimeType,
+                        dataBase64: base64Payload,
+                        text: plainText,
+                        title: title
+                    )
+                    importedProjectItem = target
+                } else {
+                    let res = try await ingestUserSource(
+                        kind: kind,
+                        fileName: fileName,
+                        mimeType: mimeType,
+                        dataBase64: base64Payload,
+                        text: plainText,
+                        title: title
+                    )
+                    importedProjectItem = res.item
+                }
+            } catch {
+                showToast("Import failed: \(error.localizedDescription)")
+            }
+        }
+        if targetItem == nil, let opened = importedProjectItem {
+            openProject(opened)
+        }
+    }
+
     func generateTutorialExamCramSheet(
         reportId: String,
         scope: String = "project",
+        extraReportIds: [String]? = nil,
+        collectionName: String? = nil,
         learnerName: String? = nil,
         visualThemeId: String? = nil
     ) async throws -> TutorialGenerateResponse {
@@ -8785,6 +8934,8 @@ final class MeekerAppModel {
             try await self.api.generateTutorialExamCramSheet(
                 reportId: reportId,
                 scope: scope,
+                extraReportIds: extraReportIds,
+                collectionName: collectionName,
                 learnerName: learnerName,
                 visualThemeId: visualThemeId
             )
@@ -8792,7 +8943,7 @@ final class MeekerAppModel {
         let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: response.report.actionItemId)?.id
         applyTutorialReport(response.report, itemId: matchedItemId, isStandaloneBrief: false)
         startPollingTutorial(reportId: response.report.id, itemId: matchedItemId, isStandaloneBrief: false)
-        showToast("Building 2-column Exam Cram Sheet PDF…")
+        showToast(collectionName != nil ? "Building Course Exam Cram Sheet PDF…" : "Building 2-column Exam Cram Sheet PDF…")
         return response
     }
 
@@ -8835,7 +8986,7 @@ final class MeekerAppModel {
         }.value
     }
 
-    func ensureStudentStudyPortalURL(reportId: String) async throws -> URL {
+    func ensureStudentStudyPortalURL(reportId: String, allowStudentSync: Bool = true) async throws -> URL {
         await ensureFirebaseAuthSession()
         let report: WhitePaperReport
         if let existing = whitePaperReports[reportId] {
@@ -8848,12 +8999,13 @@ final class MeekerAppModel {
         }
 
         let baseShareUrl: String
-        if let existingUrl = report.shareUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !existingUrl.isEmpty,
-           !(report.shareExpiresAt.flatMap(DateFormatting.parseISO).map { $0 <= Date() } ?? false) {
+        let existingValid = report.shareUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            && !(report.shareExpiresAt.flatMap(DateFormatting.parseISO).map { $0 <= Date() } ?? false)
+        let syncMatches = !allowStudentSync || report.shareAllowStudentSync == true
+        if existingValid && syncMatches, let existingUrl = report.shareUrl?.trimmingCharacters(in: .whitespacesAndNewlines) {
             baseShareUrl = existingUrl
         } else {
-            let created = try await createShareLink(for: report)
+            let created = try await createShareLink(for: report, allowStudentSync: allowStudentSync)
             guard let createdUrl = created.shareUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !createdUrl.isEmpty else {
                 throw URLError(.badURL)
@@ -13647,6 +13799,7 @@ final class MeekerAppModel {
         ttlDays: Int = 14,
         includeVideo: Bool = true,
         includeParallaxStory: Bool = true,
+        allowStudentSync: Bool? = nil,
         regenerate: Bool = false
     ) async throws -> ReportShareLinkInfo {
         let link = try await performAuthedCloudCall {
@@ -13657,6 +13810,7 @@ final class MeekerAppModel {
                 includeAudio: true,
                 includeVideo: includeVideo,
                 includeParallaxStory: includeParallaxStory,
+                allowStudentSync: allowStudentSync,
                 regenerate: regenerate
             )
         }
@@ -13664,6 +13818,7 @@ final class MeekerAppModel {
         updated.shareToken = link.token
         updated.shareUrl = link.shareUrl
         updated.shareExpiresAt = link.expiresAt
+        updated.shareAllowStudentSync = link.allowStudentSync
         whitePaperReports[report.id] = updated
         wpCache.saveReport(updated)
         persistAndReloadWidgets()

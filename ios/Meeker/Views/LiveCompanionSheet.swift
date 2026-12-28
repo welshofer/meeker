@@ -11,6 +11,7 @@ struct LiveCompanionSheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var model: MeekerAppModel
     var tutorialContext: LiveTutorialContext? = nil
+    var initialAutoStartCamera: Bool = false
 
     @State private var engine = LiveCompanionEngine()
     @State private var camera = LiveCameraCaptureBridge()
@@ -174,7 +175,7 @@ struct LiveCompanionSheet: View {
                 camera.onJPEGFrame = { [weak engineRef] jpeg in
                     engineRef?.sendVideoFrame(jpeg)
                 }
-                if tutorialContext?.autoStartCamera == true && !camera.isRunning {
+                if (tutorialContext?.autoStartCamera == true || initialAutoStartCamera) && !camera.isRunning {
                     let started = await camera.start()
                     engine.cameraEnabled = started
                 }
