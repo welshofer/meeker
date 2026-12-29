@@ -283,4 +283,59 @@ final class ProjectsTests: XCTestCase {
         backButton.tap()
         XCTAssertTrue(app.staticTexts["Projects"].waitForExistence(timeout: 5))
     }
+
+    func testArtifactsFilterSortGridListNotBlockedByTallPortraitThumbnail() {
+        app.terminate()
+        app.launchArguments = ["--ui-testing", "--artifacts-hittest-fixture"]
+        app.launch()
+
+        app.tapMeekerTab("Projects")
+        let row = app.buttons.matching(NSPredicate(
+            format: "label CONTAINS %@ AND NOT (label BEGINSWITH %@)", "Portrait Poster Hit-Test", "Actions for"
+        )).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5), app.debugDescription)
+        row.tap()
+
+        let artifactsTab = app.buttons["Artifacts"].firstMatch
+        XCTAssertTrue(artifactsTab.waitForExistence(timeout: 5))
+        artifactsTab.tap()
+        XCTAssertTrue(app.staticTexts["Your work"].waitForExistence(timeout: 5))
+
+        // 1. Toggle to List view — must switch view without opening the top-right 3:4 portrait poster
+        let listButton = app.buttons["List view"].firstMatch
+        XCTAssertTrue(listButton.waitForExistence(timeout: 5))
+        listButton.tap()
+        XCTAssertTrue(app.staticTexts["Your work"].waitForExistence(timeout: 3), "Tapping List view opened an artifact instead of switching to List view!")
+
+        // 2. Toggle back to Grid view — must stay on Artifacts tab
+        let gridButton = app.buttons["Grid view"].firstMatch
+        XCTAssertTrue(gridButton.waitForExistence(timeout: 5))
+        gridButton.tap()
+        XCTAssertTrue(app.staticTexts["Your work"].waitForExistence(timeout: 3), "Tapping Grid view opened an artifact instead of switching to Grid view!")
+
+        // 3. Open Sort menu and choose Oldest first
+        let sortMenu = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Sort artifacts by date")).firstMatch
+        XCTAssertTrue(sortMenu.waitForExistence(timeout: 5))
+        sortMenu.tap()
+        let oldestOption = app.buttons["Oldest first"].firstMatch
+        XCTAssertTrue(oldestOption.waitForExistence(timeout: 5), "Sort menu did not open (tall thumbnail likely stole the tap)!")
+        oldestOption.tap()
+        XCTAssertTrue(app.staticTexts["Your work"].waitForExistence(timeout: 3))
+
+        // 4. Open Filter menu and filter by Infographic
+        let filterMenu = app.buttons["Filter artifacts by type"].firstMatch
+        XCTAssertTrue(filterMenu.waitForExistence(timeout: 5))
+        filterMenu.tap()
+        let posterFilter = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Infographic")).firstMatch
+        XCTAssertTrue(posterFilter.waitForExistence(timeout: 5), "Filter menu did not open (tall thumbnail likely stole the tap)!")
+        posterFilter.tap()
+        XCTAssertTrue(app.staticTexts["Your work"].waitForExistence(timeout: 3))
+
+        // 5. Reset filter back to All formats
+        filterMenu.tap()
+        let allFormats = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "All formats")).firstMatch
+        XCTAssertTrue(allFormats.waitForExistence(timeout: 5))
+        allFormats.tap()
+        XCTAssertTrue(app.staticTexts["Your work"].waitForExistence(timeout: 3))
+    }
 }

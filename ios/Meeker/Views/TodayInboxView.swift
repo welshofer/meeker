@@ -2286,6 +2286,7 @@ struct ProjectsView: View {
                             selected ? MeekerTheme.amber : Color.clear,
                             in: RoundedRectangle(cornerRadius: wide ? 9 : 7, style: .continuous)
                         )
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(option.label) view")
@@ -2370,9 +2371,12 @@ struct ProjectsView: View {
                 .buttonStyle(.borderless)
                 .accessibilityLabel("New project")
             }
+            .zIndex(10)
         } else {
             PlanHeading("Projects") { presentComposer() }
+                .zIndex(10)
             SearchBox(query: $query, hint: "Search projects")
+                .zIndex(10)
             HStack(spacing: 6) {
                 Text(scope == .all ? (query.isEmpty ? (projectsViewMode == .list ? "All projects" : "Recent") : "Projects") : scope.rawValue)
                     .font(.title2.bold()).accessibilityAddTraits(.isHeader)
@@ -2381,6 +2385,7 @@ struct ProjectsView: View {
                 scopeFilterMenu(wide: false)
                 libraryActionsMenu(visible: visible, wide: false)
             }
+            .zIndex(10)
         }
 
         if !collections.isEmpty {
@@ -2652,6 +2657,7 @@ struct ProjectsView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .contentShape(Rectangle())
                     .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: 10) {
@@ -2757,6 +2763,7 @@ struct ProjectsView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .contentShape(Rectangle())
                     .accessibilityHidden(true)
 
                     HStack(alignment: .center, spacing: 12) {
@@ -3071,16 +3078,15 @@ private struct ProjectCover: View {
             )
 
             if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(
-                        minWidth: width,
-                        idealWidth: width,
-                        maxWidth: width ?? .infinity,
-                        minHeight: height,
-                        maxHeight: height
-                    )
+                Color.clear
+                    .frame(width: width, height: height)
+                    .frame(maxWidth: width == nil ? .infinity : nil)
+                    .overlay {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .allowsHitTesting(false)
+                    }
                     .clipped()
                 LinearGradient(
                     colors: [.black.opacity(0.28), .clear, .black.opacity(0.42)],
@@ -3147,6 +3153,7 @@ private struct ProjectCover: View {
         .frame(width: width, height: height)
         .frame(maxWidth: width == nil ? .infinity : nil)
         .clipped()
+        .contentShape(Rectangle())
         .accessibilityHidden(true)
         .task(id: file?.thumbnailAssetId) {
             image = nil

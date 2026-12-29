@@ -527,6 +527,23 @@ final class MeekerAppModel {
                         sources: [GroundingSource(uri: "https://example.org/kelp", title: "Site survey")]
                     )]
                 }
+                if ProcessInfo.processInfo.arguments.contains("--artifacts-hittest-fixture") {
+                    state.actionItems = [ActionItem(
+                        id: "fixture-hittest", sessionId: "fixture", kind: .searchQuery,
+                        title: "Portrait Poster Hit-Test", status: .completed,
+                        condensedAnswer: "Four artifacts including a tall portrait 3:4 poster.",
+                        whitePaperId: "wp_fixture_hittest",
+                        whitePaperStatus: .completed,
+                        whitePaperWordCount: 1800,
+                        googleSlidesUrl: "https://docs.google.com/presentation/d/fixture/edit",
+                        googleSlidesStatus: .completed,
+                        googleSlidesCount: 10,
+                        googleSheetUrl: "https://docs.google.com/spreadsheets/d/fixture/edit",
+                        googleSheetStatus: .completed,
+                        infographicStatus: .completed,
+                        infographicVariantCount: 1
+                    )]
+                }
                 if ProcessInfo.processInfo.arguments.contains("--storage-account-fixture") {
                     state.cloudSettings = CloudSettings(userId: "fixture", firebaseRefreshToken: "test",
                         googleAccessToken: "test")
@@ -614,6 +631,62 @@ final class MeekerAppModel {
         guard !initial.isReadOnlySnapshot else { return }
         applyState(initial)
         #if DEBUG
+        if isUITest && ProcessInfo.processInfo.arguments.contains("--artifacts-hittest-fixture") {
+            let portraitRenderer = UIGraphicsImageRenderer(size: CGSize(width: 900, height: 1200))
+            let portraitData = portraitRenderer.pngData { ctx in
+                UIColor(red: 0.22, green: 0.14, blue: 0.42, alpha: 1).setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: 900, height: 1200))
+            }
+            let asset = WhitePaperAsset(
+                id: "inf_portrait_1",
+                kind: .infographic,
+                title: "Portrait 3:4 Poster",
+                caption: "Tall portrait poster for hit-test regression",
+                fileName: "inf_portrait_1.png",
+                mimeType: "image/png",
+                width: 900,
+                height: 1200
+            )
+            let rep = WhitePaperReport(
+                id: "wp_fixture_hittest",
+                actionItemId: "fixture-hittest",
+                query: "Portrait Poster Hit-Test",
+                title: "Portrait Poster Hit-Test",
+                abstract: "Four artifacts including a tall 3:4 portrait infographic in the top row.",
+                markdown: "## Overview\n\nLong enough report content for white paper descriptor.",
+                sources: [],
+                assets: [asset],
+                style: .editorial,
+                status: .completed,
+                stageLabel: "Complete",
+                progressPercent: 100,
+                wordCount: 1800,
+                estimatedReadMinutes: 8,
+                googleSlidesUrl: "https://docs.google.com/presentation/d/fixture/edit",
+                googleSlidesCount: 10,
+                googleSlidesStatus: .completed,
+                googleSheetUrl: "https://docs.google.com/spreadsheets/d/fixture/edit",
+                googleSheetTabCount: 3,
+                googleSheetStatus: .completed,
+                infographicStatus: .completed,
+                infographicVariants: [
+                    InfographicVariant(
+                        id: "infv_1",
+                        assetId: "inf_portrait_1",
+                        orientation: .portrait,
+                        visualThemeId: "warm_editorial",
+                        visualThemeName: "Warm Editorial",
+                        title: "Tall 3:4 Portrait Poster",
+                        createdAt: "2026-12-28T12:00:00Z"
+                    )
+                ],
+                createdAt: "2026-12-27T10:00:00Z",
+                updatedAt: "2026-12-28T12:00:00Z"
+            )
+            whitePaperReports[rep.id] = rep
+            wpCache.saveReport(rep)
+            wpCache.saveAsset(reportId: rep.id, asset: asset, data: portraitData, mimeType: "image/png")
+        }
         if isUITest && ProcessInfo.processInfo.arguments.contains("--capture-math-fixture") {
             let solvePrompt = "Solve y=x^2-8x+15"
             let graphPrompt = "Now graph it"

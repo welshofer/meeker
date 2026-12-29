@@ -370,9 +370,15 @@ private struct RecentArtifactShelfCard: View {
         Button(action: onTap) {
             ZStack {
                 if let thumbnail {
-                    Image(uiImage: thumbnail)
-                        .resizable()
-                        .scaledToFill()
+                    Color.clear
+                        .frame(width: cardSize.width, height: cardSize.height)
+                        .overlay {
+                            Image(uiImage: thumbnail)
+                                .resizable()
+                                .scaledToFill()
+                                .allowsHitTesting(false)
+                        }
+                        .clipped()
                 } else {
                     LinearGradient(
                         colors: gradientColors,
@@ -442,6 +448,7 @@ private struct RecentArtifactShelfCard: View {
             }
             .frame(width: cardSize.width, height: cardSize.height)
             .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
                     .stroke(Color.white.opacity(0.18), lineWidth: 0.9)
@@ -449,6 +456,7 @@ private struct RecentArtifactShelfCard: View {
             .shadow(color: Color.black.opacity(0.12), radius: 4, y: 2)
         }
         .buttonStyle(.plain)
+        .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         .accessibilityLabel("\(artifact.kind.displayName): \(artifact.title), from \(artifact.projectTitle)")
         .task(id: "\(artifact.id)|\(artifact.thumbnailAssetId ?? "")") {
             guard let assetId = artifact.thumbnailAssetId?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -3617,8 +3625,14 @@ private struct WorkspaceBriefHeroCard: View {
         VStack(alignment: .leading, spacing: 11) {
             if let image {
                 Color.clear.frame(height: coverHeight)
-                    .overlay { Image(uiImage: image).resizable().scaledToFill() }
+                    .overlay {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .allowsHitTesting(false)
+                    }
                     .clipShape(RoundedRectangle(cornerRadius: coverHeight >= 200 ? 18 : 16, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: coverHeight >= 200 ? 18 : 16, style: .continuous))
                     .accessibilityHidden(true)
             }
             HStack {
@@ -3905,6 +3919,7 @@ private struct WorkspaceArtifactsTabView: View {
                             set: { sortOrderRaw = $0.rawValue }
                         )
                     )
+                    .zIndex(10)
 
                     if viewMode == .list {
                         LazyVStack(spacing: 10) {
@@ -3924,6 +3939,7 @@ private struct WorkspaceArtifactsTabView: View {
                                 )
                             }
                         }
+                        .zIndex(1)
                     } else {
                         LazyVGrid(columns: gridColumns, spacing: isWide ? 14 : 12) {
                             ForEach(filteredArtifacts) { artifact in
@@ -3943,6 +3959,7 @@ private struct WorkspaceArtifactsTabView: View {
                                 )
                             }
                         }
+                        .zIndex(1)
                     }
                 }
 
@@ -4261,9 +4278,10 @@ private struct StudioFilterChipBar: View {
                         .lineLimit(1)
                 }
                 .foregroundStyle(.primary)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
                 .background(Color.primary.opacity(0.06), in: Capsule())
+                .contentShape(Capsule())
             }
             .accessibilityLabel("Sort artifacts by date: \(sortOrder.label)")
 
@@ -4286,12 +4304,13 @@ private struct StudioFilterChipBar: View {
                         .lineLimit(1)
                 }
                 .foregroundStyle(selectedFilter == nil ? Color.primary : PeerArtifactPalette.accent(for: selectedFilter!))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
                 .background(
                     (selectedFilter == nil ? Color.primary.opacity(0.06) : PeerArtifactPalette.accent(for: selectedFilter!).opacity(0.14)),
                     in: Capsule()
                 )
+                .contentShape(Capsule())
             }
             .accessibilityLabel("Filter artifacts by type")
 
@@ -4305,11 +4324,12 @@ private struct StudioFilterChipBar: View {
                         Image(systemName: option.iconName)
                             .font(.caption.weight(.bold))
                             .foregroundStyle(selected ? .white : .secondary)
-                            .frame(width: 28, height: 26)
+                            .frame(width: 32, height: 28)
                             .background(
                                 selected ? MeekerTheme.amber : Color.clear,
                                 in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                             )
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("\(option.label) view")
@@ -4318,6 +4338,7 @@ private struct StudioFilterChipBar: View {
             .padding(2)
             .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
+        .contentShape(Rectangle())
     }
 }
 
@@ -4341,9 +4362,16 @@ private struct StudioArtifactCardHeader: View {
     var body: some View {
         ZStack {
             if let thumbnail {
-                Image(uiImage: thumbnail)
-                    .resizable()
-                    .scaledToFill()
+                Color.clear
+                    .frame(maxWidth: .infinity)
+                    .frame(height: height)
+                    .overlay {
+                        Image(uiImage: thumbnail)
+                            .resizable()
+                            .scaledToFill()
+                            .allowsHitTesting(false)
+                    }
+                    .clipped()
             } else {
                 LinearGradient(
                     colors: gradientColors,
@@ -4430,6 +4458,7 @@ private struct StudioArtifactCardHeader: View {
         .frame(maxWidth: .infinity)
         .frame(height: height)
         .clipped()
+        .contentShape(Rectangle())
     }
 }
 
@@ -4482,6 +4511,7 @@ private struct StudioArtifactCardSurface: View {
             .background(MeekerTheme.cardBackground)
         }
         .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .stroke(accent.opacity(isPlayingAudio ? 0.65 : 0.20), lineWidth: isPlayingAudio ? 1.8 : 1)
@@ -4530,9 +4560,15 @@ private struct StudioArtifactListRow: View {
                 HStack(spacing: 12) {
                     ZStack {
                         if let thumbnail {
-                            Image(uiImage: thumbnail)
-                                .resizable()
-                                .scaledToFill()
+                            Color.clear
+                                .frame(width: 54, height: 54)
+                                .overlay {
+                                    Image(uiImage: thumbnail)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .allowsHitTesting(false)
+                                }
+                                .clipped()
                         } else {
                             LinearGradient(
                                 colors: gradientColors,
@@ -4558,6 +4594,7 @@ private struct StudioArtifactListRow: View {
                     }
                     .frame(width: 54, height: 54)
                     .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
                             .stroke(accent.opacity(0.28), lineWidth: 1)
@@ -4708,6 +4745,7 @@ private struct StudioArtifactGridCard: View {
             )
         }
         .buttonStyle(.plain)
+        .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
         .contextMenu { versionActions }
         .accessibilityLabel("\(artifact.kind.projectLabel). \(artifact.title). \(artifact.subtitle)")
         .overlay(alignment: .topTrailing) {
