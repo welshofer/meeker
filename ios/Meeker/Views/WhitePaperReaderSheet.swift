@@ -1114,13 +1114,18 @@ private struct WhitePaperReaderCoverBanner: View {
             ZStack {
                 if let uiImage = decodedImage {
                     Button(action: onTap) {
-                        Image(uiImage: uiImage)
-                            .resizable()
-                            .scaledToFill()
+                        Color.clear
                             .frame(maxWidth: .infinity)
                             .frame(height: 196)
+                            .overlay {
+                                Image(uiImage: uiImage)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .allowsHitTesting(false)
+                            }
                             .clipped()
                             .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                             .overlay(alignment: .bottomTrailing) {
                                 Label("Cover Art · Nano Banana", systemImage: "sparkles")
                                     .font(.caption2.weight(.bold))
@@ -1132,6 +1137,7 @@ private struct WhitePaperReaderCoverBanner: View {
                             }
                     }
                     .buttonStyle(.plain)
+                    .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                     .accessibilityLabel("Inspect White Paper cover art")
                 } else if !decodeFailed {
                     Color.clear
