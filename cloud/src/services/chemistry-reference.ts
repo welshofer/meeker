@@ -916,7 +916,7 @@ export function buildChemistryVerifierPreamblePython(): string {
 
 // ---- 11. Offline Self-Check ------------------------------------------------
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (import.meta.url && process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   // Periodic table completeness & key IUPAC atomic weights
   assert.equal(PERIODIC_TABLE.length, 118, "Periodic table must contain all 118 elements");
   for (let i = 0; i < 118; i++) {

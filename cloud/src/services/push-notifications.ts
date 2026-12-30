@@ -571,14 +571,9 @@ async function loadDueStudyDecksForUser(
   let lazySummary: DueStudyDeckNudgeSummary | null = null;
   if (typeof (store as any).listWhitePaperReports === "function") {
     try {
-      const modPath = "./study-deck-studio";
-      const mod = (await import(modPath)) as {
-        collectDueStudyDecksSummary?: (params: { store: DataStore; userId: string }) => Promise<unknown>;
-      };
-      if (typeof mod.collectDueStudyDecksSummary === "function") {
-        const raw = await mod.collectDueStudyDecksSummary({ store, userId });
-        lazySummary = normalizeLazyDueSummary(raw);
-      }
+      const { collectDueStudyDecksSummary } = await import("./study-deck-studio");
+      const raw = await collectDueStudyDecksSummary({ store, userId });
+      lazySummary = normalizeLazyDueSummary(raw);
     } catch {
       // Study Deck Studio may not be mounted in lightweight test harnesses; fall back cleanly to report/item counts.
     }
