@@ -24,6 +24,7 @@ RUN apt-get update \
     texlive-latex-recommended \
     texlive-latex-extra \
     texlive-pictures \
+    texlive-science \
     texlive-fonts-recommended \
  && fc-cache -f \
  && rm -rf /var/lib/apt/lists/* \
@@ -32,6 +33,8 @@ RUN apt-get update \
     '\documentclass[11pt,letterpaper]{article}' \
     '\usepackage[margin=0.75in]{geometry}' \
     '\usepackage{fontspec,graphicx,amsmath,amssymb,mathtools,xcolor,booktabs,tabularx,longtable,array,enumitem,titlesec,fancyhdr,lastpage,needspace}' \
+    '\usepackage[version=4]{mhchem}' \
+    '\usepackage{siunitx}' \
     '\usepackage{tcolorbox}' \
     '\tcbuselibrary{breakable,skins}' \
     '\usepackage{pgfplots}' \
@@ -39,9 +42,9 @@ RUN apt-get update \
     '\usepackage{hyperref,bookmark}' \
     '\IfFontExistsTF{TeX Gyre Pagella}{\setmainfont{TeX Gyre Pagella}}{\setmainfont{DejaVu Serif}}' \
     '\begin{document}' \
-    '\begin{tcolorbox}[colback=black,colframe=black]\raggedright\hyphenpenalty=10000\exhyphenpenalty=10000{\sffamily\LARGE\bfseries\color{white}Math 22\\[2pt]Sample Final Exam A Complete Tutorial}\end{tcolorbox}' \
+    '\begin{tcolorbox}[colback=black,colframe=black]\raggedright\hyphenpenalty=10000\exhyphenpenalty=10000{\sffamily\LARGE\bfseries\color{white}Math 22 \& CHEM 110\\[2pt]Complete Solution Tutorial}\end{tcolorbox}' \
     '\begin{longtable}{@{} >{\leavevmode\sffamily\bfseries\raggedright\arraybackslash}p{0.25\linewidth} p{0.65\linewidth} @{}}\toprule\multicolumn{1}{@{}l}{\textbf{Term}} & \textbf{Meaning} \\\midrule\endfirsthead\toprule\multicolumn{1}{@{}l}{\textbf{Term}} & \textbf{Meaning} \\\midrule\endhead Asymptote & Boundary $x=c$. \\\bottomrule\end{longtable}' \
-    '\begin{tcolorbox}[breakable,enhanced,title=Smoke]OK: $x^2+1 \implies x=\pm i$, $\lvert -5 - 5\rvert = 10$, $(c)\;{-}7$, $\int_0^{\pi}\sin(x)\,dx=2$.\end{tcolorbox}' \
+    '\begin{tcolorbox}[breakable,enhanced,title=Smoke]OK: $x^2+1 \implies x=\pm i$, $\lvert -5 - 5\rvert = 10$, $(c)\;{-}7$, $\int_0^{\pi}\sin(x)\,dx=2$. Chem: \ce{2H2(g) + O2(g) -> 2H2O(l)}, \ce{CH3COOH(aq) <=> CH3COO^-(aq) + H^+(aq)}, \ce{^{14}_{6}C}, \qty{2.45e-3}{\mol\per\liter}.\end{tcolorbox}' \
     '\begin{tcolorbox}[breakable,enhanced,colback=gray!10]{\ttfamily\footnotesize\raggedright def~search(a,~t):\\~~~~lo,~hi~=~0,~len(a)-1\\\mbox{}\\~~~~return~-1~-~{-}1}\end{tcolorbox}' \
     '\begin{center}\begin{minipage}{\linewidth}\centering\begin{tabularx}{\linewidth}{@{} >{\raggedright\arraybackslash}p{0.25\linewidth} >{\raggedright\arraybackslash}X @{}}\toprule\textbf{Step} & \textbf{Trace} \\\midrule 1 & Indented Python and wide Humanities evidence wrap cleanly. \\\bottomrule\end{tabularx}\end{minipage}\end{center}' \
     '\begin{center}\begin{minipage}{\linewidth}\centering\begin{tikzpicture}\begin{axis}[width=5cm,height=3cm,title={\textbf{Part (b): $y=\left(\tfrac{1}{4}\right)^x$}},xtick={0,1.5708,3.1416},xticklabels={{$0$},{$\frac{\pi}{2}$},{$\pi$}}]\addplot[draw=none,fill=blue,fill opacity=0.15,forget plot] coordinates {(0,0) (1.5708,1) (3.1416,0) (1.5708,0)} \closedcycle;\addplot coordinates {(0,0) (1.5708,1) (3.1416,0)};\addlegendentry{$y=-x+3$};\end{axis}\end{tikzpicture}\par\vspace{2pt}{\footnotesize Window $[-3,3] \times [-1,6]$.}\end{minipage}\end{center}' \

@@ -118,3 +118,125 @@ public struct ProjectStudySession: Sendable, Identifiable {
         revealed = false
     }
 }
+
+/// Client-side SM-2 spaced-repetition scheduler matching Meeker Cloud's Study Deck Studio formula
+/// (`computeSm2Schedule` / `formatSm2IntervalLabel`), used for instant rating-button interval previews
+/// and optimistic card progress updates while the server review POST commits.
+public enum StudyDeckScheduler: Sendable {
+    private static let maxIntervalDays: Double = 180
+    private static let daySeconds: TimeInterval = 24 * 60 * 60
+    private static let tenMinutesSeconds: TimeInterval = 10 * 60
+
+    @inline(__always)
+    private static func roundHalfUp(_ value: Double) -> Double {
+        floor(value + 0.5)
+    }
+
+    @inline(__always)
+    private static func round2(_ value: Double) -> Double {
+        roundHalfUp(value * 100.0) / 100.0
+    }
+
+    /// Computes the next SM-2 `StudyCardProgress` state for a given review rating.
+    public static func nextProgress(
+        from prev: StudyCardProgress,
+        rating: StudyCardRating,
+        now: Date = Date()
+    ) -> StudyCardProgress {
+        let prevEf = prev.easeFactor.isFinite ? min(3.0, max(1.3, prev.easeFactor)) : 2.5
+        let prevReps = max(0, prev.repetitions)
+        let prevLapses = max(0, prev.lapses)
+        let prevInterval = prev.intervalDays.isFinite ? max(0, prev.intervalDays) : 0
+
+        let easeFactor: Double
+        var intervalDays: Double
+        let repetitions: Int
+        let lapses: Int
+        let dueDate: Date
+
+        switch rating {
+        case .again:
+            repetitions = 0
+            lapses = prevLapses + 1
+            intervalDays = 0
+            easeFactor = round2(max(1.3, prevEf - 0.2))
+            dueDate = now.addingTimeInterval(tenMinutesSeconds)
+
+        case .hard:
+            if prevReps == 0 {
+                intervalDays = 0.5
+            } else {
+                intervalDays = max(1, roundHalfUp(prevInterval * 1.2))
+            }
+            repetitions = prevReps + 1
+            lapses = prevLapses
+            easeFactor = round2(max(1.3, prevEf - 0.15))
+            intervalDays = min(maxIntervalDays, intervalDays)
+            dueDate = now.addingTimeInterval(roundHalfUp(intervalDays * daySeconds))
+
+        case .good:
+            if prevReps == 0 {
+                intervalDays = 1
+            } else if prevReps == 1 {
+                intervalDays = 3
+            } else {
+                intervalDays = max(1, roundHalfUp(max(1, prevInterval) * prevEf))
+            }
+            repetitions = prevReps + 1
+            lapses = prevLapses
+            easeFactor = round2(prevEf)
+            intervalDays = min(maxIntervalDays, intervalDays)
+            dueDate = now.addingTimeInterval(roundHalfUp(intervalDays * daySeconds))
+
+        case .easy:
+            if prevReps == 0 {
+                intervalDays = 4
+            } else {
+                intervalDays = roundHalfUp(max(4, max(1, prevInterval) * prevEf * 1.3))
+            }
+            repetitions = prevReps + 1
+            lapses = prevLapses
+            easeFactor = round2(min(3.0, prevEf + 0.15))
+            intervalDays = min(maxIntervalDays, intervalDays)
+            dueDate = now.addingTimeInterval(roundHalfUp(intervalDays * daySeconds))
+        }
+
+        return StudyCardProgress(
+            easeFactor: easeFactor,
+            intervalDays: intervalDays,
+            repetitions: repetitions,
+            lapses: lapses,
+            dueAt: DateFormatting.isoString(dueDate),
+            lastReviewedAt: DateFormatting.isoString(now),
+            lastRating: rating
+        )
+    }
+
+    /// Returns a concise rating-button preview label (e.g. `"10m"`, `"12h"`, `"1d"`, `"3d"`, `"4d"`, `"7d"`, `"3w"`, `"3mo"`).
+    public static func nextIntervalLabel(
+        for progress: StudyCardProgress,
+        rating: StudyCardRating
+    ) -> String {
+        let projected = nextProgress(from: progress, rating: rating)
+        return formatIntervalLabel(projected.intervalDays, isAgain: rating == .again)
+    }
+
+    private static func formatIntervalLabel(_ intervalDays: Double, isAgain: Bool) -> String {
+        if isAgain || !intervalDays.isFinite || intervalDays <= 0 {
+            return "10m"
+        }
+        if intervalDays < 1 {
+            let hours = max(1, Int(roundHalfUp(intervalDays * 24.0)))
+            return "\(hours)h"
+        }
+        if intervalDays < 14 {
+            return "\(Int(roundHalfUp(intervalDays)))d"
+        }
+        if intervalDays < 60 {
+            let weeks = max(1, Int(roundHalfUp(intervalDays / 7.0)))
+            return "\(weeks)w"
+        }
+        let months = max(1, Int(roundHalfUp(intervalDays / 30.0)))
+        return "\(months)mo"
+    }
+}

@@ -181,6 +181,8 @@ struct TutorialReaderSheet: View {
     @State private var liveTutorContext: LiveTutorialContext?
     @State private var isLoadingAudioWalkthrough = false
     @State private var showRetypesetSheet = false
+    @State private var showChemistryReference = false
+    @State private var isGeneratingStudyDeck = false
     @State private var draftCoachingMode: TutorialCoachingMode
     @State private var draftLearnerName: String
 
@@ -349,6 +351,18 @@ struct TutorialReaderSheet: View {
                         .accessibilityLabel("Start Live Camera and Voice Socratic Tutor")
                     }
 
+                    // Built-in offline CHEM 110 Quick Reference Sheet for Chemistry & STEM tutorials
+                    if activeVariant.parsedSubject == .chemistry || activeVariant.parsedSubject == .stem {
+                        Button {
+                            MeekerHaptics.lightTap()
+                            showChemistryReference = true
+                        } label: {
+                            Image(systemName: "flask.fill")
+                                .foregroundStyle(TutorialStudioPalette.teal)
+                        }
+                        .accessibilityLabel("Chemistry Quick Reference")
+                    }
+
                     // Feature #5: Live Tutor Coach / Check Scratch Work
                     Button {
                         MeekerHaptics.lightTap()
@@ -412,6 +426,23 @@ struct TutorialReaderSheet: View {
                             )
                         }
                         .disabled(isLoadingPDF || isLoadingWorksheet || isRetypesetting)
+
+                        Button {
+                            MeekerHaptics.lightTap()
+                            showChemistryReference = true
+                        } label: {
+                            Label("Chemistry Quick Reference", systemImage: "flask.fill")
+                        }
+
+                        Button {
+                            Task { await launchStudyDeckFromTutorial() }
+                        } label: {
+                            Label(
+                                isGeneratingStudyDeck ? "Generating Study Deck…" : "Generate Study Deck",
+                                systemImage: "rectangle.on.rectangle.angled"
+                            )
+                        }
+                        .disabled(isGeneratingStudyDeck)
 
                         if activeVariant.jsonAssetId != nil {
                             Button {
@@ -686,6 +717,11 @@ struct TutorialReaderSheet: View {
             }
             .sheet(isPresented: $showRetypesetSheet) {
                 retypesetOptionsSheet
+            }
+            .sheet(isPresented: $showChemistryReference) {
+                ChemistryReferenceSheet()
+                    .presentationDetents([.large])
+                    .macSpaciousSheetSizing()
             }
             .sheet(item: Binding(
                 get: { shareFileURL.map { IdentifiableURL(url: $0) } },
@@ -1259,6 +1295,30 @@ struct TutorialReaderSheet: View {
         } catch {
             MeekerHaptics.warning()
             appModel.showToast("Cram sheet failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func launchStudyDeckFromTutorial() async {
+        guard let appModel, !isGeneratingStudyDeck else { return }
+        isGeneratingStudyDeck = true
+        MeekerHaptics.lightTap()
+        appModel.showToast("Building Study Deck from tutorial…")
+        defer { isGeneratingStudyDeck = false }
+        let updated = await appModel.generateStudyDeck(
+            for: reportId,
+            subject: activeVariant.parsedSubject,
+            cardCount: 18,
+            visualThemeId: activeVariant.visualThemeId,
+            instructions: "Create spaced-repetition flashcards covering the worked problems, formulas, ions, and core definitions in \"\(activeVariant.title)\".",
+            protocolStandard: nil,
+            force: false
+        )
+        if updated != nil {
+            MeekerHaptics.actionApproved()
+            appModel.showToast("Study Deck ready from \"\(activeVariant.title)\"!")
+        } else {
+            MeekerHaptics.warning()
+            appModel.showToast("Could not generate Study Deck right now.")
         }
     }
 
@@ -1837,5 +1897,1390 @@ private struct TutorialInteractiveWebView: UIViewRepresentable {
             }
             decisionHandler(.cancel)
         }
+    }
+}
+
+// MARK: - Built-In Offline CHEM 110 Quick Reference Sheet
+
+enum ChemistryReferenceTab: String, CaseIterable, Identifiable, Sendable {
+    case periodic
+    case ions
+    case solubility
+    case vsepr
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .periodic: return "Periodic"
+        case .ions: return "Ions"
+        case .solubility: return "Solubility"
+        case .vsepr: return "VSEPR"
+        }
+    }
+}
+
+private enum ChemElementCategory: String, Sendable {
+    case nonmetal
+    case nobleGas
+    case alkaliMetal
+    case alkalineEarth
+    case metalloid
+    case halogen
+    case transitionMetal
+    case postTransition
+    case lanthanide
+    case actinide
+
+    var displayName: String {
+        switch self {
+        case .nonmetal: return "Nonmetal"
+        case .nobleGas: return "Noble Gas"
+        case .alkaliMetal: return "Alkali Metal"
+        case .alkalineEarth: return "Alkaline Earth"
+        case .metalloid: return "Metalloid"
+        case .halogen: return "Halogen"
+        case .transitionMetal: return "Transition"
+        case .postTransition: return "Post-Trans."
+        case .lanthanide: return "Lanthanide"
+        case .actinide: return "Actinide"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .nonmetal: return MeekerTheme.cobalt
+        case .nobleGas: return Color(red: 0.49, green: 0.31, blue: 0.78)
+        case .alkaliMetal: return MeekerTheme.coral
+        case .alkalineEarth: return MeekerTheme.amber
+        case .metalloid: return MeekerTheme.sage
+        case .halogen: return TutorialStudioPalette.teal
+        case .transitionMetal: return Color(red: 0.36, green: 0.45, blue: 0.54)
+        case .postTransition: return MeekerTheme.sheetsGreen
+        case .lanthanide: return Color(red: 0.67, green: 0.30, blue: 0.64)
+        case .actinide: return Color(red: 0.78, green: 0.25, blue: 0.40)
+        }
+    }
+}
+
+private struct ChemElementEntry: Identifiable, Hashable, Sendable {
+    var id: Int { z }
+    let z: Int
+    let symbol: String
+    let name: String
+    let atomicMass: Double
+    let group: Int
+    let period: Int
+    let category: ChemElementCategory
+
+    var formattedMass: String {
+        if atomicMass == atomicMass.rounded() && (z == 43 || z == 61 || (z >= 84 && z <= 89)) {
+            return "(\(Int(atomicMass)))"
+        }
+        return String(format: "%.4f", atomicMass).replacingOccurrences(of: #"\.?0+$"#, with: "", options: .regularExpression)
+    }
+}
+
+private struct ChemPolyatomicIon: Identifiable, Hashable, Sendable {
+    var id: String { "\(name)::\(asciiFormula)" }
+    let name: String
+    let formula: String
+    let asciiFormula: String
+    let charge: String
+    let chargeValue: Int
+    let category: String
+}
+
+private struct ChemSolubilityRule: Identifiable, Hashable, Sendable {
+    var id: String { rule }
+    let rule: String
+    let isSoluble: Bool
+    let exceptions: String
+}
+
+private struct ChemStrongAcidEntry: Identifiable, Hashable, Sendable {
+    var id: String { formula }
+    let formula: String
+    let name: String
+}
+
+private struct ChemVseprGeometry: Identifiable, Hashable, Sendable {
+    var id: String { "\(stericNumber)-\(bondingPairs)-\(lonePairs)" }
+    let stericNumber: Int
+    let bondingPairs: Int
+    let lonePairs: Int
+    let electronGeometry: String
+    let molecularGeometry: String
+    let bondAngle: String
+    let hybridization: String
+    let example: String
+}
+
+private struct ChemConstantEntry: Identifiable, Hashable, Sendable {
+    var id: String { "\(name)::\(value)" }
+    let name: String
+    let symbol: String
+    let value: String
+    let units: String
+    let copyValue: String
+}
+
+private struct MolarMassPart: Identifiable, Hashable, Sendable {
+    var id: String { symbol }
+    let symbol: String
+    let count: Double
+    let atomicMass: Double
+
+    var subtotal: Double { count * atomicMass }
+}
+
+private struct MolarMassResult: Sendable {
+    let molarMass: Double
+    let parts: [MolarMassPart]
+}
+
+private struct ChemFormulaPreset: Identifiable, Sendable {
+    var id: String { input }
+    let display: String
+    let input: String
+}
+
+private struct ChemChargeFilterOption: Identifiable, Sendable {
+    var id: String { label }
+    let label: String
+    let value: Int?
+}
+
+private enum ChemRefData {
+    static let coreChem110Symbols: Set<String> = [
+        "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne",
+        "Na", "Mg", "Al", "Si", "P", "S", "Cl", "Ar", "K", "Ca",
+        "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn", "Br", "Ag", "Sn",
+        "I", "Ba", "Pt", "Au", "Hg", "Pb"
+    ]
+
+    static let formulaPresets: [ChemFormulaPreset] = [
+        ChemFormulaPreset(display: "H₂O", input: "H2O"),
+        ChemFormulaPreset(display: "NaCl", input: "NaCl"),
+        ChemFormulaPreset(display: "H₂SO₄", input: "H2SO4"),
+        ChemFormulaPreset(display: "Ca(NO₃)₂", input: "Ca(NO3)2"),
+        ChemFormulaPreset(display: "C₆H₁₂O₆", input: "C6H12O6"),
+        ChemFormulaPreset(display: "CuSO₄·5H₂O", input: "CuSO4·5H2O")
+    ]
+
+    // Verified IUPAC atomic masses (Z = 1 through Z = 92) matching cloud/src/services/chemistry-reference.ts
+    static let elements: [ChemElementEntry] = [
+        ChemElementEntry(z: 1, symbol: "H", name: "Hydrogen", atomicMass: 1.008, group: 1, period: 1, category: .nonmetal),
+        ChemElementEntry(z: 2, symbol: "He", name: "Helium", atomicMass: 4.0026, group: 18, period: 1, category: .nobleGas),
+        ChemElementEntry(z: 3, symbol: "Li", name: "Lithium", atomicMass: 6.94, group: 1, period: 2, category: .alkaliMetal),
+        ChemElementEntry(z: 4, symbol: "Be", name: "Beryllium", atomicMass: 9.0122, group: 2, period: 2, category: .alkalineEarth),
+        ChemElementEntry(z: 5, symbol: "B", name: "Boron", atomicMass: 10.81, group: 13, period: 2, category: .metalloid),
+        ChemElementEntry(z: 6, symbol: "C", name: "Carbon", atomicMass: 12.011, group: 14, period: 2, category: .nonmetal),
+        ChemElementEntry(z: 7, symbol: "N", name: "Nitrogen", atomicMass: 14.007, group: 15, period: 2, category: .nonmetal),
+        ChemElementEntry(z: 8, symbol: "O", name: "Oxygen", atomicMass: 15.999, group: 16, period: 2, category: .nonmetal),
+        ChemElementEntry(z: 9, symbol: "F", name: "Fluorine", atomicMass: 18.998, group: 17, period: 2, category: .halogen),
+        ChemElementEntry(z: 10, symbol: "Ne", name: "Neon", atomicMass: 20.180, group: 18, period: 2, category: .nobleGas),
+        ChemElementEntry(z: 11, symbol: "Na", name: "Sodium", atomicMass: 22.990, group: 1, period: 3, category: .alkaliMetal),
+        ChemElementEntry(z: 12, symbol: "Mg", name: "Magnesium", atomicMass: 24.305, group: 2, period: 3, category: .alkalineEarth),
+        ChemElementEntry(z: 13, symbol: "Al", name: "Aluminum", atomicMass: 26.982, group: 13, period: 3, category: .postTransition),
+        ChemElementEntry(z: 14, symbol: "Si", name: "Silicon", atomicMass: 28.085, group: 14, period: 3, category: .metalloid),
+        ChemElementEntry(z: 15, symbol: "P", name: "Phosphorus", atomicMass: 30.974, group: 15, period: 3, category: .nonmetal),
+        ChemElementEntry(z: 16, symbol: "S", name: "Sulfur", atomicMass: 32.06, group: 16, period: 3, category: .nonmetal),
+        ChemElementEntry(z: 17, symbol: "Cl", name: "Chlorine", atomicMass: 35.45, group: 17, period: 3, category: .halogen),
+        ChemElementEntry(z: 18, symbol: "Ar", name: "Argon", atomicMass: 39.948, group: 18, period: 3, category: .nobleGas),
+        ChemElementEntry(z: 19, symbol: "K", name: "Potassium", atomicMass: 39.098, group: 1, period: 4, category: .alkaliMetal),
+        ChemElementEntry(z: 20, symbol: "Ca", name: "Calcium", atomicMass: 40.078, group: 2, period: 4, category: .alkalineEarth),
+        ChemElementEntry(z: 21, symbol: "Sc", name: "Scandium", atomicMass: 44.956, group: 3, period: 4, category: .transitionMetal),
+        ChemElementEntry(z: 22, symbol: "Ti", name: "Titanium", atomicMass: 47.867, group: 4, period: 4, category: .transitionMetal),
+        ChemElementEntry(z: 23, symbol: "V", name: "Vanadium", atomicMass: 50.942, group: 5, period: 4, category: .transitionMetal),
+        ChemElementEntry(z: 24, symbol: "Cr", name: "Chromium", atomicMass: 51.996, group: 6, period: 4, category: .transitionMetal),
+        ChemElementEntry(z: 25, symbol: "Mn", name: "Manganese", atomicMass: 54.938, group: 7, period: 4, category: .transitionMetal),
+        ChemElementEntry(z: 26, symbol: "Fe", name: "Iron", atomicMass: 55.845, group: 8, period: 4, category: .transitionMetal),
+        ChemElementEntry(z: 27, symbol: "Co", name: "Cobalt", atomicMass: 58.933, group: 9, period: 4, category: .transitionMetal),
+        ChemElementEntry(z: 28, symbol: "Ni", name: "Nickel", atomicMass: 58.693, group: 10, period: 4, category: .transitionMetal),
+        ChemElementEntry(z: 29, symbol: "Cu", name: "Copper", atomicMass: 63.546, group: 11, period: 4, category: .transitionMetal),
+        ChemElementEntry(z: 30, symbol: "Zn", name: "Zinc", atomicMass: 65.38, group: 12, period: 4, category: .transitionMetal),
+        ChemElementEntry(z: 31, symbol: "Ga", name: "Gallium", atomicMass: 69.723, group: 13, period: 4, category: .postTransition),
+        ChemElementEntry(z: 32, symbol: "Ge", name: "Germanium", atomicMass: 72.630, group: 14, period: 4, category: .metalloid),
+        ChemElementEntry(z: 33, symbol: "As", name: "Arsenic", atomicMass: 74.922, group: 15, period: 4, category: .metalloid),
+        ChemElementEntry(z: 34, symbol: "Se", name: "Selenium", atomicMass: 78.971, group: 16, period: 4, category: .nonmetal),
+        ChemElementEntry(z: 35, symbol: "Br", name: "Bromine", atomicMass: 79.904, group: 17, period: 4, category: .halogen),
+        ChemElementEntry(z: 36, symbol: "Kr", name: "Krypton", atomicMass: 83.798, group: 18, period: 4, category: .nobleGas),
+        ChemElementEntry(z: 37, symbol: "Rb", name: "Rubidium", atomicMass: 85.468, group: 1, period: 5, category: .alkaliMetal),
+        ChemElementEntry(z: 38, symbol: "Sr", name: "Strontium", atomicMass: 87.62, group: 2, period: 5, category: .alkalineEarth),
+        ChemElementEntry(z: 39, symbol: "Y", name: "Yttrium", atomicMass: 88.906, group: 3, period: 5, category: .transitionMetal),
+        ChemElementEntry(z: 40, symbol: "Zr", name: "Zirconium", atomicMass: 91.224, group: 4, period: 5, category: .transitionMetal),
+        ChemElementEntry(z: 41, symbol: "Nb", name: "Niobium", atomicMass: 92.906, group: 5, period: 5, category: .transitionMetal),
+        ChemElementEntry(z: 42, symbol: "Mo", name: "Molybdenum", atomicMass: 95.95, group: 6, period: 5, category: .transitionMetal),
+        ChemElementEntry(z: 43, symbol: "Tc", name: "Technetium", atomicMass: 98, group: 7, period: 5, category: .transitionMetal),
+        ChemElementEntry(z: 44, symbol: "Ru", name: "Ruthenium", atomicMass: 101.07, group: 8, period: 5, category: .transitionMetal),
+        ChemElementEntry(z: 45, symbol: "Rh", name: "Rhodium", atomicMass: 102.91, group: 9, period: 5, category: .transitionMetal),
+        ChemElementEntry(z: 46, symbol: "Pd", name: "Palladium", atomicMass: 106.42, group: 10, period: 5, category: .transitionMetal),
+        ChemElementEntry(z: 47, symbol: "Ag", name: "Silver", atomicMass: 107.87, group: 11, period: 5, category: .transitionMetal),
+        ChemElementEntry(z: 48, symbol: "Cd", name: "Cadmium", atomicMass: 112.41, group: 12, period: 5, category: .transitionMetal),
+        ChemElementEntry(z: 49, symbol: "In", name: "Indium", atomicMass: 114.82, group: 13, period: 5, category: .postTransition),
+        ChemElementEntry(z: 50, symbol: "Sn", name: "Tin", atomicMass: 118.71, group: 14, period: 5, category: .postTransition),
+        ChemElementEntry(z: 51, symbol: "Sb", name: "Antimony", atomicMass: 121.76, group: 15, period: 5, category: .metalloid),
+        ChemElementEntry(z: 52, symbol: "Te", name: "Tellurium", atomicMass: 127.60, group: 16, period: 5, category: .metalloid),
+        ChemElementEntry(z: 53, symbol: "I", name: "Iodine", atomicMass: 126.90, group: 17, period: 5, category: .halogen),
+        ChemElementEntry(z: 54, symbol: "Xe", name: "Xenon", atomicMass: 131.29, group: 18, period: 5, category: .nobleGas),
+        ChemElementEntry(z: 55, symbol: "Cs", name: "Cesium", atomicMass: 132.91, group: 1, period: 6, category: .alkaliMetal),
+        ChemElementEntry(z: 56, symbol: "Ba", name: "Barium", atomicMass: 137.33, group: 2, period: 6, category: .alkalineEarth),
+        ChemElementEntry(z: 57, symbol: "La", name: "Lanthanum", atomicMass: 138.91, group: 3, period: 6, category: .lanthanide),
+        ChemElementEntry(z: 58, symbol: "Ce", name: "Cerium", atomicMass: 140.12, group: 3, period: 6, category: .lanthanide),
+        ChemElementEntry(z: 59, symbol: "Pr", name: "Praseodymium", atomicMass: 140.91, group: 3, period: 6, category: .lanthanide),
+        ChemElementEntry(z: 60, symbol: "Nd", name: "Neodymium", atomicMass: 144.24, group: 3, period: 6, category: .lanthanide),
+        ChemElementEntry(z: 61, symbol: "Pm", name: "Promethium", atomicMass: 145, group: 3, period: 6, category: .lanthanide),
+        ChemElementEntry(z: 62, symbol: "Sm", name: "Samarium", atomicMass: 150.36, group: 3, period: 6, category: .lanthanide),
+        ChemElementEntry(z: 63, symbol: "Eu", name: "Europium", atomicMass: 151.96, group: 3, period: 6, category: .lanthanide),
+        ChemElementEntry(z: 64, symbol: "Gd", name: "Gadolinium", atomicMass: 157.25, group: 3, period: 6, category: .lanthanide),
+        ChemElementEntry(z: 65, symbol: "Tb", name: "Terbium", atomicMass: 158.93, group: 3, period: 6, category: .lanthanide),
+        ChemElementEntry(z: 66, symbol: "Dy", name: "Dysprosium", atomicMass: 162.50, group: 3, period: 6, category: .lanthanide),
+        ChemElementEntry(z: 67, symbol: "Ho", name: "Holmium", atomicMass: 164.93, group: 3, period: 6, category: .lanthanide),
+        ChemElementEntry(z: 68, symbol: "Er", name: "Erbium", atomicMass: 167.26, group: 3, period: 6, category: .lanthanide),
+        ChemElementEntry(z: 69, symbol: "Tm", name: "Thulium", atomicMass: 168.93, group: 3, period: 6, category: .lanthanide),
+        ChemElementEntry(z: 70, symbol: "Yb", name: "Ytterbium", atomicMass: 173.05, group: 3, period: 6, category: .lanthanide),
+        ChemElementEntry(z: 71, symbol: "Lu", name: "Lutetium", atomicMass: 174.97, group: 3, period: 6, category: .lanthanide),
+        ChemElementEntry(z: 72, symbol: "Hf", name: "Hafnium", atomicMass: 178.49, group: 4, period: 6, category: .transitionMetal),
+        ChemElementEntry(z: 73, symbol: "Ta", name: "Tantalum", atomicMass: 180.95, group: 5, period: 6, category: .transitionMetal),
+        ChemElementEntry(z: 74, symbol: "W", name: "Tungsten", atomicMass: 183.84, group: 6, period: 6, category: .transitionMetal),
+        ChemElementEntry(z: 75, symbol: "Re", name: "Rhenium", atomicMass: 186.21, group: 7, period: 6, category: .transitionMetal),
+        ChemElementEntry(z: 76, symbol: "Os", name: "Osmium", atomicMass: 190.23, group: 8, period: 6, category: .transitionMetal),
+        ChemElementEntry(z: 77, symbol: "Ir", name: "Iridium", atomicMass: 192.22, group: 9, period: 6, category: .transitionMetal),
+        ChemElementEntry(z: 78, symbol: "Pt", name: "Platinum", atomicMass: 195.08, group: 10, period: 6, category: .transitionMetal),
+        ChemElementEntry(z: 79, symbol: "Au", name: "Gold", atomicMass: 196.97, group: 11, period: 6, category: .transitionMetal),
+        ChemElementEntry(z: 80, symbol: "Hg", name: "Mercury", atomicMass: 200.59, group: 12, period: 6, category: .transitionMetal),
+        ChemElementEntry(z: 81, symbol: "Tl", name: "Thallium", atomicMass: 204.38, group: 13, period: 6, category: .postTransition),
+        ChemElementEntry(z: 82, symbol: "Pb", name: "Lead", atomicMass: 207.2, group: 14, period: 6, category: .postTransition),
+        ChemElementEntry(z: 83, symbol: "Bi", name: "Bismuth", atomicMass: 208.98, group: 15, period: 6, category: .postTransition),
+        ChemElementEntry(z: 84, symbol: "Po", name: "Polonium", atomicMass: 209, group: 16, period: 6, category: .postTransition),
+        ChemElementEntry(z: 85, symbol: "At", name: "Astatine", atomicMass: 210, group: 17, period: 6, category: .metalloid),
+        ChemElementEntry(z: 86, symbol: "Rn", name: "Radon", atomicMass: 222, group: 18, period: 6, category: .nobleGas),
+        ChemElementEntry(z: 87, symbol: "Fr", name: "Francium", atomicMass: 223, group: 1, period: 7, category: .alkaliMetal),
+        ChemElementEntry(z: 88, symbol: "Ra", name: "Radium", atomicMass: 226, group: 2, period: 7, category: .alkalineEarth),
+        ChemElementEntry(z: 89, symbol: "Ac", name: "Actinium", atomicMass: 227, group: 3, period: 7, category: .actinide),
+        ChemElementEntry(z: 90, symbol: "Th", name: "Thorium", atomicMass: 232.04, group: 3, period: 7, category: .actinide),
+        ChemElementEntry(z: 91, symbol: "Pa", name: "Protactinium", atomicMass: 231.04, group: 3, period: 7, category: .actinide),
+        ChemElementEntry(z: 92, symbol: "U", name: "Uranium", atomicMass: 238.03, group: 3, period: 7, category: .actinide)
+    ]
+
+    static let elementBySymbol: [String: ChemElementEntry] = Dictionary(
+        uniqueKeysWithValues: elements.map { ($0.symbol, $0) }
+    )
+
+    static let polyatomicIons: [ChemPolyatomicIon] = [
+        ChemPolyatomicIon(name: "Ammonium", formula: "NH₄⁺", asciiFormula: "NH4+", charge: "+1", chargeValue: 1, category: "Cation"),
+        ChemPolyatomicIon(name: "Hydronium", formula: "H₃O⁺", asciiFormula: "H3O+", charge: "+1", chargeValue: 1, category: "Cation"),
+        ChemPolyatomicIon(name: "Hydroxide", formula: "OH⁻", asciiFormula: "OH-", charge: "−1", chargeValue: -1, category: "Oxyanion"),
+        ChemPolyatomicIon(name: "Nitrate", formula: "NO₃⁻", asciiFormula: "NO3-", charge: "−1", chargeValue: -1, category: "Nitrogen"),
+        ChemPolyatomicIon(name: "Nitrite", formula: "NO₂⁻", asciiFormula: "NO2-", charge: "−1", chargeValue: -1, category: "Nitrogen"),
+        ChemPolyatomicIon(name: "Sulfate", formula: "SO₄²⁻", asciiFormula: "SO4^2-", charge: "−2", chargeValue: -2, category: "Sulfur"),
+        ChemPolyatomicIon(name: "Sulfite", formula: "SO₃²⁻", asciiFormula: "SO3^2-", charge: "−2", chargeValue: -2, category: "Sulfur"),
+        ChemPolyatomicIon(name: "Hydrogen sulfate (Bisulfate)", formula: "HSO₄⁻", asciiFormula: "HSO4-", charge: "−1", chargeValue: -1, category: "Sulfur"),
+        ChemPolyatomicIon(name: "Carbonate", formula: "CO₃²⁻", asciiFormula: "CO3^2-", charge: "−2", chargeValue: -2, category: "Carbon"),
+        ChemPolyatomicIon(name: "Bicarbonate (Hydrogen carbonate)", formula: "HCO₃⁻", asciiFormula: "HCO3-", charge: "−1", chargeValue: -1, category: "Carbon"),
+        ChemPolyatomicIon(name: "Phosphate", formula: "PO₄³⁻", asciiFormula: "PO4^3-", charge: "−3", chargeValue: -3, category: "Phosphorus"),
+        ChemPolyatomicIon(name: "Hydrogen phosphate", formula: "HPO₄²⁻", asciiFormula: "HPO4^2-", charge: "−2", chargeValue: -2, category: "Phosphorus"),
+        ChemPolyatomicIon(name: "Dihydrogen phosphate", formula: "H₂PO₄⁻", asciiFormula: "H2PO4-", charge: "−1", chargeValue: -1, category: "Phosphorus"),
+        ChemPolyatomicIon(name: "Acetate", formula: "C₂H₃O₂⁻ / CH₃COO⁻", asciiFormula: "C2H3O2- CH3COO-", charge: "−1", chargeValue: -1, category: "Organic"),
+        ChemPolyatomicIon(name: "Cyanide", formula: "CN⁻", asciiFormula: "CN-", charge: "−1", chargeValue: -1, category: "Carbon"),
+        ChemPolyatomicIon(name: "Permanganate", formula: "MnO₄⁻", asciiFormula: "MnO4-", charge: "−1", chargeValue: -1, category: "Transition Metal"),
+        ChemPolyatomicIon(name: "Chromate", formula: "CrO₄²⁻", asciiFormula: "CrO4^2-", charge: "−2", chargeValue: -2, category: "Transition Metal"),
+        ChemPolyatomicIon(name: "Dichromate", formula: "Cr₂O₇²⁻", asciiFormula: "Cr2O7^2-", charge: "−2", chargeValue: -2, category: "Transition Metal"),
+        ChemPolyatomicIon(name: "Perchlorate", formula: "ClO₄⁻", asciiFormula: "ClO4-", charge: "−1", chargeValue: -1, category: "Halogen"),
+        ChemPolyatomicIon(name: "Chlorate", formula: "ClO₃⁻", asciiFormula: "ClO3-", charge: "−1", chargeValue: -1, category: "Halogen"),
+        ChemPolyatomicIon(name: "Chlorite", formula: "ClO₂⁻", asciiFormula: "ClO2-", charge: "−1", chargeValue: -1, category: "Halogen"),
+        ChemPolyatomicIon(name: "Hypochlorite", formula: "ClO⁻", asciiFormula: "ClO-", charge: "−1", chargeValue: -1, category: "Halogen"),
+        ChemPolyatomicIon(name: "Oxalate", formula: "C₂O₄²⁻", asciiFormula: "C2O4^2-", charge: "−2", chargeValue: -2, category: "Organic"),
+        ChemPolyatomicIon(name: "Peroxide", formula: "O₂²⁻", asciiFormula: "O2^2-", charge: "−2", chargeValue: -2, category: "Oxyanion"),
+        ChemPolyatomicIon(name: "Thiosulfate", formula: "S₂O₃²⁻", asciiFormula: "S2O3^2-", charge: "−2", chargeValue: -2, category: "Sulfur"),
+        ChemPolyatomicIon(name: "Thiocyanate", formula: "SCN⁻", asciiFormula: "SCN-", charge: "−1", chargeValue: -1, category: "Sulfur"),
+        ChemPolyatomicIon(name: "Phosphite", formula: "PO₃³⁻", asciiFormula: "PO3^3-", charge: "−3", chargeValue: -3, category: "Phosphorus"),
+        ChemPolyatomicIon(name: "Bromate", formula: "BrO₃⁻", asciiFormula: "BrO3-", charge: "−1", chargeValue: -1, category: "Halogen")
+    ]
+
+    static let solubilityRules: [ChemSolubilityRule] = [
+        ChemSolubilityRule(
+            rule: "Group 1A cations (Li⁺, Na⁺, K⁺, Rb⁺, Cs⁺) and ammonium (NH₄⁺) salts",
+            isSoluble: true,
+            exceptions: "None"
+        ),
+        ChemSolubilityRule(
+            rule: "Nitrates (NO₃⁻), acetates (C₂H₃O₂⁻ / CH₃COO⁻), and perchlorates (ClO₄⁻)",
+            isSoluble: true,
+            exceptions: "None (AgC₂H₃O₂ is slightly soluble)"
+        ),
+        ChemSolubilityRule(
+            rule: "Halides (Cl⁻, Br⁻, I⁻)",
+            isSoluble: true,
+            exceptions: "Ag⁺, Pb²⁺, and Hg₂²⁺ (insoluble)"
+        ),
+        ChemSolubilityRule(
+            rule: "Sulfates (SO₄²⁻)",
+            isSoluble: true,
+            exceptions: "Ba²⁺, Sr²⁺, Pb²⁺ (insoluble); Ca²⁺, Ag⁺, Hg₂²⁺ (slightly soluble)"
+        ),
+        ChemSolubilityRule(
+            rule: "Carbonates (CO₃²⁻) and phosphates (PO₄³⁻)",
+            isSoluble: false,
+            exceptions: "Group 1A cations and NH₄⁺ (soluble)"
+        ),
+        ChemSolubilityRule(
+            rule: "Sulfides (S²⁻)",
+            isSoluble: false,
+            exceptions: "Group 1A cations, NH₄⁺, and Ca²⁺, Sr²⁺, Ba²⁺ (soluble)"
+        ),
+        ChemSolubilityRule(
+            rule: "Hydroxides (OH⁻)",
+            isSoluble: false,
+            exceptions: "Group 1A cations, NH₄⁺, Ba²⁺, Sr²⁺ (soluble); Ca(OH)₂ (slightly soluble)"
+        )
+    ]
+
+    static let strongAcids: [ChemStrongAcidEntry] = [
+        ChemStrongAcidEntry(formula: "HCl", name: "Hydrochloric"),
+        ChemStrongAcidEntry(formula: "HBr", name: "Hydrobromic"),
+        ChemStrongAcidEntry(formula: "HI", name: "Hydroiodic"),
+        ChemStrongAcidEntry(formula: "HNO₃", name: "Nitric"),
+        ChemStrongAcidEntry(formula: "HClO₃", name: "Chloric"),
+        ChemStrongAcidEntry(formula: "HClO₄", name: "Perchloric"),
+        ChemStrongAcidEntry(formula: "H₂SO₄", name: "Sulfuric (1st H⁺)")
+    ]
+
+    static let strongBases: [String] = [
+        "LiOH", "NaOH", "KOH", "RbOH", "CsOH", "Ca(OH)₂", "Sr(OH)₂", "Ba(OH)₂"
+    ]
+
+    static let vseprGeometries: [ChemVseprGeometry] = [
+        ChemVseprGeometry(stericNumber: 2, bondingPairs: 2, lonePairs: 0, electronGeometry: "Linear", molecularGeometry: "Linear", bondAngle: "180°", hybridization: "sp", example: "CO₂, BeCl₂"),
+        ChemVseprGeometry(stericNumber: 3, bondingPairs: 3, lonePairs: 0, electronGeometry: "Trigonal Planar", molecularGeometry: "Trigonal Planar", bondAngle: "120°", hybridization: "sp²", example: "BF₃, SO₃"),
+        ChemVseprGeometry(stericNumber: 3, bondingPairs: 2, lonePairs: 1, electronGeometry: "Trigonal Planar", molecularGeometry: "Bent", bondAngle: "<120° (~119°)", hybridization: "sp²", example: "SO₂, O₃"),
+        ChemVseprGeometry(stericNumber: 4, bondingPairs: 4, lonePairs: 0, electronGeometry: "Tetrahedral", molecularGeometry: "Tetrahedral", bondAngle: "109.5°", hybridization: "sp³", example: "CH₄, NH₄⁺"),
+        ChemVseprGeometry(stericNumber: 4, bondingPairs: 3, lonePairs: 1, electronGeometry: "Tetrahedral", molecularGeometry: "Trigonal Pyramidal", bondAngle: "~107°", hybridization: "sp³", example: "NH₃, PCl₃"),
+        ChemVseprGeometry(stericNumber: 4, bondingPairs: 2, lonePairs: 2, electronGeometry: "Tetrahedral", molecularGeometry: "Bent", bondAngle: "~104.5°", hybridization: "sp³", example: "H₂O, OF₂"),
+        ChemVseprGeometry(stericNumber: 5, bondingPairs: 5, lonePairs: 0, electronGeometry: "Trigonal Bipyramidal", molecularGeometry: "Trigonal Bipyramidal", bondAngle: "90°, 120°", hybridization: "sp³d", example: "PCl₅"),
+        ChemVseprGeometry(stericNumber: 5, bondingPairs: 4, lonePairs: 1, electronGeometry: "Trigonal Bipyramidal", molecularGeometry: "Seesaw", bondAngle: "<90°, <120°", hybridization: "sp³d", example: "SF₄"),
+        ChemVseprGeometry(stericNumber: 5, bondingPairs: 3, lonePairs: 2, electronGeometry: "Trigonal Bipyramidal", molecularGeometry: "T-shaped", bondAngle: "<90°", hybridization: "sp³d", example: "ClF₃"),
+        ChemVseprGeometry(stericNumber: 5, bondingPairs: 2, lonePairs: 3, electronGeometry: "Trigonal Bipyramidal", molecularGeometry: "Linear", bondAngle: "180°", hybridization: "sp³d", example: "XeF₂, I₃⁻"),
+        ChemVseprGeometry(stericNumber: 6, bondingPairs: 6, lonePairs: 0, electronGeometry: "Octahedral", molecularGeometry: "Octahedral", bondAngle: "90°", hybridization: "sp³d²", example: "SF₆"),
+        ChemVseprGeometry(stericNumber: 6, bondingPairs: 5, lonePairs: 1, electronGeometry: "Octahedral", molecularGeometry: "Square Pyramidal", bondAngle: "<90° (~89°)", hybridization: "sp³d²", example: "BrF₅"),
+        ChemVseprGeometry(stericNumber: 6, bondingPairs: 4, lonePairs: 2, electronGeometry: "Octahedral", molecularGeometry: "Square Planar", bondAngle: "90°", hybridization: "sp³d²", example: "XeF₄")
+    ]
+
+    static let constants: [ChemConstantEntry] = [
+        ChemConstantEntry(name: "Avogadro's number", symbol: "Nₐ", value: "6.02214 × 10²³", units: "mol⁻¹", copyValue: "6.02214e23"),
+        ChemConstantEntry(name: "Ideal gas constant (L·atm)", symbol: "R", value: "0.082057", units: "L·atm/(mol·K)", copyValue: "0.082057"),
+        ChemConstantEntry(name: "Ideal gas constant (SI energy)", symbol: "R", value: "8.3145", units: "J/(mol·K)", copyValue: "8.3145"),
+        ChemConstantEntry(name: "Planck's constant", symbol: "h", value: "6.6261 × 10⁻³⁴", units: "J·s", copyValue: "6.6261e-34"),
+        ChemConstantEntry(name: "Speed of light in vacuum", symbol: "c", value: "2.9979 × 10⁸", units: "m/s", copyValue: "2.9979e8"),
+        ChemConstantEntry(name: "Rydberg constant (energy)", symbol: "R_H", value: "2.1799 × 10⁻¹⁸", units: "J", copyValue: "2.1799e-18"),
+        ChemConstantEntry(name: "Specific heat of liquid water", symbol: "c(H₂O)", value: "4.184", units: "J/(g·°C)", copyValue: "4.184"),
+        ChemConstantEntry(name: "Standard Temp & Pressure (STP)", symbol: "STP", value: "0 °C (273.15 K), 1 atm", units: "22.414 L/mol ideal gas", copyValue: "22.414"),
+        ChemConstantEntry(name: "Pressure conversions", symbol: "P", value: "1 atm = 760 torr = 760 mmHg = 101.325 kPa", units: "pressure", copyValue: "760"),
+        ChemConstantEntry(name: "Kelvin temperature offset", symbol: "T(K)", value: "T(°C) + 273.15", units: "K", copyValue: "273.15")
+    ]
+
+    // Deterministic offline formula & hydrate molar mass calculator
+    static func calculateMolarMass(_ rawFormula: String) -> MolarMassResult? {
+        let cleaned = sanitizeFormula(rawFormula)
+        guard !cleaned.isEmpty, cleaned.count <= 120 else { return nil }
+
+        let segments = splitHydrateSegments(cleaned)
+        guard !segments.isEmpty, segments.count <= 6 else { return nil }
+
+        var counts: [String: Double] = [:]
+        var symbolOrder: [String] = []
+        for segment in segments {
+            guard let segCounts = parseSegment(segment) else { return nil }
+            for (sym, cnt) in segCounts.order {
+                if counts[sym] == nil {
+                    symbolOrder.append(sym)
+                }
+                counts[sym, default: 0] += cnt
+            }
+        }
+
+        guard !symbolOrder.isEmpty else { return nil }
+        var total = 0.0
+        var parts: [MolarMassPart] = []
+        for sym in symbolOrder {
+            guard let entry = elementBySymbol[sym], let cnt = counts[sym], cnt > 0 else { return nil }
+            total += entry.atomicMass * cnt
+            parts.append(MolarMassPart(symbol: sym, count: cnt, atomicMass: entry.atomicMass))
+        }
+        guard total.isFinite, total > 0 else { return nil }
+        return MolarMassResult(molarMass: total, parts: parts)
+    }
+
+    private static func sanitizeFormula(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "" }
+        if s.hasPrefix("\\ce{"), s.hasSuffix("}") {
+            s = String(s.dropFirst(4).dropLast())
+        }
+        let subMap: [Character: Character] = [
+            "₀": "0", "₁": "1", "₂": "2", "₃": "3", "₄": "4",
+            "₅": "5", "₆": "6", "₇": "7", "₈": "8", "₉": "9"
+        ]
+        s = String(s.compactMap { ch -> Character? in
+            if ch.isWhitespace { return nil }
+            return subMap[ch] ?? ch
+        })
+        for suffix in ["(aq)", "(s)", "(l)", "(g)", "(AQ)", "(S)", "(L)", "(G)"] {
+            if s.hasSuffix(suffix) {
+                s = String(s.dropLast(suffix.count))
+                break
+            }
+        }
+        s = s.replacingOccurrences(of: #"\^\{?[0-9]*[+\-−]\}?$"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"[+\-−]+$"#, with: "", options: .regularExpression)
+        return s
+    }
+
+    private static func splitHydrateSegments(_ formula: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        var currentHasLetter = false
+        for ch in formula {
+            if ch == "·" || ch == "•" || ch == "*" {
+                if !current.isEmpty { result.append(current) }
+                current = ""
+                currentHasLetter = false
+            } else if ch == "." && currentHasLetter {
+                result.append(current)
+                current = ""
+                currentHasLetter = false
+            } else {
+                if ch.isASCII && ch.isLetter {
+                    currentHasLetter = true
+                }
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty { result.append(current) }
+        return result
+    }
+
+    private static func parseSegment(_ segment: String) -> (counts: [String: Double], order: [(String, Double)])? {
+        let chars = Array(segment)
+        guard !chars.isEmpty else { return nil }
+        var idx = 0
+
+        func readNumber() -> Double? {
+            let start = idx
+            var seenDot = false
+            while idx < chars.count {
+                let c = chars[idx]
+                if c.isASCII && c.isNumber {
+                    idx += 1
+                } else if c == "." && !seenDot && idx + 1 < chars.count && chars[idx + 1].isASCII && chars[idx + 1].isNumber {
+                    seenDot = true
+                    idx += 1
+                } else {
+                    break
+                }
+            }
+            guard idx > start else { return 1.0 }
+            guard let val = Double(String(chars[start..<idx])), val.isFinite, val > 0 else { return nil }
+            return val
+        }
+
+        // Optional leading stoichiometric multiplier (e.g., 5H2O or 0.5H2O)
+        let leadingMult: Double
+        if chars[0].isASCII && chars[0].isNumber {
+            guard let parsed = readNumber(), idx < chars.count else { return nil }
+            leadingMult = parsed
+        } else {
+            leadingMult = 1.0
+        }
+
+        struct Frame {
+            var counts: [String: Double] = [:]
+            var order: [String] = []
+            let expectedClose: Character?
+        }
+
+        var stack: [Frame] = [Frame(expectedClose: nil)]
+
+        func addCount(_ sym: String, _ amount: Double, to frame: inout Frame) {
+            if frame.counts[sym] == nil {
+                frame.order.append(sym)
+            }
+            frame.counts[sym, default: 0] += amount
+        }
+
+        while idx < chars.count {
+            let c = chars[idx]
+            if c == "(" || c == "[" || c == "{" {
+                let close: Character = (c == "(") ? ")" : (c == "[" ? "]" : "}")
+                stack.append(Frame(expectedClose: close))
+                idx += 1
+                continue
+            }
+            if c == ")" || c == "]" || c == "}" {
+                guard stack.count > 1, stack[stack.count - 1].expectedClose == c else { return nil }
+                let popped = stack.removeLast()
+                guard !popped.order.isEmpty else { return nil }
+                idx += 1
+                guard let mult = readNumber() else { return nil }
+                for sym in popped.order {
+                    if let amt = popped.counts[sym] {
+                        addCount(sym, amt * mult, to: &stack[stack.count - 1])
+                    }
+                }
+                continue
+            }
+            if c.isASCII && c.isUppercase {
+                var sym = String(c)
+                idx += 1
+                if idx < chars.count && chars[idx].isASCII && chars[idx].isLowercase {
+                    sym.append(chars[idx])
+                    idx += 1
+                }
+                guard elementBySymbol[sym] != nil else { return nil }
+                guard let mult = readNumber() else { return nil }
+                addCount(sym, mult, to: &stack[stack.count - 1])
+                continue
+            }
+            return nil
+        }
+
+        guard stack.count == 1, !stack[0].order.isEmpty else { return nil }
+        let root = stack[0]
+        var scaledCounts: [String: Double] = [:]
+        var orderedPairs: [(String, Double)] = []
+        for sym in root.order {
+            if let amt = root.counts[sym] {
+                let finalAmt = amt * leadingMult
+                scaledCounts[sym] = finalAmt
+                orderedPairs.append((sym, finalAmt))
+            }
+        }
+        return (scaledCounts, orderedPairs)
+    }
+}
+
+struct ChemistryReferenceSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedTab: ChemistryReferenceTab
+    @State private var elementQuery: String = ""
+    @State private var coreElementsOnly: Bool = false
+    @State private var formulaInput: String = ""
+    @State private var ionQuery: String = ""
+    @State private var ionChargeFilter: Int? = nil
+    @State private var copiedBanner: String?
+
+    init(initialTab: ChemistryReferenceTab = .periodic) {
+        _selectedTab = State(initialValue: initialTab)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                VStack(spacing: 8) {
+                    Picker("Reference Section", selection: $selectedTab) {
+                        ForEach(ChemistryReferenceTab.allCases) { tab in
+                            Text(tab.label).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    if let copiedBanner {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption2.weight(.bold))
+                            Text(copiedBanner)
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(TutorialStudioPalette.teal)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(TutorialStudioPalette.teal.opacity(0.12), in: Capsule())
+                        .transition(.opacity)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(MeekerTheme.cardBackground)
+
+                Divider()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        switch selectedTab {
+                        case .periodic:
+                            ChemPeriodicTabView(
+                                formulaInput: $formulaInput,
+                                elementQuery: $elementQuery,
+                                coreElementsOnly: $coreElementsOnly,
+                                onCopy: copyToClipboard
+                            )
+                        case .ions:
+                            ChemPolyatomicIonsTabView(
+                                ionQuery: $ionQuery,
+                                chargeFilter: $ionChargeFilter,
+                                onCopy: copyToClipboard
+                            )
+                        case .solubility:
+                            ChemSolubilityAndAcidsTabView(onCopy: copyToClipboard)
+                        case .vsepr:
+                            ChemVseprAndConstantsTabView(onCopy: copyToClipboard)
+                        }
+                    }
+                    .padding(14)
+                }
+                .background(MeekerTheme.groupedBackground)
+            }
+            .navigationTitle("CHEM 110 Reference")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Label("Offline", systemImage: "bolt.shield.fill")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(TutorialStudioPalette.teal)
+                }
+            }
+            .onChange(of: selectedTab) { _, _ in
+                MeekerHaptics.lightTap()
+            }
+        }
+    }
+
+    private func copyToClipboard(_ value: String, label: String) {
+        UIPasteboard.general.string = value
+        MeekerHaptics.lightTap()
+        copiedBanner = "Copied \(label)"
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.8))
+            if copiedBanner == "Copied \(label)" {
+                copiedBanner = nil
+            }
+        }
+    }
+}
+
+// MARK: - Tab 1: Periodic Table & Molar Mass Lookup
+
+private struct ChemPeriodicTabView: View {
+    @Binding var formulaInput: String
+    @Binding var elementQuery: String
+    @Binding var coreElementsOnly: Bool
+    let onCopy: (String, String) -> Void
+
+    private var molarMassResult: MolarMassResult? {
+        ChemRefData.calculateMolarMass(formulaInput)
+    }
+
+    private var filteredElements: [ChemElementEntry] {
+        let q = elementQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ChemRefData.elements.filter { el in
+            if q.isEmpty && coreElementsOnly && !ChemRefData.coreChem110Symbols.contains(el.symbol) {
+                return false
+            }
+            guard !q.isEmpty else { return true }
+            return el.symbol.lowercased().contains(q)
+                || el.name.lowercased().contains(q)
+                || String(el.z) == q
+                || el.category.displayName.lowercased().contains(q)
+                || "group \(el.group)".contains(q)
+        }
+    }
+
+    var body: some View {
+        molarMassCard
+        elementSearchCard
+        elementGrid
+    }
+
+    private var molarMassCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "function")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(TutorialStudioPalette.teal)
+                Text("Instant Molar Mass Lookup")
+                    .font(.caption.weight(.bold))
+                Spacer()
+                Text("IUPAC g/mol")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 8) {
+                TextField("Formula: e.g. Ca(NO3)2, CuSO4·5H2O", text: $formulaInput)
+                    .font(.subheadline.monospaced())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .meekerPaste()
+
+                if !formulaInput.isEmpty {
+                    Button {
+                        formulaInput = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear formula")
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
+            .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(TutorialStudioPalette.teal.opacity(0.28), lineWidth: 1)
+            )
+
+            MeekerFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                ForEach(ChemRefData.formulaPresets) { preset in
+                    Button {
+                        MeekerHaptics.lightTap()
+                        formulaInput = preset.input
+                    } label: {
+                        Text(preset.display)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(TutorialStudioPalette.teal.opacity(0.11), in: Capsule())
+                            .foregroundStyle(TutorialStudioPalette.teal)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            let trimmedFormula = formulaInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let result = molarMassResult {
+                let massText = String(format: "%.3f", result.molarMass)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("\(massText) g/mol")
+                            .font(.title3.monospacedDigit().bold())
+                            .foregroundStyle(TutorialStudioPalette.teal)
+                        Spacer()
+                        Button {
+                            onCopy(massText, "\(massText) g/mol")
+                        } label: {
+                            Label("Copy", systemImage: "doc.on.doc")
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(TutorialStudioPalette.teal, in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    MeekerFlowLayout(horizontalSpacing: 5, verticalSpacing: 5) {
+                        ForEach(result.parts) { part in
+                            let cntLabel = abs(part.count - part.count.rounded()) < 0.001
+                                ? "\(Int(part.count.rounded()))"
+                                : String(format: "%.2g", part.count)
+                            Text("\(part.symbol): \(cntLabel) × \(String(format: "%.3f", part.atomicMass))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(MeekerTheme.cardBackground, in: Capsule())
+                        }
+                    }
+                }
+                .padding(10)
+                .background(TutorialStudioPalette.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            } else if !trimmedFormula.isEmpty {
+                Text("Check element capitalization (e.g., Ca not ca, Cl not CL) and balanced parentheses.")
+                    .font(.caption2)
+                    .foregroundStyle(MeekerTheme.coral)
+            }
+        }
+        .padding(13)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(TutorialStudioPalette.teal.opacity(0.24), lineWidth: 1)
+        )
+    }
+
+    private var elementSearchCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("Search symbol, name, atomic # or category…", text: $elementQuery)
+                    .font(.subheadline)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                if !elementQuery.isEmpty {
+                    Button {
+                        elementQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8.5)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+
+            HStack(spacing: 8) {
+                filterPill(title: "All Z=1–92 (92)", selected: !coreElementsOnly) {
+                    coreElementsOnly = false
+                }
+                filterPill(title: "CHEM 110 Core (36)", selected: coreElementsOnly) {
+                    coreElementsOnly = true
+                }
+                Spacer()
+                Text("Tap tile to add")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func filterPill(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            MeekerHaptics.lightTap()
+            action()
+        } label: {
+            Text(title)
+                .font(.caption2.weight(.bold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    selected ? TutorialStudioPalette.teal : MeekerTheme.cardBackground,
+                    in: Capsule()
+                )
+                .foregroundStyle(selected ? .white : .primary)
+                .overlay(
+                    Capsule().stroke(Color.primary.opacity(selected ? 0 : 0.08), lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var elementGrid: some View {
+        let columns = [GridItem(.adaptive(minimum: 150), spacing: 8)]
+        return LazyVGrid(columns: columns, spacing: 8) {
+            ForEach(filteredElements) { el in
+                ChemElementTileView(
+                    element: el,
+                    onAppendToFormula: {
+                        MeekerHaptics.lightTap()
+                        formulaInput += el.symbol
+                    },
+                    onCopyMass: {
+                        onCopy(el.formattedMass, "\(el.symbol) (\(el.formattedMass) g/mol)")
+                    }
+                )
+            }
+        }
+    }
+}
+
+private struct ChemElementTileView: View {
+    let element: ChemElementEntry
+    let onAppendToFormula: () -> Void
+    let onCopyMass: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: onAppendToFormula) {
+                HStack(spacing: 8) {
+                    VStack(spacing: 1) {
+                        Text("\(element.z)")
+                            .font(.system(size: 9, weight: .bold).monospacedDigit())
+                            .foregroundStyle(element.category.tint)
+                        Text(element.symbol)
+                            .font(.headline.bold())
+                            .foregroundStyle(.primary)
+                    }
+                    .frame(width: 40, height: 42)
+                    .background(element.category.tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(element.name)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text("\(element.formattedMass) g/mol")
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundStyle(TutorialStudioPalette.teal)
+                        Text("Grp \(element.group) · \(element.category.displayName)")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onCopyMass) {
+                Image(systemName: "doc.on.doc")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Copy molar mass of \(element.name)")
+        }
+        .padding(8)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(element.category.tint.opacity(0.20), lineWidth: 1)
+        )
+    }
+}
+
+// MARK: - Tab 2: Polyatomic Ions (28 Essential CHEM 110 Ions)
+
+private struct ChemPolyatomicIonsTabView: View {
+    @Binding var ionQuery: String
+    @Binding var chargeFilter: Int?
+    let onCopy: (String, String) -> Void
+
+    private static let chargeOptions: [ChemChargeFilterOption] = [
+        ChemChargeFilterOption(label: "All (28)", value: nil),
+        ChemChargeFilterOption(label: "+1", value: 1),
+        ChemChargeFilterOption(label: "−1", value: -1),
+        ChemChargeFilterOption(label: "−2", value: -2),
+        ChemChargeFilterOption(label: "−3", value: -3)
+    ]
+
+    private var filteredIons: [ChemPolyatomicIon] {
+        let q = ionQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ChemRefData.polyatomicIons.filter { ion in
+            if let filter = chargeFilter, ion.chargeValue != filter {
+                return false
+            }
+            guard !q.isEmpty else { return true }
+            return ion.name.lowercased().contains(q)
+                || ion.formula.lowercased().contains(q)
+                || ion.asciiFormula.lowercased().contains(q)
+                || ion.category.lowercased().contains(q)
+        }
+    }
+
+    private func chargeColor(for value: Int) -> Color {
+        switch value {
+        case 1...: return TutorialStudioPalette.teal
+        case -1: return MeekerTheme.amber
+        case -2: return MeekerTheme.coral
+        default: return Color(red: 0.49, green: 0.31, blue: 0.78)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("Search name or formula (e.g. NO3, sulfate, MnO4)…", text: $ionQuery)
+                    .font(.subheadline)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                if !ionQuery.isEmpty {
+                    Button { ionQuery = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8.5)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+
+            MeekerFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                ForEach(Self.chargeOptions) { opt in
+                    let isSelected = chargeFilter == opt.value
+                    Button {
+                        MeekerHaptics.lightTap()
+                        chargeFilter = opt.value
+                    } label: {
+                        Text(opt.label)
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                isSelected ? TutorialStudioPalette.teal : MeekerTheme.cardBackground,
+                                in: Capsule()
+                            )
+                            .foregroundStyle(isSelected ? .white : .primary)
+                            .overlay(
+                                Capsule().stroke(Color.primary.opacity(isSelected ? 0 : 0.08), lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            VStack(spacing: 7) {
+                ForEach(filteredIons) { ion in
+                    let tint = chargeColor(for: ion.chargeValue)
+                    Button {
+                        onCopy("\(ion.name) (\(ion.formula))", ion.formula)
+                    } label: {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(ion.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text(ion.category)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 6)
+                            Text(ion.formula)
+                                .font(.subheadline.monospaced().bold())
+                                .foregroundStyle(.primary)
+                            Text(ion.charge)
+                                .font(.caption2.monospacedDigit().weight(.bold))
+                                .frame(minWidth: 30)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                                .background(tint.opacity(0.14), in: Capsule())
+                                .foregroundStyle(tint)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Tab 3: Solubility Rules & Strong Acids / Bases
+
+private struct ChemSolubilityAndAcidsTabView: View {
+    let onCopy: (String, String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            strongAcidsCard
+            strongBasesCard
+            solubilityRulesCard
+        }
+    }
+
+    private var strongAcidsCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Image(systemName: "flame.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(MeekerTheme.coral)
+                Text("7 Strong Acids (100% Ionized)")
+                    .font(.subheadline.weight(.bold))
+            }
+
+            MeekerFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                ForEach(ChemRefData.strongAcids) { acid in
+                    Button {
+                        onCopy(acid.formula, acid.formula)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(acid.formula)
+                                .font(.caption.monospaced().bold())
+                            Text("· \(acid.name)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5.5)
+                        .background(MeekerTheme.coral.opacity(0.11), in: Capsule())
+                        .foregroundStyle(MeekerTheme.coral)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(MeekerTheme.coral.opacity(0.25), lineWidth: 1)
+        )
+    }
+
+    private var strongBasesCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Image(systemName: "drop.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(TutorialStudioPalette.teal)
+                Text("Strong Bases (Group 1A & Heavy 2A Hydroxides)")
+                    .font(.subheadline.weight(.bold))
+            }
+
+            MeekerFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                ForEach(ChemRefData.strongBases, id: \.self) { base in
+                    Button {
+                        onCopy(base, base)
+                    } label: {
+                        Text(base)
+                            .font(.caption.monospaced().bold())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5.5)
+                            .background(TutorialStudioPalette.teal.opacity(0.12), in: Capsule())
+                            .foregroundStyle(TutorialStudioPalette.teal)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(TutorialStudioPalette.teal.opacity(0.25), lineWidth: 1)
+        )
+    }
+
+    private var solubilityRulesCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "testtube.2")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(MeekerTheme.cobalt)
+                Text("Aqueous Solubility Rules (25 °C)")
+                    .font(.subheadline.weight(.bold))
+            }
+
+            VStack(spacing: 8) {
+                ForEach(ChemRefData.solubilityRules) { item in
+                    let badgeColor = item.isSoluble ? MeekerTheme.sage : MeekerTheme.amber
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Text(item.isSoluble ? "Soluble" : "Insoluble")
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(badgeColor.opacity(0.15), in: Capsule())
+                                .foregroundStyle(badgeColor)
+
+                            Text(item.rule)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        HStack(alignment: .top, spacing: 6) {
+                            Text("Exceptions:")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(item.exceptions == "None" ? .secondary : MeekerTheme.coral)
+                            Text(item.exceptions)
+                                .font(.caption2)
+                                .foregroundStyle(item.exceptions == "None" ? .secondary : .primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            (item.exceptions == "None" ? Color.primary.opacity(0.04) : MeekerTheme.coral.opacity(0.08)),
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
+                    }
+                    .padding(10)
+                    .background(MeekerTheme.groupedBackground.opacity(0.85), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+                    )
+                }
+            }
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+}
+
+// MARK: - Tab 4: VSEPR Geometries (SN 2–6) & Fundamental Constants
+
+private struct ChemVseprAndConstantsTabView: View {
+    let onCopy: (String, String) -> Void
+
+    private static let stericNumbers = [2, 3, 4, 5, 6]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            vseprSection
+            constantsSection
+        }
+    }
+
+    private var vseprSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "atom")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(TutorialStudioPalette.teal)
+                Text("VSEPR Molecular Geometries (SN 2–6)")
+                    .font(.subheadline.weight(.bold))
+            }
+
+            ForEach(Self.stericNumbers, id: \.self) { sn in
+                let rows = ChemRefData.vseprGeometries.filter { $0.stericNumber == sn }
+                if let first = rows.first {
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(spacing: 6) {
+                            Text("SN \(sn)")
+                                .font(.caption2.monospacedDigit().weight(.bold))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(TutorialStudioPalette.teal, in: Capsule())
+                                .foregroundStyle(.white)
+                            Text(first.electronGeometry)
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text(first.hybridization)
+                                .font(.caption2.monospaced().weight(.bold))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(MeekerTheme.cobalt.opacity(0.13), in: Capsule())
+                                .foregroundStyle(MeekerTheme.cobalt)
+                        }
+
+                        ForEach(rows) { geom in
+                            HStack(alignment: .center, spacing: 8) {
+                                Text("\(geom.bondingPairs) BP · \(geom.lonePairs) LP")
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 68, alignment: .leading)
+
+                                VStack(alignment: .leading, spacing: 1.5) {
+                                    Text(geom.molecularGeometry)
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.primary)
+                                    Text("e.g. \(geom.example)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                Spacer(minLength: 4)
+
+                                Text(geom.bondAngle)
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3.5)
+                                    .background(MeekerTheme.amber.opacity(0.13), in: Capsule())
+                                    .foregroundStyle(MeekerTheme.amber)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 7)
+                            .background(MeekerTheme.groupedBackground.opacity(0.85), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                    }
+                    .padding(11)
+                    .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                    )
+                }
+            }
+        }
+    }
+
+    private var constantsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "number.circle.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(MeekerTheme.cobalt)
+                Text("Constants & Unit Conversions")
+                    .font(.subheadline.weight(.bold))
+                Spacer()
+                Text("Tap to copy")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(spacing: 7) {
+                ForEach(ChemRefData.constants) { entry in
+                    Button {
+                        onCopy(entry.copyValue, "\(entry.symbol) = \(entry.value)")
+                    } label: {
+                        HStack(alignment: .top, spacing: 10) {
+                            Text(entry.symbol)
+                                .font(.caption.monospaced().bold())
+                                .foregroundStyle(MeekerTheme.cobalt)
+                                .frame(minWidth: 48)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 5)
+                                .background(MeekerTheme.cobalt.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.name)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text(entry.value)
+                                    .font(.caption.monospacedDigit().weight(.bold))
+                                    .foregroundStyle(TutorialStudioPalette.teal)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text(entry.units)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Spacer(minLength: 4)
+
+                            Image(systemName: "doc.on.doc")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 4)
+                        }
+                        .padding(10)
+                        .background(MeekerTheme.groupedBackground.opacity(0.85), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
     }
 }

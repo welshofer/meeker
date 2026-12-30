@@ -6,11 +6,12 @@ import UniformTypeIdentifiers
 // MARK: - Per-Artifact Visual Identity & Formatting Helpers
 
 enum PeerArtifactPalette {
+    static let studyDeckAccent = Color(red: 0.39, green: 0.40, blue: 0.95)
     static let infographicAccent = Color(red: 0.48, green: 0.32, blue: 0.82)
     static let audioAccent = Color(red: 0.88, green: 0.50, blue: 0.12)
 
     static let orderedKinds: [PeerArtifactKind] = [
-        .whitePaper, .tutorial, .slides, .googleDoc, .googleSheet,
+        .whitePaper, .tutorial, .studyDeck, .slides, .googleDoc, .googleSheet,
         .infographic, .audio, .video, .parallaxStory
     ]
 
@@ -18,6 +19,7 @@ enum PeerArtifactPalette {
         switch kind {
         case .whitePaper: return MeekerTheme.amber
         case .tutorial: return TutorialStudioPalette.teal
+        case .studyDeck: return studyDeckAccent
         case .video: return VideoStudioCardView.videoAccent
         case .parallaxStory: return ParallaxStoryStudioCard.parallaxAccent
         case .audio: return audioAccent
@@ -42,6 +44,8 @@ enum PeerArtifactPalette {
             return [Color(red: 0.19, green: 0.14, blue: 0.10), Color(red: 0.54, green: 0.31, blue: 0.09)]
         case .tutorial:
             return [Color(red: 0.13, green: 0.22, blue: 0.26), Color(red: 0.09, green: 0.43, blue: 0.45)]
+        case .studyDeck:
+            return [Color(red: 0.14, green: 0.13, blue: 0.34), Color(red: 0.39, green: 0.40, blue: 0.95)]
         case .video:
             return [Color(red: 0.22, green: 0.08, blue: 0.13), Color(red: 0.58, green: 0.15, blue: 0.26)]
         case .parallaxStory:
@@ -62,11 +66,87 @@ enum PeerArtifactPalette {
     static func userSourceBadge(for kind: UserSourceKind) -> (label: String, icon: String, color: Color) {
         switch kind {
         case .pdf: return ("PDF", "doc.fill", MeekerTheme.coral)
+        case .pptx: return ("PPTX", "rectangle.stack.fill", Color(red: 0.85, green: 0.33, blue: 0.18))
+        case .docx: return ("DOCX", "doc.fill", MeekerTheme.cobalt)
+        case .audio: return ("Audio", "waveform.circle.fill", Color(red: 0.52, green: 0.32, blue: 0.86))
         case .youtube: return ("YouTube", "play.rectangle.fill", Color(red: 0.86, green: 0.14, blue: 0.14))
         case .url: return ("Web", "globe", MeekerTheme.cobalt)
         case .image: return ("Photo", "photo.fill", MeekerTheme.sage)
         case .text, .markdown: return ("Note", "note.text", MeekerTheme.amber)
         }
+    }
+}
+
+enum WorkspaceExternalDropSupport {
+    static let acceptedUTTypes: [UTType] = {
+        var types: [UTType] = [
+            .fileURL, .url, .pdf, .image, .audio, .mpeg4Audio, .mp3, .wav, .plainText,
+        ]
+        if let pptx = UTType(filenameExtension: "pptx") { types.append(pptx) }
+        if let docx = UTType(filenameExtension: "docx") { types.append(docx) }
+        return types
+    }()
+
+    private static let typedFileCandidates: [(utType: UTType, fallbackExt: String)] = {
+        var list: [(UTType, String)] = []
+        if let pptx = UTType(filenameExtension: "pptx") { list.append((pptx, "pptx")) }
+        if let docx = UTType(filenameExtension: "docx") { list.append((docx, "docx")) }
+        list.append(contentsOf: [
+            (.pdf, "pdf"),
+            (.mpeg4Audio, "m4a"),
+            (.mp3, "mp3"),
+            (.wav, "wav"),
+            (.audio, "m4a"),
+            (.png, "png"),
+            (.jpeg, "jpg"),
+            (.image, "jpg"),
+            (.plainText, "txt"),
+        ])
+        return list
+    }()
+
+    @MainActor
+    static func handleDrop(
+        providers: [NSItemProvider],
+        onURLs: @escaping @MainActor ([URL]) -> Void
+    ) -> Bool {
+        let handledDirect = MeekerDropReceiver.handleDrop(providers: providers, onURLs: onURLs)
+        var handledTyped = false
+        for provider in providers.prefix(4) {
+            if provider.hasItemConformingToTypeIdentifier("public.file-url")
+                || provider.hasItemConformingToTypeIdentifier("public.url") {
+                continue
+            }
+            guard let matched = typedFileCandidates.first(where: {
+                provider.hasItemConformingToTypeIdentifier($0.utType.identifier)
+            }) else {
+                continue
+            }
+            handledTyped = true
+            let suggestedName = provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallbackExt = matched.fallbackExt
+            provider.loadFileRepresentation(forTypeIdentifier: matched.utType.identifier) { tempURL, _ in
+                guard let tempURL else { return }
+                let ext = tempURL.pathExtension.isEmpty ? fallbackExt : tempURL.pathExtension
+                let stem = (suggestedName?.isEmpty == false ? suggestedName! : tempURL.deletingPathExtension().lastPathComponent)
+                    .replacingOccurrences(of: #"[^A-Za-z0-9._ -]"#, with: "_", options: .regularExpression)
+                let fileName = stem.lowercased().hasSuffix(".\(ext.lowercased())") ? stem : "\(stem).\(ext)"
+                let destURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("meeker-drop-\(UUID().uuidString.prefix(8))-\(fileName)")
+                do {
+                    if FileManager.default.fileExists(atPath: destURL.path) {
+                        try? FileManager.default.removeItem(at: destURL)
+                    }
+                    try FileManager.default.copyItem(at: tempURL, to: destURL)
+                    Task { @MainActor in
+                        onURLs([destURL])
+                    }
+                } catch {
+                    // Ignore unreadable dropped representation
+                }
+            }
+        }
+        return handledDirect || handledTyped
     }
 }
 
@@ -764,6 +844,20 @@ private enum WorkspaceReportResolver {
         let psVars = r.parallaxStoryVariants ?? []
         hasher.combine(psVars.count)
         hasher.combine(psVars.last?.id)
+        hasher.combine(r.tutorialStatus)
+        hasher.combine(r.tutorialProgress)
+        hasher.combine(r.tutorialStage)
+        let tutVars = r.tutorialVariants ?? []
+        hasher.combine(tutVars.count)
+        hasher.combine(tutVars.last?.id)
+        hasher.combine(r.studyDeckStatus)
+        hasher.combine(r.studyDeckProgress)
+        hasher.combine(r.studyDeckStage)
+        hasher.combine(r.studyDeckDueCount)
+        let deckVars = r.studyDeckVariants ?? []
+        hasher.combine(deckVars.count)
+        hasher.combine(deckVars.last?.id)
+        hasher.combine(deckVars.last?.updatedAt)
         hasher.combine(r.infographicStatus?.rawValue)
         hasher.combine(r.infographicProgress)
         hasher.combine(r.infographicStage)
@@ -808,6 +902,13 @@ private enum WorkspaceReportResolver {
         hasher.combine(item.videoVariantCount)
         hasher.combine(item.parallaxStoryStatus)
         hasher.combine(item.parallaxStoryCount)
+        hasher.combine(item.tutorialStatus)
+        hasher.combine(item.tutorialProgress)
+        hasher.combine(item.tutorialCount)
+        hasher.combine(item.studyDeckStatus)
+        hasher.combine(item.studyDeckProgress)
+        hasher.combine(item.studyDeckCount)
+        hasher.combine(item.studyDeckDueCount)
         hasher.combine(item.infographicStatus?.rawValue)
         hasher.combine(item.infographicProgress)
         hasher.combine(item.infographicVariantCount)
@@ -829,6 +930,8 @@ private enum WorkspaceReportResolver {
                 infographicReportId(for: item, in: model),
                 slidesReportId(for: item, in: model),
                 sheetReportId(for: item, in: model),
+                MeekerAppModel.briefTutorialReportId(for: item.id),
+                MeekerAppModel.briefStudyDeckReportId(for: item.id),
             ]
             var seen = Set<String>()
             for id in ids {
@@ -914,6 +1017,20 @@ private enum WorkspaceReportResolver {
                     kind: .tutorial,
                     title: "Building Tutorial",
                     stage: (stage?.isEmpty == false) ? stage! : "Verifying solutions & compiling PDF...",
+                    progress: pct
+                )
+            )
+        }
+
+        if r.isStudyDeckRunning, seenKinds.insert("study_deck").inserted {
+            let pct = max(4, min(99, r.studyDeckProgress ?? 10))
+            let stage = r.studyDeckStage?.trimmingCharacters(in: .whitespacesAndNewlines)
+            jobs.append(
+                WorkspaceRunningJob(
+                    id: "\(reportId)-studydeck",
+                    kind: .studyDeck,
+                    title: "Building Study Deck",
+                    stage: (stage?.isEmpty == false) ? stage! : "Crafting spaced-repetition flashcards & quizzes...",
                     progress: pct
                 )
             )
@@ -1103,6 +1220,8 @@ private enum WorkspaceReportResolver {
                 infographicReportId(for: item, in: model),
                 slidesReportId(for: item, in: model),
                 sheetReportId(for: item, in: model),
+                MeekerAppModel.briefTutorialReportId(for: item.id),
+                MeekerAppModel.briefStudyDeckReportId(for: item.id),
             ]
             var seenIds = Set<String>()
             for id in candidateIds {
@@ -1121,6 +1240,9 @@ private enum WorkspaceReportResolver {
         }
         if item.isGeneratingTutorial, seenKinds.insert("tutorial").inserted {
             jobs.append(WorkspaceRunningJob(id: "\(item.id)-tut", kind: .tutorial, title: "Building Tutorial", stage: "Verifying steps & compiling PDF...", progress: max(4, min(99, item.tutorialProgress ?? 12))))
+        }
+        if item.isGeneratingStudyDeck, seenKinds.insert("study_deck").inserted {
+            jobs.append(WorkspaceRunningJob(id: "\(item.id)-deck", kind: .studyDeck, title: "Building Study Deck", stage: "Crafting spaced-repetition flashcards & quizzes...", progress: max(4, min(99, item.studyDeckProgress ?? 12))))
         }
         if item.isGeneratingInfographic, seenKinds.insert("infographic").inserted {
             jobs.append(WorkspaceRunningJob(id: "\(item.id)-inf", kind: .infographic, title: "Designing 4K Poster", stage: "Rendering 4K Nano Banana infographic...", progress: max(4, min(99, item.infographicProgress ?? 10))))
@@ -1356,6 +1478,33 @@ private enum WorkspaceReportResolver {
     }
 
     @inline(never)
+    static func resolveStudyDeckPresentation(
+        for artifact: UnifiedArtifactDescriptor,
+        in model: MeekerAppModel
+    ) -> StudyDeckPresentation {
+        let report = model.whitePaperReports[artifact.reportId]
+        let variants = report?.studyDeckVariants ?? []
+        let matched: StudyDeckVariant? = {
+            if let exact = variants.first(where: { $0.id == artifact.variantId }) {
+                return exact
+            }
+            if let activeId = report?.studyDeckActiveVariantId,
+               let active = variants.first(where: { $0.id == activeId }) {
+                return active
+            }
+            return variants.last
+        }()
+        let resolvedVariantId = matched?.id ?? (artifact.variantId == "deck-main" ? nil : artifact.variantId)
+        let rawTitle = matched?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedTitle = !rawTitle.isEmpty ? rawTitle : artifact.title
+        return StudyDeckPresentation(
+            reportId: artifact.reportId,
+            variantId: resolvedVariantId,
+            title: resolvedTitle
+        )
+    }
+
+    @inline(never)
     static func resolveAudioPlayerMeta(
         for item: ActionItem,
         preferredReportId: String?,
@@ -1454,6 +1603,8 @@ private enum WorkspaceReportResolver {
             return await model.loadParallaxStoryThumbnail(reportId: reportId, assetId: trimmedAsset)
         case .tutorial:
             return await model.loadTutorialThumbnail(reportId: reportId, assetId: trimmedAsset)
+        case .studyDeck:
+            return await model.loadStudyDeckThumbnail(reportId: reportId, assetId: trimmedAsset)
         case .infographic:
             let cacheKey = MeekerAppModel.infographicCacheKey(reportId: reportId, assetId: trimmedAsset)
             let data: Data?
@@ -1516,6 +1667,7 @@ struct ProjectWorkspaceSheet: View {
     @State private var videoRefinePresentation: VideoRefinePresentation?
     @State private var parallaxPresentation: ParallaxPlayerPresentation?
     @State private var tutorialPresentation: TutorialPlayerPresentation?
+    @State private var studyDeckPresentation: StudyDeckPresentation?
     @State private var infographicLightboxPresentation: InfographicLightboxPresentation?
     @State private var audioPlayerPresentation: AudioPlayerPresentation?
     @State private var showImportSourceSheet = false
@@ -1545,11 +1697,13 @@ struct ProjectWorkspaceSheet: View {
         let wpPhase = current.isWhitePaperGenerating ? "run" : (current.hasCompletedWhitePaper ? "done" : "none")
         let vidPhase = current.isGeneratingVideo ? "run" : (current.hasCompletedVideo ? "done" : "none")
         let psPhase = current.isGeneratingParallaxStory ? "run" : (current.hasCompletedParallaxStory ? "done" : "none")
+        let tutPhase = current.isGeneratingTutorial ? "run" : (current.hasCompletedTutorial ? "done" : "none")
+        let deckPhase = current.isGeneratingStudyDeck ? "run" : (current.hasCompletedStudyDeck ? "done" : "none")
         let infPhase = current.isGeneratingInfographic ? "run" : (current.hasCompletedInfographic ? "done" : "none")
         let slPhase = current.isGeneratingGoogleSlides ? "run" : (current.hasCompletedGoogleSlides ? "done" : "none")
         let shPhase = current.isGeneratingGoogleSheet ? "run" : (current.hasCompletedGoogleSheet ? "done" : "none")
         let audPhase = current.isGeneratingFullAudio ? "run" : (current.hasCompletedFullAudio ? "done" : "none")
-        return "\(current.id)|\(current.whitePaperId ?? "")|\(wpPhase)|\(vidPhase)|\(psPhase)|\(infPhase)|\(slPhase)|\(shPhase)|\(audPhase)"
+        return "\(current.id)|\(current.whitePaperId ?? "")|\(wpPhase)|\(vidPhase)|\(psPhase)|\(tutPhase)|\(deckPhase)|\(infPhase)|\(slPhase)|\(shPhase)|\(audPhase)"
     }
 
     @inline(never)
@@ -1569,6 +1723,7 @@ struct ProjectWorkspaceSheet: View {
             || videoPlayerPresentation != nil
             || parallaxPresentation != nil
             || tutorialPresentation != nil
+            || studyDeckPresentation != nil
             || infographicLightboxPresentation != nil
             || pendingDeleteArtifact != nil
             || confirmWeb
@@ -1784,9 +1939,9 @@ struct ProjectWorkspaceSheet: View {
                     }
                 }
             }
-            .onDrop(of: [.fileURL, .url], isTargeted: $isDropTargeted) { providers in
+            .onDrop(of: WorkspaceExternalDropSupport.acceptedUTTypes, isTargeted: $isDropTargeted) { providers in
                 let targetItem = liveItem
-                return MeekerDropReceiver.handleDrop(providers: providers) { urls in
+                return WorkspaceExternalDropSupport.handleDrop(providers: providers) { urls in
                     Task { await appModel?.importExternalFileURLs(urls, into: targetItem) }
                 }
             }
@@ -1849,6 +2004,7 @@ struct ProjectWorkspaceSheet: View {
                     videoPlayerArtifact: $videoPlayerArtifact,
                     parallaxPresentation: $parallaxPresentation,
                     tutorialPresentation: $tutorialPresentation,
+                    studyDeckPresentation: $studyDeckPresentation,
                     parallaxPlayerShareURL: $parallaxPlayerShareURL,
                     infographicLightboxPresentation: $infographicLightboxPresentation,
                     onPresentCreator: { kind in presentArtifactCreator(initialKind: kind) },
@@ -2247,6 +2403,13 @@ struct ProjectWorkspaceSheet: View {
                     }
                 }
             }
+
+        case .studyDeck:
+            guard let appModel else { return }
+            studyDeckPresentation = WorkspaceReportResolver.resolveStudyDeckPresentation(
+                for: artifact,
+                in: appModel
+            )
 
         case .audio:
             openAudioPlayer(preferredReportId: artifact.reportId)
@@ -2683,6 +2846,7 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
     @Binding var videoPlayerArtifact: UnifiedArtifactDescriptor?
     @Binding var parallaxPresentation: ParallaxPlayerPresentation?
     @Binding var tutorialPresentation: TutorialPlayerPresentation?
+    @Binding var studyDeckPresentation: StudyDeckPresentation?
     @Binding var parallaxPlayerShareURL: URL?
     @Binding var infographicLightboxPresentation: InfographicLightboxPresentation?
     private enum InfographicFollowUp: Equatable, Sendable {
@@ -2757,6 +2921,17 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
                     .environment(appModel)
                 }
             }
+            .sheet(item: $studyDeckPresentation) { presentation in
+                if let appModel {
+                    StudyDeckPlayerSheet(
+                        reportId: presentation.reportId,
+                        variantId: presentation.variantId,
+                        initialTitle: presentation.title
+                    )
+                    .environment(appModel)
+                    .macSpaciousSheetSizing()
+                }
+            }
             .fullScreenCover(item: $infographicLightboxPresentation, onDismiss: {
                 if pendingInfographicFollowUp.consume() == .renderAnotherStyle {
                     onPresentCreator(.infographic)
@@ -2797,6 +2972,7 @@ extension PeerArtifactKind {
         switch self {
         case .whitePaper: "White paper"
         case .tutorial: "Tutorial"
+        case .studyDeck: "Study Deck"
         case .slides: "Slides"
         case .googleDoc: "Document"
         case .googleSheet: "Spreadsheet"
@@ -2811,6 +2987,7 @@ extension PeerArtifactKind {
         switch self {
         case .whitePaper: "Illustrated report with citations and PDF export"
         case .tutorial: "Step-by-step worked solutions, exact graphs and coaching PDF"
+        case .studyDeck: "Spaced-repetition flashcards, cloze & active-recall quiz deck"
         case .slides: "Google Slides deck with speaker notes"
         case .googleDoc: "Editable document in Google Docs"
         case .googleSheet: "Workbook with formulas in Google Sheets"
@@ -3859,6 +4036,7 @@ private struct WorkspaceArtifactsTabView: View {
         if item.infographicStatus == .failed { failed.append(.infographic) }
         if item.parallaxStoryStatus == "failed" { failed.append(.parallaxStory) }
         if item.tutorialStatus == "failed" { failed.append(.tutorial) }
+        if item.studyDeckStatus == "failed" { failed.append(.studyDeck) }
         if item.fullAudioStatus == .failed { failed.append(.audio) }
         return failed.filter { kind in !snapshot.runningJobs.contains { $0.kind == kind } }
     }
@@ -3967,7 +4145,7 @@ private struct WorkspaceArtifactsTabView: View {
                     ContentUnavailableView {
                         Label("No artifacts yet", systemImage: "rectangle.stack")
                     } description: {
-                        Text("Generate a white paper, slides, spreadsheet, infographic, audio, video or story in Studio. Everything created for this project appears here.")
+                        Text("Generate a white paper, tutorial, study deck, slides, spreadsheet, infographic, audio, video or story in Studio. Everything created for this project appears here.")
                     } actions: {
                         Button("Open Studio", action: onOpenStudio)
                             .buttonStyle(.borderedProminent)

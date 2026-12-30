@@ -12,6 +12,8 @@ struct LiveCompanionSheet: View {
     @Bindable var model: MeekerAppModel
     var tutorialContext: LiveTutorialContext? = nil
     var initialAutoStartCamera: Bool = false
+    var drillMode: TutorialDrillMode = .socratic
+    var protocolStandard: String? = nil
 
     @State private var engine = LiveCompanionEngine()
     @State private var camera = LiveCameraCaptureBridge()
@@ -25,6 +27,10 @@ struct LiveCompanionSheet: View {
     @State private var preparingConnection = true
     @State private var connectTask: Task<Void, Never>?
     @State private var closedByAccountBoundary = false
+    @State private var activeDrillMode: TutorialDrillMode = .socratic
+    @State private var activeProtocolStandard: String? = nil
+    @State private var pendingCheckoffPrompt: String? = nil
+    @State private var isCheckoffRubricExpanded = true
 
     private var needsReconnectCTA: Bool {
         switch engine.state {
@@ -53,7 +59,11 @@ struct LiveCompanionSheet: View {
             .frame(maxWidth: fixtureWidth ?? .infinity)
             #endif
             .background(MeekerTheme.canvas.ignoresSafeArea())
-            .navigationTitle(tutorialContext != nil ? "Live Socratic Tutor" : (hasConversation ? "Live conversation" : "Talk live"))
+            .navigationTitle(
+                (model.liveCheckoffSession != nil || activeDrillMode == .scenarioCheckoff)
+                    ? "Skills Checkoff"
+                    : (tutorialContext != nil ? "Live Socratic Tutor" : (hasConversation ? "Live conversation" : "Talk live"))
+            )
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 #if DEBUG
@@ -82,6 +92,10 @@ struct LiveCompanionSheet: View {
                 if state == .connected {
                     reconnected = connectedOnce
                     connectedOnce = true
+                    if let queued = pendingCheckoffPrompt {
+                        pendingCheckoffPrompt = nil
+                        engine.sendTextNudge(queued)
+                    }
                 } else {
                     reconnected = false
                 }
@@ -143,6 +157,15 @@ struct LiveCompanionSheet: View {
                 #endif
                 let modelRef = model
                 let engineRef = engine
+                activeDrillMode = drillMode
+                activeProtocolStandard = protocolStandard
+                model.resetLiveCheckoffSession()
+                if drillMode == .scenarioCheckoff {
+                    let std = protocolStandard?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let stdClause = (std?.isEmpty == false) ? " using \(std!) standards" : ""
+                    let topicClause = tutorialContext.map { " focused on \($0.tutorialTitle)" } ?? ""
+                    pendingCheckoffPrompt = "Start a Practical Skills Scenario Checkoff drill right now\(topicClause)\(stdClause). Call start_scenario_drill with the ordered mandatory rubric steps and present the scenario vignette without giving away steps."
+                }
                 engine.onActionUpsert = { [weak modelRef] item in
                     modelRef?.applyLiveActionUpsert(item)
                 }
@@ -151,6 +174,9 @@ struct LiveCompanionSheet: View {
                 }
                 engine.onSessionSaveFailed = { [weak modelRef] in
                     modelRef?.showToast("Couldn’t save the last part of this conversation to Memory.")
+                }
+                engine.onCheckoffProgress = { [weak modelRef] session in
+                    modelRef?.applyLiveCheckoffSession(session)
                 }
                 engine.onDeviceToolRequest = { [weak modelRef] tool, args in
                     guard let modelRef, modelRef.preferences.syncAppleReminders else {
@@ -189,6 +215,7 @@ struct LiveCompanionSheet: View {
                 camera.stop()
                 camera.tearDownObservers()
                 engine.stop()
+                model.resetLiveCheckoffSession()
                 if !closedByAccountBoundary {
                     model.handleLiveSessionClosed(liveActions: actionsSnapshot, hadConversation: hadTurns)
                 }
@@ -200,11 +227,13 @@ struct LiveCompanionSheet: View {
                 engine.onActionUpsert = nil
                 engine.onSessionSaved = nil
                 engine.onSessionSaveFailed = nil
+                engine.onCheckoffProgress = nil
                 engine.onDeviceToolRequest = nil
                 camera.onJPEGFrame = nil
                 camera.stop()
                 camera.tearDownObservers()
                 engine.stop()
+                model.resetLiveCheckoffSession()
                 dismiss()
             }
         }
@@ -280,6 +309,30 @@ struct LiveCompanionSheet: View {
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Button {
+                        toggleScenarioCheckoffMode(protocolStandard: activeProtocolStandard)
+                    } label: {
+                        Label(
+                            activeDrillMode == .scenarioCheckoff ? "Checkoff On" : "Checkoff",
+                            systemImage: "checklist.checked"
+                        )
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            activeDrillMode == .scenarioCheckoff
+                                ? Color(red: 0.78, green: 0.22, blue: 0.34)
+                                : Color(red: 0.78, green: 0.22, blue: 0.34).opacity(0.14),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(
+                            activeDrillMode == .scenarioCheckoff
+                                ? .white
+                                : Color(red: 0.78, green: 0.22, blue: 0.34)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(activeDrillMode == .scenarioCheckoff ? "Switch back to Socratic Tutor" : "Switch to Scenario Checkoff drill")
+                    Button {
                         MeekerHaptics.lightTap()
                         engine.sendTextNudge("Let's move to the next problem in this tutorial.")
                     } label: {
@@ -343,11 +396,138 @@ struct LiveCompanionSheet: View {
         }
     }
 
+    @ViewBuilder
+    private var checkoffRubricOrQuickLaunch: some View {
+        if let session = model.liveCheckoffSession {
+            LiveCheckoffRubricBanner(
+                session: session,
+                isExpanded: $isCheckoffRubricExpanded,
+                onNewScenario: {
+                    launchScenarioCheckoff(
+                        protocolStandard: session.protocolStandard ?? activeProtocolStandard,
+                        prompt: "Start a brand-new Practical Skills Checkoff scenario\(session.protocolStandard.map { " (\($0))" } ?? "") with a fresh rubric via start_scenario_drill."
+                    )
+                },
+                onDismissRubric: {
+                    MeekerHaptics.lightTap()
+                    model.resetLiveCheckoffSession()
+                    activeDrillMode = .socratic
+                }
+            )
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    Button {
+                        toggleScenarioCheckoffMode(protocolStandard: activeProtocolStandard)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "checklist.checked")
+                                .font(.caption2.weight(.bold))
+                            Text(activeDrillMode == .scenarioCheckoff ? "Scenario Checkoff Active" : "Scenario Checkoff")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            activeDrillMode == .scenarioCheckoff
+                                ? Color(red: 0.78, green: 0.22, blue: 0.34)
+                                : Color(red: 0.78, green: 0.22, blue: 0.34).opacity(0.12),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(
+                            activeDrillMode == .scenarioCheckoff
+                                ? .white
+                                : Color(red: 0.78, green: 0.22, blue: 0.34)
+                        )
+                        .overlay(
+                            Capsule()
+                                .stroke(Color(red: 0.78, green: 0.22, blue: 0.34).opacity(0.28), lineWidth: 0.8)
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        launchScenarioCheckoff(
+                            protocolStandard: "AHA BLS",
+                            prompt: "Run a KINES 303 AHA BLS / CPR practical skills checkoff drill now. Call start_scenario_drill with the ordered AHA BLS rubric (marking scene safety, BSI/PPE, EMS/AED activation, and high-quality compressions as critical), present the patient vignette, and score each step silently as I respond."
+                        )
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "cross.case.fill")
+                                .font(.caption2.weight(.bold))
+                            Text("KINES 303 BLS")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(MeekerTheme.coral.opacity(0.12), in: Capsule())
+                        .foregroundStyle(MeekerTheme.coral)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        launchScenarioCheckoff(
+                            protocolStandard: "CHEM 110",
+                            prompt: "Run a rapid-fire CHEM 110 oral practical checkoff drill (stoichiometry, polyatomic ions, nomenclature, and lab safety). Call start_scenario_drill with an ordered 5-step rubric and quiz me step by step."
+                        )
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "flask.fill")
+                                .font(.caption2.weight(.bold))
+                            Text("CHEM 110 Oral")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color(red: 0.39, green: 0.40, blue: 0.95).opacity(0.12), in: Capsule())
+                        .foregroundStyle(Color(red: 0.39, green: 0.40, blue: 0.95))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.vertical, 1)
+            }
+        }
+    }
+
+    private func toggleScenarioCheckoffMode(protocolStandard: String?) {
+        MeekerHaptics.lightTap()
+        if activeDrillMode == .scenarioCheckoff {
+            activeDrillMode = .socratic
+            pendingCheckoffPrompt = nil
+            model.resetLiveCheckoffSession()
+            if engine.state == .connected {
+                engine.sendTextNudge("Switch back from Scenario Checkoff to guided Socratic tutoring.")
+            }
+        } else {
+            let std = protocolStandard?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stdClause = (std?.isEmpty == false) ? " using \(std!) standards" : ""
+            let topicClause = tutorialContext.map { " on \($0.tutorialTitle)" } ?? ""
+            launchScenarioCheckoff(
+                protocolStandard: std,
+                prompt: "Switch into Practical Skills Scenario Checkoff mode\(topicClause)\(stdClause). Call start_scenario_drill with the ordered mandatory rubric steps and present a realistic scenario vignette without giving away skipped steps."
+            )
+        }
+    }
+
+    private func launchScenarioCheckoff(protocolStandard: String?, prompt: String) {
+        MeekerHaptics.actionApproved()
+        activeDrillMode = .scenarioCheckoff
+        activeProtocolStandard = protocolStandard
+        isCheckoffRubricExpanded = true
+        if engine.state == .connected {
+            pendingCheckoffPrompt = nil
+            engine.sendTextNudge(prompt)
+        } else {
+            pendingCheckoffPrompt = prompt
+        }
+    }
+
     private func portrait(height: CGFloat) -> some View {
         VStack(spacing: 10) {
             if height > 310 { voiceMenu }
             connectionStatus
             tutorialFocusBanner
+            checkoffRubricOrQuickLaunch
             GeometryReader { available in
                 let room = available.size.height
                 VStack(spacing: 10) {
@@ -390,6 +570,7 @@ struct LiveCompanionSheet: View {
                         voiceMenu
                         connectionStatus
                         tutorialFocusBanner
+                        checkoffRubricOrQuickLaunch
                         if showingCamera {
                             liveCameraPreviewSection(height: max(112, height * (compact ? 0.45 : 0.54)))
                         } else {
@@ -757,6 +938,8 @@ struct LiveCompanionSheet: View {
                 deviceReminderLists: remSnapshot.lists,
                 defaultReminderListName: remSnapshot.defaultListName,
                 tutorialContext: tutorialContext,
+                tutorialDrillMode: activeDrillMode,
+                tutorialProtocolStandard: activeProtocolStandard,
                 preserveTurns: preserveTurns
             )
         }
@@ -874,5 +1057,234 @@ private struct LiveDockControlButton: View {
         .buttonStyle(.plain)
         .hoverEffect(.highlight)
         .accessibilityLabel(label)
+    }
+}
+
+/// High-contrast Practical Skills Checkoff Rubric Banner rendered live during Scenario Checkoff drills.
+private struct LiveCheckoffRubricBanner: View {
+    let session: LiveCheckoffSession
+    @Binding var isExpanded: Bool
+    let onNewScenario: () -> Void
+    let onDismissRubric: () -> Void
+
+    private var passedCount: Int {
+        session.steps.filter { $0.status.lowercased() == "passed" }.count
+    }
+
+    private var scoredCount: Int {
+        session.steps.filter { $0.status.lowercased() != "pending" }.count
+    }
+
+    private var hasMissedCritical: Bool {
+        session.steps.contains { $0.critical == true && $0.status.lowercased() == "missed" }
+    }
+
+    private var displayScorePercent: Int {
+        if let explicit = session.scorePercent {
+            return max(0, min(100, explicit))
+        }
+        guard !session.steps.isEmpty else { return 0 }
+        return Int((Double(passedCount) / Double(session.steps.count) * 100.0).rounded())
+    }
+
+    private var scoreTint: Color {
+        if scoredCount == 0 && session.completed != true {
+            return Color(red: 0.39, green: 0.40, blue: 0.95)
+        }
+        if hasMissedCritical || displayScorePercent < 60 {
+            return .red
+        }
+        if displayScorePercent < 80 {
+            return .orange
+        }
+        return .green
+    }
+
+    private var borderTint: Color {
+        if session.completed == true {
+            return hasMissedCritical ? Color.red.opacity(0.45) : Color.green.opacity(0.45)
+        }
+        return Color(red: 0.78, green: 0.22, blue: 0.34).opacity(0.38)
+    }
+
+    private func stepVisuals(for status: String) -> (icon: String, color: Color, label: String) {
+        switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "passed":
+            return ("checkmark.circle.fill", .green, "Passed")
+        case "missed":
+            return ("xmark.octagon.fill", .red, "Missed")
+        case "out_of_order":
+            return ("arrow.triangle.2.circlepath", .orange, "Out of order")
+        default:
+            return ("circle", .secondary, "Pending")
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: session.completed == true ? "checkmark.shield.fill" : "checklist.checked")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(scoreTint)
+                    .frame(width: 28, height: 28)
+                    .background(scoreTint.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(session.scenarioTitle)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                    }
+
+                    HStack(spacing: 6) {
+                        if let std = session.protocolStandard?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !std.isEmpty {
+                            Text(std)
+                                .font(.caption2.weight(.heavy))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color(red: 0.78, green: 0.22, blue: 0.34).opacity(0.16), in: Capsule())
+                                .foregroundStyle(Color(red: 0.78, green: 0.22, blue: 0.34))
+                        }
+
+                        if session.completed == true {
+                            Text(hasMissedCritical ? "CRITICAL MISS" : "COMPLETE")
+                                .font(.caption2.weight(.heavy))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background((hasMissedCritical ? Color.red : Color.green).opacity(0.16), in: Capsule())
+                                .foregroundStyle(hasMissedCritical ? .red : .green)
+                        } else {
+                            Text("\(scoredCount)/\(session.steps.count) checked")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Text("\(displayScorePercent)%")
+                        .font(.caption.monospacedDigit().weight(.heavy))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(scoreTint.opacity(0.16), in: Capsule())
+                        .foregroundStyle(scoreTint)
+
+                    Button {
+                        MeekerHaptics.lightTap()
+                        withAnimation(.snappy(duration: 0.2)) {
+                            isExpanded.toggle()
+                        }
+                    } label: {
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 26, height: 26)
+                            .background(Color.primary.opacity(0.06), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isExpanded ? "Collapse checkoff rubric" : "Expand checkoff rubric")
+                }
+            }
+
+            if isExpanded {
+                if let profile = session.patientProfile?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !profile.isEmpty {
+                    Text(profile)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                if !session.steps.isEmpty {
+                    ProgressView(value: Double(passedCount), total: Double(max(1, session.steps.count)))
+                        .tint(scoreTint)
+
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(session.steps.enumerated()), id: \.element.id) { index, step in
+                                let visuals = stepVisuals(for: step.status)
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: visuals.icon)
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(visuals.color)
+                                        .frame(width: 16, alignment: .center)
+                                        .padding(.top, 1)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                            Text("\(index + 1). \(step.label)")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(step.status.lowercased() == "missed" ? .red : .primary)
+                                                .fixedSize(horizontal: false, vertical: true)
+
+                                            if step.critical == true {
+                                                Text("CRITICAL")
+                                                    .font(.system(size: 9, weight: .black))
+                                                    .tracking(0.4)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1.5)
+                                                    .background(Color.red.opacity(0.16), in: Capsule())
+                                                    .foregroundStyle(.red)
+                                            }
+                                        }
+
+                                        if let note = step.note?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                           !note.isEmpty {
+                                            Text(note)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
+                                    }
+
+                                    Spacer(minLength: 0)
+                                }
+                                .accessibilityElement(children: .combine)
+                                .accessibilityLabel("Step \(index + 1), \(step.label)\(step.critical == true ? ", critical" : ""), \(visuals.label)")
+                            }
+                        }
+                    }
+                    .frame(maxHeight: session.steps.count > 4 ? 172 : nil)
+                }
+
+                if session.completed == true {
+                    HStack(spacing: 8) {
+                        Button(action: onNewScenario) {
+                            Label("New Scenario", systemImage: "arrow.clockwise")
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color(red: 0.78, green: 0.22, blue: 0.34), in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button(action: onDismissRubric) {
+                            Text("Clear Rubric")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.primary.opacity(0.07), in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+                    }
+                    .padding(.top, 2)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(borderTint, lineWidth: 1.2)
+        )
     }
 }

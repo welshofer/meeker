@@ -83,9 +83,20 @@ import {
   renderPlotToPgfplotsTex,
   renderPlotToSvg,
   splitWideMultiPartLatex,
+  type TutorialLewisVseprSpec,
+  type TutorialOrbitalDiagramSpec,
   type TutorialPalette,
   type TutorialPlotSpec,
+  type TutorialPolarCurve,
+  type TutorialProtocolFlowSpec,
+  type TutorialReactionEnergySpec,
+  type TutorialTrainTrackSpec,
 } from "./tutorial-math";
+import {
+  buildChemistryVerifierPreamblePython,
+  renderChemistryReferenceHtml,
+  renderChemistryReferenceTex,
+} from "./chemistry-reference";
 import { gdriveCreateFolder, gdriveUploadBinaryFile } from "./workspace-tools";
 import { ensureWavBuffer, extractPcmFromWav, synthesizeSpeechWav } from "./tts";
 import { scrubForSpokenAudio } from "./whitepaper-extras";
@@ -145,6 +156,39 @@ export interface TutorialConceptDiagramSpec {
 
 export type TutorialDiagramAssetMap = Map<string, { fileName: string; data: Buffer; mimeType: string }>;
 
+export interface TutorialFilmDossier {
+  title: string;
+  director?: string;
+  year?: string;
+  movement?: string;
+  historicalContext?: string;
+  keyThemes?: string[];
+}
+
+export interface TutorialProofStep {
+  statementLatex: string;
+  justification: string;
+}
+
+export interface TutorialCheckoffStep {
+  stepNumber: number;
+  action: string;
+  criticalThreshold?: string;
+  critical?: boolean;
+}
+
+export interface TutorialShotLogEntry {
+  timestamp?: string;
+  framing?: string;
+  lightingSound?: string;
+  meaning: string;
+}
+
+export interface TutorialComparativeMatrix {
+  headers: string[];
+  rows: string[][];
+}
+
 export interface TutorialProblem {
   id: string;
   numberLabel: string;
@@ -164,6 +208,10 @@ export interface TutorialProblem {
   plots?: TutorialPlotSpec[];
   diagram?: TutorialConceptDiagramSpec;
   table?: TutorialTable;
+  proofSteps?: TutorialProofStep[];
+  checkoffSteps?: TutorialCheckoffStep[];
+  shotLog?: TutorialShotLogEntry[];
+  comparativeMatrix?: TutorialComparativeMatrix;
   unreadableWarning?: string;
 }
 
@@ -180,6 +228,8 @@ export interface TutorialGuide {
   coachingMode: TutorialCoachingMode;
   scopeSummary: string;
   sourceLedgerNotes: string[];
+  protocolStandard?: string;
+  filmDossier?: TutorialFilmDossier;
   vocabulary: TutorialVocabItem[];
   toolkit: TutorialToolkitItem[];
   problems: TutorialProblem[];
@@ -207,6 +257,8 @@ interface SourceLedger {
   assignmentSubtitle: string;
   scopeSummary: string;
   sourceNotes: string[];
+  protocolStandard?: string;
+  filmDossier?: TutorialFilmDossier;
   problems: SourceLedgerProblem[];
 }
 
@@ -223,16 +275,49 @@ export function briefTutorialReportIdForItem(actionItemId: string): string {
   return `wp_tut_${safeSeg(actionItemId, "item")}`.slice(0, 64);
 }
 
+const CONCRETE_TUTORIAL_SUBJECTS: ReadonlyArray<Exclude<TutorialSubject, "auto">> = [
+  "math",
+  "chemistry",
+  "stem",
+  "coding",
+  "emergency_care",
+  "film_media",
+  "humanities",
+];
+
+function isConcreteTutorialSubject(raw: string): raw is Exclude<TutorialSubject, "auto"> {
+  return (CONCRETE_TUTORIAL_SUBJECTS as readonly string[]).includes(raw);
+}
+
 export function normalizeTutorialSubject(raw?: string | null): TutorialSubject {
   const clean = String(raw || "").trim().toLowerCase();
   if (clean === "math" || clean === "mathematics" || clean === "algebra" || clean === "calculus" || clean === "trigonometry") {
     return "math";
   }
-  if (clean === "stem" || clean === "physics" || clean === "chemistry" || clean === "biology" || clean === "economics") {
+  if (clean === "chemistry" || clean === "chem" || clean === "general_chemistry" || clean === "organic_chemistry") {
+    return "chemistry";
+  }
+  if (clean === "stem" || clean === "physics" || clean === "biology" || clean === "economics") {
     return "stem";
   }
   if (clean === "coding" || clean === "cs" || clean === "programming" || clean === "computer_science") {
     return "coding";
+  }
+  if (
+    clean === "emergency_care"
+    || clean === "first_aid"
+    || clean === "cpr"
+    || clean === "bls"
+    || clean === "aed"
+    || clean === "kines"
+    || clean === "kinesiology"
+    || clean === "nursing"
+    || clean === "emt"
+  ) {
+    return "emergency_care";
+  }
+  if (clean === "film_media" || clean === "film" || clean === "cinema" || clean === "media" || clean === "german_film") {
+    return "film_media";
   }
   if (clean === "humanities" || clean === "history" || clean === "literature" || clean === "writing" || clean === "english") {
     return "humanities";
@@ -332,8 +417,11 @@ function cleanMultiline(raw: unknown, maxLen: number): string {
 function subjectDisplayLabel(subject: Exclude<TutorialSubject, "auto">): string {
   switch (subject) {
     case "math": return "Mathematics";
+    case "chemistry": return "Chemistry";
     case "stem": return "STEM & Quantitative";
     case "coding": return "Computer Science & Coding";
+    case "emergency_care": return "Emergency Care & Protocols";
+    case "film_media": return "Film & Media Analysis";
     case "humanities": return "Humanities & Analytical Study";
   }
 }
@@ -350,6 +438,42 @@ function subjectCopyLabels(subject: Exclude<TutorialSubject, "auto">): {
   methodHeadingTex: string;
 } {
   switch (subject) {
+    case "chemistry":
+      return {
+        answerBoxTitle: "Verified Answer, Units & Sig Figs",
+        answerBoxTitleTex: "Verified Answer, Units \\& Sig Figs",
+        entrySyntaxLabel: "Homework entry syntax:",
+        quickKeyTitle: "Quick Answer Key",
+        quickKeyCol1: "Problem",
+        quickKeyCol2: "Exact Answer",
+        quickKeyCol3: "Plain-Text Entry",
+        methodHeading: "Chemical Principle & Strategy",
+        methodHeadingTex: "Chemical Principle \\& Strategy",
+      };
+    case "emergency_care":
+      return {
+        answerBoxTitle: "Verified Protocol & Critical Numbers",
+        answerBoxTitleTex: "Verified Protocol \\& Critical Numbers",
+        entrySyntaxLabel: "Protocol standard / key ratio:",
+        quickKeyTitle: "Quick Protocol & Threshold Key",
+        quickKeyCol1: "Scenario",
+        quickKeyCol2: "Required Action",
+        quickKeyCol3: "Critical Numbers",
+        methodHeading: "Primary Assessment & Decision Sequence",
+        methodHeadingTex: "Primary Assessment \\& Decision Sequence",
+      };
+    case "film_media":
+      return {
+        answerBoxTitle: "Analytical Thesis & Cinematic Evidence",
+        answerBoxTitleTex: "Analytical Thesis \\& Cinematic Evidence",
+        entrySyntaxLabel: "Key motif / German term:",
+        quickKeyTitle: "Film & Scene Study Key",
+        quickKeyCol1: "Prompt",
+        quickKeyCol2: "Core Argument",
+        quickKeyCol3: "Technique / Context",
+        methodHeading: "Formal & Historical Lens",
+        methodHeadingTex: "Formal \\& Historical Lens",
+      };
     case "coding":
       return {
         answerBoxTitle: "Verified Solution & Complexity",
@@ -623,9 +747,104 @@ function formatHeroTitleTex(rawTitle: string): { sizeCmd: string; tex: string } 
   return { sizeCmd, tex: escapePlainTexText(title) };
 }
 
+function readBalancedBraceGroup(input: string, openIdx: number): { content: string; endIdx: number } | null {
+  if (input[openIdx] !== "{") return null;
+  let depth = 1;
+  let i = openIdx + 1;
+  while (i < input.length && depth > 0) {
+    if (input[i] === "\\" && i + 1 < input.length) {
+      i += 2;
+      continue;
+    }
+    if (input[i] === "{") depth++;
+    else if (input[i] === "}") depth--;
+    i++;
+  }
+  if (depth !== 0) return null;
+  return { content: input.slice(openIdx + 1, i - 1), endIdx: i };
+}
+
+function sanitizeChemSiFragment(raw: string): string {
+  return String(raw || "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ")
+    .replace(DISALLOWED_TEX_MATH_CMD_RE, "")
+    .trim();
+}
+
 /**
- * Escapes mixed prose containing inline/display LaTeX ($...$, $$...$$, \(...\), \[...\]) and
- * lightweight markdown (**bold**, *italic*, `code`) into strictly injection-safe XeLaTeX.
+ * Escapes plain text for XeLaTeX while cleanly preserving `\ce{...}`, `\si{...}`, and
+ * `\qty{...}{...}` chemistry/SI macros without double-escaping their backslashes.
+ */
+function escapePlainTexPreservingChemSi(
+  raw: string,
+  opts?: { plainFallbackMath?: boolean; convertNewlines?: boolean },
+): string {
+  const input = String(raw || "");
+  if (!input) return "";
+  const escapeChunk = (chunk: string): string => {
+    const escaped = escapePlainTexText(chunk);
+    return opts?.convertNewlines
+      ? escaped.replace(/\n{2,}/g, "\n\n").replace(/\n/g, "\\\\\n")
+      : escaped;
+  };
+  if (!input.includes("\\ce{") && !input.includes("\\si{") && !input.includes("\\qty{")) {
+    return escapeChunk(input);
+  }
+
+  let out = "";
+  let lastIdx = 0;
+  let i = 0;
+  while (i < input.length) {
+    if (input[i] === "\\" && (i === 0 || input[i - 1] !== "\\")) {
+      if (input.startsWith("\\ce{", i) || input.startsWith("\\si{", i)) {
+        const cmd = input.slice(i + 1, i + 3); // "ce" | "si"
+        const grp = readBalancedBraceGroup(input, i + 3);
+        if (grp) {
+          if (i > lastIdx) out += escapeChunk(input.slice(lastIdx, i));
+          const cleanArg = sanitizeChemSiFragment(grp.content);
+          if (cleanArg) {
+            out += opts?.plainFallbackMath
+              ? `\\texttt{${escapePlainTexText(cleanArg)}}`
+              : `\\${cmd}{${cleanArg}}`;
+          }
+          i = grp.endIdx;
+          lastIdx = i;
+          continue;
+        }
+      } else if (input.startsWith("\\qty{", i)) {
+        const first = readBalancedBraceGroup(input, i + 4);
+        if (first) {
+          let nextIdx = first.endIdx;
+          while (nextIdx < input.length && /\s/.test(input[nextIdx])) nextIdx++;
+          const second = readBalancedBraceGroup(input, nextIdx);
+          if (second) {
+            if (i > lastIdx) out += escapeChunk(input.slice(lastIdx, i));
+            const cleanVal = sanitizeChemSiFragment(first.content);
+            const cleanUnit = sanitizeChemSiFragment(second.content);
+            if (cleanVal || cleanUnit) {
+              out += opts?.plainFallbackMath
+                ? `\\texttt{${escapePlainTexText(`${cleanVal} ${cleanUnit}`.trim())}}`
+                : `\\qty{${cleanVal}}{${cleanUnit}}`;
+            }
+            i = second.endIdx;
+            lastIdx = i;
+            continue;
+          }
+        }
+      }
+    }
+    i++;
+  }
+  if (lastIdx < input.length) {
+    out += escapeChunk(input.slice(lastIdx));
+  }
+  return out;
+}
+
+/**
+ * Escapes mixed prose containing inline/display LaTeX ($...$, $$...$$, \(...\), \[...\]),
+ * chemistry/SI macros (\ce{...}, \qty{...}{...}, \si{...}), and lightweight markdown
+ * (**bold**, *italic*, `code`) into strictly injection-safe XeLaTeX.
  */
 export function renderMixedProseToTex(
   raw: string,
@@ -641,7 +860,7 @@ export function renderMixedProseToTex(
 
   while ((match = pattern.exec(input)) !== null) {
     if (match.index > lastIndex) {
-      out += formatProseChunkToTex(input.slice(lastIndex, match.index));
+      out += formatProseChunkToTex(input.slice(lastIndex, match.index), opts?.plainFallbackMath);
     }
     const displayTex = match[1] ?? match[2];
     const inlineTex = match[3] ?? match[4];
@@ -672,7 +891,7 @@ export function renderMixedProseToTex(
   }
 
   if (lastIndex < input.length) {
-    out += formatProseChunkToTex(input.slice(lastIndex));
+    out += formatProseChunkToTex(input.slice(lastIndex), opts?.plainFallbackMath);
   }
   return out;
 }
@@ -686,7 +905,7 @@ function truncateAtWordBoundary(raw: string, maxChars: number): string {
   return `${cut.replace(/[—–\-:,;]+$/, "").trim()}…`;
 }
 
-function formatProseChunkToTex(chunk: string): string {
+function formatProseChunkToTex(chunk: string, plainFallbackMath = false): string {
   // Handle inline `code`, **bold**, and *italic* safely before escaping plain text
   const parts = chunk.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/g);
   return parts
@@ -695,18 +914,18 @@ function formatProseChunkToTex(chunk: string): string {
         return `\\texttt{${escapePlainTexText(part.slice(1, -1))}}`;
       }
       if (part.startsWith("**") && part.endsWith("**") && part.length >= 4) {
-        return `\\textbf{${escapePlainTexText(part.slice(2, -2))}}`;
+        return `\\textbf{${escapePlainTexPreservingChemSi(part.slice(2, -2), { plainFallbackMath })}}`;
       }
       // Split word/phrase *italic* emphasis (skipping bare math multiplication like 6 * x)
       const italicParts = part.split(/(^|[\s([{"'—–-])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?=$|[\s.,;:!?)\]}"'—–-])/g);
       let rendered = "";
       for (let i = 0; i < italicParts.length; i += 3) {
         const plain = italicParts[i] || "";
-        rendered += escapePlainTexText(plain).replace(/\n{2,}/g, "\n\n").replace(/\n/g, "\\\\\n");
+        rendered += escapePlainTexPreservingChemSi(plain, { plainFallbackMath, convertNewlines: true });
         if (i + 2 < italicParts.length) {
           const lead = italicParts[i + 1] || "";
           const emph = italicParts[i + 2] || "";
-          rendered += `${escapePlainTexText(lead)}\\textit{${escapePlainTexText(emph)}}`;
+          rendered += `${escapePlainTexText(lead)}\\textit{${escapePlainTexPreservingChemSi(emph, { plainFallbackMath })}}`;
         }
       }
       return rendered;
@@ -848,6 +1067,8 @@ export function renderTutorialGuideToTex(
     "\\usepackage{fontspec}",
     "\\usepackage{graphicx}",
     "\\usepackage{amsmath,amssymb,mathtools}",
+    "\\IfFileExists{mhchem.sty}{\\usepackage[version=4]{mhchem}}{\\providecommand{\\ce}[1]{\\textrm{#1}}}",
+    "\\IfFileExists{siunitx.sty}{\\usepackage{siunitx}}{\\providecommand{\\qty}[2]{#1\\,#2}\\providecommand{\\si}[1]{\\textrm{#1}}}",
     "\\usepackage{xcolor}",
     "\\usepackage{booktabs,tabularx,longtable,array}",
     "\\usepackage{enumitem}",
@@ -878,6 +1099,8 @@ export function renderTutorialGuideToTex(
     "\\definecolor{TutWarnBg}{HTML}{FEF7EE}",
     "\\definecolor{TutWarnBorder}{HTML}{D97706}",
     "\\definecolor{TutCoachBg}{HTML}{F0F7F7}",
+    "\\definecolor{TutCritBg}{HTML}{FEF2F2}",
+    "\\definecolor{TutCritBorder}{HTML}{DC2626}",
     "",
     "\\hypersetup{",
     "  colorlinks=true,",
@@ -932,10 +1155,38 @@ export function renderTutorialGuideToTex(
     `{\\sffamily\\footnotesize\\color{TutPale}${guide.problems.length} worked ${guide.problems.length === 1 ? "problem" : "problems"}${guide.verifiedMath ? " \\quad\\textperiodcentered\\quad Independently verified with symbolic computation" : ""}}`,
     "\\end{tcolorbox}",
     "\\vspace{6pt}",
+  ];
+
+  if (guide.protocolStandard) {
+    tex.push("\\begin{tcolorbox}[enhanced, colback=TutCritBg, colframe=TutCritBorder, borderline west={3.5pt}{0pt}{TutCritBorder}, boxrule=0.5pt, arc=2pt, left=9pt, right=9pt, top=5pt, bottom=5pt, before skip=0pt, after skip=6pt]");
+    tex.push(`{\\sffamily\\footnotesize\\bfseries\\color{TutCritBorder}PROTOCOL GROUNDING:} {\\sffamily\\small\\color{TutInk}Grounded to: \\textbf{${escapePlainTexText(guide.protocolStandard)}} --- verify against your instructor's current manual.}`);
+    tex.push("\\end{tcolorbox}");
+  }
+
+  if (guide.filmDossier && guide.filmDossier.title) {
+    const fd = guide.filmDossier;
+    tex.push("\\begin{tcolorbox}[breakable, enhanced, colback=TutPale!70, colframe=TutInk, borderline west={3.5pt}{0pt}{TutInk}, boxrule=0.6pt, coltitle=white, fonttitle=\\sffamily\\bfseries\\small, title={Film Dossier}, arc=3pt, left=9pt, right=9pt, top=6pt, bottom=6pt, before skip=0pt, after skip=6pt]");
+    tex.push(`{\\sffamily\\large\\bfseries\\color{TutInk}${escapePlainTexText(fd.title)}}${fd.year ? ` {\\sffamily\\normalsize\\color{TutMuted}(${escapePlainTexText(fd.year)})}` : ""}`);
+    const metaBits: string[] = [];
+    if (fd.director) metaBits.push(`\\textbf{Director:} ${escapePlainTexText(fd.director)}`);
+    if (fd.movement) metaBits.push(`\\textbf{Movement:} ${escapePlainTexText(fd.movement)}`);
+    if (metaBits.length > 0) {
+      tex.push(`\\par\\vspace{3pt}{\\sffamily\\small ${metaBits.join(" \\quad\\textperiodcentered\\quad ")}}`);
+    }
+    if (fd.historicalContext) {
+      tex.push(`\\par\\vspace{4pt}{\\small\\textbf{Historical Context:} ${renderMixedProseToTex(fd.historicalContext, { plainFallbackMath: plainMath, compactInlineFractions: true })}}`);
+    }
+    if (fd.keyThemes && fd.keyThemes.length > 0) {
+      tex.push(`\\par\\vspace{4pt}{\\small\\textbf{Key Themes:} ${fd.keyThemes.map(t => escapePlainTexText(t)).join(" \\textperiodcentered\\ ")}}`);
+    }
+    tex.push("\\end{tcolorbox}");
+  }
+
+  tex.push(
     "",
     "\\section*{Overview \\& Study Scope}",
     renderMixedProseToTex(guide.scopeSummary, { plainFallbackMath: plainMath }),
-  ];
+  );
 
   if (guide.sourceLedgerNotes.length > 0) {
     tex.push("\\begin{itemize}");
@@ -1053,6 +1304,98 @@ export function renderTutorialGuideToTex(
         tex.push(`{\\ttfamily\\footnotesize\\raggedright ${formatCodeSnippetToTex(step.codeSnippet)}}`);
         tex.push("\\end{tcolorbox}");
       }
+    }
+
+    // Two-Column Proof table (MATH 26 trig identities — strictly one side to the other)
+    if (prob.proofSteps && prob.proofSteps.length > 0) {
+      tex.push("\\subsection*{Two-Column Proof}");
+      tex.push("{\\footnotesize\\itshape\\color{TutMuted}Working strictly from one side to the other.}\\par\\vspace{4pt}");
+      tex.push("\\renewcommand{\\arraystretch}{1.38}");
+      tex.push("\\begin{tabularx}{\\linewidth}{@{} >{\\raggedright\\arraybackslash}p{0.50\\linewidth} >{\\raggedright\\arraybackslash}X @{}}");
+      tex.push("\\toprule");
+      tex.push("\\textbf{Statement} & \\textbf{Identity / Justification} \\\\");
+      tex.push("\\midrule");
+      prob.proofSteps.forEach((ps, psIdx) => {
+        const stmtTex = renderAnswerCellTex(ps.statementLatex, plainMath)
+          || renderMixedProseToTex(ps.statementLatex, { plainFallbackMath: plainMath, compactInlineFractions: true });
+        const justTex = renderMixedProseToTex(ps.justification, { plainFallbackMath: plainMath, compactInlineFractions: true });
+        tex.push(`{\\sffamily\\scriptsize\\color{TutMuted}${psIdx + 1}.}\\; ${stmtTex} & ${justTex} \\\\`);
+      });
+      tex.push("\\bottomrule");
+      tex.push("\\end{tabularx}");
+      tex.push("\\vspace{4pt}");
+    }
+
+    // Practical Skills Checkoff checklist table (KINES 303 mandatory step ordering & critical thresholds)
+    if (prob.checkoffSteps && prob.checkoffSteps.length > 0) {
+      tex.push("\\subsection*{Practical Skills Checkoff (Mandatory Order)}");
+      tex.push("\\renewcommand{\\arraystretch}{1.35}");
+      tex.push("\\begin{tabularx}{\\linewidth}{@{} >{\\leavevmode\\sffamily\\bfseries\\color{TutInk}\\centering\\arraybackslash}p{0.07\\linewidth} >{\\raggedright\\arraybackslash}X >{\\raggedright\\arraybackslash}p{0.28\\linewidth} @{}}");
+      tex.push("\\toprule");
+      tex.push("\\textbf{\\#} & \\textbf{Required Action} & \\textbf{Critical Threshold} \\\\");
+      tex.push("\\midrule");
+      for (const cs of prob.checkoffSteps) {
+        const badge = cs.critical
+          ? "\\colorbox{TutCritBg}{\\sffamily\\scriptsize\\bfseries\\color{TutCritBorder}CRITICAL}\\; "
+          : "";
+        const actionTex = renderMixedProseToTex(cs.action, { plainFallbackMath: plainMath, compactInlineFractions: true });
+        const threshTex = cs.criticalThreshold
+          ? `{\\sffamily\\small\\bfseries\\color{TutInk}${renderMixedProseToTex(cs.criticalThreshold, { plainFallbackMath: plainMath, compactInlineFractions: true })}}`
+          : "{\\color{TutMuted}---}";
+        tex.push(`${cs.stepNumber} & ${badge}${actionTex} & ${threshTex} \\\\`);
+      }
+      tex.push("\\bottomrule");
+      tex.push("\\end{tabularx}");
+      tex.push("\\vspace{4pt}");
+    }
+
+    // Mise-en-Scène & Cinematography Shot Breakdown table (GER 189N)
+    if (prob.shotLog && prob.shotLog.length > 0) {
+      tex.push("\\subsection*{Mise-en-Sc\\`{e}ne \\& Cinematography Shot Breakdown}");
+      tex.push("\\renewcommand{\\arraystretch}{1.34}");
+      tex.push("\\begin{tabularx}{\\linewidth}{@{} >{\\leavevmode\\sffamily\\footnotesize\\color{TutAccent}\\raggedright\\arraybackslash}p{0.13\\linewidth} >{\\raggedright\\arraybackslash}p{0.23\\linewidth} >{\\raggedright\\arraybackslash}p{0.23\\linewidth} >{\\raggedright\\arraybackslash}X @{}}");
+      tex.push("\\toprule");
+      tex.push("\\textbf{Time / Shot} & \\textbf{Framing \\& Camera} & \\textbf{Lighting \\& Sound} & \\textbf{Thematic Meaning} \\\\");
+      tex.push("\\midrule");
+      prob.shotLog.forEach((sh, shIdx) => {
+        const timeTex = escapePlainTexText(sh.timestamp || `Shot ${shIdx + 1}`);
+        const framingTex = sh.framing
+          ? renderMixedProseToTex(sh.framing, { plainFallbackMath: plainMath, compactInlineFractions: true })
+          : "{\\color{TutMuted}---}";
+        const lightTex = sh.lightingSound
+          ? renderMixedProseToTex(sh.lightingSound, { plainFallbackMath: plainMath, compactInlineFractions: true })
+          : "{\\color{TutMuted}---}";
+        const meaningTex = renderMixedProseToTex(sh.meaning, { plainFallbackMath: plainMath, compactInlineFractions: true });
+        tex.push(`${timeTex} & ${framingTex} & ${lightTex} & ${meaningTex} \\\\`);
+      });
+      tex.push("\\bottomrule");
+      tex.push("\\end{tabularx}");
+      tex.push("\\vspace{4pt}");
+    }
+
+    // Comparative Matrix (two-film comparison or CHEM 110 trend / IMF comparison)
+    if (prob.comparativeMatrix && prob.comparativeMatrix.headers.length > 0 && prob.comparativeMatrix.rows.length > 0) {
+      const mCols = Math.min(6, prob.comparativeMatrix.headers.length);
+      const colSpecs = Array.from({ length: mCols }, (_, cIdx) =>
+        cIdx === 0
+          ? ">{\\leavevmode\\sffamily\\bfseries\\color{TutInk}\\raggedright\\arraybackslash}p{0.22\\linewidth}"
+          : ">{\\raggedright\\arraybackslash}X",
+      ).join(" ");
+      tex.push("\\subsection*{Comparative Matrix}");
+      tex.push("\\renewcommand{\\arraystretch}{1.35}");
+      tex.push(`\\begin{tabularx}{\\linewidth}{@{} ${colSpecs} @{}}`);
+      tex.push("\\toprule");
+      tex.push(`${prob.comparativeMatrix.headers.slice(0, mCols).map(h => `\\textbf{${renderMixedProseToTex(h, { plainFallbackMath: plainMath, compactInlineFractions: true })}}`).join(" & ")} \\\\`);
+      tex.push("\\midrule");
+      for (const row of prob.comparativeMatrix.rows) {
+        const cells = Array.from({ length: mCols }, (_, cIdx) =>
+          renderMixedProseToTex(row[cIdx] ?? "", { plainFallbackMath: plainMath, compactInlineFractions: true }),
+        );
+        tex.push(`${cells.join(" & ")} \\\\`);
+      }
+      tex.push("\\bottomrule");
+      tex.push("\\end{tabularx}");
+      tex.push("\\vspace{4pt}");
     }
 
     // Optional structured data / sign / trace / evidence table (auto-wraps wide CS/Humanities tables via tabularx!)
@@ -1364,6 +1707,8 @@ export function renderTutorialWorksheetToTex(
     "\\usepackage[margin=0.72in,top=0.78in,bottom=0.76in]{geometry}",
     "\\usepackage{fontspec}",
     "\\usepackage{amsmath,amssymb,mathtools}",
+    "\\IfFileExists{mhchem.sty}{\\usepackage[version=4]{mhchem}}{\\providecommand{\\ce}[1]{\\textrm{#1}}}",
+    "\\IfFileExists{siunitx.sty}{\\usepackage{siunitx}}{\\providecommand{\\qty}[2]{#1\\,#2}\\providecommand{\\si}[1]{\\textrm{#1}}}",
     "\\usepackage{xcolor}",
     "\\usepackage{booktabs,tabularx,longtable,array}",
     "\\usepackage{enumitem}",
@@ -1388,6 +1733,8 @@ export function renderTutorialWorksheetToTex(
     `\\definecolor{TutPale}{HTML}{${hexToTexRgb(palette.paleHex)}}`,
     `\\definecolor{TutBorder}{HTML}{${hexToTexRgb(palette.borderHex)}}`,
     `\\definecolor{TutMuted}{HTML}{${hexToTexRgb(palette.mutedHex)}}`,
+    "\\definecolor{TutCritBg}{HTML}{FEF2F2}",
+    "\\definecolor{TutCritBorder}{HTML}{DC2626}",
     "",
     "\\hypersetup{",
     "  colorlinks=true,",
@@ -1433,6 +1780,12 @@ export function renderTutorialWorksheetToTex(
     "\\end{tcolorbox}",
     "\\vspace{4pt}",
   ];
+
+  if (guide.protocolStandard) {
+    tex.push("\\begin{tcolorbox}[enhanced, colback=TutCritBg, colframe=TutCritBorder, borderline west={3.5pt}{0pt}{TutCritBorder}, boxrule=0.5pt, arc=2pt, left=9pt, right=9pt, top=4pt, bottom=4pt, before skip=0pt, after skip=5pt]");
+    tex.push(`{\\sffamily\\footnotesize\\bfseries\\color{TutCritBorder}PROTOCOL GROUNDING:} {\\sffamily\\small\\color{TutInk}Grounded to: \\textbf{${escapePlainTexText(guide.protocolStandard)}} --- verify against your instructor's current manual.}`);
+    tex.push("\\end{tcolorbox}");
+  }
 
   if (guide.sourceLedgerNotes.length > 0) {
     tex.push("{\\small\\sffamily\\bfseries\\color{TutInk}Instructions \\& Notes:}");
@@ -1560,6 +1913,48 @@ export function renderTutorialGuideToHtml(opts: {
     : "Pause & Try";
   const listenLabel = isTutorMode ? "Listen for" : "Self-Check";
 
+  const protocolBannerHtml = guide.protocolStandard
+    ? `<div class="tut-protocol-banner" role="note">
+        <span class="tut-protocol-badge">PROTOCOL GROUNDING</span>
+        <span>Grounded to: <strong>${escapeHtml(guide.protocolStandard)}</strong> — verify against your instructor&#39;s current manual.</span>
+      </div>`
+    : "";
+
+  const filmDossierHtml = guide.filmDossier && guide.filmDossier.title
+    ? `<section class="tut-card tut-film-dossier">
+        <div class="tut-box-label">Film Dossier</div>
+        <div class="tut-film-title">${escapeHtml(guide.filmDossier.title)}${guide.filmDossier.year ? ` <span class="tut-film-year">(${escapeHtml(guide.filmDossier.year)})</span>` : ""}</div>
+        ${guide.filmDossier.director || guide.filmDossier.movement
+          ? `<div class="tut-film-meta">
+              ${guide.filmDossier.director ? `<span><strong>Director:</strong> ${escapeHtml(guide.filmDossier.director)}</span>` : ""}
+              ${guide.filmDossier.movement ? `<span><strong>Movement:</strong> ${escapeHtml(guide.filmDossier.movement)}</span>` : ""}
+            </div>`
+          : ""}
+        ${guide.filmDossier.historicalContext
+          ? `<p class="tut-film-context"><strong>Historical Context:</strong> ${renderMathProseToHtml(guide.filmDossier.historicalContext)}</p>`
+          : ""}
+        ${guide.filmDossier.keyThemes && guide.filmDossier.keyThemes.length > 0
+          ? `<div class="tut-film-themes">${guide.filmDossier.keyThemes.map(t => `<span class="tut-theme-chip">${escapeHtml(t)}</span>`).join("")}</div>`
+          : ""}
+      </section>`
+    : "";
+
+  const chemRefHtml = guide.subject === "chemistry"
+    ? (() => {
+        const inner = renderChemistryReferenceHtml();
+        if (/^\s*<details\b/i.test(inner)) {
+          return `<div class="tut-chem-ref-wrap">${inner}</div>`;
+        }
+        return `<details class="tut-card tut-chem-ref-drawer">
+          <summary class="tut-chem-ref-summary">
+            <span>Chemistry Quick Reference Sheet — Polyatomic Ions, Solubility Rules, Strong Acids/Bases, VSEPR &amp; Constants</span>
+            <span class="tut-chem-ref-hint">Toggle Sheet</span>
+          </summary>
+          <div class="tut-chem-ref-body">${inner}</div>
+        </details>`;
+      })()
+    : "";
+
   const vocabHtml = guide.vocabulary.length > 0
     ? `<section class="tut-card">
         <h2 class="tut-h2">Key Terms in Plain Language</h2>
@@ -1618,6 +2013,87 @@ export function renderTutorialGuideToHtml(opts: {
             </div>
           </div>`)
         .join("");
+
+      const proofHtml = p.proofSteps && p.proofSteps.length > 0
+        ? `<div class="tut-struct-block tut-proof-block">
+            <div class="tut-struct-head">
+              <h3>Two-Column Proof</h3>
+              <span class="tut-struct-note">Working strictly from one side to the other</span>
+            </div>
+            <div class="tut-table-wrap">
+              <table class="tut-table tut-proof-table">
+                <thead><tr><th>Statement</th><th>Identity / Justification</th></tr></thead>
+                <tbody>
+                  ${p.proofSteps.map((ps, i) => `
+                    <tr>
+                      <td class="tut-proof-stmt"><span class="tut-proof-idx">${i + 1}.</span> ${renderLatexToMathML(ps.statementLatex, false)}</td>
+                      <td>${renderMathProseToHtml(ps.justification)}</td>
+                    </tr>`).join("")}
+                </tbody>
+              </table>
+            </div>
+          </div>`
+        : "";
+
+      const checkoffHtml = p.checkoffSteps && p.checkoffSteps.length > 0
+        ? `<div class="tut-struct-block tut-checkoff-block">
+            <div class="tut-struct-head">
+              <h3>Practical Skills Checkoff</h3>
+              <span class="tut-struct-note">Perform in exact mandatory order</span>
+            </div>
+            <div class="tut-table-wrap">
+              <table class="tut-table tut-checkoff-table">
+                <thead><tr><th style="width:52px;">Step</th><th>Required Action</th><th>Critical Threshold</th></tr></thead>
+                <tbody>
+                  ${p.checkoffSteps.map(cs => `
+                    <tr class="${cs.critical ? "tut-checkoff-critical" : ""}">
+                      <td class="tut-checkoff-num">${cs.stepNumber}</td>
+                      <td>${cs.critical ? `<span class="tut-crit-badge">CRITICAL</span> ` : ""}${renderMathProseToHtml(cs.action)}</td>
+                      <td class="tut-checkoff-thresh">${cs.criticalThreshold ? renderMathProseToHtml(cs.criticalThreshold) : "—"}</td>
+                    </tr>`).join("")}
+                </tbody>
+              </table>
+            </div>
+          </div>`
+        : "";
+
+      const shotLogHtml = p.shotLog && p.shotLog.length > 0
+        ? `<div class="tut-struct-block tut-shotlog-block">
+            <div class="tut-struct-head">
+              <h3>Mise-en-Scène &amp; Cinematography Shot Breakdown</h3>
+            </div>
+            <div class="tut-table-wrap">
+              <table class="tut-table tut-shotlog-table">
+                <thead><tr><th>Time / Shot</th><th>Framing &amp; Camera</th><th>Lighting &amp; Sound</th><th>Thematic Meaning</th></tr></thead>
+                <tbody>
+                  ${p.shotLog.map((sh, i) => `
+                    <tr>
+                      <td class="tut-shot-time">${escapeHtml(sh.timestamp || `Shot ${i + 1}`)}</td>
+                      <td>${sh.framing ? renderMathProseToHtml(sh.framing) : "—"}</td>
+                      <td>${sh.lightingSound ? renderMathProseToHtml(sh.lightingSound) : "—"}</td>
+                      <td>${renderMathProseToHtml(sh.meaning)}</td>
+                    </tr>`).join("")}
+                </tbody>
+              </table>
+            </div>
+          </div>`
+        : "";
+
+      const comparativeMatrixHtml = p.comparativeMatrix && p.comparativeMatrix.headers.length > 0 && p.comparativeMatrix.rows.length > 0
+        ? `<div class="tut-struct-block tut-matrix-block">
+            <div class="tut-struct-head">
+              <h3>Comparative Matrix</h3>
+            </div>
+            <div class="tut-table-wrap">
+              <table class="tut-table tut-matrix-table">
+                <thead><tr>${p.comparativeMatrix.headers.map(h => `<th>${renderMathProseToHtml(h)}</th>`).join("")}</tr></thead>
+                <tbody>
+                  ${p.comparativeMatrix.rows.map(row => `<tr>${row.map((cell, cIdx) => `<td${cIdx === 0 ? ' class="tut-matrix-axis"' : ""}>${renderMathProseToHtml(cell)}</td>`).join("")}</tr>`).join("")}
+                </tbody>
+              </table>
+            </div>
+          </div>`
+        : "";
 
       const tableHtml = p.table && p.table.headers.length > 0 && p.table.rows.length > 0
         ? `<div class="tut-table-wrap tut-prob-table">
@@ -1705,6 +2181,10 @@ export function renderTutorialGuideToHtml(opts: {
             ${stepsHtml}
           </div>
 
+          ${proofHtml}
+          ${checkoffHtml}
+          ${shotLogHtml}
+          ${comparativeMatrixHtml}
           ${tableHtml}
           ${plotsHtml}
           ${conceptDiagramHtml}
@@ -2076,6 +2556,102 @@ export function renderTutorialGuideToHtml(opts: {
   .tut-fc-print-only { display: none; margin-top: 4px; font-size: 13.5px; color: var(--muted); }
   .tut-spoiler-hint { display: none; font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--muted); }
 
+  /* Multi-Discipline Structured Pedagogical Blocks */
+  .tut-protocol-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+    padding: 11px 14px;
+    margin-bottom: 14px;
+    border-radius: 12px;
+    background: #FEF2F2;
+    border: 1px solid #FECACA;
+    border-left: 4px solid #DC2626;
+    font-size: 13.5px;
+    color: var(--ink);
+  }
+  .tut-protocol-badge {
+    display: inline-block;
+    background: #DC2626;
+    color: #fff;
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+  .tut-film-dossier { border-left: 4px solid var(--ink); background: linear-gradient(180deg, var(--pale) 0%, #fff 100%); }
+  .tut-film-title { font-size: 20px; font-weight: 800; color: var(--ink); line-height: 1.25; }
+  .tut-film-year { font-weight: 600; color: var(--muted); }
+  .tut-film-meta { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 6px; font-size: 13.5px; color: var(--ink); }
+  .tut-film-context { margin: 8px 0 0; font-size: 14px; color: var(--ink); }
+  .tut-film-themes { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .tut-theme-chip {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: #fff;
+    border: 1px solid var(--border);
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--accent);
+  }
+  .tut-chem-ref-drawer { padding: 14px 18px; }
+  .tut-chem-ref-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    cursor: pointer;
+    font-size: 15px;
+    font-weight: 750;
+    color: var(--ink);
+    list-style: none;
+  }
+  .tut-chem-ref-summary::-webkit-details-marker { display: none; }
+  .tut-chem-ref-hint {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--accent);
+    background: var(--pale);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 2px 10px;
+    flex-shrink: 0;
+  }
+  .tut-chem-ref-body { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+  .tut-chem-ref-wrap { margin-bottom: 18px; }
+  .tut-struct-block { margin: 16px 0; }
+  .tut-struct-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 6px 12px;
+    margin-bottom: 6px;
+  }
+  .tut-struct-head h3 { margin: 0; font-size: 14.5px; font-weight: 750; color: var(--accent); }
+  .tut-struct-note { font-size: 12.5px; font-style: italic; color: var(--muted); }
+  .tut-proof-idx { font-weight: 700; color: var(--muted); margin-right: 4px; font-size: 12.5px; }
+  .tut-proof-stmt { width: 52%; }
+  .tut-checkoff-num { font-weight: 800; color: var(--ink); text-align: center; }
+  .tut-checkoff-critical { background: #FFF5F5; }
+  .tut-crit-badge {
+    display: inline-block;
+    background: #DC2626;
+    color: #fff;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.05em;
+    padding: 1px 6px;
+    border-radius: 4px;
+    vertical-align: middle;
+  }
+  .tut-checkoff-thresh { font-weight: 650; color: var(--ink); }
+  .tut-shot-time { font-weight: 750; color: var(--accent); white-space: nowrap; }
+  .tut-matrix-axis { font-weight: 750; color: var(--ink); }
+
   /* Interactive Tutoring Modes */
   .tut-prob-header-row { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; }
   .tut-self-check { display: inline-flex; gap: 5px; flex-shrink: 0; }
@@ -2246,6 +2822,9 @@ export function renderTutorialGuideToHtml(opts: {
     ${pdfDownloadUrl ? `<a class="tut-btn tut-btn-primary" href="${escapeHtml(pdfDownloadUrl)}" target="_blank" rel="noopener">${studentMode ? "Solution Key PDF" : "Download PDF"}</a>` : ""}
   </div>
 
+  ${protocolBannerHtml}
+  ${filmDossierHtml}
+
   <section class="tut-card">
     <h2 class="tut-h2">Overview &amp; Study Scope</h2>
     <p>${renderMathProseToHtml(guide.scopeSummary)}</p>
@@ -2254,6 +2833,7 @@ export function renderTutorialGuideToHtml(opts: {
 
   ${vocabHtml}
   ${toolkitHtml}
+  ${chemRefHtml}
   ${locatorHtml}
   ${problemsHtml}
   ${quickKeyHtml}
@@ -2586,22 +3166,26 @@ async function buildSourceLedgerStage(params: {
     "Deduplicate overlapping screenshots, stitch multi-page/scrolled continuations of the same problem together, and preserve exact equations, exponents, radical scopes, signs, units, and online-homework answer-box instructions.",
     "If any text or figure in an image is cropped, blurry, or unreadable, state that explicitly in unreadableWarning instead of inventing values.",
     "If the input is a study topic or prose notes rather than numbered homework problems, organize the material into 3 to 6 concrete worked examples / mastery problems covering every key concept.",
-    `Requested subject hint: ${requestedSubject}. Classify detectedSubject as one of: "math", "stem", "coding", "humanities".`,
+    `Requested subject hint: ${requestedSubject}. Classify detectedSubject as one of: "math", "chemistry", "stem", "coding", "emergency_care", "film_media", "humanities".`,
+    "Classification guide: use \"chemistry\" for general/organic chemistry (stoichiometry, molarity, gas laws, thermochemistry, orbitals, Lewis/VSEPR, IMF, acids/bases); \"math\" for algebra, trigonometry, precalculus, calculus, linear algebra, statistics; \"emergency_care\" for first aid, CPR, BLS, AED, choking, trauma/bleeding, kinesiology/EMT/nursing practical protocols; \"film_media\" for film/cinema analysis, mise-en-scène, Weimar/German cinema, media studies; \"stem\" for physics, biology, engineering, economics; \"coding\" for CS/programming; \"humanities\" for history/literature/writing.",
+    "For emergency_care sources, extract protocolStandard verbatim from the attached course sources (e.g. \"AHA BLS (2025)\" or \"American Red Cross First Aid/CPR/AED\") if mentioned. For film_media sources, extract filmDossier metadata (title, director, year, movement, historicalContext, keyThemes) if the material focuses on a film.",
     "Return ONLY valid JSON matching:",
     `{
-  "detectedSubject": "math" | "stem" | "coding" | "humanities",
+  "detectedSubject": "math" | "chemistry" | "stem" | "coding" | "emergency_care" | "film_media" | "humanities",
   "assignmentTitle": "Clear descriptive tutorial title (<= 90 chars)",
   "assignmentSubtitle": "Scope & topic subtitle (<= 130 chars)",
   "scopeSummary": "2-3 sentence overview of what this assignment/topic covers and the study sequence",
   "sourceNotes": ["Concise student-facing study scope bullets (exam rules, calculator policy, point total, graphing expectations — NEVER mention internal pixel inspection or raw filenames with underscores)"],
+  "protocolStandard": "optional clinical/CPR standard grounded strictly from sources (emergency_care only)",
+  "filmDossier": {"title": "optional film title (film_media only)", "director": "...", "year": "...", "movement": "...", "historicalContext": "...", "keyThemes": ["..."]},
   "problems": [
     {
       "numberLabel": "Problem 1",
       "sourceRef": "Page 2",
-      "verbatimStatement": "Exact problem statement using clean LaTeX $...$ for math",
+      "verbatimStatement": "Exact problem statement using clean LaTeX $...$ for math (and \\\\ce{...} for chemistry)",
       "subparts": ["(a) ...", "(b) ..."],
-      "requiredAnswerFormat": "Exact radical / fraction / interval notation / units if specified",
-      "units": "e.g., thousands of dollars, radians, meters/sec",
+      "requiredAnswerFormat": "Exact radical / fraction / sig figs / interval notation / units if specified",
+      "units": "e.g., thousands of dollars, radians, g/mol, compressions/min",
       "needsGraph": true,
       "unreadableWarning": ""
     }
@@ -2642,9 +3226,11 @@ async function buildSourceLedgerStage(params: {
       const parsed = JSON.parse(cleanJsonString(res.text || "{}")) as Partial<SourceLedger>;
       const detected = requestedSubject !== "auto"
         ? requestedSubject
-        : (["math", "stem", "coding", "humanities"].includes(String(parsed.detectedSubject))
+        : (isConcreteTutorialSubject(String(parsed.detectedSubject || ""))
             ? (parsed.detectedSubject as Exclude<TutorialSubject, "auto">)
             : "math");
+      const protocolStandard = cleanLine((parsed as any).protocolStandard, 160) || undefined;
+      const filmDossier = sanitizeFilmDossier((parsed as any).filmDossier);
       const problems: SourceLedgerProblem[] = Array.isArray(parsed.problems) && parsed.problems.length > 0
         ? parsed.problems.slice(0, 30).map((p: any, idx: number) => ({
             numberLabel: cleanLine(p?.numberLabel, 40) || `Problem ${idx + 1}`,
@@ -2674,6 +3260,8 @@ async function buildSourceLedgerStage(params: {
         sourceNotes: Array.isArray(parsed.sourceNotes)
           ? parsed.sourceNotes.map(n => cleanLine(n, 260)).filter(Boolean).slice(0, 8)
           : [],
+        ...(protocolStandard ? { protocolStandard } : {}),
+        ...(filmDossier ? { filmDossier } : {}),
         problems,
       };
     } catch (err) {
@@ -2689,34 +3277,66 @@ async function verifySolutionsStage(params: {
   ledger: SourceLedger;
 }): Promise<{ verificationLog: string; verifiedMath: boolean; mathQa: TutorialMathVerificationSummary }> {
   const { ai, ledger } = params;
-  const isQuantitative = ledger.detectedSubject === "math" || ledger.detectedSubject === "stem";
+  const isQuantitative = ["math", "chemistry", "stem"].includes(ledger.detectedSubject);
   const totalProblemCount = ledger.problems.length;
 
-  const prompt = isQuantitative
+  const prompt = ledger.detectedSubject === "chemistry"
     ? [
-        "You are an independent symbolic mathematics and STEM verification engine.",
-        "Use the Python code execution tool (with sympy / math / numpy as available) to SOLVE and INDEPENDENTLY VERIFY every problem and subpart in the Source Ledger below.",
-        "Mandatory checks for EVERY problem:",
-        "1. Solve symbolically (exact fractions, radicals, trig values, intervals) AND compute decimal approximations.",
-        "2. Substitute solutions back into the ORIGINAL untransformed equation/inequality and check domain restrictions (zero denominators, negative radicands, extraneous roots, log domains).",
-        "3. Watch for classic traps: dividing away a variable root (like x=0), nonmonic factoring, difference quotients keeping h != 0, sqrt(x^2) = |x|, scaled model units vs actual units, strict (<, >) vs inclusive (<=, >=) endpoints.",
-        "4. For any problem where needsGraph is true (or graphing clarifies the concept), compute EXACT verified numerical coordinates for vertices, x/y-intercepts, local extrema, asymptotes, intersection points, and choose a clean plotting window [xMin, xMax] x [yMin, yMax]. Explicitly note if any key intercept lies outside a zoomed window.",
-        "5. Output a concise, structured Verification Dossier listing each Problem Number -> Verified Exact Answer -> Plain-Text Homework Entry Syntax -> Substitution Check -> Exact Plot Coordinates (if applicable).",
+        "You are an independent General & Organic Chemistry symbolic and quantitative verification engine.",
+        "Use the Python code execution tool to SOLVE and INDEPENDENTLY VERIFY every problem and subpart in the Source Ledger below.",
+        "START your Python verification script with the following IUPAC chemistry helper preamble (use `ATOMIC_MASS` and the helper functions directly):",
+        "```python",
+        buildChemistryVerifierPreamblePython(),
+        "```",
+        "Mandatory Python verification checks for EVERY chemistry problem:",
+        "1. Atom & Charge Balance: explicitly verify element-by-element atom counts AND net ionic charge balance on BOTH sides of every balanced chemical equation, total ionic equation, and net ionic equation.",
+        "2. Exact IUPAC Molar Masses: compute every molar mass directly from `ATOMIC_MASS` (never approximate or guess).",
+        "3. Dimensional Analysis & Stoichiometry: verify factor-label unit cancellation step-by-step, limiting reactant comparison (moles product from each reactant), theoretical yield, excess reactant remaining, and percent yield.",
+        "4. Significant Figures & Scientific Notation: carry guard digits through all intermediate calculations, then verify exact final sig-fig rounding (least sig figs for ×/÷, least decimal places for +/−, log/pH decimal-place rules) and scientific notation.",
+        "5. Electronic Structure, Lewis & VSEPR: verify total valence electron count (including ion charge), octet/duet/expanded-octet satisfaction, formal charges on every atom summing to the species charge, electron-domain geometry, molecular geometry, ideal/perturbed bond angles, central atom hybridization, and molecular polarity (bond dipoles + symmetry).",
+        "6. Output a structured Verification Dossier listing Problem Number -> Verified Answer (exact + sig-fig rounded with units) -> Balance/Unit/Sig-Fig Check -> Diagram/Plot Coordinates or Values (if applicable).",
         "",
         "SOURCE LEDGER:",
         JSON.stringify(ledger, null, 2),
       ].join("\n")
-    : [
-        `You are an expert ${subjectDisplayLabel(ledger.detectedSubject)} academic verifier.`,
-        "For every problem/question in the Source Ledger below, independently verify:",
-        ledger.detectedSubject === "coding"
-          ? "- Exact algorithm logic, step-by-step variable trace tables, time/space complexity, boundary/edge cases, and bug-free reference code."
-          : "- Primary evidence, conceptual accuracy, thesis/argument structure, rubric coverage, and common misconceptions.",
-        "Output a concise Verification Dossier keyed by Problem Number.",
-        "",
-        "SOURCE LEDGER:",
-        JSON.stringify(ledger, null, 2),
-      ].join("\n");
+    : isQuantitative
+      ? [
+          "You are an independent symbolic mathematics and STEM verification engine.",
+          "Use the Python code execution tool (with sympy / math / numpy as available) to SOLVE and INDEPENDENTLY VERIFY every problem and subpart in the Source Ledger below.",
+          "Mandatory checks for EVERY problem:",
+          "1. Solve symbolically (exact fractions, radicals, trig values, intervals) AND compute decimal approximations.",
+          "2. Substitute solutions back into the ORIGINAL untransformed equation/inequality and check domain restrictions (zero denominators, negative radicands, extraneous roots, log domains).",
+          "3. Watch for classic traps: dividing away a variable root (like x=0), nonmonic factoring, difference quotients keeping h != 0, sqrt(x^2) = |x|, scaled model units vs actual units, strict (<, >) vs inclusive (<=, >=) endpoints.",
+          ...(ledger.detectedSubject === "math"
+            ? [
+                "3b. TRIGONOMETRY & POLAR SPECIFIC CHECKS: For Law of Sines SSA triangles, EXPLICITLY test and prove the ambiguous case (0, 1, or 2 valid triangles by computing altitude h = b*sin(A) and checking whether A + (180° - B1) < 180°). Double-check quadrant signs (ASTC / reference angles / principal inverse trig ranges), exact radian <-> degree conversions, compass bearing geometry (measured clockwise from North unless specified N/S...E/W), and numerically test every step of trigonometric identity proofs across multiple sample angles to guarantee algebraic equivalence without ever cross-multiplying across `=`.",
+              ]
+            : []),
+          "4. For any problem where needsGraph is true (or graphing clarifies the concept), compute EXACT verified numerical coordinates for vertices, x/y-intercepts, local extrema, asymptotes, intersection points, polar key points, and choose a clean plotting window [xMin, xMax] x [yMin, yMax]. Explicitly note if any key intercept lies outside a zoomed window.",
+          "5. Output a concise, structured Verification Dossier listing each Problem Number -> Verified Exact Answer -> Plain-Text Homework Entry Syntax -> Substitution Check -> Exact Plot Coordinates (if applicable).",
+          "",
+          "SOURCE LEDGER:",
+          JSON.stringify(ledger, null, 2),
+        ].join("\n")
+      : [
+          `You are an expert ${subjectDisplayLabel(ledger.detectedSubject)} academic verifier.`,
+          "For every problem/question in the Source Ledger below, independently verify:",
+          ledger.detectedSubject === "coding"
+            ? "- Exact algorithm logic, step-by-step variable trace tables, time/space complexity, boundary/edge cases, and bug-free reference code."
+            : ledger.detectedSubject === "emergency_care"
+              ? [
+                  "- Exact mandatory protocol step ordering (scene safety -> BSI/PPE -> responsiveness & normal breathing check -> activate EMS/AED -> compressions/airway/bleeding/splinting interventions).",
+                  "- Exact Adult vs. Child vs. Infant clinical thresholds: compression-to-ventilation ratios (1-rescuer vs. 2-rescuer), compression depth (inches and cm), compression rate (100–120/min), rescue breath interval, AED pad placement, and choking maneuvers.",
+                  "- STANDARD DISAMBIGUATION: Explicitly audit whether the user's attached course materials specify AHA BLS (e.g., 2020/2025) or American Red Cross First Aid/CPR/AED (or another explicit clinical standard). Flag ANY difference or ambiguity between AHA BLS and Red Cross guidelines (e.g., child/infant choking back blows vs. abdominal thrusts, pulse-check rules for lay responder vs. healthcare provider) and strictly enforce the standard present in the attached course sources!",
+                ].join("\n")
+              : ledger.detectedSubject === "film_media"
+                ? "- Accurate filmographic facts (title, director, year, cinematic movement, Weimar/postwar/historical context), precise German and film-studies terminology, grounded formal mise-en-scène / cinematography / sound evidence tied to specific scenes, and strong analytical thesis alignment."
+                : "- Primary evidence, conceptual accuracy, thesis/argument structure, rubric coverage, and common misconceptions.",
+          "Output a concise Verification Dossier keyed by Problem Number.",
+          "",
+          "SOURCE LEDGER:",
+          JSON.stringify(ledger, null, 2),
+        ].join("\n");
 
   try {
     const res = await withRetry(
@@ -2804,6 +3424,45 @@ async function authorTutorialGuideStage(params: {
   const isTutor = coachingMode === "tutor";
   const learnerRef = learnerName || "the student";
 
+  const subjectAuthoringRules: string[] = [];
+  if (ledger.detectedSubject === "chemistry") {
+    subjectAuthoringRules.push(
+      "CHEMISTRY-SPECIFIC AUTHORING RULES (CHEM 110 / General & Organic Chemistry):",
+      "- Use `\\ce{...}` for ALL chemical formulas, ions, phases, isotopes, and reactions (e.g., `\\ce{2 H2(g) + O2(g) -> 2 H2O(l)}`, `\\ce{SO4^{2-}(aq)}`, `\\ce{CH3COOH(aq) <=> CH3COO^-(aq) + H^+(aq)}`) and `\\qty{...}{...}` / `\\si{...}` for quantities and SI units cleanly.",
+      "- ALWAYS state explicit significant figures and unit cancellation on every numerical calculation (keeping guard digits in intermediate steps and rounding at the end).",
+      "- Emit deterministic chemistry `plots` wherever they illuminate the problem (instead of raster diagrams):",
+      "  * `kind: \"train_track\"` with `trainTrack: { startValue, startUnit, factors: [{ topValue, topUnit, bottomValue, bottomUnit, cancelTop?, cancelBottom? }], resultValue, resultUnit, sigFigs? }` for stoichiometry, dimensional analysis, limiting reactant, and molarity factor-label rails.",
+      "  * `kind: \"orbital_diagram\"` with `orbitalDiagram: { species, configSummary?, coreNotation?, subshells: [{ label, boxes: [\"pair\" | \"up\" | \"down\" | \"empty\"] }] }` for electron configurations, Pauli exclusion, and Hund's rule box/arrow diagrams.",
+      "  * `kind: \"lewis_vsepr\"` with `lewisVsepr: { formula, name?, centralAtom, centralLonePairs?, centralFormalCharge?, ligands: [{ symbol, bondOrder: 1 | 2 | 3, lonePairs?, formalCharge?, angleDeg?, wedge?: \"plain\" | \"wedge\" | \"dash\" }], totalValenceElectrons?, stericNumber?, electronGeometry?, molecularGeometry?, bondAngle?, hybridization?, polarity?: \"polar\" | \"nonpolar\" | \"ion\" }` for Lewis structures, formal charges, VSEPR geometry, bond angles, hybridization, and polarity.",
+      "  * `kind: \"reaction_energy\"` with `reactionEnergy: { mode?: \"reaction_coordinate\" | \"heating_curve\", xLabel?, yLabel?, states: [{ label, energy, note? }], deltaHLabel?, eaLabel?, catalyzedPeakEnergy?, endothermic? }` for enthalpy/activation-energy profiles, Hess's Law, and heating/cooling curves.",
+      "- Use `comparativeMatrix` when comparing periodic trends, ionic vs. covalent bonding, or intermolecular forces (IMF).",
+    );
+  } else if (ledger.detectedSubject === "math") {
+    subjectAuthoringRules.push(
+      "MATHEMATICS & TRIGONOMETRY-SPECIFIC AUTHORING RULES (MATH 22 / MATH 26 / Calculus):",
+      "- For polar equations $r(\\theta)$ (roses, cardioids, limaçons, lemniscates, circles), emit `kind: \"polar\"` plots with `polarCurves: [{ rExpr, thetaMin?, thetaMax?, label?, style? }]` and `polarMaxR` (use variable `theta` in `rExpr`, e.g. `2 + 2*cos(theta)`).",
+      "- For navigation, surveying, or compass-bearing vector problems, emit `kind: \"geometry\"` plots with `compassBearings: true` alongside verified `segments`, `angles`, and `points`.",
+      "- For EVERY trigonometric identity proof, ALWAYS populate `proofSteps` (`[{\"statementLatex\": \"...\", \"justification\": \"...\"}]`) transforming STRICTLY from one side to the other (LHS -> RHS or RHS -> LHS; NEVER cross-multiply, square both sides, or move terms across `=`).",
+      "- For Law of Sines SSA problems, explicitly walk through the ambiguous-case test (0, 1, or 2 triangles) in the steps.",
+    );
+  } else if (ledger.detectedSubject === "emergency_care") {
+    subjectAuthoringRules.push(
+      "EMERGENCY CARE & CLINICAL PROTOCOL RULES (KINES 303 / CPR / BLS / First Aid):",
+      "- ALWAYS populate top-level `protocolStandard` grounded strictly to the user's attached course materials (e.g., `\"AHA BLS (2025)\"` or `\"American Red Cross First Aid/CPR/AED\"`). Never blend contradictory guidelines.",
+      "- For practical skills checkoffs and response scenarios, ALWAYS populate `checkoffSteps` (`[{\"stepNumber\": 1, \"action\": \"...\", \"criticalThreshold\": \"...\", \"critical\": true}]`) in exact mandatory performance order, marking pass/fail mandatory items with `critical: true` and exact numeric thresholds (depth, rate, ratio, timing).",
+      "- Emit deterministic `kind: \"protocol_flow\"` plots with `protocolFlow: { standard?, nodes: [{ id, label, kind?: \"start\" | \"step\" | \"decision\" | \"alert\" | \"action\", threshold?, yesNext?, noNext?, next? }] }` decision trees for triage, BLS/AED, choking, bleeding, and trauma algorithms instead of raster `diagram` images!",
+      "- Use `comparativeMatrix` when contrasting Adult vs. Child vs. Infant protocols or differential emergency conditions.",
+    );
+  } else if (ledger.detectedSubject === "film_media") {
+    subjectAuthoringRules.push(
+      "FILM & MEDIA ANALYSIS RULES (GER 189N / Cinema & Cultural Studies):",
+      "- Populate top-level `filmDossier` (`{\"title\", \"director\", \"year\", \"movement\", \"historicalContext\", \"keyThemes\"}`) when the assignment centers on a specific film or movement.",
+      "- For scene and formal-element analyses, populate `shotLog` (`[{\"timestamp\", \"framing\", \"lightingSound\", \"meaning\"}]`) detailing mise-en-scène, framing/camera movement, lighting/chiaroscuro, sound, and historical/thematic meaning.",
+      "- Populate `comparativeMatrix` whenever comparing two films, directors, eras, or stylistic movements.",
+      "- Include precise German and cinematic vocabulary terms (e.g., *Mise-en-scène*, *Chiaroscuro*, *Kammerspielfilm*, *Montage*, *Vergangenheitsbewältigung*) in `vocabulary` and highlight the key motif/term in `entrySyntax`.",
+    );
+  }
+
   const prompt = [
     "You are AlexTutor, a master college-level tutor authoring a crystal-clear, publication-grade Tutorial Guide JSON.",
     `Subject: ${subjectDisplayLabel(ledger.detectedSubject)}`,
@@ -2817,8 +3476,9 @@ async function authorTutorialGuideStage(params: {
     "4. Explain WHY each move works in calm, plain English beside clean LaTeX math (use $...$ inline inside prose, step titles, table headers/cells, and captions; use raw LaTeX without outer $$ in `mathLatex` / `exactAnswerLatex` / `formulaLatex`). NEVER write raw ASCII math like `x^2`, `log_4(x)`, `log_{1/4}(x)`, `(-oo, 3]`, `>=`, `<=`, `2x2`, or `sqrt(x)` outside `$...$` in prose, titles, or tables (only `entrySyntax` should be plain-text homework entry syntax). In sign-chart inclusion columns, write crisp words like `No (open)` or `Yes (closed)` instead of awkward doubled brackets like `No ((0)` or `Yes ([3)`.",
     "5. Use true stacked fractions (\\dfrac{a}{b}), scoped radicals (\\sqrt{...}), \\Rightarrow for implication arrows, and clear aligned steps — never ugly inline slash fractions in display math, never use `\\overline{)...}` hacks for polynomial long division (show clean aligned quotient/subtraction steps instead), and ALWAYS include spaces inside `\\text{ ... }` and after closing inline `$...$` so words never glue to math.",
     "6. For multi-part problems with 3 or more parts (a)-(f), stack `exactAnswerLatex` across multiple lines using `\\begin{aligned}` (or `\\\\`) rather than cramming all parts onto one wide line. Keep `exactAnswerLatex` pure concise math (put full English sentences in `exactAnswerText`, NOT wrapped in `\\text{...}` inside `exactAnswerLatex`).",
-    "7. For `plots`, ONLY emit plots when a graph, coordinate plane, number line, unit circle, or geometry/vector diagram genuinely illuminates the problem — AND when a problem asks to sketch multiple subparts (e.g., parts (a), (b), (c), and (d)), emit a separate plot for EVERY SINGLE graphing subpart (up to 8 plots per problem, NEVER drop the last subpart!). Supported `kind` values: `coordinate` (supports `curves` in `x`, `parametricCurves` with `xExpr`/`yExpr` in `t` for circles/ellipses/hyperbolas/sideways parabolas/polar curves, `shadedRegions` with `topExpr`/`bottomExpr`/`xMin`/`xMax` for area between two curves, `verticalLines`, `horizontalLines`, `points`), `number_line` (`intervals`, `points`), `unit_circle` (`unitAngles` with `deg`, `label`, `coordLabel`, `highlight`, `showReferenceTriangle`), and `geometry` (`polygons`, `segments` with optional `arrow: 'end'` for force/velocity vectors, `angles` with `rightAngle: true` or arc `label`, `points`). Every curve expression MUST be pure safe math syntax (`*`, `/`, `^`, `pi`, `sin`, `cos`, `tan`, `sqrt`, `abs`, `ln`, `log`, `log2`, `exp`) — NO LaTeX backslashes inside expressions! Wrap any LaTeX in `plot.title`, `plot.caption`, and `plot.outOfWindowNote` inside `$...$` cleanly (never bare `\\times` or `\\dfrac` outside `$...$`). Keep `curve.label` concise (e.g., `y = 2x + 9`) so legends stay tidy. Use `piTicksX: true` for trigonometry plots. Include verified labeled `points` (vertices, intercepts, open holes) and `verticalLines`/`horizontalLines` (axes of symmetry, asymptotes). If an intercept lies outside a zoomed window, explain it in `outOfWindowNote`.",
-    "7b. For non-math conceptual subjects (Biology cellular pathways/organelles, Chemistry molecular reaction mechanisms, Physics circuits/optics/apparatus, Computer Science OS/memory/network architectures, or Humanities timelines/causal diagrams) where a clean textbook conceptual diagram clarifies the problem and cannot be drawn as a math plot, you MAY emit an optional `diagram` object `{ \"title\", \"caption\", \"communicativeIntent\", \"archetypeId\", \"verifiedLabels\" }` (at most 3 conceptual diagrams across the entire tutorial; NEVER use `diagram` for coordinate graphs, functions, integrals, unit circles, or triangles—always use exact `plots` for those!). Allowed `archetypeId` values: `biological_pathway`, `chemical_mechanism`, `physics_apparatus`, `layered_architecture`, `cycle_feedback`, `timeline_causality`, `comparison_matrix`, `decision_tree`, `anatomical_cutaway`, `network_topology`, `pipeline_flow`.",
+    "7. For `plots`, ONLY emit plots when a graph, coordinate plane, number line, unit circle, geometry/vector diagram, polar curve, chemistry visual, or clinical flowchart genuinely illuminates the problem — AND when a problem asks to sketch multiple subparts (e.g., parts (a), (b), (c), and (d)), emit a separate plot for EVERY SINGLE graphing subpart (up to 8 plots per problem, NEVER drop the last subpart!). Supported `kind` values: `coordinate` (supports `curves` in `x`, `parametricCurves` with `xExpr`/`yExpr` in `t`, `shadedRegions` with `topExpr`/`bottomExpr`/`xMin`/`xMax`, `verticalLines`, `horizontalLines`, `points`), `number_line` (`intervals`, `points`), `unit_circle` (`unitAngles` with `deg`, `label`, `coordLabel`, `highlight`, `showReferenceTriangle`), `geometry` (`polygons`, `segments` with optional `arrow: 'end'`, `angles`, `points`, optional `compassBearings: true`), `polar` (`polarCurves`, `polarMaxR`), `train_track` (`trainTrack`), `orbital_diagram` (`orbitalDiagram`), `lewis_vsepr` (`lewisVsepr`), `reaction_energy` (`reactionEnergy`), and `protocol_flow` (`protocolFlow`). Every math curve expression MUST be pure safe math syntax (`*`, `/`, `^`, `pi`, `sin`, `cos`, `tan`, `sqrt`, `abs`, `ln`, `log`, `log2`, `exp`) — NO LaTeX backslashes inside expressions! Wrap any LaTeX in `plot.title`, `plot.caption`, and `plot.outOfWindowNote` inside `$...$` cleanly (never bare `\\times` or `\\dfrac` outside `$...$`). Keep `curve.label` concise (e.g., `y = 2x + 9`) so legends stay tidy. Use `piTicksX: true` for trigonometry plots. Include verified labeled `points` (vertices, intercepts, open holes) and `verticalLines`/`horizontalLines` (axes of symmetry, asymptotes). If an intercept lies outside a zoomed window, explain it in `outOfWindowNote`.",
+    "7b. For non-math conceptual subjects (Biology cellular pathways/organelles, organic mechanisms that cannot be expressed via `lewis_vsepr`/`reaction_energy`, Physics circuits/optics/apparatus, Computer Science OS/memory/network architectures, or Humanities timelines/causal diagrams) where a clean textbook conceptual diagram clarifies the problem and cannot be drawn as a deterministic plot, you MAY emit an optional `diagram` object `{ \"title\", \"caption\", \"communicativeIntent\", \"archetypeId\", \"verifiedLabels\" }` (at most 3 conceptual diagrams across the entire tutorial; NEVER use `diagram` for math graphs, stoichiometry train-tracks, orbital diagrams, Lewis/VSEPR, reaction energy diagrams, or clinical protocol flowcharts—always use exact `plots` for those!). Allowed `archetypeId` values: `biological_pathway`, `chemical_mechanism`, `physics_apparatus`, `layered_architecture`, `cycle_feedback`, `timeline_causality`, `comparison_matrix`, `decision_tree`, `anatomical_cutaway`, `network_topology`, `pipeline_flow`.",
+    ...subjectAuthoringRules,
     `8. Every problem MUST include \`coachingPrompt\` (${isTutor ? `a Socratic question to ask ${learnerRef} aloud before showing the answer` : "a 'Pause & Try' self-check question"}) and \`listenFor\` (${isTutor ? "what conceptual understanding to listen for in their explanation" : "what to confirm before moving on"}) plus \`commonMistake\`.`,
     "9. Include `vocabulary` (3–6 plain-language terms), `toolkit` (3–6 reusable formulas/methods), and `finalCheckQuestions` (3–5 capstone synthesis questions). Keep `sourceLedgerNotes` strictly student-facing (exam rules, calculator policy, graphing requirements) with proper punctuation — NEVER mention 'inspected from pixels' or raw PDF filenames. Keep `sourceRef` brief like `Page 2` (no parenthetical filenames).",
     "",
@@ -2828,6 +3488,8 @@ async function authorTutorialGuideStage(params: {
   "subtitle": "...",
   "scopeSummary": "...",
   "sourceLedgerNotes": ["..."],
+  "protocolStandard": "optional string for emergency_care (e.g. AHA BLS (2025))",
+  "filmDossier": {"title": "optional for film_media", "director": "...", "year": "...", "movement": "...", "historicalContext": "...", "keyThemes": ["..."]},
   "vocabulary": [{"term": "...", "meaning": "..."}],
   "toolkit": [{"name": "...", "formulaLatex": "x = \\\\dfrac{-b \\\\pm \\\\sqrt{b^2-4ac}}{2a}", "whenToUse": "..."}],
   "problems": [
@@ -2848,6 +3510,10 @@ async function authorTutorialGuideStage(params: {
           "codeSnippet": "optional code snippet for coding subjects"
         }
       ],
+      "proofSteps": [{"statementLatex": "optional two-column trig identity proof step (math)", "justification": "Pythagorean identity"}],
+      "checkoffSteps": [{"stepNumber": 1, "action": "optional mandatory practical checkoff step (emergency_care)", "criticalThreshold": "100-120/min, >= 2 in", "critical": true}],
+      "shotLog": [{"timestamp": "00:14:20", "framing": "optional low-angle close-up (film_media)", "lightingSound": "Chiaroscuro shadow + diegetic whistle", "meaning": "Visualizes psychological entrapment"}],
+      "comparativeMatrix": {"headers": ["Dimension", "Option A", "Option B"], "rows": [["optional comparison row", "...", "..."]]},
       "checkWork": "Independent verification / substitution / unit sanity check",
       "exactAnswerLatex": "optional exact LaTeX answer (no outer $$)",
       "exactAnswerText": "Clear complete answer in plain words with units",
@@ -2857,7 +3523,7 @@ async function authorTutorialGuideStage(params: {
       "commonMistake": "...",
       "unreadableWarning": "",
       "table": {"caption": "...", "headers": ["..."], "rows": [["..."]]},
-      "diagram": {"title": "optional conceptual diagram title (non-math Bio/Chem/CS/History/Physics apparatus ONLY)", "caption": "...", "communicativeIntent": "concise conceptual visual description", "archetypeId": "biological_pathway", "verifiedLabels": ["Label A", "Label B"]},
+      "diagram": {"title": "optional conceptual diagram title (non-math Bio/CS/History/Physics apparatus ONLY)", "caption": "...", "communicativeIntent": "concise conceptual visual description", "archetypeId": "biological_pathway", "verifiedLabels": ["Label A", "Label B"]},
       "plots": [
         {
           "kind": "coordinate",
@@ -2916,16 +3582,293 @@ async function authorTutorialGuideStage(params: {
   throw lastErr instanceof Error ? lastErr : new Error("Could not author tutorial guide");
 }
 
+function sanitizeFilmDossier(raw: any): TutorialFilmDossier | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const title = cleanLine(raw.title, 140);
+  if (!title) return undefined;
+  const director = cleanLine(raw.director, 120) || undefined;
+  const year = cleanLine(raw.year, 24) || undefined;
+  const movement = cleanLine(raw.movement, 120) || undefined;
+  const historicalContext = cleanMultiline(raw.historicalContext, 800) || undefined;
+  const keyThemes = Array.isArray(raw.keyThemes)
+    ? raw.keyThemes.map((t: any) => cleanLine(t, 80)).filter(Boolean).slice(0, 8)
+    : undefined;
+  return {
+    title,
+    ...(director ? { director } : {}),
+    ...(year ? { year } : {}),
+    ...(movement ? { movement } : {}),
+    ...(historicalContext ? { historicalContext } : {}),
+    ...(keyThemes && keyThemes.length > 0 ? { keyThemes } : {}),
+  };
+}
+
+function sanitizeProofSteps(raw: any): TutorialProofStep[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items: TutorialProofStep[] = raw
+    .filter((s: any) => s && typeof s === "object")
+    .slice(0, 20)
+    .map((s: any) => ({
+      statementLatex: cleanMultiline(s.statementLatex, 600),
+      justification: cleanLine(s.justification, 240) || "Algebraic simplification",
+    }))
+    .filter(s => Boolean(s.statementLatex));
+  return items.length > 0 ? items : undefined;
+}
+
+function sanitizeCheckoffSteps(raw: any): TutorialCheckoffStep[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items: TutorialCheckoffStep[] = raw
+    .filter((s: any) => s && typeof s === "object")
+    .slice(0, 24)
+    .map((s: any, idx: number) => ({
+      stepNumber: Number.isInteger(s.stepNumber) && s.stepNumber > 0 ? s.stepNumber : idx + 1,
+      action: cleanMultiline(s.action, 420),
+      ...(cleanLine(s.criticalThreshold, 180) ? { criticalThreshold: cleanLine(s.criticalThreshold, 180) } : {}),
+      ...(typeof s.critical === "boolean" ? { critical: s.critical } : {}),
+    }))
+    .filter(s => Boolean(s.action));
+  return items.length > 0 ? items : undefined;
+}
+
+function sanitizeShotLog(raw: any): TutorialShotLogEntry[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items: TutorialShotLogEntry[] = raw
+    .filter((s: any) => s && typeof s === "object")
+    .slice(0, 16)
+    .map((s: any) => ({
+      ...(cleanLine(s.timestamp, 48) ? { timestamp: cleanLine(s.timestamp, 48) } : {}),
+      ...(cleanLine(s.framing, 240) ? { framing: cleanLine(s.framing, 240) } : {}),
+      ...(cleanLine(s.lightingSound, 240) ? { lightingSound: cleanLine(s.lightingSound, 240) } : {}),
+      meaning: cleanMultiline(s.meaning, 500),
+    }))
+    .filter(s => Boolean(s.meaning));
+  return items.length > 0 ? items : undefined;
+}
+
+function sanitizeComparativeMatrix(raw: any): TutorialComparativeMatrix | undefined {
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.headers) || !Array.isArray(raw.rows)) return undefined;
+  const headers = raw.headers.map((h: any) => cleanLine(h, 80)).filter(Boolean).slice(0, 6);
+  const rows = raw.rows
+    .filter((r: any) => Array.isArray(r))
+    .slice(0, 16)
+    .map((r: any[]) => r.slice(0, headers.length).map(cell => cleanLine(cell, 240)));
+  if (headers.length === 0 || rows.length === 0) return undefined;
+  return { headers, rows };
+}
+
+const SUPPORTED_PLOT_KINDS = new Set<string>([
+  "coordinate",
+  "number_line",
+  "unit_circle",
+  "geometry",
+  "polar",
+  "train_track",
+  "orbital_diagram",
+  "lewis_vsepr",
+  "reaction_energy",
+  "protocol_flow",
+]);
+
+function sanitizePolarCurves(raw: any): TutorialPolarCurve[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: TutorialPolarCurve[] = raw
+    .filter((c: any) => c && typeof c.rExpr === "string" && c.rExpr.trim().length > 0)
+    .slice(0, 5)
+    .map((c: any) => ({
+      rExpr: cleanLine(c.rExpr, 220),
+      ...(Number.isFinite(Number(c.thetaMin)) ? { thetaMin: Number(c.thetaMin) } : {}),
+      ...(Number.isFinite(Number(c.thetaMax)) ? { thetaMax: Number(c.thetaMax) } : {}),
+      ...(c.label ? { label: cleanLine(c.label, 80) } : {}),
+      ...(typeof c.color === "string" && /^#[0-9a-fA-F]{6}$/.test(c.color.trim()) ? { color: c.color.trim() } : {}),
+      ...(c.style === "dashed" || c.style === "dotted" ? { style: c.style } : {}),
+    }));
+  return out.length > 0 ? out : undefined;
+}
+
+function sanitizeTrainTrackSpec(raw: any): TutorialTrainTrackSpec | undefined {
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.factors)) return undefined;
+  const startValue = cleanLine(raw.startValue, 48);
+  const startUnit = cleanLine(raw.startUnit, 64);
+  const resultValue = cleanLine(raw.resultValue, 48);
+  const resultUnit = cleanLine(raw.resultUnit, 64);
+  const factors = raw.factors
+    .filter((f: any) => f && typeof f === "object")
+    .slice(0, 8)
+    .map((f: any) => ({
+      topValue: cleanLine(f.topValue, 48),
+      topUnit: cleanLine(f.topUnit, 64),
+      bottomValue: cleanLine(f.bottomValue, 48),
+      bottomUnit: cleanLine(f.bottomUnit, 64),
+      ...(typeof f.cancelTop === "boolean" ? { cancelTop: f.cancelTop } : {}),
+      ...(typeof f.cancelBottom === "boolean" ? { cancelBottom: f.cancelBottom } : {}),
+    }))
+    .filter((f: any) => Boolean(f.topValue || f.bottomValue));
+  if (!startValue || !resultValue || factors.length === 0) return undefined;
+  return {
+    startValue,
+    startUnit,
+    factors,
+    resultValue,
+    resultUnit,
+    ...(Number.isInteger(Number(raw.sigFigs)) && Number(raw.sigFigs) > 0 && Number(raw.sigFigs) <= 10
+      ? { sigFigs: Number(raw.sigFigs) }
+      : {}),
+  };
+}
+
+function sanitizeOrbitalDiagramSpec(raw: any): TutorialOrbitalDiagramSpec | undefined {
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.subshells)) return undefined;
+  const species = cleanLine(raw.species, 64);
+  const validStates = new Set(["empty", "up", "down", "pair"]);
+  const subshells = raw.subshells
+    .filter((s: any) => s && typeof s === "object" && Array.isArray(s.boxes))
+    .slice(0, 12)
+    .map((s: any) => ({
+      label: cleanLine(s.label, 24) || "1s",
+      boxes: s.boxes
+        .slice(0, 7)
+        .map((b: any) => {
+          const k = String(b || "empty").trim().toLowerCase();
+          return (validStates.has(k) ? k : "empty") as "empty" | "up" | "down" | "pair";
+        }),
+    }))
+    .filter((s: any) => s.boxes.length > 0);
+  if (!species || subshells.length === 0) return undefined;
+  return {
+    species,
+    ...(cleanLine(raw.configSummary, 140) ? { configSummary: cleanLine(raw.configSummary, 140) } : {}),
+    ...(cleanLine(raw.coreNotation, 40) ? { coreNotation: cleanLine(raw.coreNotation, 40) } : {}),
+    subshells,
+  };
+}
+
+function sanitizeLewisVseprSpec(raw: any): TutorialLewisVseprSpec | undefined {
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.ligands)) return undefined;
+  const formula = cleanLine(raw.formula, 64);
+  const centralAtom = cleanLine(raw.centralAtom, 16);
+  const ligands = raw.ligands
+    .filter((l: any) => l && typeof l === "object" && cleanLine(l.symbol, 16))
+    .slice(0, 8)
+    .map((l: any) => {
+      const bo = Number(l.bondOrder);
+      const bondOrder: 1 | 2 | 3 = bo === 2 ? 2 : bo === 3 ? 3 : 1;
+      const wedge = l.wedge === "wedge" || l.wedge === "dash" ? l.wedge : l.wedge === "plain" ? "plain" : undefined;
+      return {
+        symbol: cleanLine(l.symbol, 16),
+        bondOrder,
+        ...(Number.isInteger(Number(l.lonePairs)) && Number(l.lonePairs) >= 0 && Number(l.lonePairs) <= 4
+          ? { lonePairs: Number(l.lonePairs) }
+          : {}),
+        ...(Number.isFinite(Number(l.formalCharge)) ? { formalCharge: Number(l.formalCharge) } : {}),
+        ...(Number.isFinite(Number(l.angleDeg)) ? { angleDeg: Number(l.angleDeg) } : {}),
+        ...(wedge ? { wedge } : {}),
+      };
+    });
+  if (!formula || !centralAtom || ligands.length === 0) return undefined;
+  const pol = raw.polarity === "polar" || raw.polarity === "nonpolar" || raw.polarity === "ion" ? raw.polarity : undefined;
+  return {
+    formula,
+    ...(cleanLine(raw.name, 80) ? { name: cleanLine(raw.name, 80) } : {}),
+    centralAtom,
+    ...(Number.isInteger(Number(raw.centralLonePairs)) && Number(raw.centralLonePairs) >= 0 && Number(raw.centralLonePairs) <= 4
+      ? { centralLonePairs: Number(raw.centralLonePairs) }
+      : {}),
+    ...(Number.isFinite(Number(raw.centralFormalCharge)) ? { centralFormalCharge: Number(raw.centralFormalCharge) } : {}),
+    ligands,
+    ...(Number.isFinite(Number(raw.totalValenceElectrons)) ? { totalValenceElectrons: Number(raw.totalValenceElectrons) } : {}),
+    ...(Number.isInteger(Number(raw.stericNumber)) && Number(raw.stericNumber) >= 2 && Number(raw.stericNumber) <= 6
+      ? { stericNumber: Number(raw.stericNumber) }
+      : {}),
+    ...(cleanLine(raw.electronGeometry, 64) ? { electronGeometry: cleanLine(raw.electronGeometry, 64) } : {}),
+    ...(cleanLine(raw.molecularGeometry, 64) ? { molecularGeometry: cleanLine(raw.molecularGeometry, 64) } : {}),
+    ...(cleanLine(raw.bondAngle, 40) ? { bondAngle: cleanLine(raw.bondAngle, 40) } : {}),
+    ...(cleanLine(raw.hybridization, 24) ? { hybridization: cleanLine(raw.hybridization, 24) } : {}),
+    ...(pol ? { polarity: pol } : {}),
+  };
+}
+
+function sanitizeReactionEnergySpec(raw: any): TutorialReactionEnergySpec | undefined {
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.states)) return undefined;
+  const states = raw.states
+    .filter((st: any) => st && typeof st === "object" && Number.isFinite(Number(st.energy)))
+    .slice(0, 12)
+    .map((st: any, idx: number) => ({
+      label: cleanLine(st.label, 64) || `State ${idx + 1}`,
+      energy: Number(st.energy),
+      ...(cleanLine(st.note, 80) ? { note: cleanLine(st.note, 80) } : {}),
+    }));
+  if (states.length < 2) return undefined;
+  const mode = raw.mode === "heating_curve" ? "heating_curve" : raw.mode === "reaction_coordinate" ? "reaction_coordinate" : undefined;
+  return {
+    ...(mode ? { mode } : {}),
+    ...(cleanLine(raw.xLabel, 64) ? { xLabel: cleanLine(raw.xLabel, 64) } : {}),
+    ...(cleanLine(raw.yLabel, 64) ? { yLabel: cleanLine(raw.yLabel, 64) } : {}),
+    states,
+    ...(cleanLine(raw.deltaHLabel, 64) ? { deltaHLabel: cleanLine(raw.deltaHLabel, 64) } : {}),
+    ...(cleanLine(raw.eaLabel, 64) ? { eaLabel: cleanLine(raw.eaLabel, 64) } : {}),
+    ...(Number.isFinite(Number(raw.catalyzedPeakEnergy)) ? { catalyzedPeakEnergy: Number(raw.catalyzedPeakEnergy) } : {}),
+    ...(typeof raw.endothermic === "boolean" ? { endothermic: raw.endothermic } : {}),
+  };
+}
+
+function sanitizeProtocolFlowSpec(raw: any): TutorialProtocolFlowSpec | undefined {
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.nodes)) return undefined;
+  const validNodeKinds = new Set(["start", "step", "decision", "alert", "action"]);
+  const nodes = raw.nodes
+    .filter((n: any) => n && typeof n === "object" && cleanLine(n.label, 140))
+    .slice(0, 16)
+    .map((n: any, idx: number) => {
+      const k = String(n.kind || "step").trim().toLowerCase();
+      return {
+        id: safeSeg(String(n.id || `n${idx + 1}`), `n${idx + 1}`),
+        label: cleanLine(n.label, 140),
+        ...(validNodeKinds.has(k) ? { kind: k as "start" | "step" | "decision" | "alert" | "action" } : {}),
+        ...(cleanLine(n.threshold, 80) ? { threshold: cleanLine(n.threshold, 80) } : {}),
+        ...(cleanLine(n.yesNext, 40) ? { yesNext: safeSeg(String(n.yesNext), "") } : {}),
+        ...(cleanLine(n.noNext, 40) ? { noNext: safeSeg(String(n.noNext), "") } : {}),
+        ...(cleanLine(n.next, 40) ? { next: safeSeg(String(n.next), "") } : {}),
+      };
+    });
+  if (nodes.length === 0) return undefined;
+  return {
+    ...(cleanLine(raw.standard, 120) ? { standard: cleanLine(raw.standard, 120) } : {}),
+    nodes,
+  };
+}
+
 function sanitizePlotSpec(raw: any, idx: number): TutorialPlotSpec | null {
   if (!raw || typeof raw !== "object") return null;
-  const rawKind = String(raw.kind || "coordinate");
-  const kind: TutorialPlotSpec["kind"] =
-    rawKind === "number_line" || rawKind === "unit_circle" || rawKind === "geometry"
-      ? rawKind
-      : "coordinate";
-  const xMin = kind === "unit_circle" ? -1.5 : Number(raw.xMin);
-  const xMax = kind === "unit_circle" ? 1.5 : Number(raw.xMax);
-  if (!Number.isFinite(xMin) || !Number.isFinite(xMax) || xMax <= xMin) return null;
+  const rawKind = String(raw.kind || "coordinate").trim();
+  const kind = (SUPPORTED_PLOT_KINDS.has(rawKind) ? rawKind : "coordinate") as TutorialPlotSpec["kind"];
+
+  const polarMaxR = Number.isFinite(Number(raw.polarMaxR)) && Number(raw.polarMaxR) > 0
+    ? Number(raw.polarMaxR)
+    : undefined;
+
+  let xMin: number;
+  let xMax: number;
+  if (kind === "unit_circle") {
+    xMin = -1.5;
+    xMax = 1.5;
+  } else if (kind === "polar") {
+    const maxR = polarMaxR ?? 5;
+    xMin = Number.isFinite(Number(raw.xMin)) ? Number(raw.xMin) : -maxR;
+    xMax = Number.isFinite(Number(raw.xMax)) && Number(raw.xMax) > xMin ? Number(raw.xMax) : maxR;
+  } else if (
+    kind === "train_track"
+    || kind === "orbital_diagram"
+    || kind === "lewis_vsepr"
+    || kind === "reaction_energy"
+    || kind === "protocol_flow"
+  ) {
+    xMin = Number.isFinite(Number(raw.xMin)) ? Number(raw.xMin) : 0;
+    xMax = Number.isFinite(Number(raw.xMax)) && Number(raw.xMax) > xMin ? Number(raw.xMax) : 10;
+  } else {
+    xMin = Number(raw.xMin);
+    xMax = Number(raw.xMax);
+    if (!Number.isFinite(xMin) || !Number.isFinite(xMax) || xMax <= xMin) return null;
+  }
 
   const curves = Array.isArray(raw.curves)
     ? raw.curves
@@ -3085,6 +4028,13 @@ function sanitizePlotSpec(raw: any, idx: number): TutorialPlotSpec | null {
       }))
     : undefined;
 
+  const polarCurves = sanitizePolarCurves(raw.polarCurves);
+  const trainTrack = sanitizeTrainTrackSpec(raw.trainTrack);
+  const orbitalDiagram = sanitizeOrbitalDiagramSpec(raw.orbitalDiagram);
+  const lewisVsepr = sanitizeLewisVseprSpec(raw.lewisVsepr);
+  const reactionEnergy = sanitizeReactionEnergySpec(raw.reactionEnergy);
+  const protocolFlow = sanitizeProtocolFlowSpec(raw.protocolFlow);
+
   if (
     kind === "coordinate"
     && (!curves || curves.length === 0)
@@ -3100,6 +4050,14 @@ function sanitizePlotSpec(raw: any, idx: number): TutorialPlotSpec | null {
   if (kind === "geometry" && (!segments || segments.length === 0) && (!polygons || polygons.length === 0)) {
     return null;
   }
+  if (kind === "polar" && (!polarCurves || polarCurves.length === 0)) {
+    return null;
+  }
+  if (kind === "train_track" && !trainTrack) return null;
+  if (kind === "orbital_diagram" && !orbitalDiagram) return null;
+  if (kind === "lewis_vsepr" && !lewisVsepr) return null;
+  if (kind === "reaction_energy" && !reactionEnergy) return null;
+  if (kind === "protocol_flow" && !protocolFlow) return null;
 
   return {
     id: cleanLine(raw.id, 40) || `plot_${idx + 1}`,
@@ -3114,6 +4072,8 @@ function sanitizePlotSpec(raw: any, idx: number): TutorialPlotSpec | null {
     ...(Number.isFinite(Number(raw.yMin)) ? { yMin: Number(raw.yMin) } : {}),
     ...(Number.isFinite(Number(raw.yMax)) ? { yMax: Number(raw.yMax) } : {}),
     piTicksX: Boolean(raw.piTicksX),
+    ...(raw.compassBearings ? { compassBearings: true } : {}),
+    ...(polarMaxR !== undefined ? { polarMaxR } : {}),
     ...(curves && curves.length > 0 ? { curves } : {}),
     ...(parametricCurves && parametricCurves.length > 0 ? { parametricCurves } : {}),
     ...(shadedRegions && shadedRegions.length > 0 ? { shadedRegions } : {}),
@@ -3125,6 +4085,12 @@ function sanitizePlotSpec(raw: any, idx: number): TutorialPlotSpec | null {
     ...(segments && segments.length > 0 ? { segments } : {}),
     ...(polygons && polygons.length > 0 ? { polygons } : {}),
     ...(angles && angles.length > 0 ? { angles } : {}),
+    ...(polarCurves && polarCurves.length > 0 ? { polarCurves } : {}),
+    ...(trainTrack ? { trainTrack } : {}),
+    ...(orbitalDiagram ? { orbitalDiagram } : {}),
+    ...(lewisVsepr ? { lewisVsepr } : {}),
+    ...(reactionEnergy ? { reactionEnergy } : {}),
+    ...(protocolFlow ? { protocolFlow } : {}),
   };
 }
 
@@ -3260,6 +4226,10 @@ async function auditTutorialPlotsWithVisionQA(opts: {
       const isComplex =
         plot.kind === "unit_circle"
         || plot.kind === "geometry"
+        || plot.kind === "polar"
+        || plot.kind === "lewis_vsepr"
+        || plot.kind === "reaction_energy"
+        || plot.kind === "protocol_flow"
         || (plot.curves?.length || 0) >= 2
         || (plot.points?.length || 0) >= 3
         || (plot.shadedRegions?.length || 0) >= 1;
@@ -3290,7 +4260,14 @@ async function auditTutorialPlotsWithVisionQA(opts: {
             critique.score < 82
             && (plot.kind === "coordinate" || plot.kind === "geometry")
             && /clip|cut|edge|margin|crowd|overlap|outside|boundary/.test(defectText);
-          if (needsPadding && Number.isFinite(plot.xMin) && Number.isFinite(plot.xMax) && plot.xMax > plot.xMin) {
+          if (
+            needsPadding
+            && typeof plot.xMin === "number"
+            && typeof plot.xMax === "number"
+            && Number.isFinite(plot.xMin)
+            && Number.isFinite(plot.xMax)
+            && plot.xMax > plot.xMin
+          ) {
             const xSpan = plot.xMax - plot.xMin;
             const padX = Number((xSpan * 0.12).toFixed(2));
             plot.xMin = Number((plot.xMin - padX).toFixed(2));
@@ -3406,6 +4383,10 @@ function normalizeTutorialGuide(
     }
 
     const diagram = (!plots || plots.length === 0) ? sanitizeConceptDiagramSpec(p?.diagram, idx) : undefined;
+    const proofSteps = sanitizeProofSteps(p?.proofSteps);
+    const checkoffSteps = sanitizeCheckoffSteps(p?.checkoffSteps);
+    const shotLog = sanitizeShotLog(p?.shotLog);
+    const comparativeMatrix = sanitizeComparativeMatrix(p?.comparativeMatrix);
 
     return {
       id: safeSeg(String(p?.id || `p${idx + 1}`), `p${idx + 1}`),
@@ -3432,6 +4413,10 @@ function normalizeTutorialGuide(
       ...(plots && plots.length > 0 ? { plots } : {}),
       ...(diagram ? { diagram } : {}),
       ...(table ? { table } : {}),
+      ...(proofSteps ? { proofSteps } : {}),
+      ...(checkoffSteps ? { checkoffSteps } : {}),
+      ...(shotLog ? { shotLog } : {}),
+      ...(comparativeMatrix ? { comparativeMatrix } : {}),
       unreadableWarning: cleanLine(p?.unreadableWarning || ledgerMatch?.unreadableWarning, 240) || undefined,
     };
   });
@@ -3439,6 +4424,9 @@ function normalizeTutorialGuide(
   if (problems.length === 0) {
     throw new Error("Tutorial author produced zero worked problems");
   }
+
+  const protocolStandard = cleanLine(raw.protocolStandard, 160) || ledger.protocolStandard || undefined;
+  const filmDossier = sanitizeFilmDossier(raw.filmDossier) || ledger.filmDossier || undefined;
 
   return {
     title: cleanLine(raw.title, 120) || ledger.assignmentTitle,
@@ -3454,6 +4442,8 @@ function normalizeTutorialGuide(
       .map((n: any) => sanitizeStudentLedgerNote(String(n ?? "")))
       .filter(Boolean)
       .slice(0, 8),
+    ...(protocolStandard ? { protocolStandard } : {}),
+    ...(filmDossier ? { filmDossier } : {}),
     vocabulary: Array.isArray(raw.vocabulary)
       ? raw.vocabulary
           .filter((v: any) => v && v.term && v.meaning)
@@ -3696,7 +4686,7 @@ async function runTutorialPipeline(params: {
         await updateProgress(
           "verifying",
           38,
-          ledger.detectedSubject === "math" || ledger.detectedSubject === "stem"
+          ["math", "chemistry", "stem"].includes(ledger.detectedSubject)
             ? `Verifying ${ledger.problems.length} ${ledger.problems.length === 1 ? "problem" : "problems"} with symbolic computation...`
             : `Checking solutions & rubrics across ${ledger.problems.length} topics...`,
         );
@@ -4527,7 +5517,7 @@ export async function getTutorialGuideOutline(opts: {
 
   const mathQa: TutorialMathVerificationSummary = variant.mathQa || guide.mathQa || {
     verified: guide.verifiedMath,
-    engine: guide.verifiedMath ? "python_sympy" : (guide.subject === "math" || guide.subject === "stem" ? "algebraic_review" : "none"),
+    engine: guide.verifiedMath ? "python_sympy" : (["math", "chemistry", "stem"].includes(guide.subject) ? "algebraic_review" : "none"),
     verifiedProblemCount: guide.verifiedMath ? problems.length : 0,
     totalProblemCount: problems.length,
     codeExecutionUsed: guide.verifiedMath,
@@ -6029,6 +7019,9 @@ export function renderExamCramSheetToTex(
     "\\usepackage[margin=0.45in,top=0.42in,bottom=0.45in]{geometry}",
     "\\usepackage{fontspec}",
     "\\usepackage{amsmath,amssymb}",
+    "\\IfFileExists{mhchem.sty}{\\usepackage[version=4]{mhchem}}{\\providecommand{\\ce}[1]{\\textrm{#1}}}",
+    "\\IfFileExists{siunitx.sty}{\\usepackage{siunitx}}{\\providecommand{\\qty}[2]{#1\\,#2}\\providecommand{\\si}[1]{\\textrm{#1}}}",
+    "\\usepackage{booktabs,tabularx,array}",
     "\\usepackage{xcolor}",
     "\\usepackage{multicol}",
     "\\usepackage[most]{tcolorbox}",
@@ -6101,6 +7094,10 @@ export function renderExamCramSheetToTex(
   }
 
   tex.push("\\end{multicols}");
+  if (cram.subject === "chemistry") {
+    tex.push("\\vspace{4pt}");
+    tex.push(renderChemistryReferenceTex());
+  }
   tex.push("\\end{document}");
   return tex.join("\n");
 }
@@ -6143,6 +7140,10 @@ export function renderExamCramSheetToHtml(
         <div class="cram-card-head">Final 60-Second Exam Checklist</div>
         <ul>${cram.quickChecklist.map(c => `<li>${renderMathProseToHtml(c)}</li>`).join("")}</ul>
       </section>`
+    : "";
+
+  const chemRefHtml = cram.subject === "chemistry"
+    ? `<section class="cram-chem-ref-wrap">${renderChemistryReferenceHtml()}</section>`
     : "";
 
   return `<!DOCTYPE html>
@@ -6191,6 +7192,7 @@ export function renderExamCramSheetToHtml(
     ${trapsHtml}
     ${checklistHtml}
   </div>
+  ${chemRefHtml}
 </main>
 </body>
 </html>`;
@@ -7399,6 +8401,281 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.ok(cramTex.includes("\\begin{multicols}{2}") && cramTex.includes("EXAM CRAM SHEET") && cramTex.includes("[FOCUS]"), "Cram sheet TeX must emit 2-column layout with weak-spot focus marker");
     const spoken = buildTutorialSpokenScriptFallback(sampleGuide, { p1: { status: "stuck", updatedAt: new Date().toISOString() } });
     assert.ok(spoken.length > 60 && !spoken.includes("\\dfrac"), "Commute audio fallback script must be clean spoken English with zero LaTeX commands");
+
+    // 6. Multi-Discipline Upgrade Self-Checks (CHEM 110, MATH 26, KINES 303, GER 189N)
+    assert.equal(normalizeTutorialSubject("chemistry"), "chemistry");
+    assert.equal(normalizeTutorialSubject("chem"), "chemistry");
+    assert.equal(normalizeTutorialSubject("general_chemistry"), "chemistry");
+    assert.equal(normalizeTutorialSubject("organic_chemistry"), "chemistry");
+    assert.equal(normalizeTutorialSubject("emergency_care"), "emergency_care");
+    assert.equal(normalizeTutorialSubject("first_aid"), "emergency_care");
+    assert.equal(normalizeTutorialSubject("cpr"), "emergency_care");
+    assert.equal(normalizeTutorialSubject("bls"), "emergency_care");
+    assert.equal(normalizeTutorialSubject("aed"), "emergency_care");
+    assert.equal(normalizeTutorialSubject("kines"), "emergency_care");
+    assert.equal(normalizeTutorialSubject("kinesiology"), "emergency_care");
+    assert.equal(normalizeTutorialSubject("nursing"), "emergency_care");
+    assert.equal(normalizeTutorialSubject("emt"), "emergency_care");
+    assert.equal(normalizeTutorialSubject("film_media"), "film_media");
+    assert.equal(normalizeTutorialSubject("film"), "film_media");
+    assert.equal(normalizeTutorialSubject("cinema"), "film_media");
+    assert.equal(normalizeTutorialSubject("media"), "film_media");
+    assert.equal(normalizeTutorialSubject("german_film"), "film_media");
+    assert.equal(normalizeTutorialSubject("math"), "math");
+    assert.equal(normalizeTutorialSubject("physics"), "stem");
+    assert.equal(normalizeTutorialSubject("coding"), "coding");
+    assert.equal(normalizeTutorialSubject("history"), "humanities");
+    assert.equal(normalizeTutorialSubject("unknown_xyz"), "auto");
+
+    // (a) Chemistry (CHEM 110): \ce{}, \qty{}{}, \si{}, train_track plot, comparativeMatrix, reference drawer & cram reference
+    const chemGuide = normalizeTutorialGuide(
+      {
+        title: "CHEM 110 — Stoichiometry, VSEPR & Solutions",
+        subtitle: "Limiting Reactants, Molecular Polarity & IMF",
+        scopeSummary: "Combines \\qty{25.0}{g} of \\ce{Fe2O3(s)} with \\ce{CO(g)} and compares boiling points in \\si{K}.",
+        vocabulary: [{ term: "Limiting Reactant", meaning: "The reactant consumed first in \\ce{Fe2O3(s) + 3 CO(g) -> 2 Fe(s) + 3 CO2(g)}." }],
+        toolkit: [{ name: "Molarity", formulaLatex: "M = \\dfrac{n}{V}", whenToUse: "Relate moles solute to liters of solution." }],
+        problems: [{
+          id: "chem1",
+          numberLabel: "Problem 1",
+          shortTitle: "Iron(III) Oxide Reduction Yield",
+          topicTag: "Stoichiometry",
+          statement: "Calculate grams of \\ce{Fe} produced from \\qty{15.97}{g} of \\ce{Fe2O3} with excess \\ce{CO}.",
+          methodChoice: "Use dimensional analysis (factor-label train track) from grams \\ce{Fe2O3} to grams \\ce{Fe}.",
+          steps: [{
+            stepNumber: 1,
+            title: "Convert mass to moles and apply mole ratio",
+            explanation: "Balance \\ce{Fe2O3 + 3 CO -> 2 Fe + 3 CO2} and cancel units sequentially.",
+            mathLatex: "15.97\\,\\text{g }\\ce{Fe2O3} \\times \\dfrac{1\\,\\text{mol }\\ce{Fe2O3}}{159.69\\,\\text{g}} \\times \\dfrac{2\\,\\text{mol Fe}}{1\\,\\text{mol }\\ce{Fe2O3}} \\times \\dfrac{55.845\\,\\text{g}}{1\\,\\text{mol Fe}} = 11.17\\,\\text{g Fe}",
+          }],
+          comparativeMatrix: {
+            headers: ["Substance", "Dominant IMF", "Relative Boiling Point"],
+            rows: [
+              ["\\ce{H2O}", "Hydrogen bonding", "Highest (\\qty{373}{K})"],
+              ["\\ce{CH4}", "London dispersion", "Lowest (\\qty{111}{K})"],
+            ],
+          },
+          plots: [{
+            kind: "train_track",
+            title: "Stoichiometry Train Track",
+            trainTrack: {
+              startValue: "15.97",
+              startUnit: "g Fe2O3",
+              factors: [
+                { topValue: "1", topUnit: "mol Fe2O3", bottomValue: "159.69", bottomUnit: "g Fe2O3", cancelBottom: true },
+                { topValue: "2", topUnit: "mol Fe", bottomValue: "1", bottomUnit: "mol Fe2O3", cancelBottom: true },
+                { topValue: "55.845", topUnit: "g Fe", bottomValue: "1", bottomUnit: "mol Fe", cancelBottom: true },
+              ],
+              resultValue: "11.17",
+              resultUnit: "g Fe",
+              sigFigs: 4,
+            },
+          }],
+          checkWork: "Four sig figs carried from \\qty{15.97}{g}; mass of \\ce{Fe} is roughly 70% of \\ce{Fe2O3}.",
+          exactAnswerLatex: "11.17\\,\\text{g }\\ce{Fe}",
+          exactAnswerText: "\\qty{11.17}{g} of \\ce{Fe} (4 significant figures).",
+          entrySyntax: "11.17 g Fe",
+          coachingPrompt: "Why does the mole ratio put 2 mol Fe on top?",
+          listenFor: "To cancel mol Fe2O3 from the denominator and yield mol Fe.",
+          commonMistake: "Rounding intermediate molar masses to 2 sig figs before the final multiplication.",
+        }],
+        finalCheckQuestions: [{ question: "Why must the reaction be balanced before setting up the train track?", expectedInsight: "Mole-to-mole conversion factors come directly from stoichiometric coefficients." }],
+      },
+      {
+        detectedSubject: "chemistry",
+        assignmentTitle: "CHEM 110 — Stoichiometry",
+        assignmentSubtitle: "Test",
+        scopeSummary: "Test",
+        sourceNotes: [],
+        problems: [{ numberLabel: "Problem 1", sourceRef: "HW 3", verbatimStatement: "Yield of Fe", subparts: [], needsGraph: false }],
+      },
+      { coachingMode: "tutor", verifiedMath: true },
+    );
+    assert.equal(chemGuide.problems[0].plots?.[0]?.kind, "train_track", "normalizeTutorialGuide must preserve train_track plots");
+    assert.equal(chemGuide.problems[0].comparativeMatrix?.rows.length, 2, "normalizeTutorialGuide must preserve comparativeMatrix");
+    const chemTex = renderTutorialGuideToTex(chemGuide);
+    const chemHtml = renderTutorialGuideToHtml({ guide: chemGuide });
+    assert.ok(chemTex.includes("\\IfFileExists{mhchem.sty}{\\usepackage[version=4]{mhchem}}{\\providecommand{\\ce}[1]{\\textrm{#1}}}"), "XeLaTeX preamble must safely load mhchem");
+    assert.ok(chemTex.includes("\\IfFileExists{siunitx.sty}{\\usepackage{siunitx}}{\\providecommand{\\qty}[2]{#1\\,#2}\\providecommand{\\si}[1]{\\textrm{#1}}}"), "XeLaTeX preamble must safely load siunitx");
+    assert.ok(chemTex.includes("\\ce{Fe2O3(s)}") && chemTex.includes("\\qty{25.0}{g}") && chemTex.includes("\\si{K}"), "renderMixedProseToTex must preserve \\ce, \\qty, and \\si without double-escaping");
+    assert.ok(!chemTex.includes("\\textbackslash{}ce\\{"), "\\ce must never be double-escaped in TeX");
+    assert.ok(chemTex.includes("Verified Answer, Units \\& Sig Figs") && chemTex.includes("Chemical Principle \\& Strategy"), "Chemistry guide must use chemistry-specific headings");
+    assert.ok(chemHtml.includes("tut-chem-ref") && chemHtml.includes("Ammonium") && chemHtml.includes("VSEPR"), "Chemistry HTML guide must embed collapsible Chemistry Reference drawer");
+    const chemCram: ExamCramSheetData = { ...sampleCram, title: "CHEM 110 — Exam Cram Sheet", subject: "chemistry" };
+    const chemCramTex = renderExamCramSheetToTex(chemCram);
+    const chemCramHtml = renderExamCramSheetToHtml(chemCram);
+    assert.ok(chemCramTex.includes("CHEM 110 Quick Reference Sheet") && chemCramTex.includes("\\IfFileExists{mhchem.sty}"), "Chemistry cram sheet TeX must include safe mhchem and quick reference appendix");
+    assert.ok(chemCramHtml.includes("tut-chem-ref"), "Chemistry cram sheet HTML must append Chemistry Quick Reference");
+
+    // (b) Math (MATH 26): two-column trig identity proofSteps + polar plot + compassBearings
+    const trigGuide = normalizeTutorialGuide(
+      {
+        title: "MATH 26 — Trig Identities & Polar Curves",
+        subtitle: "Two-Column Proofs & Rose Curves",
+        scopeSummary: "Proves identities strictly LHS to RHS and graphs $r = 2\\cos(2\\theta)$.",
+        problems: [{
+          id: "m26",
+          numberLabel: "Problem 1",
+          shortTitle: "Verify Secant-Tangent Identity",
+          topicTag: "Trig Identities",
+          statement: "Verify $\\dfrac{\\sin^2\\theta}{1 - \\cos\\theta} = 1 + \\cos\\theta$.",
+          methodChoice: "Transform the more complex LHS strictly into the RHS using the Pythagorean identity.",
+          steps: [{ stepNumber: 1, title: "Apply Pythagorean identity on LHS", explanation: "Rewrite $\\sin^2\\theta = 1 - \\cos^2\\theta$." }],
+          proofSteps: [
+            { statementLatex: "\\text{LHS} = \\dfrac{\\sin^2\\theta}{1 - \\cos\\theta}", justification: "Start with left-hand side only" },
+            { statementLatex: "= \\dfrac{1 - \\cos^2\\theta}{1 - \\cos\\theta}", justification: "Pythagorean identity $\\sin^2\\theta = 1 - \\cos^2\\theta$" },
+            { statementLatex: "= \\dfrac{(1 - \\cos\\theta)(1 + \\cos\\theta)}{1 - \\cos\\theta} = 1 + \\cos\\theta = \\text{RHS}", justification: "Difference of squares and cancel common factor ($\\cos\\theta \\ne 1$)" },
+          ],
+          plots: [{
+            kind: "polar",
+            title: "Four-Petaled Rose $r = 2\\cos(2\\theta)$",
+            polarMaxR: 2.5,
+            polarCurves: [{ rExpr: "2*cos(2*theta)", label: "r = 2cos(2\\theta)" }],
+          }],
+          checkWork: "Test $\\theta = \\pi/3$: $\\text{LHS} = (3/4)/(1/2) = 3/2 = 1 + 1/2 = \\text{RHS}$.",
+          exactAnswerText: "Identity verified for all $\\theta$ with $\\cos\\theta \\ne 1$.",
+          coachingPrompt: "Why is it invalid to multiply both sides by $1 - \\cos\\theta$ at the start of an identity proof?",
+          listenFor: "Because multiplying across `=` assumes the identity is already true.",
+          commonMistake: "Cross-multiplying across the equals sign instead of transforming one side.",
+        }],
+      },
+      {
+        detectedSubject: "math",
+        assignmentTitle: "MATH 26",
+        assignmentSubtitle: "Test",
+        scopeSummary: "Test",
+        sourceNotes: [],
+        problems: [{ numberLabel: "Problem 1", sourceRef: "Worksheet 4", verbatimStatement: "Verify identity", subparts: [], needsGraph: true }],
+      },
+      { coachingMode: "self_study", verifiedMath: true },
+    );
+    assert.equal(trigGuide.problems[0].proofSteps?.length, 3, "normalizeTutorialGuide must preserve proofSteps");
+    assert.equal(trigGuide.problems[0].plots?.[0]?.kind, "polar", "normalizeTutorialGuide must preserve polar plots");
+    const trigTex = renderTutorialGuideToTex(trigGuide);
+    const trigHtml = renderTutorialGuideToHtml({ guide: trigGuide });
+    assert.ok(trigTex.includes("\\subsection*{Two-Column Proof}") && trigTex.includes("Working strictly from one side to the other"), "Math TeX must render Two-Column Proof table");
+    assert.ok(trigHtml.includes("tut-proof-table") && trigHtml.includes("Working strictly from one side to the other"), "Math HTML must render Two-Column Proof table");
+
+    // (c) Emergency Care (KINES 303): protocolStandard banner, checkoffSteps with CRITICAL badges, protocol_flow plot
+    const blsGuide = normalizeTutorialGuide(
+      {
+        title: "KINES 303 — Adult 1-Rescuer BLS & AED Checkoff",
+        subtitle: "High-Quality CPR & Defibrillation Sequence",
+        protocolStandard: "AHA BLS (2025)",
+        scopeSummary: "Walks through mandatory checkoff order and exact clinical thresholds for adult cardiac arrest.",
+        problems: [{
+          id: "bls1",
+          numberLabel: "Scenario 1",
+          shortTitle: "Unresponsive Adult — 1-Rescuer CPR & AED",
+          topicTag: "Adult BLS",
+          statement: "You find an unresponsive adult on the gym floor. Perform primary assessment and 1-rescuer CPR/AED.",
+          methodChoice: "Follow scene safety, responsiveness/breathing/pulse check, EMS/AED activation, and high-quality compressions.",
+          steps: [{ stepNumber: 1, title: "Verify scene safety & check responsiveness", explanation: "Tap and shout while scanning simultaneously for breathing and carotid pulse (5–10 s)." }],
+          checkoffSteps: [
+            { stepNumber: 1, action: "Confirm scene safety and don PPE", critical: true },
+            { stepNumber: 2, action: "Check responsiveness, breathing, and carotid pulse simultaneously", criticalThreshold: "5–10 seconds max", critical: true },
+            { stepNumber: 3, action: "Begin high-quality chest compressions on center of chest", criticalThreshold: "100–120/min, depth >= 2 in (5 cm), 30:2 ratio", critical: true },
+          ],
+          plots: [{
+            kind: "protocol_flow",
+            title: "Adult Cardiac Arrest Algorithm",
+            protocolFlow: {
+              standard: "AHA BLS (2025)",
+              nodes: [
+                { id: "n1", label: "Scene Safe?", kind: "start", next: "n2" },
+                { id: "n2", label: "Responsive & Normal Breathing?", kind: "decision", yesNext: "n3", noNext: "n4" },
+                { id: "n3", label: "Monitor & Recovery Position", kind: "step" },
+                { id: "n4", label: "Activate EMS/AED & Start CPR", kind: "alert", threshold: "30:2 @ 100-120/min" },
+              ],
+            },
+          }],
+          checkWork: "Confirm full chest recoil and < 10 s pauses between compression cycles.",
+          exactAnswerText: "Activate EMS/AED immediately, deliver 30:2 compressions at 100–120/min (>= 2 in depth), and apply AED as soon as it arrives.",
+          entrySyntax: "AHA BLS Adult: 30:2 | 100-120/min | >= 2 in (5 cm)",
+          coachingPrompt: "How long are you allowed to check for breathing and pulse before starting compressions?",
+          listenFor: "At least 5 seconds and no more than 10 seconds.",
+          commonMistake: "Leaning on the chest wall between compressions, which prevents full venous return.",
+        }],
+      },
+      {
+        detectedSubject: "emergency_care",
+        assignmentTitle: "KINES 303",
+        assignmentSubtitle: "BLS Checkoff",
+        scopeSummary: "BLS",
+        sourceNotes: [],
+        problems: [{ numberLabel: "Scenario 1", sourceRef: "Lab 2", verbatimStatement: "Adult CPR", subparts: [], needsGraph: false }],
+      },
+      { coachingMode: "tutor", verifiedMath: false },
+    );
+    assert.equal(blsGuide.protocolStandard, "AHA BLS (2025)", "normalizeTutorialGuide must preserve protocolStandard");
+    assert.equal(blsGuide.problems[0].checkoffSteps?.length, 3, "normalizeTutorialGuide must preserve checkoffSteps");
+    assert.equal(blsGuide.problems[0].plots?.[0]?.kind, "protocol_flow", "normalizeTutorialGuide must preserve protocol_flow plots");
+    const blsTex = renderTutorialGuideToTex(blsGuide);
+    const blsHtml = renderTutorialGuideToHtml({ guide: blsGuide });
+    const blsWsTex = renderTutorialWorksheetToTex(blsGuide);
+    assert.ok(blsTex.includes("PROTOCOL GROUNDING:") && blsTex.includes("AHA BLS (2025)") && blsTex.includes("CRITICAL"), "Emergency care TeX must render Protocol Grounding banner and CRITICAL checkoff badges");
+    assert.ok(blsTex.includes("Quick Protocol \\& Threshold Key") && blsTex.includes("Verified Protocol \\& Critical Numbers"), "Emergency care TeX must use emergency care copy labels");
+    assert.ok(blsHtml.includes("tut-protocol-banner") && blsHtml.includes("AHA BLS (2025)") && blsHtml.includes("tut-crit-badge"), "Emergency care HTML must render Protocol Grounding banner and CRITICAL checkoff badges");
+    assert.ok(blsWsTex.includes("AHA BLS (2025)"), "Emergency care worksheet must preserve Protocol Grounding banner");
+
+    // (d) Film & Media (GER 189N): filmDossier card, shotLog table, comparativeMatrix
+    const filmGuide = normalizeTutorialGuide(
+      {
+        title: "GER 189N — M (1931) & Weimar Cinema Analysis",
+        subtitle: "Sound Bridge, Chiaroscuro & Urban Surveillance",
+        filmDossier: {
+          title: "M",
+          director: "Fritz Lang",
+          year: "1931",
+          movement: "Late Weimar Cinema / Early Sound Film",
+          historicalContext: "Filmed in Berlin amid late Weimar economic collapse and rising authoritarianism.",
+          keyThemes: ["Urban paranoia", "Sound as leitmotif", "Mob justice vs. legal order"],
+        },
+        scopeSummary: "Examines Fritz Lang's transition from Expressionist shadow to asynchronous sound montage.",
+        problems: [{
+          id: "ger1",
+          numberLabel: "Prompt 1",
+          shortTitle: "Opening Sequence & Acoustic Leitmotif",
+          topicTag: "Mise-en-Scène",
+          statement: "Analyze how Fritz Lang uses framing, chiaroscuro lighting, and sound in the opening sequence of *M*.",
+          methodChoice: "Pair shot-by-shot visual evidence with early-sound asynchronous editing and Weimar social context.",
+          steps: [{ stepNumber: 1, title: "Connect visual absence to acoustic dread", explanation: "Lang withholds the killer's face, substituting his shadow and the *Peer Gynt* whistle." }],
+          shotLog: [
+            { timestamp: "00:01:45", framing: "High-angle courtyard shot", lightingSound: "Children's counting rhyme (*Warte, warte nur ein Weilchen*)", meaning: "Foreshadows predation embedded in ordinary domestic space." },
+            { timestamp: "00:04:10", framing: "Tight medium shot on wanted poster", lightingSound: "Harsh chiaroscuro shadow across text + whistled leitmotif", meaning: "Transforms the killer into an uncanny disembodied threat." },
+          ],
+          comparativeMatrix: {
+            headers: ["Formal Element", "M (1931)", "The Cabinet of Dr. Caligari (1920)"],
+            rows: [
+              ["Space", "Realist Berlin streets + studio sets", "Painted Expressionist distortion"],
+              ["Sound", "Diegetic/asynchronous sound bridges", "Silent intertitles + live score"],
+            ],
+          },
+          checkWork: "Ensure every interpretive claim anchors directly to a concrete shot and historical referent.",
+          exactAnswerText: "Lang fuses Expressionist shadow with asynchronous early-sound editing to portray Weimar Berlin as a city haunted by unseen crisis.",
+          entrySyntax: "Leitmotif / Chiaroscuro / Weimar realism",
+          coachingPrompt: "Why does the ball rolling out of frame communicate more dread than showing the murder directly?",
+          listenFor: "Off-screen space forces the viewer to imagine violence while linking domestic objects to loss.",
+          commonMistake: "Summarizing plot events instead of linking specific camera/sound choices to thematic meaning.",
+        }],
+      },
+      {
+        detectedSubject: "film_media",
+        assignmentTitle: "GER 189N",
+        assignmentSubtitle: "Film Analysis",
+        scopeSummary: "Weimar Film",
+        sourceNotes: [],
+        problems: [{ numberLabel: "Prompt 1", sourceRef: "Essay 1", verbatimStatement: "Analyze M", subparts: [], needsGraph: false }],
+      },
+      { coachingMode: "self_study", verifiedMath: false },
+    );
+    assert.equal(filmGuide.filmDossier?.director, "Fritz Lang", "normalizeTutorialGuide must preserve filmDossier");
+    assert.equal(filmGuide.problems[0].shotLog?.length, 2, "normalizeTutorialGuide must preserve shotLog");
+    const filmTex = renderTutorialGuideToTex(filmGuide);
+    const filmHtml = renderTutorialGuideToHtml({ guide: filmGuide });
+    assert.ok(filmTex.includes("title={Film Dossier}") && filmTex.includes("Fritz Lang") && filmTex.includes("Mise-en-Sc\\`{e}ne"), "Film TeX must render Film Dossier and Shot Breakdown");
+    assert.ok(filmTex.includes("Analytical Thesis \\& Cinematic Evidence") && filmTex.includes("Film \\& Scene Study Key"), "Film TeX must use film_media copy labels");
+    assert.ok(filmHtml.includes("tut-film-dossier") && filmHtml.includes("Fritz Lang") && filmHtml.includes("tut-shotlog-table") && filmHtml.includes("tut-matrix-table"), "Film HTML must render Film Dossier, Shot Log, and Comparative Matrix");
 
     console.log("tutorial-studio self-check ✓");
   })().catch(err => {

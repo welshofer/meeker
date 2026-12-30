@@ -183,6 +183,15 @@ import {
   deleteUserSourceFromReport,
   ingestUserSourceToNewResearch,
 } from "./services/source-ingestion";
+import {
+  collectDueStudyDecksSummary,
+  generateStudyDeckForReport,
+  getStudyDeckVariant,
+  loadStudyDeckCards,
+  recordStudyCardReview,
+  renderStoredStudyDeckHtml,
+} from "./services/study-deck-studio";
+import { importCourseSyllabus } from "./services/syllabus-importer";
 import { listVisualThemeSummaries, normalizeVisualThemeId } from "./services/visual-themes";
 import {
   SYNC_INSTANCE_ID,
@@ -264,7 +273,7 @@ app.use(cors({
 }));
 const largeJsonParser = express.json({ limit: "26mb" });
 const standardJsonParser = express.json({ limit: "2mb" });
-const LARGE_JSON_PATH_RE = /^\/api\/(?:sources\/ingest|research\/reports\/[^/]+\/sources|transcribe-audio|meetings\/[^/]+\/chunk)$/;
+const LARGE_JSON_PATH_RE = /^\/api\/(?:sources\/ingest|research\/reports\/[^/]+\/sources|courses\/import-syllabus|transcribe-audio|meetings\/[^/]+\/chunk)$/;
 app.use((req, res, next) => {
   if (LARGE_JSON_PATH_RE.test(req.path)) {
     largeJsonParser(req, res, next);
@@ -962,6 +971,99 @@ app.get("/r/:token/tutorial/progress", shareReaderRateLimit, asyncHandler(async 
     });
   } catch (err: any) {
     res.status(500).json({ error: "Could not load progress." });
+  }
+}));
+
+app.get("/r/:token/deck", shareReaderRateLimit, asyncHandler(async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).send("Shared study deck not found or link expired.");
+    return;
+  }
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || shareLink.includeStudyDeck === false) {
+      res.status(404).send("This shared study deck link has expired or been revoked.");
+      return;
+    }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    if (!report || report.status !== "completed") {
+      res.status(404).send("Shared study deck is no longer available.");
+      return;
+    }
+    const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+      ? req.query.variantId.trim()
+      : undefined;
+    const nonce = crypto.randomBytes(16).toString("base64");
+    const allowSync = shareLink.allowStudentSync === true;
+    const rendered = await renderStoredStudyDeckHtml({
+      store,
+      userId: shareLink.userId,
+      report,
+      variantId,
+      shareToken: token,
+      allowStudentSync: allowSync,
+      reviewEndpoint: allowSync ? `/r/${encodeURIComponent(token)}/deck/review` : undefined,
+      cspNonce: nonce,
+    });
+    if (!rendered) {
+      res.status(404).send("Study deck is not available for this report.");
+      return;
+    }
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader(
+      "Content-Security-Policy",
+      `default-src 'none'; ${allowSync ? "connect-src 'self'; " : ""}img-src 'self' data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+    );
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    res.status(200).send(rendered.html);
+  } catch (err: any) {
+    console.warn("[share-reader] Study deck render failed:", err?.message || err);
+    res.status(500).send("Could not render shared study deck.");
+  }
+}));
+
+const StudentPortalDeckReviewSchema = z.object({
+  variantId: z.string().max(80).optional(),
+  cardId: z.string().min(1).max(80),
+  rating: z.enum(["again", "hard", "good", "easy"]),
+}).strict();
+
+app.post("/r/:token/deck/review", shareReaderRateLimit, asyncHandler(async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).json({ error: "Shared study deck not found or link expired." });
+    return;
+  }
+  const data = parseOr400(StudentPortalDeckReviewSchema, req.body || {}, res);
+  if (!data) return;
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || shareLink.includeStudyDeck === false) {
+      res.status(404).json({ error: "This shared study deck link has expired or been revoked." });
+      return;
+    }
+    if (shareLink.allowStudentSync !== true) {
+      res.status(403).json({ error: "Student study sync is not enabled for this link." });
+      return;
+    }
+    const out = await recordStudyCardReview({
+      store,
+      userId: shareLink.userId,
+      reportId: shareLink.reportId,
+      variantId: data.variantId,
+      cardId: data.cardId,
+      rating: data.rating,
+    });
+    res.setHeader("Cache-Control", "private, no-store");
+    res.status(200).json({ ok: true, variant: out.variant, card: out.card });
+  } catch (err: any) {
+    console.warn("[share-reader] Student deck review failed:", err?.message || err);
+    const msg = String(err?.message || "Could not save flashcard review.");
+    res.status(/not found/i.test(msg) ? 404 : 500).json({ error: msg });
   }
 }));
 
@@ -1770,6 +1872,8 @@ const CreateShareLinkSchema = z.object({
   includeAudio: z.boolean().optional(),
   includeVideo: z.boolean().optional(),
   includeParallaxStory: z.boolean().optional(),
+  includeTutorial: z.boolean().optional(),
+  includeStudyDeck: z.boolean().optional(),
   allowStudentSync: z.boolean().optional(),
   regenerate: z.boolean().optional(),
 });
@@ -1791,6 +1895,8 @@ api.post("/research/reports/:reportId/share", aiRateLimit, asyncHandler(async (r
       includeAudio: data.includeAudio,
       includeVideo: data.includeVideo,
       includeParallaxStory: data.includeParallaxStory,
+      includeTutorial: data.includeTutorial,
+      includeStudyDeck: data.includeStudyDeck,
       allowStudentSync: data.allowStudentSync,
       regenerate: data.regenerate,
     });
@@ -2916,7 +3022,7 @@ const TutorialJobSchema = z.object({
   visualThemeId: z.string().max(64).optional(),
   visualTheme: z.string().max(64).optional(),
   learnerName: z.string().max(64).optional(),
-  subject: z.enum(["auto", "math", "stem", "coding", "humanities"]).optional(),
+  subject: z.enum(["auto", "math", "chemistry", "stem", "coding", "emergency_care", "film_media", "humanities"]).optional(),
   coachingMode: z.enum(["tutor", "self_study"]).optional(),
   instructions: z.string().max(1_500).optional(),
   forceRegenerate: z.boolean().optional(),
@@ -3564,10 +3670,206 @@ api.post("/research/reports/:reportId/tutorial/drive", aiRateLimit, asyncHandler
   }
 }));
 
-// ---- Bring Your Own Sources (BYOS: URL, YouTube, PDF, Image, Text) ---------
+// ---- Spaced-Repetition Study Deck Studio ----------------------------------
+
+const StudyDeckJobSchema = z.object({
+  subject: z.enum(["auto", "math", "chemistry", "stem", "coding", "emergency_care", "film_media", "humanities"]).optional(),
+  cardCount: z.number().int().min(6).max(40).optional(),
+  visualThemeId: z.string().max(64).optional(),
+  visualTheme: z.string().max(64).optional(),
+  instructions: z.string().max(1_500).optional(),
+  protocolStandard: z.string().max(80).optional(),
+  force: z.boolean().optional(),
+  forceRegenerate: z.boolean().optional(),
+});
+
+api.post("/research/reports/:reportId/study-deck", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(StudyDeckJobSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const existing = await store.getWhitePaperReport(userId, reportId);
+    if (!existing) {
+      res.status(404).json({ error: "Research report not found" });
+      return;
+    }
+    const force = Boolean(data.force ?? data.forceRegenerate);
+    const now = new Date().toISOString();
+    const queuedReport = await store.upsertWhitePaperReport({
+      ...existing,
+      studyDeckStatus: "queued",
+      studyDeckProgress: 8,
+      studyDeckStage: "Preparing spaced-repetition flashcards...",
+      studyDeckError: undefined,
+      updatedAt: now,
+    });
+    emitUserSyncEvent(userId, { type: "report_update", report: queuedReport });
+
+    void generateStudyDeckForReport({
+      store,
+      userId,
+      reportId,
+      subject: data.subject,
+      cardCount: data.cardCount,
+      visualThemeId: data.visualThemeId || data.visualTheme,
+      instructions: data.instructions,
+      protocolStandard: data.protocolStandard,
+      force,
+    }).catch(err => {
+      console.warn(`[study-deck-studio] Failed for ${reportId} (user=${userId}):`, err?.message || err);
+    });
+
+    res.status(202).json({
+      ok: true,
+      report: queuedReport,
+      status: "queued",
+    });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not start Study Deck generation");
+    const status = /not found/i.test(msg) ? 404 : 500;
+    res.status(status).json({ error: msg });
+  }
+}));
+
+api.get("/research/reports/:reportId/study-deck/cards", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  try {
+    const loaded = await loadStudyDeckCards({ store, userId, reportId, variantId });
+    if (!loaded) {
+      res.status(404).json({ error: "Study deck not found for this report" });
+      return;
+    }
+    res.setHeader("Cache-Control", "private, no-store");
+    res.status(200).json(loaded);
+  } catch (error: any) {
+    res.status(500).json({ error: String(error?.message || "Could not load study deck cards") });
+  }
+}));
+
+const StudyCardReviewSchema = z.object({
+  variantId: z.string().max(80).optional(),
+  cardId: z.string().min(1).max(80),
+  rating: z.enum(["again", "hard", "good", "easy"]),
+}).strict();
+
+api.post("/research/reports/:reportId/study-deck/review", asyncHandler(async (req, res) => {
+  const data = parseOr400(StudyCardReviewSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const out = await recordStudyCardReview({
+      store,
+      userId,
+      reportId,
+      variantId: data.variantId,
+      cardId: data.cardId,
+      rating: data.rating,
+    });
+    res.status(200).json(out);
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not record card review");
+    const status = /not found/i.test(msg) ? 404 : 500;
+    res.status(status).json({ error: msg });
+  }
+}));
+
+api.get("/research/reports/:reportId/study-deck/thumbnail", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Research report not found" });
+    return;
+  }
+  const variant = getStudyDeckVariant(report, variantId);
+  if (!variant?.thumbnailAssetId) {
+    res.status(404).json({ error: "Study deck thumbnail not available" });
+    return;
+  }
+  const descriptor = await store.openWhitePaperAssetStream(userId, reportId, variant.thumbnailAssetId);
+  if (!descriptor || !descriptor.byteSize) {
+    res.status(404).json({ error: "Study deck thumbnail not ready" });
+    return;
+  }
+  await streamAssetDescriptor(req, res, descriptor, {
+    defaultMimeType: "image/svg+xml",
+    cacheControl: "private, max-age=604800, immutable",
+    disposition: "inline",
+    extraHeaders: { "X-Content-Type-Options": "nosniff" },
+  });
+}));
+
+api.get("/study-decks/due-summary", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  try {
+    const summary = await collectDueStudyDecksSummary({ store, userId });
+    res.setHeader("Cache-Control", "private, no-store");
+    res.status(200).json(summary);
+  } catch (error: any) {
+    res.status(500).json({ error: String(error?.message || "Could not compute due study decks") });
+  }
+}));
+
+// ---- Week-1 Course Syllabus Auto-Importer ---------------------------------
+
+const ImportSyllabusSchema = z.object({
+  kind: z.enum(["url", "youtube", "pdf", "image", "text", "markdown", "pptx", "docx", "audio"]).optional(),
+  url: z.string().max(2_048).optional(),
+  fileName: z.string().max(260).optional(),
+  mimeType: z.string().max(120).optional(),
+  dataBase64: z.string().max(26_000_000).optional(),
+  text: z.string().max(120_000).optional(),
+  title: z.string().max(300).optional(),
+  courseNameOverride: z.string().max(120).optional(),
+  timeZone: z.string().max(80).optional(),
+  createStudyDeck: z.boolean().optional(),
+  previewOnly: z.boolean().optional(),
+});
+
+api.post("/courses/import-syllabus", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(ImportSyllabusSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  try {
+    const result = await importCourseSyllabus({
+      store,
+      userId,
+      input: {
+        kind: data.kind,
+        url: data.url,
+        fileName: data.fileName,
+        mimeType: data.mimeType,
+        dataBase64: data.dataBase64,
+        text: data.text,
+        title: data.title,
+      },
+      courseNameOverride: data.courseNameOverride,
+      timeZone: data.timeZone,
+      createStudyDeck: data.createStudyDeck,
+      previewOnly: data.previewOnly,
+    });
+    res.status(data.previewOnly ? 200 : 201).json(result);
+  } catch (error: any) {
+    const status = error instanceof SourceIngestionError ? error.statusCode : 500;
+    const msg = String(error?.message || "Could not import course syllabus");
+    console.warn(`[syllabus-importer] Failed (user=${userId}, status=${status}):`, msg);
+    res.status(status).json({ error: msg });
+  }
+}));
+
+// ---- Bring Your Own Sources (BYOS: URL, YouTube, PDF, Image, PPTX, DOCX, Audio, Text) ---------
 
 const IngestSourceSchema = z.object({
-  kind: z.enum(["url", "youtube", "pdf", "image", "text", "markdown"]).optional(),
+  kind: z.enum(["url", "youtube", "pdf", "image", "text", "markdown", "pptx", "docx", "audio"]).optional(),
   url: z.string().max(2_048).optional(),
   fileName: z.string().max(260).optional(),
   mimeType: z.string().max(120).optional(),
@@ -3575,10 +3877,10 @@ const IngestSourceSchema = z.object({
   text: z.string().max(120_000).optional(),
   title: z.string().max(300).optional(),
   instructions: z.string().max(1_500).optional(),
-  autoLaunchArtifact: z.enum(["research", "whitepaper", "slides", "sheet", "infographic", "video", "parallax_story", "tutorial", "audio"]).optional(),
+  autoLaunchArtifact: z.enum(["research", "whitepaper", "slides", "sheet", "infographic", "video", "parallax_story", "tutorial", "study_deck", "audio"]).optional(),
   visualThemeId: z.string().max(64).optional(),
   tutorialLearnerName: z.string().max(64).optional(),
-  tutorialSubject: z.enum(["auto", "math", "stem", "coding", "humanities"]).optional(),
+  tutorialSubject: z.enum(["auto", "math", "chemistry", "stem", "coding", "emergency_care", "film_media", "humanities"]).optional(),
   tutorialCoachingMode: z.enum(["tutor", "self_study"]).optional(),
 });
 

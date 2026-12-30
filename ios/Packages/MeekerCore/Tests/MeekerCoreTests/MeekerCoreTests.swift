@@ -4620,8 +4620,11 @@ struct MeekerCoreTests {
 
     @Test("v2.6.0 UserSourceKind, UserSourceAttachment, VideoChapter, VideoVariant, WhitePaperReport & ReportShareLinkInfo models decode resiliently")
     func v260ByosAndVideoChapterModels() throws {
-        // UserSourceKind display metadata
-        #expect(UserSourceKind.allCases.count == 6)
+        // UserSourceKind display metadata (all 9 classroom & research source kinds)
+        #expect(UserSourceKind.allCases.count == 9)
+        #expect(UserSourceKind.pptx.shortLabel == "PPTX")
+        #expect(UserSourceKind.docx.shortLabel == "DOCX")
+        #expect(UserSourceKind.audio.shortLabel == "Audio")
         #expect(UserSourceKind.url.displayName == "Web Article")
         #expect(UserSourceKind.url.shortLabel == "Web")
         #expect(UserSourceKind.url.iconName == "globe")
@@ -5664,12 +5667,13 @@ struct MeekerCoreTests {
         #expect(WhitePaperLengthPreset.comprehensive.displayName == "Comprehensive")
         #expect(WhitePaperLengthPreset.comprehensive.detailLabel == "~3.5K–4.5K words")
 
-        // PeerArtifactKind (all 9 equal peer studio artifact types)
+        // PeerArtifactKind (all 10 equal peer studio artifact types)
         #expect(PeerArtifactKind.allCases == [
-            .whitePaper, .tutorial, .video, .parallaxStory, .audio, .infographic, .slides, .googleDoc, .googleSheet,
+            .whitePaper, .tutorial, .studyDeck, .video, .parallaxStory, .audio, .infographic, .slides, .googleDoc, .googleSheet,
         ])
         #expect(PeerArtifactKind.whitePaper.displayName == "White Paper")
         #expect(PeerArtifactKind.tutorial.displayName == "Tutorial")
+        #expect(PeerArtifactKind.studyDeck.displayName == "Study Deck")
         #expect(PeerArtifactKind.video.displayName == "Video")
         #expect(PeerArtifactKind.parallaxStory.displayName == "2.5D Story")
         #expect(PeerArtifactKind.audio.displayName == "Audio")
@@ -6119,6 +6123,20 @@ struct MeekerCoreTests {
                     createdAt: "2026-12-15T07:30:00Z"
                 )
             ],
+            studyDeckStatus: "completed",
+            studyDeckVariants: [
+                StudyDeckVariant(
+                    id: "deck_v1",
+                    title: "CHEM 110 Polyatomic Ions",
+                    subject: "chemistry",
+                    cardCount: 18,
+                    dueCount: 12,
+                    masteredCount: 4,
+                    cardsAssetId: "deck-deck_v1-json",
+                    createdAt: "2026-12-15T07:15:00Z",
+                    updatedAt: "2026-12-15T07:15:00Z"
+                )
+            ],
             fullAudioStatus: .completed,
             fullAudioAssetId: "aud_1",
             fullAudioDurationSeconds: 425,
@@ -6130,7 +6148,7 @@ struct MeekerCoreTests {
         )
 
         let artifacts = richReport.unifiedArtifacts()
-        #expect(artifacts.count == 10) // 2 whitepapers + 8 other peer kinds
+        #expect(artifacts.count == 11) // 2 whitepapers + 9 other peer kinds
         #expect(Set(artifacts.map(\.kind)) == Set(PeerArtifactKind.allCases))
 
         // Verify strict newest-first order including fractional second ordering (12:00:00.500Z > 12:00:00Z)
@@ -6145,6 +6163,7 @@ struct MeekerCoreTests {
             "doc_v1",     // 09:00:00Z
             "wpv_1",      // 08:00:00Z
             "tut_v1",     // 07:30:00Z
+            "deck_v1",    // 07:15:00Z
         ])
 
         // Check deterministic IDs and key fields

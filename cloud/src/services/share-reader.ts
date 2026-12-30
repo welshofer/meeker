@@ -21,6 +21,7 @@ import { renderWhitePaperStandaloneHTML, normalizeReportStyle } from "./report-h
 import { sanitizeBrandKit } from "./brand-kit";
 import { getParallaxStoryVariant } from "./parallax-studio";
 import { getTutorialVariant } from "./tutorial-studio";
+import { getStudyDeckVariant, studySubjectDisplayLabel } from "./study-deck-studio";
 
 const DEFAULT_SHARE_TTL_DAYS = 14;
 const MAX_SHARE_TTL_DAYS = 90;
@@ -98,6 +99,8 @@ export async function createOrRefreshShareLink(opts: {
   includeAudio?: boolean;
   includeVideo?: boolean;
   includeParallaxStory?: boolean;
+  includeTutorial?: boolean;
+  includeStudyDeck?: boolean;
   allowStudentSync?: boolean;
   regenerate?: boolean;
 }): Promise<ReportShareLink> {
@@ -113,17 +116,27 @@ export async function createOrRefreshShareLink(opts: {
     const existing = await store.getActiveShareLinkForReport(userId, reportId);
     if (existing) {
       const wantSync = opts.allowStudentSync !== undefined ? Boolean(opts.allowStudentSync) : Boolean(existing.allowStudentSync);
-      if (wantSync !== Boolean(existing.allowStudentSync)) {
+      const wantStudyDeck = opts.includeStudyDeck !== undefined ? Boolean(opts.includeStudyDeck) : existing.includeStudyDeck !== false;
+      const wantTutorial = opts.includeTutorial !== undefined ? Boolean(opts.includeTutorial) : existing.includeTutorial !== false;
+      const needsUpdate =
+        wantSync !== Boolean(existing.allowStudentSync) ||
+        wantStudyDeck !== (existing.includeStudyDeck !== false) ||
+        wantTutorial !== (existing.includeTutorial !== false);
+      if (needsUpdate) {
         const updatedLink = await store.saveReportShareLink({
           ...existing,
+          includeTutorial: wantTutorial,
+          includeStudyDeck: wantStudyDeck,
           allowStudentSync: wantSync,
           shareUrl: `${cleanBase}/r/${existing.token}`,
         });
-        await store.upsertWhitePaperReport({
-          ...report,
-          shareAllowStudentSync: wantSync,
-          updatedAt: new Date().toISOString(),
-        });
+        if (wantSync !== Boolean(existing.allowStudentSync)) {
+          await store.upsertWhitePaperReport({
+            ...report,
+            shareAllowStudentSync: wantSync,
+            updatedAt: new Date().toISOString(),
+          });
+        }
         return { ...updatedLink, shareUrl: `${cleanBase}/r/${existing.token}` };
       }
       return { ...existing, shareUrl: `${cleanBase}/r/${existing.token}` };
@@ -151,6 +164,8 @@ export async function createOrRefreshShareLink(opts: {
     includeAudio: opts.includeAudio !== false,
     includeVideo: opts.includeVideo !== false,
     includeParallaxStory: opts.includeParallaxStory ?? true,
+    includeTutorial: opts.includeTutorial !== false,
+    includeStudyDeck: opts.includeStudyDeck !== false,
     allowStudentSync,
     shareUrl,
   });
@@ -252,6 +267,9 @@ export function renderShareableReaderHTML(opts: {
   const activeTutorial = shareLink.includeTutorial !== false
     ? getTutorialVariant(report)
     : undefined;
+  const activeStudyDeck = shareLink.includeStudyDeck !== false
+    ? getStudyDeckVariant(report)
+    : undefined;
 
   const mediaBarParts: string[] = [];
   if (activeTutorial) {
@@ -277,6 +295,32 @@ export function renderShareableReaderHTML(opts: {
           <a class="share-cta share-cta-story" style="background:#176D73;" href="${escapeHtml(tutHref)}">Open Tutorial →</a>
           ${tutPdfHref ? `<a class="share-cta" style="background:#213743;color:#fff;" href="${escapeHtml(tutPdfHref)}">Download PDF</a>` : ""}
         </div>
+      </div>`);
+  }
+  if (activeStudyDeck) {
+    const deckHref = `/r/${encodeURIComponent(shareLink.token)}/deck`;
+    const deckSubjectLabel = studySubjectDisplayLabel(activeStudyDeck.subject);
+    const deckDueLabel = activeStudyDeck.dueCount > 0
+      ? `${activeStudyDeck.dueCount} due`
+      : "All caught up";
+    const deckMeta = [
+      `${activeStudyDeck.cardCount} ${activeStudyDeck.cardCount === 1 ? "card" : "cards"}`,
+      deckDueLabel,
+      activeStudyDeck.masteredCount > 0 ? `${activeStudyDeck.masteredCount} mastered` : "",
+      activeStudyDeck.protocolStandard || "",
+    ].filter(Boolean).join(" · ");
+    const deckTitle = activeStudyDeck.title || report.studyDeckTitle || report.title;
+    mediaBarParts.push(`
+      <div class="share-media-card share-deck-row">
+        <div>
+          <div class="share-deck-badges">
+            <span class="share-pill share-pill-deck">SPACED-REPETITION STUDY DECK</span>
+            <span class="share-pill share-pill-deck-subject">${escapeHtml(deckSubjectLabel.toUpperCase())}</span>
+          </div>
+          <div class="share-story-title">${escapeHtml(deckTitle)}</div>
+          <div class="share-story-sub">${escapeHtml(deckMeta || "Active-recall flashcards & quiz")}</div>
+        </div>
+        <a class="share-cta share-cta-deck" href="${escapeHtml(deckHref)}">Study Flashcards →</a>
       </div>`);
   }
   if (activeParallaxStory) {
@@ -481,6 +525,33 @@ export function renderShareableReaderHTML(opts: {
     .share-cta-story {
       background: #0284C7;
     }
+    .share-deck-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: linear-gradient(135deg, #F8FAFC 0%, #ECFDF5 100%);
+      border-color: #A7F3D0;
+    }
+    .share-deck-badges {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 4px;
+    }
+    .share-pill-deck {
+      background: rgba(5, 150, 105, 0.14);
+      color: #047857;
+    }
+    .share-pill-deck-subject {
+      background: rgba(15, 23, 42, 0.08);
+      color: #1E293B;
+    }
+    .share-cta-deck {
+      background: #059669;
+    }
     .share-video-card {
       padding: 14px 16px;
     }
@@ -638,6 +709,19 @@ export function renderShareableReaderHTML(opts: {
       .share-story-title { color: #F1F5F9 !important; }
       .share-story-sub { color: #94A3B8 !important; }
       .share-cta-story { background: #0284C7 !important; }
+      .share-deck-row {
+        background: linear-gradient(135deg, #171A21 0%, #102822 100%) !important;
+        border-color: #14532D !important;
+      }
+      .share-pill-deck {
+        background: rgba(52, 211, 153, 0.18) !important;
+        color: #6EE7B7 !important;
+      }
+      .share-pill-deck-subject {
+        background: rgba(241, 245, 249, 0.12) !important;
+        color: #E2E8F0 !important;
+      }
+      .share-cta-deck { background: #059669 !important; }
       .share-video-title { color: #F1F5F9 !important; }
       .share-video-badge {
         background: rgba(148, 163, 184, 0.16) !important;
@@ -751,6 +835,28 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         createdAt: "2026-12-15T00:00:00Z",
       },
     ],
+    studyDeckStatus: "completed",
+    studyDeckTitle: "Solid-State Electrochemistry Deck <script>alert(4)</script>",
+    studyDeckCardCount: 18,
+    studyDeckDueCount: 12,
+    studyDeckActiveVariantId: "deck_demo_1",
+    studyDeckVariants: [
+      {
+        id: "deck_demo_1",
+        title: "Solid-State Electrochemistry Deck <script>alert(4)</script>",
+        subject: "chemistry",
+        visualThemeId: "editorial_magazine",
+        visualThemeName: "Editorial Magazine",
+        cardCount: 18,
+        dueCount: 12,
+        masteredCount: 4,
+        cardsAssetId: "sdeck-deck_demo_1-cards",
+        htmlAssetId: "sdeck-deck_demo_1-html",
+        thumbnailAssetId: "sdeck-deck_demo_1-thumb",
+        createdAt: "2026-12-15T00:00:00Z",
+        updatedAt: "2026-12-15T00:00:00Z",
+      },
+    ],
     createdAt: "2026-12-13T00:00:00Z",
     updatedAt: "2026-12-13T00:00:00Z",
   };
@@ -841,5 +947,20 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(!htmlNoStory.includes(`/r/${encodeURIComponent(link.token)}/story`), "2.5D Story card must omit when includeParallaxStory is false");
   assert.ok(!htmlNoStory.includes("<script"), "Zero <script tags when includeParallaxStory is false");
 
-  console.log("share-reader self-check ✓ (zero-JS CSP, 2.5D story link, video player, WebVTT track, chapters, audiobook, slides, TOC verified)");
+  assert.ok(html.includes("SPACED-REPETITION STUDY DECK"), "Study Deck card header should render by default");
+  assert.ok(html.includes(`href="/r/${encodeURIComponent(link.token)}/deck"`), "Study Deck link should point to /r/:token/deck");
+  assert.ok(html.includes("18 cards") && html.includes("12 due"), "Study Deck card count and due count should render");
+  assert.ok(html.includes("CHEMISTRY"), "Study Deck subject badge should render");
+  assert.ok(html.includes("Study Flashcards →"), "Study Deck CTA should render");
+
+  const htmlNoDeck = renderShareableReaderHTML({
+    report: sampleReport,
+    blobs: [],
+    shareLink: { ...link, includeStudyDeck: false },
+  });
+  assert.ok(!htmlNoDeck.includes(`/r/${encodeURIComponent(link.token)}/deck`), "Study Deck card must omit when includeStudyDeck is false");
+  assert.ok(!htmlNoDeck.includes("SPACED-REPETITION STUDY DECK"), "Study Deck header must omit when includeStudyDeck is false");
+  assert.ok(!htmlNoDeck.includes("<script"), "Zero <script tags when includeStudyDeck is false");
+
+  console.log("share-reader self-check ✓ (zero-JS CSP, study deck link, 2.5D story link, video player, WebVTT track, chapters, audiobook, slides, TOC verified)");
 }

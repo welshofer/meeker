@@ -1988,6 +1988,217 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: TutorialRetypesetResponse.self)
     }
 
+    // MARK: - Study Deck Studio (Spaced-Repetition Flashcards & Active Recall)
+
+    /// Starts (or retrieves a cached) SM-2 spaced-repetition Study Deck generation job for a project.
+    public func generateStudyDeck(
+        reportId: String,
+        subject: TutorialSubject = .auto,
+        cardCount: Int = 18,
+        visualThemeId: String? = nil,
+        instructions: String? = nil,
+        protocolStandard: String? = nil,
+        force: Bool = false
+    ) async throws -> WhitePaperReport {
+        struct Req: Encodable {
+            let subject: String
+            let cardCount: Int
+            let visualThemeId: String?
+            let instructions: String?
+            let protocolStandard: String?
+            let force: Bool
+        }
+        struct ReportEnvelope: Decodable {
+            let report: WhitePaperReport
+
+            private enum CodingKeys: String, CodingKey {
+                case report
+            }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                if container.contains(.report) {
+                    self.report = try container.decode(WhitePaperReport.self, forKey: .report)
+                } else {
+                    self.report = try WhitePaperReport(from: decoder)
+                }
+            }
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                subject: subject.rawValue,
+                cardCount: cardCount,
+                visualThemeId: cleanOptionalString(visualThemeId),
+                instructions: cleanOptionalString(instructions),
+                protocolStandard: cleanOptionalString(protocolStandard),
+                force: force
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/study-deck",
+            method: "POST",
+            body: body,
+            timeout: 60
+        )
+        return try await perform(req, as: ReportEnvelope.self).report
+    }
+
+    /// Fetches all flashcards and SM-2 progress for a project's Study Deck variant.
+    public func fetchStudyDeckCards(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> StudyDeckCardsResponse {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/study-deck/cards"
+        if let cleanVariant = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(cleanVariant))"
+        }
+        let req = try makeRequest(path: path, timeout: 45)
+        return try await perform(req, as: StudyDeckCardsResponse.self)
+    }
+
+    /// Records an SM-2 flashcard review (`again` / `hard` / `good` / `easy`) and returns the updated card and deck variant stats.
+    public func recordStudyCardReview(
+        reportId: String,
+        variantId: String? = nil,
+        cardId: String,
+        rating: StudyCardRating
+    ) async throws -> StudyCardReviewResponse {
+        struct Req: Encodable {
+            let variantId: String?
+            let cardId: String
+            let rating: String
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                variantId: cleanOptionalString(variantId),
+                cardId: cardId,
+                rating: rating.rawValue
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/study-deck/review",
+            method: "POST",
+            body: body,
+            timeout: 45
+        )
+        return try await perform(req, as: StudyCardReviewResponse.self)
+    }
+
+    /// Downloads a Study Deck cover thumbnail asset (PNG/SVG) for workspace shelf previews.
+    public func downloadStudyDeckThumbnail(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> Data {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/study-deck/thumbnail"
+        if let cleanVariant = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(cleanVariant))"
+        }
+        var req = try makeRequest(path: path, timeout: 45)
+        req.setValue("image/*, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not download study deck thumbnail")
+    }
+
+    /// Fetches the user's course-wide due flashcards summary across all active Study Decks.
+    public func fetchDueStudyDecksSummary() async throws -> DueStudyDecksSummary {
+        struct SummaryEnvelope: Decodable {
+            let value: DueStudyDecksSummary
+
+            private enum CodingKeys: String, CodingKey {
+                case summary
+            }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                if container.contains(.summary) {
+                    self.value = try container.decode(DueStudyDecksSummary.self, forKey: .summary)
+                } else {
+                    self.value = try DueStudyDecksSummary(from: decoder)
+                }
+            }
+        }
+        let req = try makeRequest(path: "/api/study-decks/due-summary", timeout: 30)
+        return try await perform(req, as: SummaryEnvelope.self).value
+    }
+
+    // MARK: - Course Syllabus Importer
+
+    /// Imports a course syllabus (PDF, DOCX, PPTX, image, URL, text, or Markdown), extracting exam milestones,
+    /// course topics, grading rules, and optional starter Study Deck generation.
+    public func importCourseSyllabus(
+        kind: UserSourceKind,
+        url: String? = nil,
+        fileName: String? = nil,
+        mimeType: String? = nil,
+        dataBase64: String? = nil,
+        text: String? = nil,
+        title: String? = nil,
+        courseNameOverride: String? = nil,
+        timeZone: String? = nil,
+        createStudyDeck: Bool = false,
+        previewOnly: Bool = false
+    ) async throws -> SyllabusImportResult {
+        struct Req: Encodable {
+            let kind: String
+            let url: String?
+            let fileName: String?
+            let mimeType: String?
+            let dataBase64: String?
+            let text: String?
+            let title: String?
+            let courseNameOverride: String?
+            let timeZone: String?
+            let createStudyDeck: Bool
+            let previewOnly: Bool
+        }
+        struct SyllabusEnvelope: Decodable {
+            let value: SyllabusImportResult
+
+            private enum CodingKeys: String, CodingKey {
+                case result
+                case syllabus
+            }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                if container.contains(.result) {
+                    self.value = try container.decode(SyllabusImportResult.self, forKey: .result)
+                } else if container.contains(.syllabus) {
+                    self.value = try container.decode(SyllabusImportResult.self, forKey: .syllabus)
+                } else {
+                    self.value = try SyllabusImportResult(from: decoder)
+                }
+            }
+        }
+        let nonEmptyText: String? = {
+            guard let raw = text, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            return raw
+        }()
+        let body = try JSONEncoder().encode(
+            Req(
+                kind: kind.rawValue,
+                url: cleanOptionalString(url),
+                fileName: cleanOptionalString(fileName),
+                mimeType: cleanOptionalString(mimeType),
+                dataBase64: cleanOptionalString(dataBase64),
+                text: nonEmptyText,
+                title: cleanOptionalString(title),
+                courseNameOverride: cleanOptionalString(courseNameOverride),
+                timeZone: cleanOptionalString(timeZone),
+                createStudyDeck: createStudyDeck,
+                previewOnly: previewOnly
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/courses/import-syllabus",
+            method: "POST",
+            body: body,
+            timeout: 120
+        )
+        return try await perform(req, as: SyllabusEnvelope.self).value
+    }
+
     // MARK: - Unified White Paper Variants & Project Enrichment (v2.8.0)
 
     /// Authors (or retrieves a cached) White Paper variant from a project's unified knowledge base.
@@ -2061,8 +2272,9 @@ public struct MeekerAPIClient: Sendable {
 
     // MARK: - Bring Your Own Sources (BYOS)
 
-    /// Ingests an external source (URL, YouTube video, PDF, image, pasted text, or Markdown)
-    /// into a new Meeker Research ActionItem + grounded WhitePaperReport.
+    /// Ingests an external source (URL, YouTube video, PDF, image, PowerPoint `.pptx`, Word `.docx`,
+    /// lecture `.audio`, pasted text, or Markdown) into a new Meeker Research ActionItem + grounded
+    /// WhitePaperReport. Supports `autoLaunchArtifact` values including `"study_deck"`.
     public func ingestSource(
         kind: UserSourceKind? = nil,
         url: String? = nil,
@@ -2117,12 +2329,13 @@ public struct MeekerAPIClient: Sendable {
             path: "/api/sources/ingest",
             method: "POST",
             body: body,
-            timeout: 120
+            timeout: kind == .audio ? 180 : 120
         )
         return try await perform(req, as: IngestSourceResponse.self)
     }
 
-    /// Attaches an external source (URL, YouTube, PDF, image, text, or Markdown) to an existing WhitePaperReport.
+    /// Attaches an external source (URL, YouTube, PDF, image, PowerPoint `.pptx`, Word `.docx`,
+    /// lecture `.audio`, text, or Markdown) to an existing WhitePaperReport.
     public func attachSourceToReport(
         reportId: String,
         kind: UserSourceKind? = nil,
@@ -2163,7 +2376,7 @@ public struct MeekerAPIClient: Sendable {
             path: "/api/research/reports/\(encodePathSegment(reportId))/sources",
             method: "POST",
             body: body,
-            timeout: 120
+            timeout: kind == .audio ? 180 : 120
         )
         return try await perform(req, as: AttachSourceResponse.self)
     }
@@ -2969,6 +3182,7 @@ public struct MeekerAPIClient: Sendable {
         includeAudio: Bool = true,
         includeVideo: Bool? = nil,
         includeParallaxStory: Bool? = true,
+        includeStudyDeck: Bool = true,
         allowStudentSync: Bool? = nil,
         regenerate: Bool = false
     ) async throws -> ReportShareLinkInfo {
@@ -2978,6 +3192,7 @@ public struct MeekerAPIClient: Sendable {
             let includeAudio: Bool
             let includeVideo: Bool?
             let includeParallaxStory: Bool?
+            let includeStudyDeck: Bool
             let allowStudentSync: Bool?
             let regenerate: Bool
         }
@@ -2989,6 +3204,7 @@ public struct MeekerAPIClient: Sendable {
                 includeAudio: includeAudio,
                 includeVideo: includeVideo,
                 includeParallaxStory: includeParallaxStory,
+                includeStudyDeck: includeStudyDeck,
                 allowStudentSync: allowStudentSync,
                 regenerate: regenerate
             )

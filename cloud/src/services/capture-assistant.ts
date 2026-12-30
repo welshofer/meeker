@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { ThinkingLevel } from "@google/genai";
-import type { SessionMathExpression, SessionVisualRecord } from "../types";
+import type { RequestedArtifactKind, SessionMathExpression, SessionVisualRecord } from "../types";
 import type { DataStore } from "./firebase";
 import { createGenAIClient, WHITEPAPER_FAST_MODEL } from "./whitepaper";
 import { cleanJsonString } from "../utils/server-utils";
@@ -37,6 +37,7 @@ export interface CaptureAssistantInput {
 export interface CaptureAssistantResult {
   kind: "math" | "visual" | "math_and_visual" | "chat" | "action_plan";
   reply: string;
+  requestedArtifact?: RequestedArtifactKind;
   mathExpression?: NormalizedLiveMathExpression;
   image?: NormalizedLiveGeneratedImage;
   visual?: SessionVisualRecord;
@@ -60,7 +61,11 @@ export interface CaptureAssistantDeps {
   }) => Promise<string>;
 }
 
-const ACTION_OR_PROJECT_RE = /\b(?:remind\s+me|add\s+(?:a\s+)?(?:reminder|task|todo|to-do|event)|schedule\s+(?:a|an|my|the)?|book\s+(?:a|an|my|the)?|put\s+(?:this|that|it)\s+on\s+my\s+calendar|on\s+my\s+(?:calendar|to-?do)|move\s+(?:the\s+)?\w+\s+to\s+\d|reschedule\b|research\b|deep\s+dive\b|write\s+(?:a\s+)?white\s*paper|white\s*paper\b|slide\s*deck|google\s+slides?\b|make\s+(?:\d+\s+|six\s+|ten\s+)?slides\b|create\s+(?:a\s+)?(?:presentation|deck|spreadsheet|google\s+sheet|infographic|video\s+overview|explainer\s+video|parallax\s+story|tutorial|study\s+guide)|tutor\s+these\b|make\s+(?:a\s+)?tutorial\b|look\s+up\b|investigate\b)\b/i;
+const STUDY_DECK_DELIVERABLE_RE = /\b(?:flashcard\s*deck|study\s*deck|quiz\s*deck|drill\s+cards?|spaced[- ]repetition\s+(?:deck|cards?|flashcards?)|active[- ]recall\s+(?:deck|quiz|cards?)|(?:make|create|build|generate)\s+(?:me\s+)?(?:a\s+|an\s+|some\s+)?(?:flashcards?|(?:flashcard|study|quiz|drill)\s*(?:deck|cards?|set))|quiz\s+me\s+on\b)\b/i;
+
+const TUTORIAL_DELIVERABLE_RE = /\b(?:tutor\s+(?:these|this)\b|(?:create|make|build|generate)\s+(?:me\s+)?(?:a\s+)?(?:step[- ]by[- ]step\s+)?(?:tutorial|study\s+guide)\b|step[- ]by[- ]step\s+tutorial\b)\b/i;
+
+const ACTION_OR_PROJECT_RE = /\b(?:remind\s+me|add\s+(?:a\s+)?(?:reminder|task|todo|to-do|event)|schedule\s+(?:a|an|my|the)?|book\s+(?:a|an|my|the)?|put\s+(?:this|that|it)\s+on\s+my\s+calendar|on\s+my\s+(?:calendar|to-?do)|move\s+(?:the\s+)?\w+\s+to\s+\d|reschedule\b|research\b|deep\s+dive\b|write\s+(?:a\s+)?white\s*paper|white\s*paper\b|slide\s*deck|google\s+slides?\b|make\s+(?:\d+\s+|six\s+|ten\s+)?slides\b|create\s+(?:a\s+)?(?:presentation|deck|spreadsheet|google\s+sheet|infographic|video\s+overview|explainer\s+video|parallax\s+story|tutorial|study\s+guide|flashcard\s*deck|study\s*deck|quiz\s*deck|flashcards?|drill\s+cards?)|build\s+(?:a\s+)?(?:tutorial|study\s+guide|flashcard\s*deck|study\s*deck|quiz\s*deck|flashcards?|drill\s+cards?)|tutor\s+(?:these|this)\b|make\s+(?:me\s+)?(?:a\s+|some\s+)?(?:tutorial|flashcards?|flashcard\s*deck|study\s*deck|quiz\s*deck|drill\s+cards?)\b|flashcard\s*deck|study\s*deck|quiz\s+me\s+on\b|drill\s+cards?|look\s+up\b|investigate\b)\b/i;
 
 const VISUAL_GRAPH_RE = /\b(?:graph|chart|plot|visualize|visualise|sketch\s+(?:the\s+)?(?:graph|curve|parabola|function)|draw\s+(?:the\s+)?(?:graph|curve|parabola|function|chart|plot|diagram|picture|image|illustration)|generate\s+(?:an?\s+)?(?:image|picture|photo|illustration|diagram|chart|graph)|create\s+(?:an?\s+)?(?:image|picture|illustration|diagram|chart|graph)|render\s+(?:an?\s+)?(?:image|picture|graph|chart)|turn\s+(?:this|it|that)\s+into\s+(?:manga|anime|cartoon|black\s+and\s+white|sketch|watercolor|pixel\s+art))\b/i;
 
@@ -69,6 +74,20 @@ const MATH_VERB_RE = /\b(?:solve|factor|factorize|integrate|differentiate|derive
 const MATH_SYMBOL_RE = /(?:[a-zA-Z]\s*=\s*[^=\n]*[+\-*/^]|[a-zA-Z]\^\d|\d+\s*[a-zA-Z]\s*[+\-]|\\(?:int|frac|sqrt|sum|lim|sin|cos|tan|log|ln)\b|\b(?:sin|cos|tan|log|ln|sqrt)\s*\([^)]+\)|\d+\s*[\^+\-*/×÷]\s*\d+\s*=)/i;
 
 const STEP_BY_STEP_FOLLOWUP_RE = /\b(?:step\s+by\s+step|show\s+(?:me\s+)?(?:the\s+)?(?:steps?|solution|work|derivation)|walk\s+me\s+through(?:\s+(?:it|the\s+solution|the\s+steps))?|how\s+(?:do|did)\s+(?:you|we|i)\s+(?:solve|get|factor|find)\b|solve\s+(?:it|this|that)\b|vertex|roots?|zeros?|intercepts?|discriminant|quadratic\s+formula|complete\s+the\s+square|verify|check\s+the\s+(?:answer|roots|solution))\b/i;
+
+export function detectRequestedCaptureArtifact(message: string): RequestedArtifactKind | undefined {
+  const text = (message || "").trim();
+  if (!text) return undefined;
+  if (STUDY_DECK_DELIVERABLE_RE.test(text)) return "study_deck";
+  if (TUTORIAL_DELIVERABLE_RE.test(text)) return "tutorial";
+  if (/\b(?:parallax\s+story|2\.5d\s+(?:parallax\s+)?story)\b/i.test(text)) return "parallax_story";
+  if (/\b(?:google\s+slides?|slide\s*deck|slides?\s+deck|make\s+(?:\d+\s+|six\s+|ten\s+)?slides\b|create\s+(?:a\s+)?(?:presentation|slide\s+deck))\b/i.test(text)) return "slides";
+  if (/\b(?:infographic|visual\s+poster)\b/i.test(text)) return "infographic";
+  if (/\b(?:video\s+overview|explainer\s+video|cinematic\s+video)\b/i.test(text)) return "video";
+  if (/\b(?:google\s+sheet|spreadsheet)\b/i.test(text)) return "sheet";
+  if (/\b(?:white\s*paper|deep\s+research)\b/i.test(text)) return "whitepaper";
+  return undefined;
+}
 
 export function classifyCaptureAssistantIntent(
   message: string,
@@ -87,7 +106,9 @@ export function classifyCaptureAssistantIntent(
   if (opts.preferredMode === "math") return "math";
   if (opts.preferredMode === "chat") return "chat";
 
-  const isStudioDeliverable = /\b(?:google\s+slides?|slide\s*deck|white\s*paper|infographic|video\s+overview|spreadsheet|google\s+sheet|tutorial|study\s+guide|tutor\s+these)\b/i.test(text);
+  const isStudioDeliverable =
+    STUDY_DECK_DELIVERABLE_RE.test(text)
+    || /\b(?:google\s+slides?|slide\s*deck|white\s*paper|infographic|video\s+overview|spreadsheet|google\s+sheet|parallax\s+story|tutorial|study\s+guide|tutor\s+(?:these|this))\b/i.test(text);
   const wantsVisual = !isStudioDeliverable && VISUAL_GRAPH_RE.test(text);
   const wantsMath = MATH_VERB_RE.test(text)
     || MATH_SYMBOL_RE.test(text)
@@ -246,7 +267,12 @@ export async function runCaptureAssistant(
   });
 
   if (intent === "action_plan") {
-    return { kind: "action_plan", reply: "" };
+    const requestedArtifact = detectRequestedCaptureArtifact(message);
+    return {
+      kind: "action_plan",
+      reply: "",
+      ...(requestedArtifact ? { requestedArtifact } : {}),
+    };
   }
 
   const persistVisualIfPossible = async (image: NormalizedLiveGeneratedImage): Promise<SessionVisualRecord | undefined> => {
@@ -388,6 +414,26 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(classifyCaptureAssistantIntent("Schedule dinner with Sam at 7pm"), "action_plan");
     assert.equal(classifyCaptureAssistantIntent("Research top 10 EV SUVs and write a white paper"), "action_plan");
     assert.equal(classifyCaptureAssistantIntent("Why does this parabola open upward?", { hasPriorMath: true }), "chat");
+
+    // 1a. Study Deck & Tutorial deliverable routing checks
+    assert.equal(classifyCaptureAssistantIntent("Make a flashcard deck on CHEM 110 polyatomic ions"), "action_plan");
+    assert.equal(detectRequestedCaptureArtifact("Make a flashcard deck on CHEM 110 polyatomic ions"), "study_deck");
+    assert.equal(classifyCaptureAssistantIntent("Build a study deck for KINES 303 CPR ratios"), "action_plan");
+    assert.equal(detectRequestedCaptureArtifact("Build a study deck for KINES 303 CPR ratios"), "study_deck");
+    assert.equal(classifyCaptureAssistantIntent("Make flashcards for Weimar cinema"), "action_plan");
+    assert.equal(detectRequestedCaptureArtifact("Make flashcards for Weimar cinema"), "study_deck");
+    assert.equal(classifyCaptureAssistantIntent("Quiz me on polyatomic ions"), "action_plan");
+    assert.equal(detectRequestedCaptureArtifact("Quiz me on polyatomic ions"), "study_deck");
+    assert.equal(classifyCaptureAssistantIntent("Create drill cards for AHA BLS steps"), "action_plan");
+    assert.equal(detectRequestedCaptureArtifact("Create drill cards for AHA BLS steps"), "study_deck");
+    assert.equal(classifyCaptureAssistantIntent("Make a flashcard deck on sine graphs"), "action_plan");
+    assert.equal(detectRequestedCaptureArtifact("Create a tutorial on CHEM 110 stoichiometry"), "tutorial");
+    const studyDeckResult = await runCaptureAssistant(
+      { userId: "u_cap", message: "Make a flashcard deck on CHEM 110 polyatomic ions" },
+      { store },
+    );
+    assert.equal(studyDeckResult.kind, "action_plan");
+    assert.equal(studyDeckResult.requestedArtifact, "study_deck");
 
     // 1b. Combined "Solve and graph y=x^2-8x+15" returns BOTH mathExpression AND image/visual!
     let plannedWithMath: SessionMathExpression | null | undefined;

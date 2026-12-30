@@ -4,12 +4,18 @@ import SwiftUI
 // MARK: - Peer Format Visual Styling
 
 private extension PeerArtifactKind {
-    var creatorAccent: Color { MeekerTheme.amber }
+    var creatorAccent: Color {
+        switch self {
+        case .studyDeck: return TutorialStudioPalette.teal
+        default: return MeekerTheme.amber
+        }
+    }
 
     var themePickerTitle: String {
         switch self {
         case .whitePaper: return "White Paper Visual Theme"
         case .tutorial: return "Tutorial Visual Theme"
+        case .studyDeck: return "Study Deck Visual Theme"
         case .video: return "Video Visual Theme"
         case .parallaxStory: return "2.5D Story Visual Theme"
         case .infographic: return "4K Poster Visual Theme"
@@ -25,6 +31,8 @@ private extension PeerArtifactKind {
             return "Choose from 21 curated editorial palettes & typography directions for this White Paper variant."
         case .tutorial:
             return "Choose the paper accent palette for your step-by-step Tutorial PDF and interactive reader."
+        case .studyDeck:
+            return "Choose the accent palette & typography mood for your interactive Study Deck and shared student flashcards."
         case .video:
             return "Choose from 21 curated art directions for your narrated video overview."
         case .parallaxStory:
@@ -37,6 +45,84 @@ private extension PeerArtifactKind {
             return "Choose from 21 curated color & typography themes for your native Google Doc."
         case .audio, .googleSheet:
             return "Choose a curated visual theme."
+        }
+    }
+}
+
+private extension TutorialSubject {
+    var tutorialGuidanceHint: String {
+        switch self {
+        case .auto:
+            return "Automatically detects your discipline from attached notes, slides, worksheets, or problem sets."
+        case .math:
+            return "Includes SymPy-verified algebraic steps, coordinate-plane graphs & step-by-step checks."
+        case .chemistry:
+            return "Includes IUPAC molar-mass & sig-fig verification, Lewis/VSEPR, orbital diagrams & factor-label train tracks."
+        case .stem:
+            return "Includes unit-checked derivations, physics & engineering diagrams & quantitative verification."
+        case .coding:
+            return "Includes syntax-highlighted code traces, complexity analysis & step-by-step dry runs."
+        case .emergencyCare:
+            return "Includes deterministic protocol flowcharts & practical skills checkoff steps."
+        case .filmMedia:
+            return "Includes film dossier, mise-en-scène shot breakdown & comparative matrix."
+        case .humanities:
+            return "Includes thesis framing, textual evidence analysis & structured writing rubrics."
+        }
+    }
+
+    var tutorialInstructionsPlaceholder: String {
+        switch self {
+        case .chemistry:
+            return "e.g. Balance redox equations, show sig-fig rounding & Lewis/VSEPR shapes"
+        case .emergencyCare:
+            return "e.g. Emphasize adult/child/infant CPR ratios, AED pad placement & scene safety"
+        case .filmMedia:
+            return "e.g. Analyze cinematography, lighting motifs & compare narrative structure"
+        case .coding:
+            return "e.g. Walk through recursion trees, edge cases & Big-O time/space complexity"
+        case .humanities:
+            return "e.g. Focus on close-reading quotes, counterarguments & essay structure"
+        default:
+            return "e.g. Show every factoring step, verify vertices & include trig graphs"
+        }
+    }
+
+    var studyDeckGuidanceHint: String {
+        switch self {
+        case .auto:
+            return "Mixes active-recall Q&A, fill-in-the-blank cloze, formulas, and multiple-choice questions automatically."
+        case .math:
+            return "Builds LaTeX/MathML formula recall, identity derivations, theorem cloze cards & quick quizzes."
+        case .chemistry:
+            return "Builds \\ce{} formula cards, polyatomic ions, stoichiometry, VSEPR geometries & reaction cloze drills."
+        case .stem:
+            return "Builds laws, unit conversions, dimensional-analysis formulas & conceptual multiple-choice drills."
+        case .coding:
+            return "Builds algorithm complexity cards, API/syntax cloze prompts & trace-output quizzes."
+        case .emergencyCare:
+            return "Builds timed clinical scenarios, compression/ventilation ratios, protocol sequences & skills checkoffs."
+        case .filmMedia:
+            return "Builds film-terms flashcards, mise-en-scène & editing analysis prompts & directorial comparisons."
+        case .humanities:
+            return "Builds key concept definitions, historical/literary connections & evidence-recall drills."
+        }
+    }
+
+    var studyDeckInstructionsPlaceholder: String {
+        switch self {
+        case .chemistry:
+            return "Focus on polyatomic ions, solubility rules, and Chapter 4 stoichiometry"
+        case .emergencyCare:
+            return "Focus on AHA BLS CPR ratios, AED sequence, choking relief, and shock signs"
+        case .filmMedia:
+            return "Focus on mise-en-scène vocabulary, camera movements, and editing transitions"
+        case .math:
+            return "Focus on trig identities, derivative rules, and integration-by-parts patterns"
+        case .coding:
+            return "Focus on Big-O bounds, graph traversals, and Swift concurrency pitfalls"
+        default:
+            return "Focus on key formulas, definitions, exam weak spots, or specific chapters..."
         }
     }
 }
@@ -61,6 +147,8 @@ private struct ArtifactCreatorSnapshot: Sendable {
     let defaultSlidesDeckMode: SlideDeckMode
     let defaultTutorialLearnerName: String
     let defaultTutorialCoachingMode: TutorialCoachingMode
+    let defaultStudyDeckSubject: TutorialSubject
+    let defaultStudyDeckProtocolStandard: String
 
     @inline(never)
     private static func resolveArtifactCounts(from report: borrowing WhitePaperReport) -> [PeerArtifactKind: Int] {
@@ -89,6 +177,10 @@ private struct ArtifactCreatorSnapshot: Sendable {
         let fallbackStyle = report.style
         let wpThemeId = resolveThemeId(report.activeWhitePaperVariant?.visualThemeId, fallbackStyle: fallbackStyle)
         let tutorialThemeId = resolveThemeId(defaultTutorialThemeId ?? report.tutorialThemeId, fallbackStyle: .academic)
+        let studyDeckThemeId = resolveThemeId(
+            report.activeStudyDeckVariant?.visualThemeId ?? defaultTutorialThemeId ?? report.tutorialThemeId,
+            fallbackStyle: .academic
+        )
         let videoThemeId = resolveThemeId(defaultVideoThemeId ?? report.videoThemeId, fallbackStyle: report.videoStyle ?? fallbackStyle)
         let parallaxThemeId = resolveThemeId(report.parallaxStoryThemeId ?? defaultInfographicThemeId ?? defaultVideoThemeId, fallbackStyle: fallbackStyle)
         let infoThemeId = resolveThemeId(defaultInfographicThemeId ?? report.infographicThemeId, fallbackStyle: report.infographicStyle ?? fallbackStyle)
@@ -97,6 +189,7 @@ private struct ArtifactCreatorSnapshot: Sendable {
         return [
             .whitePaper: wpThemeId,
             .tutorial: tutorialThemeId,
+            .studyDeck: studyDeckThemeId,
             .video: videoThemeId,
             .parallaxStory: parallaxThemeId,
             .infographic: infoThemeId,
@@ -129,6 +222,10 @@ private struct ArtifactCreatorSnapshot: Sendable {
         let coachingMode = report.tutorialCoachingMode.flatMap(TutorialCoachingMode.init(rawValue:))
             ?? preferences?.defaultTutorialCoachingMode
             ?? .tutor
+        let studyDeckSubject = report.activeStudyDeckVariant?.parsedSubject
+            ?? report.activeTutorialVariant.flatMap { TutorialSubject(rawValue: $0.subject) }
+            ?? .auto
+        let studyDeckProtocolStandard = report.activeStudyDeckVariant?.protocolStandard ?? ""
 
         return ArtifactCreatorSnapshot(
             reportId: report.id,
@@ -147,7 +244,9 @@ private struct ArtifactCreatorSnapshot: Sendable {
             defaultInfographicOrientation: infoOrientation,
             defaultSlidesDeckMode: slidesMode,
             defaultTutorialLearnerName: learnerName,
-            defaultTutorialCoachingMode: coachingMode
+            defaultTutorialCoachingMode: coachingMode,
+            defaultStudyDeckSubject: studyDeckSubject,
+            defaultStudyDeckProtocolStandard: studyDeckProtocolStandard
         )
     }
 
@@ -179,6 +278,9 @@ private struct CreatorSubmissionPayload: Sendable {
     let tutorialLearnerName: String?
     let tutorialSubject: TutorialSubject
     let tutorialCoachingMode: TutorialCoachingMode
+    let studyDeckSubject: TutorialSubject
+    let studyDeckCardCount: Int
+    let studyDeckProtocolStandard: String?
     let instructions: String?
 }
 
@@ -222,6 +324,10 @@ struct ArtifactCreatorSheet: View {
     @State private var tutorialLearnerName: String = ""
     @State private var tutorialSubject: TutorialSubject = .auto
     @State private var tutorialCoachingMode: TutorialCoachingMode = .tutor
+
+    @State private var studyDeckSubject: TutorialSubject = .auto
+    @State private var studyDeckCardCount: Int = 18
+    @State private var studyDeckProtocolStandard: String = ""
 
     @State private var customInstructions: String = ""
 
@@ -359,6 +465,9 @@ struct ArtifactCreatorSheet: View {
                                 tutorialLearnerName: $tutorialLearnerName,
                                 tutorialSubject: $tutorialSubject,
                                 tutorialCoachingMode: $tutorialCoachingMode,
+                                studyDeckSubject: $studyDeckSubject,
+                                studyDeckCardCount: $studyDeckCardCount,
+                                studyDeckProtocolStandard: $studyDeckProtocolStandard,
                                 customInstructions: $customInstructions,
                                 onOpenThemePicker: {
                                     showThemePicker = true
@@ -511,6 +620,9 @@ struct ArtifactCreatorSheet: View {
         selectedSlidesDeckMode = snapshot.defaultSlidesDeckMode
         tutorialLearnerName = snapshot.defaultTutorialLearnerName
         tutorialCoachingMode = snapshot.defaultTutorialCoachingMode
+        tutorialSubject = snapshot.defaultStudyDeckSubject
+        studyDeckSubject = snapshot.defaultStudyDeckSubject
+        studyDeckProtocolStandard = snapshot.defaultStudyDeckProtocolStandard
     }
 
     @inline(never)
@@ -521,6 +633,9 @@ struct ArtifactCreatorSheet: View {
 
         let trimmedLearner = tutorialLearnerName.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveLearner = trimmedLearner.isEmpty ? nil : trimmedLearner
+
+        let trimmedProtocol = studyDeckProtocolStandard.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveProtocol = (studyDeckSubject == .emergencyCare && !trimmedProtocol.isEmpty) ? trimmedProtocol : nil
 
         let payload = CreatorSubmissionPayload(
             kind: selectedKind,
@@ -541,6 +656,9 @@ struct ArtifactCreatorSheet: View {
             tutorialLearnerName: effectiveLearner,
             tutorialSubject: tutorialSubject,
             tutorialCoachingMode: tutorialCoachingMode,
+            studyDeckSubject: studyDeckSubject,
+            studyDeckCardCount: studyDeckCardCount,
+            studyDeckProtocolStandard: effectiveProtocol,
             instructions: effectiveInstructions
         )
 
@@ -688,6 +806,17 @@ struct ArtifactCreatorSheet: View {
                     forceRegenerate: true
                 )
 
+            case .studyDeck:
+                _ = await model.generateStudyDeck(
+                    for: report.id,
+                    subject: payload.studyDeckSubject,
+                    cardCount: payload.studyDeckCardCount,
+                    visualThemeId: payload.themeId,
+                    instructions: payload.instructions,
+                    protocolStandard: payload.studyDeckProtocolStandard,
+                    force: true
+                )
+
             case .video:
                 let item = resolveActionItem(for: report, in: model)
                 _ = try await model.startVideo(
@@ -806,6 +935,9 @@ private struct CreatorOptionsRouterView: View {
     @Binding var tutorialLearnerName: String
     @Binding var tutorialSubject: TutorialSubject
     @Binding var tutorialCoachingMode: TutorialCoachingMode
+    @Binding var studyDeckSubject: TutorialSubject
+    @Binding var studyDeckCardCount: Int
+    @Binding var studyDeckProtocolStandard: String
     @Binding var customInstructions: String
 
     let onOpenThemePicker: () -> Void
@@ -826,6 +958,15 @@ private struct CreatorOptionsRouterView: View {
                 learnerName: $tutorialLearnerName,
                 selectedSubject: $tutorialSubject,
                 selectedCoachingMode: $tutorialCoachingMode,
+                instructions: $customInstructions,
+                activeTheme: activeTheme,
+                onOpenThemePicker: onOpenThemePicker
+            )
+        case .studyDeck:
+            StudyDeckCreatorOptionsView(
+                selectedSubject: $studyDeckSubject,
+                cardCount: $studyDeckCardCount,
+                protocolStandard: $studyDeckProtocolStandard,
                 instructions: $customInstructions,
                 activeTheme: activeTheme,
                 onOpenThemePicker: onOpenThemePicker
@@ -1285,9 +1426,15 @@ private struct TutorialCreatorOptionsView: View {
             .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("Subject Focus")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("Subject Focus")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(selectedSubject.displayName)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(accent)
+                }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(TutorialSubject.allCases) { subj in
@@ -1304,9 +1451,15 @@ private struct TutorialCreatorOptionsView: View {
                                     .foregroundStyle(selected ? .white : .primary)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel(subj.displayName)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
                         }
                     }
                 }
+                Text(selectedSubject.tutorialGuidanceHint)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(13)
             .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
@@ -1321,7 +1474,7 @@ private struct TutorialCreatorOptionsView: View {
                 Text("Focus & Instructions (Optional)")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.secondary)
-                TextField("e.g. Show every factoring step, verify vertices & include trig graphs", text: $instructions, axis: .vertical)
+                TextField(selectedSubject.tutorialInstructionsPlaceholder, text: $instructions, axis: .vertical)
                     .lineLimit(2...4)
                     .font(.subheadline)
                     .padding(10)
@@ -1332,11 +1485,210 @@ private struct TutorialCreatorOptionsView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 PillBadge(
-                    "Pixel-first vision · SymPy verified · XeLaTeX PDF + Interactive Tutor",
-                    systemImage: "graduationcap.fill",
+                    tutorialSummaryBadge,
+                    systemImage: selectedSubject == .auto ? "graduationcap.fill" : selectedSubject.iconName,
                     color: accent
                 )
-                Text("Reads uploaded screenshots/PDFs directly, independently checks math & graphs, and compiles both a printable US Letter PDF and an interactive hide/reveal tutor reader.")
+                Text(tutorialSummaryDescription)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(accent.opacity(0.24), lineWidth: 1)
+            )
+        }
+    }
+
+    private var tutorialSummaryBadge: String {
+        switch selectedSubject {
+        case .chemistry:
+            return "IUPAC Molar-Mass & Sig-Fig Verified · Lewis/VSEPR · XeLaTeX PDF"
+        case .emergencyCare:
+            return "Protocol Flowcharts · Skills Checkoff Steps · Printable Guide"
+        case .filmMedia:
+            return "Film Dossier · Mise-en-Scène Breakdown · Comparative Matrix"
+        default:
+            return "Pixel-first vision · SymPy verified · XeLaTeX PDF + Interactive Tutor"
+        }
+    }
+
+    private var tutorialSummaryDescription: String {
+        switch selectedSubject {
+        case .chemistry:
+            return "Reads lab notes and problem sets directly, verifies stoichiometry, molar masses, and sig figs, and typesets factor-label train tracks, Lewis/VSEPR structures, and orbital diagrams."
+        case .emergencyCare:
+            return "Extracts clinical algorithms from your training materials into deterministic protocol flowcharts, ratio tables, and practical skills checkoff sheets."
+        case .filmMedia:
+            return "Organizes your screenings and readings into a film dossier, frame-by-frame mise-en-scène shot breakdown, and comparative analytical matrix."
+        default:
+            return "Reads uploaded screenshots/PDFs directly, independently checks math & graphs, and compiles both a printable US Letter PDF and an interactive hide/reveal tutor reader."
+        }
+    }
+}
+
+// MARK: - 3b. Spaced-Repetition Study Deck Options
+
+private struct StudyDeckCreatorOptionsView: View {
+    @Binding var selectedSubject: TutorialSubject
+    @Binding var cardCount: Int
+    @Binding var protocolStandard: String
+    @Binding var instructions: String
+    let activeTheme: VisualThemePreset
+    let onOpenThemePicker: () -> Void
+
+    private static let cardCountOptions: [Int] = [12, 18, 24, 30]
+    private static let protocolPresets: [String] = [
+        "AHA BLS (2025)",
+        "Red Cross First Aid/CPR/AED",
+        "NREMT EMT",
+    ]
+
+    private var accent: Color { PeerArtifactKind.studyDeck.creatorAccent }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Subject")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(selectedSubject.displayName)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(accent)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(TutorialSubject.allCases) { subj in
+                            let selected = selectedSubject == subj
+                            Button {
+                                MeekerHaptics.lightTap()
+                                selectedSubject = subj
+                            } label: {
+                                Label(subj.shortName, systemImage: subj.iconName)
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 7)
+                                    .background(selected ? accent : MeekerTheme.groupedBackground, in: Capsule())
+                                    .foregroundStyle(selected ? .white : .primary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(subj.displayName)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+                }
+
+                Text(selectedSubject.studyDeckGuidanceHint)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Deck Size")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(cardCount) cards")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(accent)
+                }
+
+                Picker("Card Count", selection: $cardCount) {
+                    ForEach(Self.cardCountOptions, id: \.self) { count in
+                        Text("\(count)").tag(count)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Text("Balances Q&A, fill-in-the-blank cloze, formulas, scenarios, and multiple-choice recall.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+
+            if selectedSubject == .emergencyCare {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Protocol Standard (Optional)")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+
+                    TextField("e.g. AHA BLS (2025) or Red Cross First Aid/CPR/AED", text: $protocolStandard)
+                        .font(.subheadline)
+                        .meekerPaste()
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .stroke(Color.primary.opacity(0.1), lineWidth: 1)
+                        )
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Self.protocolPresets, id: \.self) { preset in
+                                let isChosen = protocolStandard.trimmingCharacters(in: .whitespacesAndNewlines) == preset
+                                Button {
+                                    MeekerHaptics.lightTap()
+                                    protocolStandard = preset
+                                } label: {
+                                    Text(preset)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            isChosen ? accent.opacity(0.18) : MeekerTheme.groupedBackground,
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(isChosen ? accent : .secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    Text("Tags clinical scenario cards and aligns CPR/AED ratios to your certifying guideline.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(13)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            }
+
+            CreatorThemePickerCard(
+                theme: activeTheme,
+                accent: accent,
+                onOpenThemePicker: onOpenThemePicker
+            )
+
+            CreatorInstructionsCard(
+                title: "Custom Focus Instructions (Optional)",
+                placeholder: selectedSubject.studyDeckInstructionsPlaceholder,
+                text: $instructions,
+                accent: accent
+            )
+
+            VStack(alignment: .leading, spacing: 8) {
+                PillBadge(
+                    "SM-2 Spaced Repetition · MathML & Chemistry · Student Share Link",
+                    systemImage: "rectangle.on.rectangle.angled",
+                    color: accent
+                )
+                Text("Tracks ease factor, intervals, and mastery across iPhone, iPad, Mac, and your shareable Student Study Portal.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

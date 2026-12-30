@@ -1143,8 +1143,11 @@ public struct ParallaxStoryVariant: Codable, Identifiable, Sendable, Hashable {
 public enum TutorialSubject: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
     case auto
     case math
+    case chemistry
     case stem
     case coding
+    case emergencyCare = "emergency_care"
+    case filmMedia = "film_media"
     case humanities
 
     public var id: String { rawValue }
@@ -1153,8 +1156,11 @@ public enum TutorialSubject: String, Codable, CaseIterable, Hashable, Sendable, 
         switch self {
         case .auto: return "Auto-Detect"
         case .math: return "Mathematics"
+        case .chemistry: return "Chemistry"
         case .stem: return "STEM & Quantitative"
         case .coding: return "CS & Coding"
+        case .emergencyCare: return "Emergency Care & BLS"
+        case .filmMedia: return "Film & Media"
         case .humanities: return "Humanities & Writing"
         }
     }
@@ -1163,8 +1169,11 @@ public enum TutorialSubject: String, Codable, CaseIterable, Hashable, Sendable, 
         switch self {
         case .auto: return "Auto"
         case .math: return "Math"
+        case .chemistry: return "Chem"
         case .stem: return "STEM"
         case .coding: return "Coding"
+        case .emergencyCare: return "BLS/Aid"
+        case .filmMedia: return "Film"
         case .humanities: return "Humanities"
         }
     }
@@ -1173,9 +1182,26 @@ public enum TutorialSubject: String, Codable, CaseIterable, Hashable, Sendable, 
         switch self {
         case .auto: return "sparkles"
         case .math: return "function"
+        case .chemistry: return "flask.fill"
         case .stem: return "atom"
         case .coding: return "chevron.left.forwardslash.chevron.right"
+        case .emergencyCare: return "cross.case.fill"
+        case .filmMedia: return "film.fill"
         case .humanities: return "books.vertical.fill"
+        }
+    }
+}
+
+public enum TutorialDrillMode: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case socratic
+    case scenarioCheckoff = "scenario_checkoff"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .socratic: return "Socratic Tutor"
+        case .scenarioCheckoff: return "Skills Checkoff Drill"
         }
     }
 }
@@ -1226,6 +1252,379 @@ public enum WhitePaperTutorialStatus: String, Codable, CaseIterable, Hashable, S
         case .completed, .failed:
             return false
         }
+    }
+}
+
+public enum WhitePaperStudyDeckStatus: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case queued
+    case analyzing
+    case generating
+    case completed
+    case failed
+
+    public var id: String { rawValue }
+
+    public var isActive: Bool {
+        switch self {
+        case .queued, .analyzing, .generating:
+            return true
+        case .completed, .failed:
+            return false
+        }
+    }
+}
+
+public enum StudyCardKind: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case qa
+    case cloze
+    case formula
+    case scenario
+    case multipleChoice = "multiple_choice"
+
+    public var id: String { rawValue }
+
+    public var badgeLabel: String {
+        switch self {
+        case .qa: return "Q&A"
+        case .cloze: return "Fill Blank"
+        case .formula: return "Formula"
+        case .scenario: return "Scenario"
+        case .multipleChoice: return "Quiz"
+        }
+    }
+}
+
+public enum StudyCardRating: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case again
+    case hard
+    case good
+    case easy
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .again: return "Again"
+        case .hard: return "Hard"
+        case .good: return "Good"
+        case .easy: return "Easy"
+        }
+    }
+}
+
+public struct StudyCardProgress: Codable, Hashable, Sendable {
+    public var easeFactor: Double
+    public var intervalDays: Double
+    public var repetitions: Int
+    public var lapses: Int
+    public var dueAt: String
+    public var lastReviewedAt: String?
+    public var lastRating: StudyCardRating?
+
+    public init(
+        easeFactor: Double = 2.5,
+        intervalDays: Double = 0,
+        repetitions: Int = 0,
+        lapses: Int = 0,
+        dueAt: String = DateFormatting.isoString(),
+        lastReviewedAt: String? = nil,
+        lastRating: StudyCardRating? = nil
+    ) {
+        self.easeFactor = easeFactor
+        self.intervalDays = intervalDays
+        self.repetitions = repetitions
+        self.lapses = lapses
+        self.dueAt = dueAt
+        self.lastReviewedAt = lastReviewedAt
+        self.lastRating = lastRating
+    }
+
+    public func isDue(asOf now: Date = Date()) -> Bool {
+        guard let parsed = DateFormatting.parseISO(dueAt) else { return true }
+        return parsed <= now
+    }
+}
+
+public struct StudyCardItem: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var kind: StudyCardKind
+    public var front: String
+    public var frontLatex: String?
+    public var back: String
+    public var backLatex: String?
+    public var hint: String?
+    public var choices: [String]?
+    public var correctChoiceIndex: Int?
+    public var explanation: String?
+    public var tag: String?
+    public var protocolStandard: String?
+    public var progress: StudyCardProgress
+
+    public init(
+        id: String = UUID().uuidString,
+        kind: StudyCardKind = .qa,
+        front: String,
+        frontLatex: String? = nil,
+        back: String,
+        backLatex: String? = nil,
+        hint: String? = nil,
+        choices: [String]? = nil,
+        correctChoiceIndex: Int? = nil,
+        explanation: String? = nil,
+        tag: String? = nil,
+        protocolStandard: String? = nil,
+        progress: StudyCardProgress = StudyCardProgress()
+    ) {
+        self.id = id
+        self.kind = kind
+        self.front = front
+        self.frontLatex = frontLatex
+        self.back = back
+        self.backLatex = backLatex
+        self.hint = hint
+        self.choices = choices
+        self.correctChoiceIndex = correctChoiceIndex
+        self.explanation = explanation
+        self.tag = tag
+        self.protocolStandard = protocolStandard
+        self.progress = progress
+    }
+}
+
+public struct StudyDeckVariant: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var title: String
+    public var subtitle: String?
+    public var subject: String
+    public var visualThemeId: String
+    public var visualThemeName: String
+    public var cardCount: Int
+    public var dueCount: Int
+    public var masteredCount: Int
+    public var cardsAssetId: String
+    public var htmlAssetId: String?
+    public var thumbnailAssetId: String?
+    public var protocolStandard: String?
+    public var sourceSummary: String?
+    public var createdAt: String
+    public var updatedAt: String
+
+    public var parsedSubject: TutorialSubject {
+        TutorialSubject(rawValue: subject) ?? .auto
+    }
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String? = nil,
+        subject: String = "auto",
+        visualThemeId: String = "editorial-magazine",
+        visualThemeName: String = "Editorial Magazine",
+        cardCount: Int = 0,
+        dueCount: Int = 0,
+        masteredCount: Int = 0,
+        cardsAssetId: String = "",
+        htmlAssetId: String? = nil,
+        thumbnailAssetId: String? = nil,
+        protocolStandard: String? = nil,
+        sourceSummary: String? = nil,
+        createdAt: String = DateFormatting.isoString(),
+        updatedAt: String = DateFormatting.isoString()
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.subject = subject
+        self.visualThemeId = visualThemeId
+        self.visualThemeName = visualThemeName
+        self.cardCount = cardCount
+        self.dueCount = dueCount
+        self.masteredCount = masteredCount
+        self.cardsAssetId = cardsAssetId
+        self.htmlAssetId = htmlAssetId
+        self.thumbnailAssetId = thumbnailAssetId
+        self.protocolStandard = protocolStandard
+        self.sourceSummary = sourceSummary
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct StudyDeckCardsResponse: Codable, Hashable, Sendable {
+    public var variant: StudyDeckVariant
+    public var cards: [StudyCardItem]
+
+    public init(variant: StudyDeckVariant, cards: [StudyCardItem]) {
+        self.variant = variant
+        self.cards = cards
+    }
+}
+
+public struct StudyCardReviewResponse: Codable, Hashable, Sendable {
+    public var variant: StudyDeckVariant
+    public var card: StudyCardItem
+
+    public init(variant: StudyDeckVariant, card: StudyCardItem) {
+        self.variant = variant
+        self.card = card
+    }
+}
+
+public struct DueStudyDeckSummaryItem: Codable, Hashable, Sendable, Identifiable {
+    public var id: String { "\(reportId)::\(variantId)" }
+    public var reportId: String
+    public var variantId: String
+    public var title: String
+    public var collectionName: String?
+    public var dueCount: Int
+    public var cardCount: Int
+    public var subject: String
+
+    public init(
+        reportId: String,
+        variantId: String,
+        title: String,
+        collectionName: String? = nil,
+        dueCount: Int,
+        cardCount: Int,
+        subject: String
+    ) {
+        self.reportId = reportId
+        self.variantId = variantId
+        self.title = title
+        self.collectionName = collectionName
+        self.dueCount = dueCount
+        self.cardCount = cardCount
+        self.subject = subject
+    }
+}
+
+public struct DueStudyDecksSummary: Codable, Hashable, Sendable {
+    public var totalDueCards: Int
+    public var totalDecks: Int
+    public var topDecks: [DueStudyDeckSummaryItem]
+
+    public init(totalDueCards: Int = 0, totalDecks: Int = 0, topDecks: [DueStudyDeckSummaryItem] = []) {
+        self.totalDueCards = totalDueCards
+        self.totalDecks = totalDecks
+        self.topDecks = topDecks
+    }
+}
+
+public struct SyllabusExamMilestone: Codable, Hashable, Sendable, Identifiable {
+    public var id: String { "\(date)::\(title)" }
+    public var title: String
+    public var date: String
+    public var kind: String
+    public var weightPercent: Double?
+    public var notes: String?
+
+    public init(title: String, date: String, kind: String = "exam", weightPercent: Double? = nil, notes: String? = nil) {
+        self.title = title
+        self.date = date
+        self.kind = kind
+        self.weightPercent = weightPercent
+        self.notes = notes
+    }
+}
+
+public struct SyllabusImportResult: Codable, Hashable, Sendable {
+    public var reportId: String
+    public var actionItemId: String?
+    public var courseName: String
+    public var courseCode: String?
+    public var instructor: String?
+    public var meetingSchedule: String?
+    public var gradeRule: String?
+    public var protocolStandard: String?
+    public var detectedSubject: String
+    public var examMilestones: [SyllabusExamMilestone]
+    public var topics: [String]
+    public var createdActionItemIds: [String]
+    public var nextExamDate: String?
+    public var nextExamLabel: String?
+
+    public var parsedSubject: TutorialSubject {
+        TutorialSubject(rawValue: detectedSubject) ?? .auto
+    }
+
+    public init(
+        reportId: String = "",
+        actionItemId: String? = nil,
+        courseName: String,
+        courseCode: String? = nil,
+        instructor: String? = nil,
+        meetingSchedule: String? = nil,
+        gradeRule: String? = nil,
+        protocolStandard: String? = nil,
+        detectedSubject: String = "auto",
+        examMilestones: [SyllabusExamMilestone] = [],
+        topics: [String] = [],
+        createdActionItemIds: [String] = [],
+        nextExamDate: String? = nil,
+        nextExamLabel: String? = nil
+    ) {
+        self.reportId = reportId
+        self.actionItemId = actionItemId
+        self.courseName = courseName
+        self.courseCode = courseCode
+        self.instructor = instructor
+        self.meetingSchedule = meetingSchedule
+        self.gradeRule = gradeRule
+        self.protocolStandard = protocolStandard
+        self.detectedSubject = detectedSubject
+        self.examMilestones = examMilestones
+        self.topics = topics
+        self.createdActionItemIds = createdActionItemIds
+        self.nextExamDate = nextExamDate
+        self.nextExamLabel = nextExamLabel
+    }
+}
+
+public struct CheckoffStepState: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var label: String
+    public var critical: Bool?
+    public var status: String
+    public var note: String?
+
+    public init(id: String, label: String, critical: Bool? = nil, status: String = "pending", note: String? = nil) {
+        self.id = id
+        self.label = label
+        self.critical = critical
+        self.status = status
+        self.note = note
+    }
+}
+
+public struct LiveCheckoffSession: Codable, Hashable, Sendable {
+    public var scenarioTitle: String
+    public var protocolStandard: String?
+    public var patientProfile: String?
+    public var timeLimitSeconds: Int?
+    public var startedAt: String
+    public var steps: [CheckoffStepState]
+    public var completed: Bool?
+    public var scorePercent: Int?
+
+    public init(
+        scenarioTitle: String,
+        protocolStandard: String? = nil,
+        patientProfile: String? = nil,
+        timeLimitSeconds: Int? = nil,
+        startedAt: String = DateFormatting.isoString(),
+        steps: [CheckoffStepState] = [],
+        completed: Bool? = nil,
+        scorePercent: Int? = nil
+    ) {
+        self.scenarioTitle = scenarioTitle
+        self.protocolStandard = protocolStandard
+        self.patientProfile = patientProfile
+        self.timeLimitSeconds = timeLimitSeconds
+        self.startedAt = startedAt
+        self.steps = steps
+        self.completed = completed
+        self.scorePercent = scorePercent
     }
 }
 
@@ -2301,6 +2700,7 @@ public struct WhitePaperVariant: Codable, Identifiable, Sendable, Hashable {
 public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable, Identifiable {
     case whitePaper = "whitepaper"
     case tutorial = "tutorial"
+    case studyDeck = "study_deck"
     case video = "video"
     case parallaxStory = "parallax_story"
     case audio = "audio"
@@ -2315,6 +2715,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         switch self {
         case .whitePaper: return "White Paper"
         case .tutorial: return "Tutorial"
+        case .studyDeck: return "Study Deck"
         case .video: return "Video"
         case .parallaxStory: return "2.5D Story"
         case .audio: return "Audio"
@@ -2329,6 +2730,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         switch self {
         case .whitePaper: return "Paper"
         case .tutorial: return "Tutorial"
+        case .studyDeck: return "Cards"
         case .video: return "Video"
         case .parallaxStory: return "2.5D Story"
         case .audio: return "Audio"
@@ -2343,6 +2745,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         switch self {
         case .whitePaper: return "doc.richtext.fill"
         case .tutorial: return "graduationcap.fill"
+        case .studyDeck: return "rectangle.on.rectangle.angled"
         case .video: return "play.rectangle.fill"
         case .parallaxStory: return "square.3.layers.3d.top.filled"
         case .audio: return "headphones"
@@ -2357,6 +2760,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         switch self {
         case .whitePaper: return "Long-form illustrated report with citations & themes"
         case .tutorial: return "Step-by-step worked solutions, exact graphs & coaching PDF"
+        case .studyDeck: return "Spaced-repetition flashcards, cloze & active-recall quiz deck"
         case .video: return "Narrated explainer, 2.5D parallax, or Veo cinematic MP4"
         case .parallaxStory: return "Interactive multi-plane 2.5D scroll story"
         case .audio: return "Audiobook, two-host podcast or immersive show"
@@ -2731,6 +3135,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
     case video
     case parallaxStory = "parallax_story"
     case tutorial
+    case studyDeck = "study_deck"
 
     public var id: String { rawValue }
 
@@ -2744,6 +3149,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .video: return "Video Overview"
         case .parallaxStory: return "Interactive Story"
         case .tutorial: return "Tutorial Guide"
+        case .studyDeck: return "Study Deck"
         }
     }
 
@@ -2757,6 +3163,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .video: return "Video"
         case .parallaxStory: return "Story"
         case .tutorial: return "Tutorial"
+        case .studyDeck: return "Cards"
         }
     }
 
@@ -2770,6 +3177,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .video: return "film.stack"
         case .parallaxStory: return "square.3.layers.3d.top.filled"
         case .tutorial: return "graduationcap.fill"
+        case .studyDeck: return "rectangle.on.rectangle.angled"
         }
     }
 }
@@ -3141,6 +3549,9 @@ public enum UserSourceKind: String, Codable, CaseIterable, Hashable, Sendable, I
     case image
     case text
     case markdown
+    case pptx
+    case docx
+    case audio
 
     public var id: String { rawValue }
 
@@ -3152,6 +3563,9 @@ public enum UserSourceKind: String, Codable, CaseIterable, Hashable, Sendable, I
         case .image: return "Document Photo"
         case .text: return "Pasted Text"
         case .markdown: return "Markdown"
+        case .pptx: return "PowerPoint Slides"
+        case .docx: return "Word Document"
+        case .audio: return "Lecture Audio"
         }
     }
 
@@ -3163,6 +3577,9 @@ public enum UserSourceKind: String, Codable, CaseIterable, Hashable, Sendable, I
         case .image: return "Image"
         case .text: return "Text"
         case .markdown: return "Markdown"
+        case .pptx: return "PPTX"
+        case .docx: return "DOCX"
+        case .audio: return "Audio"
         }
     }
 
@@ -3174,6 +3591,9 @@ public enum UserSourceKind: String, Codable, CaseIterable, Hashable, Sendable, I
         case .image: return "photo.fill"
         case .text: return "doc.text.fill"
         case .markdown: return "text.alignleft"
+        case .pptx: return "rectangle.stack.fill"
+        case .docx: return "doc.fill"
+        case .audio: return "waveform.circle.fill"
         }
     }
 }
@@ -3603,6 +4023,15 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var tutorialError: String?
     public var tutorialVariants: [TutorialVariant]?
     public var exportedTutorialAt: String?
+    public var studyDeckStatus: String?
+    public var studyDeckProgress: Int?
+    public var studyDeckStage: String?
+    public var studyDeckTitle: String?
+    public var studyDeckCardCount: Int?
+    public var studyDeckDueCount: Int?
+    public var studyDeckActiveVariantId: String?
+    public var studyDeckError: String?
+    public var studyDeckVariants: [StudyDeckVariant]?
     public var shareToken: String?
     public var shareUrl: String?
     public var shareExpiresAt: String?
@@ -3760,6 +4189,15 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         tutorialError: String? = nil,
         tutorialVariants: [TutorialVariant]? = nil,
         exportedTutorialAt: String? = nil,
+        studyDeckStatus: String? = nil,
+        studyDeckProgress: Int? = nil,
+        studyDeckStage: String? = nil,
+        studyDeckTitle: String? = nil,
+        studyDeckCardCount: Int? = nil,
+        studyDeckDueCount: Int? = nil,
+        studyDeckActiveVariantId: String? = nil,
+        studyDeckError: String? = nil,
+        studyDeckVariants: [StudyDeckVariant]? = nil,
         shareToken: String? = nil,
         shareUrl: String? = nil,
         shareExpiresAt: String? = nil,
@@ -3916,6 +4354,15 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.tutorialError = tutorialError
         self.tutorialVariants = tutorialVariants
         self.exportedTutorialAt = exportedTutorialAt
+        self.studyDeckStatus = studyDeckStatus
+        self.studyDeckProgress = studyDeckProgress
+        self.studyDeckStage = studyDeckStage
+        self.studyDeckTitle = studyDeckTitle
+        self.studyDeckCardCount = studyDeckCardCount
+        self.studyDeckDueCount = studyDeckDueCount
+        self.studyDeckActiveVariantId = studyDeckActiveVariantId
+        self.studyDeckError = studyDeckError
+        self.studyDeckVariants = studyDeckVariants
         self.shareToken = shareToken
         self.shareUrl = shareUrl
         self.shareExpiresAt = shareExpiresAt
@@ -4055,6 +4502,31 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var isTutorialRunning: Bool {
         guard let raw = tutorialStatus,
               let parsed = WhitePaperTutorialStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
+    public var activeStudyDeckVariant: StudyDeckVariant? {
+        let variants = studyDeckVariants ?? []
+        guard !variants.isEmpty else { return nil }
+        if let activeId = studyDeckActiveVariantId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !activeId.isEmpty,
+           let matched = variants.first(where: { $0.id == activeId }) {
+            return matched
+        }
+        return variants.last
+    }
+
+    public var hasStudyDeck: Bool {
+        let variants = studyDeckVariants ?? []
+        if !variants.isEmpty { return true }
+        return studyDeckStatus == WhitePaperStudyDeckStatus.completed.rawValue
+    }
+
+    public var isStudyDeckRunning: Bool {
+        guard let raw = studyDeckStatus,
+              let parsed = WhitePaperStudyDeckStatus(rawValue: raw) else {
             return false
         }
         return parsed.isActive
@@ -4274,13 +4746,14 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         switch kind {
         case .whitePaper: return 0
         case .tutorial: return 1
-        case .video: return 2
-        case .parallaxStory: return 3
-        case .audio: return 4
-        case .infographic: return 5
-        case .slides: return 6
-        case .googleDoc: return 7
-        case .googleSheet: return 8
+        case .studyDeck: return 2
+        case .video: return 3
+        case .parallaxStory: return 4
+        case .audio: return 5
+        case .infographic: return 6
+        case .slides: return 7
+        case .googleDoc: return 8
+        case .googleSheet: return 9
         }
     }
 
@@ -4427,6 +4900,35 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
                     visualThemeId: v.visualThemeId,
                     thumbnailAssetId: v.thumbnailAssetId,
                     externalURL: v.driveUrl,
+                    createdAt: v.createdAt
+                )
+            )
+        }
+
+        // 1c. Study Deck variants
+        let studyDecks = studyDeckVariants ?? []
+        for v in studyDecks {
+            let trimmedTitle = v.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = trimmedTitle.isEmpty ? "\(title) Flashcards" : trimmedTitle
+            let badge = v.dueCount > 0 ? "\(v.dueCount) due" : "\(v.cardCount) cards"
+            var subtitleParts: [String] = [v.parsedSubject.shortName, "\(v.cardCount) cards"]
+            if v.masteredCount > 0 {
+                subtitleParts.append("\(v.masteredCount) mastered")
+            }
+            items.append(
+                UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .studyDeck, variantId: v.id),
+                    reportId: id,
+                    actionItemId: actionItemId,
+                    projectTitle: title,
+                    kind: .studyDeck,
+                    variantId: v.id,
+                    title: resolvedTitle,
+                    subtitle: subtitleParts.joined(separator: " · "),
+                    badge: badge,
+                    visualThemeId: v.visualThemeId,
+                    thumbnailAssetId: v.thumbnailAssetId,
+                    externalURL: nil,
                     createdAt: v.createdAt
                 )
             )
@@ -5065,6 +5567,11 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var tutorialCount: Int?
     public var tutorialProblemCount: Int?
     public var tutorialDriveUrl: String?
+    public var studyDeckStatus: String?
+    public var studyDeckProgress: Int?
+    public var studyDeckCount: Int?
+    public var studyDeckCardCount: Int?
+    public var studyDeckDueCount: Int?
     public var userSourceCount: Int?
     public var requestedArtifact: RequestedArtifactKind?
     public var requestedSlideCount: Int?
@@ -5149,6 +5656,11 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         tutorialCount: Int? = nil,
         tutorialProblemCount: Int? = nil,
         tutorialDriveUrl: String? = nil,
+        studyDeckStatus: String? = nil,
+        studyDeckProgress: Int? = nil,
+        studyDeckCount: Int? = nil,
+        studyDeckCardCount: Int? = nil,
+        studyDeckDueCount: Int? = nil,
         userSourceCount: Int? = nil,
         requestedArtifact: RequestedArtifactKind? = nil,
         requestedSlideCount: Int? = nil,
@@ -5232,6 +5744,11 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         self.tutorialCount = tutorialCount
         self.tutorialProblemCount = tutorialProblemCount
         self.tutorialDriveUrl = tutorialDriveUrl
+        self.studyDeckStatus = studyDeckStatus
+        self.studyDeckProgress = studyDeckProgress
+        self.studyDeckCount = studyDeckCount
+        self.studyDeckCardCount = studyDeckCardCount
+        self.studyDeckDueCount = studyDeckDueCount
         self.userSourceCount = userSourceCount
         self.requestedArtifact = requestedArtifact
         self.requestedSlideCount = requestedSlideCount
@@ -5362,6 +5879,21 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var isGeneratingTutorial: Bool {
         guard let raw = tutorialStatus,
               let parsed = WhitePaperTutorialStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
+    public var hasCompletedStudyDeck: Bool {
+        if studyDeckStatus == WhitePaperStudyDeckStatus.completed.rawValue {
+            return true
+        }
+        return (studyDeckCount ?? 0) > 0
+    }
+
+    public var isGeneratingStudyDeck: Bool {
+        guard let raw = studyDeckStatus,
+              let parsed = WhitePaperStudyDeckStatus(rawValue: raw) else {
             return false
         }
         return parsed.isActive
@@ -5525,6 +6057,18 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         if let drive = report.tutorialDriveUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !drive.isEmpty {
             self.tutorialDriveUrl = drive
         }
+        if let deckStatus = report.studyDeckStatus {
+            self.studyDeckStatus = deckStatus
+            self.studyDeckProgress = report.studyDeckProgress
+        }
+        let deckVariants = report.studyDeckVariants ?? []
+        if !deckVariants.isEmpty {
+            self.studyDeckCount = deckVariants.count
+            self.studyDeckCardCount = report.studyDeckCardCount ?? deckVariants.last?.cardCount
+            self.studyDeckDueCount = report.studyDeckDueCount ?? deckVariants.reduce(0) { $0 + $1.dueCount }
+        } else if report.hasStudyDeck && (self.studyDeckCount ?? 0) == 0 {
+            self.studyDeckCount = 1
+        }
         if let srcCount = report.userSources?.count, srcCount > 0 {
             self.userSourceCount = srcCount
         }
@@ -5587,6 +6131,11 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         tutorialCount = nil
         tutorialProblemCount = nil
         tutorialDriveUrl = nil
+        studyDeckStatus = nil
+        studyDeckProgress = nil
+        studyDeckCount = nil
+        studyDeckCardCount = nil
+        studyDeckDueCount = nil
         userSourceCount = nil
         fullAudioStatus = nil
         fullAudioProgress = nil
@@ -5643,6 +6192,12 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     public var tutorialProblemCount: Int?
     public var tutorialDriveUrl: String?
     public var tutorialReportId: String?
+    public var studyDeckStatus: String?
+    public var studyDeckProgress: Int?
+    public var studyDeckCount: Int?
+    public var studyDeckCardCount: Int?
+    public var studyDeckDueCount: Int?
+    public var studyDeckReportId: String?
     public var googleDocUrl: String?
     public var googleDocVariantCount: Int?
     public var fullAudioStatus: WhitePaperAudioStatus?
@@ -5683,6 +6238,12 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         tutorialProblemCount: Int? = nil,
         tutorialDriveUrl: String? = nil,
         tutorialReportId: String? = nil,
+        studyDeckStatus: String? = nil,
+        studyDeckProgress: Int? = nil,
+        studyDeckCount: Int? = nil,
+        studyDeckCardCount: Int? = nil,
+        studyDeckDueCount: Int? = nil,
+        studyDeckReportId: String? = nil,
         googleDocUrl: String? = nil,
         googleDocVariantCount: Int? = nil,
         fullAudioStatus: WhitePaperAudioStatus? = nil,
@@ -5722,6 +6283,12 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         self.tutorialProblemCount = tutorialProblemCount
         self.tutorialDriveUrl = tutorialDriveUrl
         self.tutorialReportId = tutorialReportId
+        self.studyDeckStatus = studyDeckStatus
+        self.studyDeckProgress = studyDeckProgress
+        self.studyDeckCount = studyDeckCount
+        self.studyDeckCardCount = studyDeckCardCount
+        self.studyDeckDueCount = studyDeckDueCount
+        self.studyDeckReportId = studyDeckReportId
         self.googleDocUrl = googleDocUrl
         self.googleDocVariantCount = googleDocVariantCount
         self.fullAudioStatus = fullAudioStatus
@@ -5823,6 +6390,21 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         return parsed.isActive
     }
 
+    public var hasCompletedStudyDeck: Bool {
+        if studyDeckStatus == WhitePaperStudyDeckStatus.completed.rawValue {
+            return true
+        }
+        return (studyDeckCount ?? 0) > 0
+    }
+
+    public var isGeneratingStudyDeck: Bool {
+        guard let raw = studyDeckStatus,
+              let parsed = WhitePaperStudyDeckStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
     public var isGeneratingAudio: Bool {
         fullAudioStatus?.isInProgress == true
     }
@@ -5841,6 +6423,7 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
             || hasCompletedVideo || isGeneratingVideo
             || hasCompletedParallaxStory || isGeneratingParallaxStory
             || hasCompletedTutorial || isGeneratingTutorial
+            || hasCompletedStudyDeck || isGeneratingStudyDeck
             || hasCompletedDoc
             || hasCompletedAudio || isGeneratingAudio
     }
@@ -5853,6 +6436,7 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         if hasCompletedVideo || isGeneratingVideo { count += 1 }
         if hasCompletedParallaxStory || isGeneratingParallaxStory { count += 1 }
         if hasCompletedTutorial || isGeneratingTutorial { count += 1 }
+        if hasCompletedStudyDeck || isGeneratingStudyDeck { count += 1 }
         if hasCompletedDoc { count += 1 }
         if hasCompletedAudio || isGeneratingAudio { count += 1 }
         return count
@@ -5867,7 +6451,8 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         if hasCompletedInfographic || isGeneratingInfographic { tokens.append("infographic poster visual chart") }
         if hasCompletedVideo || isGeneratingVideo { tokens.append("video overview explainer cinematic mp4") }
         if hasCompletedParallaxStory || isGeneratingParallaxStory { tokens.append("parallax story 2.5d") }
-        if hasCompletedTutorial || isGeneratingTutorial { tokens.append("tutorial tutor guide math walkthrough pdf") }
+        if hasCompletedTutorial || isGeneratingTutorial { tokens.append("tutorial tutor guide math chemistry bls film walkthrough pdf") }
+        if hasCompletedStudyDeck || isGeneratingStudyDeck { tokens.append("study deck flashcards quiz cards spaced repetition drill") }
         if hasCompletedDoc { tokens.append("docs doc google") }
         if hasCompletedAudio || isGeneratingAudio {
             tokens.append("audio audiobook podcast")
@@ -6136,6 +6721,37 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
             tutReportId = nil
         }
 
+        let deckStatus: String?
+        let deckProgress: Int?
+        let deckCount: Int?
+        let deckCards: Int?
+        let deckDue: Int?
+        let deckReportId: String?
+        if let primary = primaryReport,
+           primary.isStudyDeckRunning || primary.hasStudyDeck {
+            deckStatus = primary.studyDeckStatus ?? (primary.hasStudyDeck ? WhitePaperStudyDeckStatus.completed.rawValue : nil)
+            deckProgress = primary.studyDeckProgress
+            let variantCount = primary.studyDeckVariants?.count ?? 0
+            deckCount = variantCount > 0 ? variantCount : (item.studyDeckCount ?? (primary.hasStudyDeck ? 1 : nil))
+            deckCards = primary.studyDeckCardCount ?? primary.activeStudyDeckVariant?.cardCount ?? item.studyDeckCardCount
+            deckDue = primary.studyDeckDueCount ?? primary.studyDeckVariants?.reduce(0) { $0 + $1.dueCount } ?? item.studyDeckDueCount
+            deckReportId = primary.id
+        } else if item.isGeneratingStudyDeck || item.hasCompletedStudyDeck {
+            deckStatus = item.studyDeckStatus
+            deckProgress = item.studyDeckProgress
+            deckCount = item.studyDeckCount
+            deckCards = item.studyDeckCardCount
+            deckDue = item.studyDeckDueCount
+            deckReportId = primaryReport?.id ?? item.whitePaperId
+        } else {
+            deckStatus = nil
+            deckProgress = nil
+            deckCount = nil
+            deckCards = nil
+            deckDue = nil
+            deckReportId = nil
+        }
+
         return ResearchArtifactSummary(
             googleSlidesUrl: slidesUrl,
             googleSlidesStatus: slidesStatus,
@@ -6168,6 +6784,12 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
             tutorialProblemCount: tutProblems,
             tutorialDriveUrl: tutDriveUrl,
             tutorialReportId: tutReportId,
+            studyDeckStatus: deckStatus,
+            studyDeckProgress: deckProgress,
+            studyDeckCount: deckCount,
+            studyDeckCardCount: deckCards,
+            studyDeckDueCount: deckDue,
+            studyDeckReportId: deckReportId,
             googleDocUrl: docUrl,
             googleDocVariantCount: docVarCount,
             fullAudioStatus: audioStatus,

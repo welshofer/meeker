@@ -86,7 +86,20 @@ import {
   splitTiers,
   type ResearchDepth,
 } from "../utils/server-utils";
-import type { ActionItemRecord, ActionPriority, LiveThinkingLevel, ReportStyle, SessionRecord, UserPreferences, VideoProductionMode, WhitePaperReport } from "../types";
+import type {
+  ActionItemRecord,
+  ActionPriority,
+  CheckoffStepState,
+  LiveCheckoffSession,
+  LiveThinkingLevel,
+  ReportStyle,
+  SessionRecord,
+  TutorialDrillMode,
+  TutorialSubject,
+  UserPreferences,
+  VideoProductionMode,
+  WhitePaperReport,
+} from "../types";
 
 export const CURATED_MEEKER_VOICES = [
   "Aoede",
@@ -134,6 +147,16 @@ export const DISMISSED_ACTION_ARTIFACT_CLEAR_PATCH: Partial<ActionItemRecord> = 
   videoVariantCount: undefined,
   parallaxStoryStatus: undefined,
   parallaxStoryCount: undefined,
+  tutorialStatus: undefined,
+  tutorialProgress: undefined,
+  tutorialCount: undefined,
+  tutorialProblemCount: undefined,
+  tutorialDriveUrl: undefined,
+  studyDeckStatus: undefined,
+  studyDeckProgress: undefined,
+  studyDeckCount: undefined,
+  studyDeckCardCount: undefined,
+  studyDeckDueCount: undefined,
   userSourceCount: undefined,
   fullAudioStatus: undefined,
   fullAudioProgress: undefined,
@@ -142,9 +165,73 @@ export const DISMISSED_ACTION_ARTIFACT_CLEAR_PATCH: Partial<ActionItemRecord> = 
   error: undefined,
 };
 
+export function briefStudyDeckReportIdForItem(actionItemId: string): string {
+  const seg = String(actionItemId || "item").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48) || "item";
+  return `wp_deck_${seg}`.slice(0, 64);
+}
+
+export function normalizeLiveTutorialSubject(raw?: string | null): TutorialSubject {
+  const clean = String(raw || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (!clean || clean === "auto") return "auto";
+  if (
+    clean === "chemistry"
+    || clean === "chem"
+    || clean === "general_chemistry"
+    || clean === "organic_chemistry"
+    || clean === "biochemistry"
+    || clean === "biochem"
+    || clean === "stoichiometry"
+  ) {
+    return "chemistry";
+  }
+  if (
+    clean === "emergency_care"
+    || clean === "emergency"
+    || clean === "cpr"
+    || clean === "bls"
+    || clean === "aed"
+    || clean === "first_aid"
+    || clean === "emt"
+    || clean === "kines"
+    || clean === "kinesiology"
+    || clean === "practical_checkoff"
+  ) {
+    return "emergency_care";
+  }
+  if (
+    clean === "film_media"
+    || clean === "film"
+    || clean === "cinema"
+    || clean === "media"
+    || clean === "media_studies"
+    || clean === "film_studies"
+    || clean === "german_film"
+  ) {
+    return "film_media";
+  }
+  return normalizeTutorialSubject(raw);
+}
+
+export function normalizeTutorialDrillMode(raw?: string | null): TutorialDrillMode | undefined {
+  const clean = String(raw || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (
+    clean === "scenario_checkoff"
+    || clean === "scenario"
+    || clean === "checkoff"
+    || clean === "practical_checkoff"
+    || clean === "practical"
+  ) {
+    return "scenario_checkoff";
+  }
+  if (clean === "socratic" || clean === "tutor" || clean === "guided") {
+    return "socratic";
+  }
+  return undefined;
+}
+
 /**
- * Deletes an action item's primary WhitePaperReport (when set) plus all 5 sibling
- * standalone studio reports (slides, sheet, infographic, video, parallax story) and
+ * Deletes an action item's primary WhitePaperReport (when set) plus all sibling
+ * standalone studio reports (slides, sheet, infographic, video, parallax story, tutorial, study deck) and
  * revokes their active public `/r/:token` share links via `store.deleteWhitePaperReport`.
  */
 export async function cleanupActionLinkedReports(
@@ -163,6 +250,7 @@ export async function cleanupActionLinkedReports(
     reportIds.add(briefVideoReportIdForItem(item.id));
     reportIds.add(briefParallaxStoryReportIdForItem(item.id));
     reportIds.add(briefTutorialReportIdForItem(item.id));
+    reportIds.add(briefStudyDeckReportIdForItem(item.id));
   }
   for (const reportId of reportIds) {
     await store.deleteWhitePaperReport(userId, reportId).catch(() => {});
@@ -1027,7 +1115,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
         subject: {
           type: Type.STRING,
-          description: "Optional subject: auto, math, stem, coding, or humanities.",
+          description: "Optional subject: auto, math, chemistry, stem, coding, emergency_care, film_media, or humanities.",
         },
         coachingMode: {
           type: Type.STRING,
@@ -1084,6 +1172,110 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
       required: ["problem"],
     },
   },
+  {
+    name: "create_study_deck",
+    description:
+      "Create a spaced-repetition Flashcard & Active-Recall Quiz Study Deck from an existing project/tutorial/recitation OR a brand-new study topic (e.g. 'Make a flashcard deck of polyatomic ions for CHEM 110', 'Build a quiz deck from this recitation', or 'Create a CPR ratios flashcard deck for KINES 303'). Runs in the background in Projects.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        reportId: {
+          type: Type.STRING,
+          description: "Optional exact project/report ID to attach the flashcard study deck to.",
+        },
+        topic: {
+          type: Type.STRING,
+          description: "Topic for a new Study Deck OR title/keyword matching an existing project/recitation (or 'latest' / 'this recitation').",
+        },
+        subject: {
+          type: Type.STRING,
+          description: "Optional subject: auto, math, chemistry, stem, coding, emergency_care, film_media, or humanities.",
+        },
+        cardCount: {
+          type: Type.INTEGER,
+          description: "Optional number of flashcards/quiz items to generate (6 to 40, e.g. 16 or 24).",
+        },
+        instructions: {
+          type: Type.STRING,
+          description: "Optional focus, exam scope, card styles (Q&A, cloze, formulas, scenarios), or course instructions.",
+        },
+        protocolStandard: {
+          type: Type.STRING,
+          description: "Optional clinical or academic standard to enforce (e.g. 'AHA BLS', 'Red Cross First Aid/CPR/AED', 'IUPAC').",
+        },
+      },
+    },
+  },
+  {
+    name: "start_scenario_drill",
+    description:
+      "Start a timed Practical Skills Checkoff scenario drill (especially for KINES 303 Emergency Care / AHA BLS / Red Cross First Aid / CPR / AED, or rapid-fire oral lab/exam checkoffs for CHEM 110 or GER 189N). Sends a live ordered checklist rubric and timer to the student's screen.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        scenarioTitle: {
+          type: Type.STRING,
+          description: "Concise scenario title (e.g. 'Adult Unresponsive Cardiac Arrest — 1-Rescuer BLS/AED').",
+        },
+        protocolStandard: {
+          type: Type.STRING,
+          description: "Optional governing protocol standard (e.g. 'AHA BLS', 'Red Cross First Aid/CPR/AED').",
+        },
+        patientProfile: {
+          type: Type.STRING,
+          description: "Optional brief patient/scene vignette (e.g. '54-year-old adult collapsed in a gym lobby, bystanders nearby').",
+        },
+        timeLimitSeconds: {
+          type: Type.INTEGER,
+          description: "Optional time limit in seconds for the checkoff drill (30 to 1800, e.g. 180 or 300).",
+        },
+        steps: {
+          type: Type.ARRAY,
+          description: "Ordered mandatory checkoff steps to evaluate in sequence.",
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING, description: "Short unique step ID (e.g. 'scene_safety', 'bsi_ppe', 'responsiveness')." },
+              label: { type: Type.STRING, description: "Clear concise step description shown in the live checkoff rubric." },
+              critical: { type: Type.BOOLEAN, description: "Set true if omitting this step is a critical safety or protocol failure." },
+            },
+            required: ["id", "label"],
+          },
+        },
+      },
+      required: ["scenarioTitle", "steps"],
+    },
+  },
+  {
+    name: "score_checkoff_step",
+    description:
+      "Silently grade a step in the active Practical Skills Checkoff drill as 'passed', 'missed', or 'out_of_order' with an optional brief coaching note for the final debrief. Automatically updates the student's live checkoff banner and computes scorePercent and completion.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        stepId: {
+          type: Type.STRING,
+          description: "Step ID (or step label/number) from start_scenario_drill to grade.",
+        },
+        status: {
+          type: Type.STRING,
+          description: "Grade for the step: 'passed', 'missed', or 'out_of_order'.",
+        },
+        note: {
+          type: Type.STRING,
+          description: "Optional brief coaching note for debrief (e.g. 'Checked pulse >10s' or 'Skipped BSI gloves').",
+        },
+        completeDrill: {
+          type: Type.BOOLEAN,
+          description: "Optional boolean: set true to end the checkoff early and mark any remaining pending steps as missed for debrief.",
+        },
+      },
+      required: ["stepId", "status"],
+    },
+  },
 ];
 
 export interface LiveTutorialProblemSnapshot {
@@ -1109,6 +1301,8 @@ export interface LiveTutorialSessionState {
   title: string;
   subject: string;
   learnerName?: string;
+  drillMode?: TutorialDrillMode;
+  protocolStandard?: string;
   activeProblemId: string;
   problems: LiveTutorialProblemSnapshot[];
 }
@@ -1581,7 +1775,9 @@ export function buildLiveSystemInstruction(opts: {
     "- INFOGRAPHIC STUDIO (PORTRAIT 3:4 OR LANDSCAPE 16:9): Whenever the user asks for an infographic or visual one-page poster (portrait/vertical or landscape/widescreen), call `create_infographic` immediately with `topic_query`, `orientation`, and any `instructions`. To revise or flip an existing infographic between Portrait and Landscape, call `refine_infographic`. Confirm aloud that it's queued in Projects and safe to leave the conversation.",
     "- VIDEO STUDIO (EXPLAINER, 2.5D PARALLAX, OR CINEMATIC VEO 3.1 HYBRID): Whenever the user asks to turn a research paper into a video, make a video overview, explainer video, 3-plane 2.5D parallax depth video, or cinematic Veo video (16:9 landscape or 9:16 portrait, 2-host dialogue or single narrator, clean video with toggleable CC by default or burned-in captions), call `create_video_overview` immediately with `topic_query`, `mode` ('explainer', 'parallax', or 'cinematic'), `aspect_ratio`, `narration_format`, `visual_theme`, `burn_captions`, and any `instructions`. Confirm receipt aloud and reassure them it is rendering in the background in Projects and safe to leave the app.",
     "- 2.5D PARALLAX STORY STUDIO (INTERACTIVE MULTI-PLANE STORY): Whenever the user asks for an interactive 2.5D parallax story, depth-layered visual story, or gyroscope story from an existing report or new topic, call `create_parallax_story` immediately with `topic` (or `reportId`), optional `visualTheme`, and optional `style`. Confirm receipt aloud in 1–2 crisp sentences and reassure them it is rendering in the background in Projects so they can end the call or leave the app immediately.",
-    "- TUTORIAL STUDIO (STEP-BY-STEP TUTOR GUIDE & PDF): Whenever the user asks to tutor an assignment, says 'Alex, tutor these for me', 'tutor this page', or asks for a step-by-step tutorial or study guide (from uploaded homework/PDFs, the live camera frame, or any subject/topic), call `create_tutorial` immediately with `topic` (or `reportId`), `use_camera_frame: true` whenever they are pointing the camera at a worksheet/textbook page, optional `learnerName`, `subject`, `coachingMode`, and `instructions`. Confirm receipt aloud and reassure them it is verifying solutions and compiling the PDF in Projects in the background.",
+    "- TUTORIAL STUDIO (STEP-BY-STEP TUTOR GUIDE & PDF): Whenever the user asks to tutor an assignment, says 'Alex, tutor these for me', 'tutor this page', or asks for a step-by-step tutorial or study guide (from uploaded homework/PDFs, the live camera frame, or any subject/topic), call `create_tutorial` immediately with `topic` (or `reportId`), `use_camera_frame: true` whenever they are pointing the camera at a worksheet/textbook page, optional `learnerName`, `subject` ('auto', 'math', 'chemistry', 'stem', 'coding', 'emergency_care', 'film_media', or 'humanities'), `coachingMode`, and `instructions`. Confirm receipt aloud and reassure them it is verifying solutions and compiling the PDF in Projects in the background.",
+    "- STUDY DECK STUDIO (SPACED-REPETITION FLASHCARDS & QUIZZES): Whenever the user asks to create a flashcard deck, study deck, quiz deck, polyatomic ion deck, or CPR/protocol drill cards (e.g. 'Make a flashcard deck of polyatomic ions for CHEM 110', 'Build a quiz deck from this recitation', 'Create a CPR ratios flashcard deck for KINES 303'), call `create_study_deck` immediately with `topic` (or `reportId`), optional `subject`, `cardCount`, `protocolStandard`, and `instructions`. Confirm receipt aloud and reassure them it is building in Projects in the background.",
+    "- PRACTICAL SKILLS CHECKOFF SIMULATOR: Whenever the user asks to run an emergency care, CPR, BLS, First Aid, AED, or rapid-fire oral practical skills checkoff (e.g. KINES 303 checkoff or lab safety/exam checkoff), act as a realistic Practical Skills Examiner: immediately call `start_scenario_drill` with the ordered mandatory checkoff rubric (marking safety-critical items `critical: true`), present a vivid scenario vignette, reveal clinical findings ONLY when the student explicitly assesses them, call `score_checkoff_step` silently as the student performs each step, NEVER give away skipped steps until the drill finishes, and conclude with a crisp scored debrief highlighting critical omissions and out-of-order steps.",
     "- ITERATIVE REFINEMENT (SLIDES / SHEETS / WHITE PAPERS / INFOGRAPHICS): Whenever the user asks to tweak, improve, expand, add a slide/column/section, or change the tone of an EXISTING Google Slides deck, Google Sheet, White Paper, or Infographic (e.g. 'make slide 12 more visual', 'add a 2027 forecast column to my EV sheet', 'add a nuclear fusion section to my paper', 'switch my infographic to landscape'), call `refine_google_slides`, `refine_google_sheet`, `refine_white_paper`, or `refine_infographic` immediately! Confirm aloud that Meeker is updating it in place and it's safe to close the app.",
     opts.cameraEnabled
       ? "- CAMERA IS LIVE: The user is streaming live camera frames (math problems and equations, whiteboards, flyers, flight confirmations, receipts, notes). Whenever you see a math problem or equation, you MUST call `display_math` with `problem_latex`, line-by-line `steps`, and `result_latex` so real MathML renders on screen while you explain concisely aloud. Read dates, times, flight numbers, and action items directly from what you see, proactively mention anything ambiguous, and offer to schedule events or create tasks."
@@ -1603,19 +1799,57 @@ export function buildLiveSystemInstruction(opts: {
           const ts = opts.tutorialSession!;
           const activeProb = ts.problems.find(p => p.id === ts.activeProblemId) || ts.problems[0];
           const learnerLabel = ts.learnerName || "the student";
+          const normalizedSubject = normalizeLiveTutorialSubject(ts.subject);
           const outlineList = ts.problems
             .map(p => `${p.numberLabel} (${p.id}): ${p.shortTitle} [${p.status}]`)
             .join(" | ");
+          const subjectCoachingRules: string[] = [];
+          if (normalizedSubject === "chemistry") {
+            subjectCoachingRules.push(
+              "- CHEMISTRY RIGOR RULE: Before EVER telling the student their answer is 'correct', explicitly verify ALL FOUR: (1) units (g, mol, M, L, kJ, K, atm), (2) significant figures (sig figs), (3) balanced atoms / stoichiometric coefficients & phase states, and (4) formal or ionic charges (e.g. SO4^2-, NH4+). If any one of those is missing or off, probe Socratic-style so the student catches and fixes it themselves.",
+            );
+          } else if (normalizedSubject === "film_media") {
+            subjectCoachingRules.push(
+              "- FILM & MEDIA ANALYSIS RULE: Never settle for plot summary alone — probe mise-en-scène, framing & camera movement, lighting (e.g. chiaroscuro / high-contrast shadows), editing/montage, soundscape, and historical/cultural context (e.g. Weimar Expressionism, post-war German rubble film, New German Cinema). Push the student to connect concrete visual evidence to thematic and historical arguments.",
+            );
+          } else if (normalizedSubject === "emergency_care") {
+            subjectCoachingRules.push(
+              `- EMERGENCY CARE PROTOCOL RULE (${ts.protocolStandard || "AHA BLS / Red Cross First Aid/CPR/AED"}): Hold the student to exact clinical thresholds — Scene Safety & BSI/PPE before patient contact, responsiveness check, EMS/AED activation, simultaneous breathing & pulse check <= 10 seconds, compression rate 100–120/min, exact age-appropriate depth & full recoil, and exact 1-rescuer vs 2-rescuer compression-to-ventilation ratios. Offer a timed live checkoff via \`start_scenario_drill\` whenever helpful.`,
+            );
+          }
+
+          if (ts.drillMode === "scenario_checkoff") {
+            const protocolLabel = ts.protocolStandard || "AHA BLS / Red Cross First Aid/CPR/AED";
+            return [
+              "",
+              `ACTIVE PRACTICAL SKILLS EXAMINER & SCENARIO CHECKOFF MODE ("${ts.title}" · ${ts.subject.toUpperCase()} · Protocol: ${protocolLabel} · Examining ${learnerLabel}):`,
+              "- ROLE — PRACTICAL SKILLS EXAMINER: You are running a timed, realistic practical skills checkoff simulation. Open with a vivid emergency vignette (patient age, setting, and immediately visible scene hazards/cues).",
+              "- REALISTIC ASSESSMENT CUES ONLY: Reveal clinical findings (responsiveness, breathing status, carotid/brachial pulse, bleeding, skin signs, AED rhythm prompt) ONLY when the student explicitly checks or asks for them! Do not volunteer findings they haven't assessed.",
+              `- MANDATORY START TOOL (\`start_scenario_drill\`): Immediately call \`start_scenario_drill\` with \`scenarioTitle\`, \`protocolStandard: "${protocolLabel}"\`, \`patientProfile\`, \`timeLimitSeconds\`, and the exact ordered mandatory checkoff rubric (for example: Scene Safety [critical] -> BSI/PPE [critical] -> Check Responsiveness [critical] -> Activate EMS & Request AED [critical] -> Simultaneous Breathing & Pulse Check <= 10s [critical] -> High-Quality Compressions: 100–120/min, correct depth, recoil & ratio [critical] -> AED Pad Placement, Clear & Shock Safety [critical] -> Ventilation / Reassessment).`,
+              "- SILENT LIVE GRADING (`score_checkoff_step`): As the student speaks each action, call `score_checkoff_step` silently to mark steps `'passed'`, `'missed'`, or `'out_of_order'` with a concise coaching `note`.",
+              "- STRICT NO-SPOILER RULE DURING SCENARIO: NEVER hint at, remind, or give away skipped steps while the scenario is active — stay in character as the examiner/scene until the student finishes or time expires.",
+              "- FINAL SCORED DEBRIEF: Once the drill completes (or the student finishes), deliver a crisp, high-signal scored debrief citing their percentage score, explicitly flagging every critical safety omission or out-of-order step, and drilling the exact numbers/sequence to lock in.",
+              ...subjectCoachingRules,
+              ...(activeProb
+                ? [
+                    `REFERENCE SCENARIO / PROBLEM (${activeProb.numberLabel} · ${activeProb.topicTag}):\nStatement: ${activeProb.statement}\nProtocol Sequence / Method: ${activeProb.methodChoice}\nReference Steps:\n${activeProb.steps.map(s => `  ${s.stepNumber}. ${s.title}: ${s.explanation}`).join("\n")}\nCommon Critical Pitfall: ${activeProb.commonMistake}`,
+                  ]
+                : []),
+              ...(outlineList ? [`SCENARIOS / PROBLEMS IN THIS GUIDE: ${outlineList}`] : []),
+            ];
+          }
+
           return [
             "",
-            `ACTIVE LIVE SOCRATIC TUTOR SESSION ("${ts.title}" · ${ts.subject.toUpperCase()} · Coaching ${learnerLabel}):`,
+            `ACTIVE LIVE SOCRATIC TUTOR SESSION ("${ts.title}" · ${ts.subject.toUpperCase()} · Coaching ${learnerLabel}${ts.protocolStandard ? ` · Standard: ${ts.protocolStandard}` : ""}):`,
             "- SOCRATIC COACHING RULES: Coach warmly, concisely, and one step at a time. NEVER blurt out the final answer immediately unless explicitly asked to reveal it — ask a brief guiding question first or pinpoint the exact line/sign in their handwritten work seen on camera.",
-            "- GROUND TRUTH: Rely strictly on the SymPy-verified solution below so every arithmetic/algebraic check is 100% accurate. Never contradict the verified steps.",
-            "- LIVE TOOLS: Call `display_math` whenever showing a clean intermediate step helps; call `generate_image(mode='graph')` if plotting a function clarifies geometry/roots; call `update_tutorial_mastery` whenever the student gets it ('mastered') or wants to mark it 'revisit'/'stuck'; call `focus_tutorial_problem` whenever moving to another problem.",
+            ...subjectCoachingRules,
+            "- GROUND TRUTH: Rely strictly on the verified solution below so every arithmetic/algebraic/protocol check is 100% accurate. Never contradict the verified steps.",
+            "- LIVE TOOLS: Call `display_math` whenever showing a clean intermediate step helps; call `generate_image(mode='graph')` if plotting a function clarifies geometry/roots; call `update_tutorial_mastery` whenever the student gets it ('mastered') or wants to mark it 'revisit'/'stuck'; call `focus_tutorial_problem` whenever moving to another problem; call `create_study_deck` if they ask for flashcards on weak spots.",
             activeProb
               ? `CURRENT ACTIVE PROBLEM (${activeProb.numberLabel} · ${activeProb.topicTag} · status=${activeProb.status}):\nStatement: ${activeProb.statement}\nMethod: ${activeProb.methodChoice}\nVerified Steps:\n${activeProb.steps.map(s => `  ${s.stepNumber}. ${s.title}: ${s.explanation}${s.mathLatex ? ` [$${s.mathLatex}$]` : ""}`).join("\n")}\nVerified Exact Answer: ${activeProb.exactAnswerText}${activeProb.exactAnswerLatex ? ` ($${activeProb.exactAnswerLatex}$)` : ""}\nCommon Mistake to Watch For: ${activeProb.commonMistake}\nSuggested Socratic Question: ${activeProb.coachingPrompt}\nListen For: ${activeProb.listenFor}`
               : "",
-            `ALL PROBLEMS IN THIS TUTORIAL: ${outlineList}`,
+            ...(outlineList ? [`ALL PROBLEMS IN THIS TUTORIAL: ${outlineList}`] : []),
           ];
         })()
       : []),
@@ -1695,6 +1929,16 @@ interface LiveToolContext {
   startStandaloneVideoJob?: typeof startStandaloneVideo;
   refineVideoJob?: typeof refineWhitePaperVideo;
   generateParallaxStory?: typeof generateParallaxStoryForReport;
+  generateStudyDeck?: (opts: {
+    store: DataStore;
+    userId: string;
+    reportId: string;
+    visualThemeId?: string;
+    subject?: TutorialSubject;
+    cardCount?: number;
+    instructions?: string;
+    protocolStandard?: string;
+  }) => Promise<unknown>;
   runGroundedResearch?: (
     query: string,
     depth: ResearchDepth,
@@ -1705,6 +1949,7 @@ interface LiveToolContext {
   onMathDisplayed?: (expression: NormalizedLiveMathExpression) => void;
   onImageGenerated?: (image: NormalizedLiveGeneratedImage) => void;
   tutorialSession?: LiveTutorialSessionState;
+  checkoffSession?: LiveCheckoffSession;
 }
 
 export async function executeLiveToolCall(
@@ -3520,7 +3765,7 @@ export async function executeLiveToolCall(
         : typeof args.learner_name === "string" ? args.learner_name
           : ctx.prefs.defaultTutorialLearnerName,
     );
-    const subject = normalizeTutorialSubject(typeof args.subject === "string" ? args.subject : undefined);
+    const subject = normalizeLiveTutorialSubject(typeof args.subject === "string" ? args.subject : undefined);
     const coachingMode = normalizeTutorialCoachingMode(
       typeof args.coachingMode === "string" ? args.coachingMode
         : typeof args.coaching_mode === "string" ? args.coaching_mode
@@ -3800,6 +4045,363 @@ export async function executeLiveToolCall(
       commonMistake: nextProb.commonMistake,
       coachingPrompt: nextProb.coachingPrompt,
       status: nextProb.status,
+    };
+  }
+
+  if (name === "create_study_deck") {
+    const rawReportId = String(args.reportId || args.report_id || "").trim();
+    const rawTopic = String(args.topic || args.topic_query || args.query || "").trim();
+    const subject = normalizeLiveTutorialSubject(
+      typeof args.subject === "string" ? args.subject : ctx.tutorialSession?.subject,
+    );
+    const rawCardCount = Number(args.cardCount ?? args.card_count);
+    const cardCount = Number.isFinite(rawCardCount) && rawCardCount > 0
+      ? Math.max(6, Math.min(40, Math.round(rawCardCount)))
+      : undefined;
+    const instructions = typeof args.instructions === "string" && args.instructions.trim()
+      ? args.instructions.trim().slice(0, 1_200)
+      : undefined;
+    const rawProtocol = typeof args.protocolStandard === "string"
+      ? args.protocolStandard
+      : typeof args.protocol_standard === "string"
+        ? args.protocol_standard
+        : ctx.tutorialSession?.protocolStandard;
+    const protocolStandard = typeof rawProtocol === "string" && rawProtocol.trim()
+      ? rawProtocol.trim().slice(0, 120)
+      : undefined;
+
+    const runStudyDeck = async (reportId: string): Promise<void> => {
+      const deckOpts = {
+        store: ctx.store,
+        userId: ctx.userId,
+        reportId,
+        visualThemeId: ctx.prefs.defaultTutorialThemeId,
+        subject,
+        ...(cardCount !== undefined ? { cardCount } : {}),
+        ...(instructions ? { instructions } : {}),
+        ...(protocolStandard ? { protocolStandard } : {}),
+      };
+      if (ctx.generateStudyDeck) {
+        await ctx.generateStudyDeck(deckOpts);
+        return;
+      }
+      const modPath = "./study-deck-studio";
+      const mod = (await import(modPath)) as {
+        generateStudyDeckForReport?: (o: typeof deckOpts) => Promise<unknown>;
+      };
+      if (typeof mod.generateStudyDeckForReport !== "function") {
+        throw new Error("Study Deck Studio module is not available.");
+      }
+      await mod.generateStudyDeckForReport(deckOpts);
+    };
+
+    let matchedReport: WhitePaperReport | null = null;
+    if (rawReportId) {
+      matchedReport = await ctx.store.getWhitePaperReport(ctx.userId, rawReportId).catch(() => null);
+    }
+    const wantsCurrentOrLatest = !rawReportId && (
+      !rawTopic
+      || /^(?:latest|recent|last|this|these|that|current|this\s+(?:recitation|lecture|tutorial|assignment|project|guide|notes?)|the\s+(?:recitation|lecture|tutorial|assignment|project))$/i.test(rawTopic)
+    );
+    if (!matchedReport && wantsCurrentOrLatest && ctx.tutorialSession?.reportId) {
+      matchedReport = await ctx.store.getWhitePaperReport(ctx.userId, ctx.tutorialSession.reportId).catch(() => null);
+    }
+    if (!matchedReport && (wantsCurrentOrLatest || rawTopic)) {
+      const reports = await ctx.store.listWhitePaperReports(ctx.userId, 25).catch(() => []);
+      const completed = reports
+        .filter(r => r.status === "completed")
+        .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+      if (wantsCurrentOrLatest) {
+        matchedReport = completed[0] ?? null;
+      } else {
+        const needle = rawTopic.toLowerCase();
+        matchedReport = completed.find(r => `${r.title} ${r.query}`.toLowerCase().includes(needle)) ?? null;
+      }
+    }
+
+    if (matchedReport) {
+      if (matchedReport.actionItemId) {
+        const linkedItem = await ctx.store.getActionItem(ctx.userId, matchedReport.actionItemId).catch(() => null);
+        if (linkedItem) {
+          const updatedItem = await ctx.store.upsertActionItem({
+            ...linkedItem,
+            studyDeckStatus: "queued",
+            studyDeckProgress: 5,
+            updatedAt: now,
+          });
+          ctx.emitToClient({ type: "action_upsert", item: updatedItem });
+        }
+      }
+      ctx.emitToClient({
+        type: "action_executed",
+        tool: "create_study_deck",
+        mode: "existing_report_study_deck",
+        actionId: matchedReport.actionItemId || "",
+        reportId: matchedReport.id,
+        title: matchedReport.title,
+        status: "queued",
+        requestedArtifact: "study_deck",
+        ...(subject !== "auto" ? { subject } : {}),
+        ...(cardCount !== undefined ? { cardCount } : {}),
+        ...(protocolStandard ? { protocolStandard } : {}),
+      });
+      void runStudyDeck(matchedReport.id).catch(err =>
+        console.warn("[live-companion] Existing-report create_study_deck failed:", err?.message || err),
+      );
+      return {
+        ok: true,
+        status: "queued",
+        mode: "existing_report_study_deck",
+        reportId: matchedReport.id,
+        title: matchedReport.title,
+        ...(subject !== "auto" ? { subject } : {}),
+        ...(cardCount !== undefined ? { cardCount } : {}),
+        ...(protocolStandard ? { protocolStandard } : {}),
+        safeToLeave: true,
+        message: `Got it — Meeker is generating a spaced-repetition Study Deck from "${matchedReport.title}" in Projects right now. You can keep talking or leave the app and it will finish in the background.`,
+      };
+    }
+
+    if (!rawTopic) {
+      return { ok: false, error: "Provide a study topic or open an existing project/tutorial so I can build a flashcard deck." };
+    }
+
+    const actionId = `act_deck_${crypto.randomUUID().slice(0, 12)}`;
+    const reportId = briefStudyDeckReportIdForItem(actionId);
+    const createdItem = await ctx.store.upsertActionItem({
+      id: actionId,
+      userId: ctx.userId,
+      sessionId: ctx.sessionId,
+      kind: "searchQuery",
+      title: rawTopic,
+      notes: instructions || `Spaced-Repetition Flashcard & Quiz Deck${protocolStandard ? ` (${protocolStandard})` : ""}`,
+      status: "completed",
+      uncertain: false,
+      explicitCommand: true,
+      whitePaperId: reportId,
+      requestedArtifact: "study_deck",
+      studyDeckStatus: "queued",
+      studyDeckProgress: 5,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await ctx.store.upsertWhitePaperReport({
+      id: reportId,
+      userId: ctx.userId,
+      actionItemId: actionId,
+      query: rawTopic,
+      title: rawTopic,
+      abstract: instructions || `Spaced-repetition flashcard and active-recall quiz deck on ${rawTopic}.`,
+      markdown: `# ${rawTopic}\n\n${instructions || `Build a high-yield spaced-repetition flashcard and quiz deck covering ${rawTopic}.`}${protocolStandard ? `\n\nProtocol Standard: ${protocolStandard}` : ""}`,
+      sources: [],
+      assets: [],
+      style: ctx.prefs.reportStyle || "academic",
+      engine: "study-deck-standalone",
+      status: "completed",
+      stageLabel: "Complete",
+      progressPercent: 100,
+      wordCount: 20,
+      estimatedReadMinutes: 1,
+      studyDeckStatus: "queued",
+      studyDeckProgress: 5,
+      studyDeckStage: "Preparing spaced-repetition study deck...",
+      createdAt: now,
+      updatedAt: now,
+    });
+    ctx.touchedActionIds.add(actionId);
+    ctx.emitToClient({ type: "action_upsert", item: createdItem });
+    ctx.emitToClient({
+      type: "action_executed",
+      tool: "create_study_deck",
+      mode: "standalone_study_deck",
+      actionId,
+      reportId,
+      title: rawTopic,
+      status: "queued",
+      requestedArtifact: "study_deck",
+      ...(subject !== "auto" ? { subject } : {}),
+      ...(cardCount !== undefined ? { cardCount } : {}),
+      ...(protocolStandard ? { protocolStandard } : {}),
+    });
+    void runStudyDeck(reportId).catch(err =>
+      console.warn("[live-companion] Standalone create_study_deck failed:", err?.message || err),
+    );
+
+    return {
+      ok: true,
+      status: "queued",
+      mode: "standalone_study_deck",
+      id: actionId,
+      reportId,
+      title: rawTopic,
+      ...(subject !== "auto" ? { subject } : {}),
+      ...(cardCount !== undefined ? { cardCount } : {}),
+      ...(protocolStandard ? { protocolStandard } : {}),
+      safeToLeave: true,
+      message: `Queued your spaced-repetition Study Deck on "${rawTopic}" in Projects right now. You can keep chatting, end the call, or leave the app and it will appear in Projects.`,
+    };
+  }
+
+  if (name === "start_scenario_drill") {
+    const scenarioTitle = String(args.scenarioTitle || args.scenario_title || args.title || "").trim().slice(0, 160);
+    const rawSteps = Array.isArray(args.steps) ? args.steps : [];
+    if (!scenarioTitle || rawSteps.length === 0) {
+      return { ok: false, error: "Provide scenarioTitle and at least one ordered checkoff step." };
+    }
+    const usedIds = new Set<string>();
+    const steps: CheckoffStepState[] = [];
+    for (let i = 0; i < Math.min(rawSteps.length, 24); i++) {
+      const entry = rawSteps[i];
+      if (!entry || typeof entry !== "object") continue;
+      const label = String((entry as any).label || (entry as any).title || "").trim().slice(0, 160);
+      if (!label) continue;
+      let id = String((entry as any).id || `step_${i + 1}`)
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]+/g, "_")
+        .slice(0, 48) || `step_${i + 1}`;
+      if (usedIds.has(id)) id = `${id}_${i + 1}`;
+      usedIds.add(id);
+      steps.push({
+        id,
+        label,
+        ...(Boolean((entry as any).critical) ? { critical: true } : {}),
+        status: "pending",
+      });
+    }
+    if (steps.length === 0) {
+      return { ok: false, error: "Each checkoff step must include a non-empty label." };
+    }
+
+    const rawProtocol = typeof args.protocolStandard === "string"
+      ? args.protocolStandard
+      : typeof args.protocol_standard === "string"
+        ? args.protocol_standard
+        : ctx.tutorialSession?.protocolStandard;
+    const protocolStandard = typeof rawProtocol === "string" && rawProtocol.trim()
+      ? rawProtocol.trim().slice(0, 120)
+      : undefined;
+    const rawPatient = typeof args.patientProfile === "string"
+      ? args.patientProfile
+      : typeof args.patient_profile === "string"
+        ? args.patient_profile
+        : undefined;
+    const patientProfile = typeof rawPatient === "string" && rawPatient.trim()
+      ? rawPatient.trim().slice(0, 300)
+      : undefined;
+    const rawLimit = Number(args.timeLimitSeconds ?? args.time_limit_seconds);
+    const timeLimitSeconds = Number.isFinite(rawLimit) && rawLimit > 0
+      ? Math.max(30, Math.min(1800, Math.round(rawLimit)))
+      : undefined;
+
+    const session: LiveCheckoffSession = {
+      scenarioTitle,
+      ...(protocolStandard ? { protocolStandard } : {}),
+      ...(patientProfile ? { patientProfile } : {}),
+      ...(timeLimitSeconds !== undefined ? { timeLimitSeconds } : {}),
+      startedAt: now,
+      steps,
+      completed: false,
+      scorePercent: 0,
+    };
+    ctx.checkoffSession = session;
+    ctx.emitToClient({
+      type: "checkoff_progress",
+      session,
+    });
+
+    const criticalCount = steps.filter(s => s.critical).length;
+    return {
+      ok: true,
+      status: "started",
+      scenarioTitle,
+      stepCount: steps.length,
+      criticalCount,
+      session,
+      message: `Live practical checkoff "${scenarioTitle}" started with ${steps.length} ordered steps (${criticalCount} critical). Present the emergency vignette now, withhold clinical findings until the student explicitly assesses them, and silently call score_checkoff_step as they proceed.`,
+    };
+  }
+
+  if (name === "score_checkoff_step") {
+    const session = ctx.checkoffSession;
+    if (!session || session.steps.length === 0) {
+      return { ok: false, error: "No active practical checkoff drill. Call start_scenario_drill first." };
+    }
+    const rawStatus = String(args.status || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+    const status: CheckoffStepState["status"] | null =
+      rawStatus === "passed" || rawStatus === "pass" || rawStatus === "completed" || rawStatus === "complete" ? "passed"
+      : rawStatus === "missed" || rawStatus === "miss" || rawStatus === "skipped" || rawStatus === "failed" || rawStatus === "fail" ? "missed"
+      : rawStatus === "out_of_order" || rawStatus === "late" || rawStatus === "wrong_order" ? "out_of_order"
+      : null;
+    if (!status) {
+      return { ok: false, error: "Status must be 'passed', 'missed', or 'out_of_order'." };
+    }
+
+    const rawStepRef = String(args.stepId || args.step_id || args.step || args.label || "").trim();
+    const refLower = rawStepRef.toLowerCase();
+    let targetStep = session.steps.find(s => s.id.toLowerCase() === refLower)
+      || session.steps.find(s => s.label.toLowerCase() === refLower);
+    if (!targetStep) {
+      const idxMatch = refLower.match(/^(?:step[_\s#-]*)?(\d+)$/);
+      if (idxMatch) {
+        const idx = Number(idxMatch[1]) - 1;
+        if (idx >= 0 && idx < session.steps.length) targetStep = session.steps[idx];
+      }
+    }
+    if (!targetStep && refLower.length >= 2) {
+      targetStep = session.steps.find(s =>
+        s.label.toLowerCase().includes(refLower) || s.id.toLowerCase().includes(refLower),
+      );
+    }
+    if (!targetStep) {
+      return { ok: false, error: `Could not find checkoff step "${rawStepRef}" in "${session.scenarioTitle}".` };
+    }
+
+    targetStep.status = status;
+    const note = typeof args.note === "string" && args.note.trim() ? args.note.trim().slice(0, 240) : undefined;
+    if (note !== undefined) {
+      targetStep.note = note;
+    }
+
+    const forceComplete = args.completeDrill === true || args.complete_drill === true || args.completed === true;
+    if (forceComplete) {
+      for (const s of session.steps) {
+        if (s.status === "pending") s.status = "missed";
+      }
+    }
+
+    const total = session.steps.length;
+    const passedCount = session.steps.filter(s => s.status === "passed").length;
+    const missedSteps = session.steps.filter(s => s.status === "missed");
+    const outOfOrderSteps = session.steps.filter(s => s.status === "out_of_order");
+    const pendingCount = session.steps.filter(s => s.status === "pending").length;
+    const criticalMissedSteps = session.steps.filter(s => s.critical && s.status === "missed");
+
+    session.scorePercent = total > 0 ? Math.round((passedCount / total) * 100) : 0;
+    session.completed = forceComplete || pendingCount === 0;
+
+    ctx.emitToClient({
+      type: "checkoff_progress",
+      session,
+    });
+
+    return {
+      ok: true,
+      stepId: targetStep.id,
+      label: targetStep.label,
+      status: targetStep.status,
+      ...(targetStep.note ? { note: targetStep.note } : {}),
+      scorePercent: session.scorePercent,
+      completed: session.completed,
+      passedCount,
+      missedCount: missedSteps.length,
+      outOfOrderCount: outOfOrderSteps.length,
+      pendingCount,
+      criticalMissedSteps: criticalMissedSteps.map(s => s.label),
+      outOfOrderSteps: outOfOrderSteps.map(s => s.label),
+      session,
+      message: session.completed
+        ? `Checkoff drill complete (${session.scorePercent}% · ${passedCount}/${total} passed${criticalMissedSteps.length ? ` · CRITICAL OMISSIONS: ${criticalMissedSteps.map(s => s.label).join(", ")}` : ""}${outOfOrderSteps.length ? ` · Out of order: ${outOfOrderSteps.map(s => s.label).join(", ")}` : ""}). Give a crisp scored debrief now.`
+        : `Recorded "${targetStep.label}" as ${targetStep.status} silently on the student's live checklist. Do NOT announce scores or reveal skipped steps yet — stay in character with realistic scene/patient feedback.`,
     };
   }
 
@@ -4765,7 +5367,14 @@ export function attachLiveCompanionWebSocket(
         deviceReminders?: unknown;
         deviceReminderLists?: unknown;
         defaultReminderListName?: string;
-        tutorialContext?: { reportId?: string; variantId?: string; problemId?: string };
+        tutorialContext?: {
+          reportId?: string;
+          variantId?: string;
+          problemId?: string;
+          drillMode?: string;
+          tutorialDrillMode?: string;
+          protocolStandard?: string;
+        };
       }) => {
         if (liveSession || startingUpstream || isClosing || stopping) return;
         startingUpstream = true;
@@ -4865,9 +5474,13 @@ export function attachLiveCompanionWebSocket(
           }
           connectedCalendarSources.push("Meeker Agenda");
 
-          // Load optional Tutorial Studio session context for Live Socratic Tutor mode
+          // Load optional Tutorial Studio session context for Live Socratic Tutor or Practical Checkoff Simulator mode
           let tutorialSession: LiveTutorialSessionState | undefined;
           const tutCtx = startOpts.tutorialContext;
+          const requestedDrillMode = normalizeTutorialDrillMode(tutCtx?.drillMode || tutCtx?.tutorialDrillMode);
+          const requestedProtocolStandard = typeof tutCtx?.protocolStandard === "string" && tutCtx.protocolStandard.trim()
+            ? tutCtx.protocolStandard.trim().slice(0, 120)
+            : undefined;
           if (tutCtx && typeof tutCtx.reportId === "string" && tutCtx.reportId.trim()) {
             try {
               const tutReport = await store.getWhitePaperReport(auth.userId, tutCtx.reportId.trim());
@@ -4913,6 +5526,8 @@ export function attachLiveCompanionWebSocket(
                       title: parsedGuide.title || tutVariant.title,
                       subject: parsedGuide.subject || tutVariant.subject,
                       learnerName: parsedGuide.learnerName || tutVariant.learnerName,
+                      ...(requestedDrillMode ? { drillMode: requestedDrillMode } : {}),
+                      ...(requestedProtocolStandard ? { protocolStandard: requestedProtocolStandard } : {}),
                       activeProblemId: initialProb.id,
                       problems,
                     };
@@ -4933,6 +5548,18 @@ export function attachLiveCompanionWebSocket(
             } catch (tutErr: any) {
               console.warn("[live-companion] Could not load tutorialContext:", String(tutErr?.message || tutErr).slice(0, 140));
             }
+          }
+          if (!tutorialSession && requestedDrillMode === "scenario_checkoff") {
+            tutorialSession = {
+              reportId: tutCtx?.reportId?.trim() || "",
+              variantId: tutCtx?.variantId?.trim() || "",
+              title: requestedProtocolStandard ? `${requestedProtocolStandard} Practical Checkoff` : "Practical Skills Checkoff",
+              subject: "emergency_care",
+              drillMode: "scenario_checkoff",
+              ...(requestedProtocolStandard ? { protocolStandard: requestedProtocolStandard } : {}),
+              activeProblemId: "",
+              problems: [],
+            };
           }
 
           const systemInstruction = buildLiveSystemInstruction({
@@ -5643,6 +6270,9 @@ export function attachLiveCompanionWebSocket(
                   reportId: typeof msg.tutorialContext.reportId === "string" ? msg.tutorialContext.reportId : undefined,
                   variantId: typeof msg.tutorialContext.variantId === "string" ? msg.tutorialContext.variantId : undefined,
                   problemId: typeof msg.tutorialContext.problemId === "string" ? msg.tutorialContext.problemId : undefined,
+                  drillMode: typeof msg.tutorialContext.drillMode === "string" ? msg.tutorialContext.drillMode : undefined,
+                  tutorialDrillMode: typeof msg.tutorialContext.tutorialDrillMode === "string" ? msg.tutorialContext.tutorialDrillMode : undefined,
+                  protocolStandard: typeof msg.tutorialContext.protocolStandard === "string" ? msg.tutorialContext.protocolStandard : undefined,
                 }
               : undefined,
           }).catch(failSetup);
@@ -5777,7 +6407,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(normalizeThinkingLevel("bogus"), DEFAULT_LIVE_THINKING_LEVEL);
 
     // Verify all declared tools are NON_BLOCKING (required for gemini-4-live thinking levels).
-    assert.equal(LIVE_TOOL_DECLARATIONS.length, 28);
+    assert.equal(LIVE_TOOL_DECLARATIONS.length, 31);
     for (const fn of LIVE_TOOL_DECLARATIONS) {
       assert.equal(fn.behavior, Behavior.NON_BLOCKING, `${fn.name} must be NON_BLOCKING`);
     }
@@ -5786,8 +6416,24 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     const tutorialDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "create_tutorial");
     assert.ok(tutorialDecl, "create_tutorial must be declared as a Live Companion tool");
     assert.ok(tutorialDecl?.parameters?.properties?.use_camera_frame, "create_tutorial must support use_camera_frame for Snap & Tutor");
+    const tutorialSubjectDesc = String(tutorialDecl?.parameters?.properties?.subject?.description || "").toLowerCase();
+    assert.ok(tutorialSubjectDesc.includes("chemistry"), "create_tutorial subject must include chemistry");
+    assert.ok(tutorialSubjectDesc.includes("emergency_care"), "create_tutorial subject must include emergency_care");
+    assert.ok(tutorialSubjectDesc.includes("film_media"), "create_tutorial subject must include film_media");
+    assert.equal(normalizeLiveTutorialSubject("chemistry"), "chemistry");
+    assert.equal(normalizeLiveTutorialSubject("emergency_care"), "emergency_care");
+    assert.equal(normalizeLiveTutorialSubject("film_media"), "film_media");
+    assert.equal(normalizeLiveTutorialSubject("BLS"), "emergency_care");
+    assert.equal(normalizeLiveTutorialSubject("cinema"), "film_media");
     assert.ok(LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "update_tutorial_mastery"), "update_tutorial_mastery must be declared");
     assert.ok(LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "focus_tutorial_problem"), "focus_tutorial_problem must be declared");
+    const studyDeckDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "create_study_deck");
+    assert.ok(studyDeckDecl, "create_study_deck must be declared as a Live Companion tool");
+    assert.ok(studyDeckDecl?.parameters?.properties?.protocolStandard, "create_study_deck must support protocolStandard");
+    const startDrillDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "start_scenario_drill");
+    assert.ok(startDrillDecl, "start_scenario_drill must be declared as a Live Companion tool");
+    const scoreStepDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "score_checkoff_step");
+    assert.ok(scoreStepDecl, "score_checkoff_step must be declared as a Live Companion tool");
     const mathDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "display_math");
     assert.ok(mathDecl, "display_math must be declared as a Live Companion tool");
     const imageDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "generate_image");
@@ -7607,6 +8253,198 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       assert.equal(updateAttempts, 3);
       assert.equal(lt.checkpointIfDue(t0 + 90_000), undefined);
       assert.equal(updateAttempts, 3);
+    }
+
+    // Study Deck voice tool + Practical Skills Checkoff Simulator + Chemistry/Film Socratic prompts
+    {
+      const deckStore = new InMemoryStore();
+      const deckPrefs = await deckStore.getPreferences("u_study_live");
+      const deckEvents: Array<Record<string, unknown>> = [];
+      const deckCalls: Array<Record<string, unknown>> = [];
+      const deckTouched = new Set<string>();
+
+      const deckCtx: LiveToolContext = {
+        userId: "u_study_live",
+        sessionId: "sess_study_live",
+        prefs: deckPrefs,
+        store: deckStore,
+        emitToClient: payload => deckEvents.push(payload),
+        touchedActionIds: deckTouched,
+        generateStudyDeck: async opts => {
+          deckCalls.push(opts as unknown as Record<string, unknown>);
+        },
+      };
+
+      // A. Standalone create_study_deck
+      const standaloneDeckRes = await executeLiveToolCall(
+        "create_study_deck",
+        {
+          topic: "CHEM 110 Polyatomic Ions",
+          subject: "chemistry",
+          cardCount: 18,
+          instructions: "Include charges, formulas, and IUPAC names.",
+          protocolStandard: "IUPAC",
+        },
+        deckCtx,
+      );
+      await new Promise(resolve => setTimeout(resolve, 15));
+      assert.equal(standaloneDeckRes.ok, true);
+      assert.equal(standaloneDeckRes.mode, "standalone_study_deck");
+      assert.equal(standaloneDeckRes.subject, "chemistry");
+      assert.equal(standaloneDeckRes.cardCount, 18);
+      assert.equal(deckCalls.length, 1);
+      assert.equal(deckCalls[0].reportId, standaloneDeckRes.reportId);
+      assert.equal(deckCalls[0].subject, "chemistry");
+      assert.equal(deckCalls[0].protocolStandard, "IUPAC");
+      assert.ok(deckEvents.some(e => e.type === "action_upsert"), "Standalone create_study_deck must emit action_upsert");
+      assert.ok(
+        deckEvents.some(e => e.type === "action_executed" && e.tool === "create_study_deck" && e.requestedArtifact === "study_deck"),
+        "Standalone create_study_deck must emit action_executed receipt",
+      );
+
+      // B. Existing-report create_study_deck via active tutorialSession.reportId
+      const existingReportId = String(standaloneDeckRes.reportId);
+      deckCtx.tutorialSession = {
+        reportId: existingReportId,
+        variantId: "tut_v1",
+        title: "CHEM 110 Recitation 4",
+        subject: "chemistry",
+        activeProblemId: "p1",
+        problems: [],
+      };
+      const attachedDeckRes = await executeLiveToolCall(
+        "create_study_deck",
+        { topic: "this recitation", cardCount: 12 },
+        deckCtx,
+      );
+      await new Promise(resolve => setTimeout(resolve, 15));
+      assert.equal(attachedDeckRes.ok, true);
+      assert.equal(attachedDeckRes.mode, "existing_report_study_deck");
+      assert.equal(attachedDeckRes.reportId, existingReportId);
+      assert.equal(deckCalls.length, 2);
+      assert.equal(deckCalls[1].reportId, existingReportId);
+
+      // C. Practical Skills Checkoff Simulator: start_scenario_drill + score_checkoff_step
+      const checkoffEvents: Array<Record<string, unknown>> = [];
+      const checkoffCtx: LiveToolContext = {
+        userId: "u_kines_live",
+        sessionId: "sess_kines_live",
+        prefs: deckPrefs,
+        store: deckStore,
+        emitToClient: payload => checkoffEvents.push(payload),
+        touchedActionIds: new Set<string>(),
+        tutorialSession: {
+          reportId: "",
+          variantId: "",
+          title: "KINES 303 AHA BLS Practical Checkoff",
+          subject: "emergency_care",
+          drillMode: "scenario_checkoff",
+          protocolStandard: "AHA BLS",
+          activeProblemId: "",
+          problems: [],
+        },
+      };
+      const startDrillRes = await executeLiveToolCall(
+        "start_scenario_drill",
+        {
+          scenarioTitle: "Adult Unresponsive Cardiac Arrest — 1-Rescuer BLS/AED",
+          patientProfile: "54-year-old adult collapsed in a gym lobby",
+          timeLimitSeconds: 180,
+          steps: [
+            { id: "scene_safety", label: "Verify Scene Safety", critical: true },
+            { id: "bsi_ppe", label: "Don BSI / PPE Gloves", critical: true },
+            { id: "activate_ems", label: "Activate EMS & Request AED", critical: true },
+            { id: "compressions", label: "Start Compressions (100-120/min, 2-2.4 in, 30:2)", critical: true },
+          ],
+        },
+        checkoffCtx,
+      );
+      assert.equal(startDrillRes.ok, true);
+      assert.equal(checkoffCtx.checkoffSession?.protocolStandard, "AHA BLS");
+      assert.equal(checkoffCtx.checkoffSession?.steps.length, 4);
+      assert.equal(checkoffEvents.length, 1);
+      assert.equal(checkoffEvents[0].type, "checkoff_progress");
+
+      const s1 = await executeLiveToolCall("score_checkoff_step", { stepId: "scene_safety", status: "passed" }, checkoffCtx);
+      assert.equal(s1.ok, true);
+      assert.equal(s1.scorePercent, 25);
+      assert.equal(s1.completed, false);
+
+      const s2 = await executeLiveToolCall(
+        "score_checkoff_step",
+        { stepId: "bsi_ppe", status: "missed", note: "Touched patient before putting on gloves" },
+        checkoffCtx,
+      );
+      assert.equal(s2.ok, true);
+      assert.equal(s2.scorePercent, 25);
+      assert.deepEqual(s2.criticalMissedSteps, ["Don BSI / PPE Gloves"]);
+
+      const s3 = await executeLiveToolCall(
+        "score_checkoff_step",
+        { stepId: "activate_ems", status: "out_of_order", note: "Called 911 after checking pulse" },
+        checkoffCtx,
+      );
+      assert.equal(s3.ok, true);
+      assert.equal(s3.completed, false);
+
+      const s4 = await executeLiveToolCall("score_checkoff_step", { stepId: "compressions", status: "passed" }, checkoffCtx);
+      assert.equal(s4.ok, true);
+      assert.equal(s4.scorePercent, 50);
+      assert.equal(s4.completed, true);
+      assert.equal(checkoffEvents.filter(e => e.type === "checkoff_progress").length, 5);
+      assert.equal((checkoffEvents[4].session as LiveCheckoffSession).completed, true);
+      assert.equal((checkoffEvents[4].session as LiveCheckoffSession).scorePercent, 50);
+
+      // D. System prompt verification for scenario_checkoff, chemistry, and film_media
+      const checkoffPrompt = buildLiveSystemInstruction({
+        nowISO: "2026-12-29T18:00:00.000Z",
+        timeZone: "America/New_York",
+        autonomyMode: "consent",
+        upcomingEvents: [],
+        priorityTasks: [],
+        cameraEnabled: false,
+        tutorialSession: checkoffCtx.tutorialSession,
+      });
+      assert.ok(checkoffPrompt.includes("PRACTICAL SKILLS EXAMINER"), "scenario_checkoff must activate Practical Skills Examiner persona");
+      assert.ok(checkoffPrompt.includes("AHA BLS"), "scenario_checkoff prompt must include protocolStandard");
+      assert.ok(checkoffPrompt.includes("start_scenario_drill") && checkoffPrompt.includes("score_checkoff_step"));
+      assert.ok(checkoffPrompt.includes("NEVER hint at, remind, or give away skipped steps"));
+
+      const chemPrompt = buildLiveSystemInstruction({
+        nowISO: "2026-12-29T18:00:00.000Z",
+        timeZone: "America/New_York",
+        autonomyMode: "consent",
+        upcomingEvents: [],
+        priorityTasks: [],
+        cameraEnabled: false,
+        tutorialSession: {
+          reportId: "wp_chem",
+          variantId: "v1",
+          title: "CHEM 110 Stoichiometry",
+          subject: "chemistry",
+          activeProblemId: "",
+          problems: [],
+        },
+      });
+      assert.ok(chemPrompt.includes("significant figures") && chemPrompt.includes("balanced atoms") && chemPrompt.includes("formal or ionic charges"));
+
+      const filmPrompt = buildLiveSystemInstruction({
+        nowISO: "2026-12-29T18:00:00.000Z",
+        timeZone: "America/New_York",
+        autonomyMode: "consent",
+        upcomingEvents: [],
+        priorityTasks: [],
+        cameraEnabled: false,
+        tutorialSession: {
+          reportId: "wp_ger189n",
+          variantId: "v1",
+          title: "GER 189N German Cinema",
+          subject: "film_media",
+          activeProblemId: "",
+          problems: [],
+        },
+      });
+      assert.ok(filmPrompt.includes("mise-en-scène") && filmPrompt.includes("Weimar Expressionism"));
     }
 
     console.log("live-companion.ts: all checks passed!");

@@ -1,8 +1,9 @@
 // Meeker v2.6.0 "Bring Your Own Sources" (BYOS) ingestion service.
-// Securely ingests URLs, YouTube videos, PDFs, images, text, and Markdown into
-// completed Research Items + WhitePaperReports (ready for White Paper Upgrade,
-// Google Slides, Google Sheets, Infographics, Podcasts, and Video Overviews),
-// or attaches additional sources to existing reports with ironclad SSRF & magic-byte guards.
+// Securely ingests URLs, YouTube videos, PDFs, images, PowerPoint (.pptx), Word (.docx),
+// lecture audio, text, and Markdown into completed Research Items + WhitePaperReports
+// (ready for White Paper Upgrade, Google Slides, Google Sheets, Infographics, Podcasts,
+// Video Overviews, Tutorial Studio, and Study Decks), or attaches additional sources to
+// existing reports with ironclad SSRF, zip-bomb, & magic-byte guards.
 // Self-check: TZ=UTC npx tsx src/services/source-ingestion.ts
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -33,7 +34,36 @@ import { withRetry } from "../utils/resilience";
 import { cleanJsonString, safeSeg } from "../utils/server-utils";
 
 export const MAX_USER_SOURCE_BYTES = 18 * 1024 * 1024;
+export const MAX_AUDIO_SOURCE_BYTES = 24 * 1024 * 1024;
 export const MAX_SOURCES_PER_REPORT = 25;
+
+// Hardened OOXML ZIP parser security bounds
+const MAX_ZIP_ENTRIES = 400;
+const MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES = 8 * 1024 * 1024;
+const MAX_ZIP_TOTAL_XML_BYTES = 24 * 1024 * 1024;
+const MAX_DOCX_HEADER_XML_BYTES = 64 * 1024;
+const ZIP_LOCAL_FILE_HEADER_SIG = 0x04034b50;
+const ZIP_CENTRAL_DIR_HEADER_SIG = 0x02014b50;
+const ZIP_EOCD_SIG = 0x06054b50;
+
+const PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+const SUPPORTED_AUDIO_MIMES = new Set([
+  "audio/mp4",
+  "audio/m4a",
+  "audio/x-m4a",
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/wav",
+  "audio/x-wav",
+  "audio/wave",
+  "audio/aac",
+  "audio/x-aac",
+  "audio/ogg",
+  "audio/webm",
+  "audio/flac",
+]);
 
 // Transient side-channel mapping extracted binary attachments to their verified raw bytes so
 // ingestUserSourceToNewResearch / attachUserSourceToReport can persist original image/PDF blobs
@@ -181,6 +211,12 @@ function formatSourceKindLabel(kind: UserSourceKind): string {
       return "PDF Document";
     case "image":
       return "Image / Document Scan";
+    case "pptx":
+      return "PowerPoint Deck";
+    case "docx":
+      return "Word Document";
+    case "audio":
+      return "Lecture Audio";
     case "markdown":
       return "Markdown Note";
     case "text":
@@ -1286,7 +1322,815 @@ export function detectBinarySourceMime(
   return null;
 }
 
-function decodeBase64Payload(
+export function detectAudioSourceMime(
+  buf: Buffer,
+  declaredMime?: string,
+): { kind: "audio"; mimeType: string } | null {
+  if (!Buffer.isBuffer(buf) || buf.length < 3) return null;
+
+  // WAV: RIFF....WAVE
+  if (
+    buf.length >= 12
+    && buf[0] === 0x52
+    && buf[1] === 0x49
+    && buf[2] === 0x46
+    && buf[3] === 0x46
+    && buf[8] === 0x57
+    && buf[9] === 0x41
+    && buf[10] === 0x56
+    && buf[11] === 0x45
+  ) {
+    return { kind: "audio", mimeType: "audio/wav" };
+  }
+
+  // OGG: "OggS"
+  if (
+    buf.length >= 4
+    && buf[0] === 0x4f
+    && buf[1] === 0x67
+    && buf[2] === 0x67
+    && buf[3] === 0x53
+  ) {
+    return { kind: "audio", mimeType: "audio/ogg" };
+  }
+
+  // WebM / Matroska EBML header: 1A 45 DF A3
+  if (
+    buf.length >= 4
+    && buf[0] === 0x1a
+    && buf[1] === 0x45
+    && buf[2] === 0xdf
+    && buf[3] === 0xa3
+  ) {
+    return { kind: "audio", mimeType: "audio/webm" };
+  }
+
+  // FLAC: "fLaC"
+  if (
+    buf.length >= 4
+    && buf[0] === 0x66
+    && buf[1] === 0x4c
+    && buf[2] === 0x61
+    && buf[3] === 0x43
+  ) {
+    return { kind: "audio", mimeType: "audio/flac" };
+  }
+
+  // ISO BMFF (M4A / MP4 audio): bytes 4..7 === "ftyp" (excluding HEIC/HEIF/AVIF image brands)
+  if (
+    buf.length >= 12
+    && buf[4] === 0x66
+    && buf[5] === 0x74
+    && buf[6] === 0x79
+    && buf[7] === 0x70
+  ) {
+    const majorBrand = buf.subarray(8, 12).toString("ascii").toLowerCase();
+    if (!HEIC_HEIF_BRANDS.has(majorBrand) && !AVIF_BRANDS.has(majorBrand)) {
+      const scanEnd = Math.min(buf.length, 64);
+      let isImageBrand = false;
+      for (let off = 16; off + 4 <= scanEnd; off += 4) {
+        const compat = buf.subarray(off, off + 4).toString("ascii").toLowerCase();
+        if (HEIC_HEIF_BRANDS.has(compat) || AVIF_BRANDS.has(compat)) {
+          isImageBrand = true;
+          break;
+        }
+      }
+      if (!isImageBrand) {
+        const lowerDeclared = (declaredMime || "").split(";")[0].trim().toLowerCase();
+        // Gemini multimodal inlineData accepts "audio/mp4" for M4A/MP4 audio tracks.
+        if (lowerDeclared === "audio/mp4" || lowerDeclared === "audio/m4a" || lowerDeclared === "audio/x-m4a" || !lowerDeclared) {
+          return { kind: "audio", mimeType: "audio/mp4" };
+        }
+        return { kind: "audio", mimeType: "audio/mp4" };
+      }
+    }
+  }
+
+  // MP3 with ID3v2 header: "ID3"
+  if (buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) {
+    return { kind: "audio", mimeType: "audio/mpeg" };
+  }
+
+  // MP3 raw MPEG Audio Layer III frame sync: 0xFF followed by 0xFB / 0xFA / 0xF3 / 0xF2
+  if (
+    buf[0] === 0xff
+    && (buf[1] === 0xfb || buf[1] === 0xfa || buf[1] === 0xf3 || buf[1] === 0xf2)
+  ) {
+    return { kind: "audio", mimeType: "audio/mpeg" };
+  }
+
+  // AAC ADTS frame sync: 12-bit 0xFFF syncword with layer bits == 00 (0xF0 / 0xF1 / 0xF8 / 0xF9)
+  if (buf[0] === 0xff && (buf[1] & 0xf6) === 0xf0) {
+    return { kind: "audio", mimeType: "audio/aac" };
+  }
+
+  return null;
+}
+
+// ---- 4b. Zero-Dependency Hardened OOXML ZIP Reader (.pptx / .docx) ---------
+
+function hasZipMagicBytes(buf: Buffer): boolean {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return false;
+  const sig = buf.readUInt32LE(0);
+  return sig === ZIP_LOCAL_FILE_HEADER_SIG || sig === ZIP_EOCD_SIG;
+}
+
+function validateAndNormalizeZipEntryPath(rawName: string): string {
+  if (!rawName || rawName.length > 512) {
+    throw new SourceIngestionError("Invalid or overly long entry path inside Office archive", 400);
+  }
+  if (/[\u0000-\u001F\u007F]/.test(rawName)) {
+    throw new SourceIngestionError("Disallowed control character in Office archive entry path", 400);
+  }
+  if (rawName.startsWith("/") || rawName.startsWith("\\") || /^[A-Za-z]:/.test(rawName)) {
+    throw new SourceIngestionError(`Absolute path rejected in Office archive: ${rawName}`, 400);
+  }
+  const normalized = rawName.replace(/\\/g, "/");
+  const segments = normalized.split("/");
+  for (const seg of segments) {
+    if (seg === "..") {
+      throw new SourceIngestionError(`Path traversal rejected in Office archive: ${rawName}`, 400);
+    }
+  }
+  return normalized;
+}
+
+function readOoxmlZipEntries(
+  buf: Buffer,
+  shouldExtract?: (normalizedName: string) => boolean,
+): Map<string, Buffer> {
+  if (!Buffer.isBuffer(buf) || buf.length < 22) {
+    throw new SourceIngestionError("Invalid or truncated Office ZIP archive", 400);
+  }
+  if (!hasZipMagicBytes(buf)) {
+    throw new SourceIngestionError("Invalid Office file: missing ZIP magic bytes", 400);
+  }
+
+  // Locate End of Central Directory (EOCD) record scanning backwards up to max 64 KiB comment size
+  const minEocdPos = Math.max(0, buf.length - 22 - 65_535);
+  let eocdPos = -1;
+  for (let pos = buf.length - 22; pos >= minEocdPos; pos--) {
+    if (buf.readUInt32LE(pos) !== ZIP_EOCD_SIG) continue;
+    const commentLen = buf.readUInt16LE(pos + 20);
+    if (pos + 22 + commentLen !== buf.length) continue;
+    const candidateCdSize = buf.readUInt32LE(pos + 12);
+    const candidateCdOffset = buf.readUInt32LE(pos + 16);
+    if (candidateCdOffset + candidateCdSize <= pos) {
+      eocdPos = pos;
+      break;
+    }
+  }
+  if (eocdPos === -1) {
+    throw new SourceIngestionError("Corrupt Office ZIP archive: missing End of Central Directory", 400);
+  }
+
+  const diskNumber = buf.readUInt16LE(eocdPos + 4);
+  const cdStartDisk = buf.readUInt16LE(eocdPos + 6);
+  const entriesOnDisk = buf.readUInt16LE(eocdPos + 8);
+  const totalEntries = buf.readUInt16LE(eocdPos + 10);
+  const cdSize = buf.readUInt32LE(eocdPos + 12);
+  const cdOffset = buf.readUInt32LE(eocdPos + 16);
+
+  if (diskNumber !== 0 || cdStartDisk !== 0 || entriesOnDisk !== totalEntries) {
+    throw new SourceIngestionError("Unsupported multi-disk Office ZIP archive", 400);
+  }
+  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new SourceIngestionError("Unsupported ZIP64 Office archive", 400);
+  }
+  if (totalEntries > MAX_ZIP_ENTRIES) {
+    throw new SourceIngestionError(
+      `Office archive exceeds maximum of ${MAX_ZIP_ENTRIES} entries`,
+      400,
+    );
+  }
+  if (cdOffset + cdSize > eocdPos) {
+    throw new SourceIngestionError("Corrupt Office ZIP Central Directory bounds", 400);
+  }
+
+  const extracted = new Map<string, Buffer>();
+  let totalUncompressedXmlBytes = 0;
+  let cursor = cdOffset;
+  const cdEnd = cdOffset + cdSize;
+
+  for (let i = 0; i < totalEntries; i++) {
+    if (cursor + 46 > cdEnd || buf.readUInt32LE(cursor) !== ZIP_CENTRAL_DIR_HEADER_SIG) {
+      throw new SourceIngestionError("Corrupt Office ZIP Central Directory header", 400);
+    }
+
+    const flags = buf.readUInt16LE(cursor + 8);
+    const method = buf.readUInt16LE(cursor + 10);
+    const compressedSize = buf.readUInt32LE(cursor + 20);
+    const uncompressedSize = buf.readUInt32LE(cursor + 24);
+    const nameLen = buf.readUInt16LE(cursor + 28);
+    const extraLen = buf.readUInt16LE(cursor + 30);
+    const commentLen = buf.readUInt16LE(cursor + 32);
+    const localHeaderOffset = buf.readUInt32LE(cursor + 42);
+
+    const nextCursor = cursor + 46 + nameLen + extraLen + commentLen;
+    if (nextCursor > cdEnd) {
+      throw new SourceIngestionError("Truncated Office ZIP Central Directory entry", 400);
+    }
+
+    const rawName = buf.subarray(cursor + 46, cursor + 46 + nameLen).toString("utf8");
+    cursor = nextCursor;
+
+    const normalizedName = validateAndNormalizeZipEntryPath(rawName);
+    if (uncompressedSize > MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES) {
+      throw new SourceIngestionError(
+        `Office archive entry "${normalizedName}" exceeds 8 MB uncompressed safety limit`,
+        400,
+      );
+    }
+    if (compressedSize > buf.length) {
+      throw new SourceIngestionError("Corrupt Office ZIP compressed entry size", 400);
+    }
+
+    // Skip directory entries
+    if (normalizedName.endsWith("/")) continue;
+
+    if (shouldExtract && !shouldExtract(normalizedName)) continue;
+
+    if ((flags & 0x01) !== 0) {
+      throw new SourceIngestionError("Password-protected or encrypted Office files are not supported", 400);
+    }
+
+    if (
+      localHeaderOffset + 30 > buf.length
+      || buf.readUInt32LE(localHeaderOffset) !== ZIP_LOCAL_FILE_HEADER_SIG
+    ) {
+      throw new SourceIngestionError("Corrupt Office ZIP local file header", 400);
+    }
+
+    const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+    const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataStart > buf.length || dataEnd > buf.length || dataEnd > cdOffset) {
+      throw new SourceIngestionError("Office ZIP entry payload exceeds archive bounds", 400);
+    }
+
+    const compressedSlice = buf.subarray(dataStart, dataEnd);
+    const remainingXmlBudget = MAX_ZIP_TOTAL_XML_BYTES - totalUncompressedXmlBytes;
+    if (remainingXmlBudget <= 0) {
+      throw new SourceIngestionError(
+        "Office archive exceeded 24 MB total uncompressed XML safety limit (zip-bomb guard)",
+        400,
+      );
+    }
+
+    let content: Buffer;
+    if (method === 0) {
+      if (compressedSize !== uncompressedSize) {
+        throw new SourceIngestionError("Corrupt stored entry in Office ZIP archive", 400);
+      }
+      if (compressedSlice.byteLength > MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES || compressedSlice.byteLength > remainingXmlBudget) {
+        throw new SourceIngestionError(
+          "Office archive exceeded safe uncompressed XML size limit (zip-bomb guard)",
+          400,
+        );
+      }
+      content = Buffer.from(compressedSlice);
+    } else if (method === 8) {
+      const maxOutputLength = Math.min(MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES, remainingXmlBudget);
+      try {
+        content = zlib.inflateRawSync(compressedSlice, { maxOutputLength });
+      } catch (err: any) {
+        if (err?.code === "ERR_BUFFER_TOO_LARGE") {
+          throw new SourceIngestionError(
+            "Office archive exceeded safe uncompressed XML size limit (zip-bomb guard)",
+            400,
+          );
+        }
+        throw new SourceIngestionError("Corrupt deflate stream inside Office ZIP archive", 400);
+      }
+    } else {
+      throw new SourceIngestionError(
+        `Unsupported ZIP compression method (${method}) in Office archive`,
+        400,
+      );
+    }
+
+    if (content.byteLength > MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES) {
+      throw new SourceIngestionError(
+        `Office archive entry "${normalizedName}" exceeded 8 MB uncompressed safety limit`,
+        400,
+      );
+    }
+    totalUncompressedXmlBytes += content.byteLength;
+    if (totalUncompressedXmlBytes > MAX_ZIP_TOTAL_XML_BYTES) {
+      throw new SourceIngestionError(
+        "Office archive exceeded 24 MB total uncompressed XML safety limit (zip-bomb guard)",
+        400,
+      );
+    }
+
+    extracted.set(normalizedName, content);
+  }
+
+  return extracted;
+}
+
+function sniffOoxmlZipKind(buf: Buffer): "pptx" | "docx" | null {
+  if (!hasZipMagicBytes(buf)) return null;
+  try {
+    const markers = readOoxmlZipEntries(
+      buf,
+      name => /^ppt\/(?:presentation\.xml|slides\/slide\d+\.xml)$/i.test(name) || /^word\/document\.xml$/i.test(name),
+    );
+    for (const key of markers.keys()) {
+      if (/^ppt\//i.test(key)) return "pptx";
+      if (/^word\/document\.xml$/i.test(key)) return "docx";
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+interface XmlElementMatch {
+  tag: string;
+  openTag: string;
+  inner: string;
+}
+
+function isXmlNameChar(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) // 0-9
+    || (code >= 65 && code <= 90) // A-Z
+    || (code >= 97 && code <= 122) // a-z
+    || code === 58 // :
+    || code === 95 // _
+    || code === 45 // -
+    || code === 46 // .
+  );
+}
+
+function findXmlTagCloseIndex(xml: string, openPos: number): number {
+  let quote: string | null = null;
+  for (let i = openPos + 1; i < xml.length; i++) {
+    const ch = xml[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function extractTopLevelXmlElements(
+  xml: string,
+  tagNames: ReadonlySet<string>,
+): XmlElementMatch[] {
+  const results: XmlElementMatch[] = [];
+  const len = xml.length;
+  let pos = 0;
+
+  while (pos < len) {
+    const lt = xml.indexOf("<", pos);
+    if (lt === -1) break;
+
+    if (xml.startsWith("<!--", lt)) {
+      const end = xml.indexOf("-->", lt + 4);
+      pos = end === -1 ? len : end + 3;
+      continue;
+    }
+    if (xml.startsWith("<![CDATA[", lt)) {
+      const end = xml.indexOf("]]>", lt + 9);
+      pos = end === -1 ? len : end + 3;
+      continue;
+    }
+    if (xml.startsWith("<?", lt)) {
+      const end = xml.indexOf("?>", lt + 2);
+      pos = end === -1 ? len : end + 2;
+      continue;
+    }
+    if (xml[lt + 1] === "/" || xml[lt + 1] === "!") {
+      const gt = findXmlTagCloseIndex(xml, lt);
+      pos = gt === -1 ? len : gt + 1;
+      continue;
+    }
+
+    let nameEnd = lt + 1;
+    while (nameEnd < len && isXmlNameChar(xml.charCodeAt(nameEnd))) {
+      nameEnd++;
+    }
+    const name = xml.slice(lt + 1, nameEnd);
+    const openGt = findXmlTagCloseIndex(xml, lt);
+    if (openGt === -1) break;
+
+    if (!tagNames.has(name)) {
+      pos = openGt + 1;
+      continue;
+    }
+
+    const openTag = xml.slice(lt, openGt + 1);
+    if (openGt > lt && xml[openGt - 1] === "/") {
+      results.push({ tag: name, openTag, inner: "" });
+      pos = openGt + 1;
+      continue;
+    }
+
+    let depth = 1;
+    let scan = openGt + 1;
+    let closeStart = -1;
+    let closeEnd = -1;
+
+    while (scan < len && depth > 0) {
+      const nextLt = xml.indexOf("<", scan);
+      if (nextLt === -1) break;
+
+      if (xml.startsWith("<!--", nextLt)) {
+        const end = xml.indexOf("-->", nextLt + 4);
+        scan = end === -1 ? len : end + 3;
+        continue;
+      }
+      if (xml.startsWith("<![CDATA[", nextLt)) {
+        const end = xml.indexOf("]]>", nextLt + 9);
+        scan = end === -1 ? len : end + 3;
+        continue;
+      }
+      if (xml.startsWith("<?", nextLt)) {
+        const end = xml.indexOf("?>", nextLt + 2);
+        scan = end === -1 ? len : end + 2;
+        continue;
+      }
+
+      const isClosing = xml[nextLt + 1] === "/";
+      const nStart = isClosing ? nextLt + 2 : nextLt + 1;
+      let nEnd = nStart;
+      while (nEnd < len && isXmlNameChar(xml.charCodeAt(nEnd))) {
+        nEnd++;
+      }
+      const nextName = xml.slice(nStart, nEnd);
+      const nextGt = findXmlTagCloseIndex(xml, nextLt);
+      if (nextGt === -1) break;
+
+      if (nextName === name) {
+        if (isClosing) {
+          depth--;
+          if (depth === 0) {
+            closeStart = nextLt;
+            closeEnd = nextGt + 1;
+            break;
+          }
+        } else if (xml[nextGt - 1] !== "/") {
+          depth++;
+        }
+      }
+      scan = nextGt + 1;
+    }
+
+    if (closeStart !== -1 && closeEnd !== -1) {
+      results.push({ tag: name, openTag, inner: xml.slice(openGt + 1, closeStart) });
+      pos = closeEnd;
+    } else {
+      pos = openGt + 1;
+    }
+  }
+
+  return results;
+}
+
+function formatMarkdownPipeTable(rows: string[][]): string {
+  const cleanedRows = rows
+    .map(row =>
+      row.map(cell =>
+        cell
+          .replace(/\r\n?/g, " ")
+          .replace(/[\n\t]+/g, " ")
+          .replace(/[ ]{2,}/g, " ")
+          .replace(/\|/g, "\\|")
+          .trim(),
+      ),
+    )
+    .filter(row => row.some(cell => cell.length > 0));
+
+  if (cleanedRows.length === 0) return "";
+  const colCount = Math.max(1, ...cleanedRows.map(r => r.length));
+  const padded = cleanedRows.map(r => {
+    const out = r.slice(0, colCount);
+    while (out.length < colCount) out.push("");
+    return out;
+  });
+
+  const lines: string[] = [
+    `| ${padded[0].join(" | ")} |`,
+    `| ${padded[0].map(() => "---").join(" | ")} |`,
+  ];
+  for (let i = 1; i < padded.length; i++) {
+    lines.push(`| ${padded[i].join(" | ")} |`);
+  }
+  return lines.join("\n");
+}
+
+function extractDrawingMlParagraphText(pXml: string): string {
+  const tokenRe = /<a:t(?:\s[^>]*[^/\s]|\s*)?>([\s\S]*?)<\/a:t>|<a:t(?:\s[^>]*)?\/>|<a:(br|tab)(?:\s[^>]*)?\/?>/g;
+  let out = "";
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(pXml)) !== null) {
+    if (m[1] !== undefined) {
+      out += decodeHtmlEntities(m[1]);
+    } else if (m[2] === "br") {
+      out += "\n";
+    } else if (m[2] === "tab") {
+      out += "\t";
+    }
+  }
+  return out
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map(line => line.replace(/[ ]{2,}/g, " ").trim())
+    .join("\n")
+    .trim();
+}
+
+function extractDrawingMlXmlText(xml: string, opts?: { stripSlideNumField?: boolean }): string {
+  const cleanedXml = opts?.stripSlideNumField
+    ? xml.replace(/<a:fld\b[^>]*\btype\s*=\s*(?:"slidenum"|'slidenum')[^>]*>[\s\S]*?<\/a:fld>/gi, "")
+    : xml;
+
+  const blocks = extractTopLevelXmlElements(cleanedXml, new Set(["a:tbl", "a:p"]));
+  const parts: string[] = [];
+
+  for (const block of blocks) {
+    if (block.tag === "a:tbl") {
+      const rows = extractTopLevelXmlElements(block.inner, new Set(["a:tr"])).map(tr =>
+        extractTopLevelXmlElements(tr.inner, new Set(["a:tc"])).map(tc =>
+          extractTopLevelXmlElements(tc.inner, new Set(["a:p"]))
+            .map(p => extractDrawingMlParagraphText(p.inner))
+            .filter(Boolean)
+            .join(" "),
+        ),
+      );
+      const mdTable = formatMarkdownPipeTable(rows);
+      if (mdTable) parts.push(mdTable);
+    } else {
+      const text = extractDrawingMlParagraphText(block.inner);
+      if (text) parts.push(text);
+    }
+  }
+
+  return parts.join("\n").trim();
+}
+
+function resolveOoxmlRelativePath(baseDir: string, target: string): string | null {
+  const trimmed = target.trim().replace(/\\/g, "/");
+  if (!trimmed || /^[a-z]+:/i.test(trimmed)) return null;
+  const rawParts = trimmed.startsWith("/")
+    ? trimmed.slice(1).split("/")
+    : [...baseDir.split("/").filter(Boolean), ...trimmed.split("/")];
+  const stack: string[] = [];
+  for (const seg of rawParts) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length === 0) return null;
+      stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  return stack.length > 0 ? stack.join("/") : null;
+}
+
+function resolveSlideNotesTargetFromRels(relsXml: string): string | null {
+  const relTagRe = /<Relationship\b[^>]*>/gi;
+  const typeRe = /\bType\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+  const targetRe = /\bTarget\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+
+  let m: RegExpExecArray | null;
+  while ((m = relTagRe.exec(relsXml)) !== null) {
+    const tag = m[0];
+    const tm = tag.match(typeRe);
+    const relType = (tm?.[1] ?? tm?.[2] ?? "").toLowerCase();
+    if (!relType.includes("notesslide")) continue;
+    const targetMatch = tag.match(targetRe);
+    const target = targetMatch?.[1] ?? targetMatch?.[2] ?? "";
+    const resolved = resolveOoxmlRelativePath("ppt/slides", target);
+    if (resolved) return resolved;
+  }
+  return null;
+}
+
+export function extractPptxArchive(buf: Buffer): {
+  slides: Array<{ index: number; text: string; notes?: string }>;
+  fullText: string;
+  slideCount: number;
+  notesCount: number;
+} {
+  const entries = readOoxmlZipEntries(buf, name =>
+    /^(?:ppt\/(?:slides\/slide\d+\.xml|slides\/_rels\/slide\d+\.xml\.rels|notesSlides\/notesSlide\d+\.xml|presentation\.xml)|\[Content_Types\]\.xml)$/i.test(
+      name,
+    ),
+  );
+
+  const lowerLookup = new Map<string, Buffer>();
+  const slideEntries: Array<{ num: number; name: string; data: Buffer }> = [];
+  let hasPresentationXml = false;
+
+  for (const [name, data] of entries.entries()) {
+    lowerLookup.set(name.toLowerCase(), data);
+    if (/^ppt\/presentation\.xml$/i.test(name)) {
+      hasPresentationXml = true;
+    }
+    const sm = name.match(/^ppt\/slides\/slide(\d+)\.xml$/i);
+    if (sm) {
+      slideEntries.push({ num: Number(sm[1]), name, data });
+    }
+  }
+
+  if (slideEntries.length === 0 && !hasPresentationXml) {
+    throw new SourceIngestionError(
+      "Invalid or corrupt PowerPoint (.pptx) file: missing slide XML entries",
+      400,
+    );
+  }
+
+  slideEntries.sort((a, b) => a.num - b.num);
+
+  const slides: Array<{ index: number; text: string; notes?: string }> = [];
+  const sections: string[] = [];
+  let notesCount = 0;
+
+  for (let i = 0; i < slideEntries.length; i++) {
+    const entry = slideEntries[i];
+    const slideIndex = i + 1;
+    const slideText = extractDrawingMlXmlText(entry.data.toString("utf8"));
+
+    // Resolve speaker notes via ppt/slides/_rels/slide{N}.xml.rels first, falling back to numeric index match
+    let notesXmlBuf: Buffer | undefined;
+    const relsBuf = lowerLookup.get(`ppt/slides/_rels/slide${entry.num}.xml.rels`);
+    if (relsBuf) {
+      const targetPath = resolveSlideNotesTargetFromRels(relsBuf.toString("utf8"));
+      if (targetPath) {
+        notesXmlBuf = lowerLookup.get(targetPath.toLowerCase());
+      }
+    }
+    if (!notesXmlBuf) {
+      notesXmlBuf = lowerLookup.get(`ppt/notesslides/notesslide${entry.num}.xml`);
+    }
+
+    const notesText = notesXmlBuf
+      ? extractDrawingMlXmlText(notesXmlBuf.toString("utf8"), { stripSlideNumField: true })
+      : "";
+
+    if (notesText) notesCount++;
+
+    slides.push({
+      index: slideIndex,
+      text: slideText,
+      ...(notesText ? { notes: notesText } : {}),
+    });
+
+    const sectionLines = [`## Slide ${slideIndex}`];
+    if (slideText) {
+      sectionLines.push(slideText);
+    }
+    if (notesText) {
+      sectionLines.push(`[Speaker Notes]: ${notesText}`);
+    }
+    sections.push(sectionLines.join("\n"));
+  }
+
+  return {
+    slides,
+    fullText: sections.join("\n\n").trim(),
+    slideCount: slides.length,
+    notesCount,
+  };
+}
+
+function extractWordMlParagraphText(pXml: string, opts?: { includeHeadingPrefix?: boolean }): string {
+  let headingPrefix = "";
+  if (opts?.includeHeadingPrefix) {
+    const pPrMatch = pXml.match(/<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/i);
+    if (pPrMatch) {
+      const styleMatch = pPrMatch[1].match(/<w:pStyle\b[^>]*\bw:val\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+      const styleVal = (styleMatch?.[1] ?? styleMatch?.[2] ?? "").trim().toLowerCase();
+      if (styleVal === "title" || styleVal === "heading1" || styleVal === "heading 1" || styleVal === "1") {
+        headingPrefix = "# ";
+      } else if (styleVal === "subtitle" || styleVal === "heading2" || styleVal === "heading 2" || styleVal === "2") {
+        headingPrefix = "## ";
+      } else if (styleVal === "heading3" || styleVal === "heading 3" || styleVal === "heading4" || styleVal === "3") {
+        headingPrefix = "### ";
+      }
+    }
+  }
+
+  const tokenRe = /<w:t(?:\s[^>]*[^/\s]|\s*)?>([\s\S]*?)<\/w:t>|<w:t(?:\s[^>]*)?\/>|<w:(br|cr|tab)(?:\s[^>]*)?\/?>/g;
+  let out = "";
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(pXml)) !== null) {
+    if (m[1] !== undefined) {
+      out += decodeHtmlEntities(m[1]);
+    } else if (m[2] === "tab") {
+      out += "\t";
+    } else if (m[2] === "br" || m[2] === "cr") {
+      out += "\n";
+    }
+  }
+
+  const cleaned = out
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map(line => line.replace(/[ ]{2,}/g, " ").replace(/^ +| +$/g, ""))
+    .join("\n")
+    .trim();
+
+  if (!cleaned) return "";
+  if (headingPrefix && !cleaned.includes("\n") && !cleaned.startsWith("#")) {
+    return `${headingPrefix}${cleaned}`;
+  }
+  return cleaned;
+}
+
+export function extractDocxArchive(buf: Buffer): {
+  fullText: string;
+  paragraphCount: number;
+  tableCount: number;
+} {
+  const entries = readOoxmlZipEntries(buf, name =>
+    /^(?:word\/(?:document\.xml|header\d*\.xml)|\[Content_Types\]\.xml)$/i.test(name),
+  );
+
+  let documentBuf: Buffer | undefined;
+  const headerEntries: Array<{ num: number; data: Buffer }> = [];
+
+  for (const [name, data] of entries.entries()) {
+    if (/^word\/document\.xml$/i.test(name)) {
+      documentBuf = data;
+      continue;
+    }
+    const hm = name.match(/^word\/header(\d*)\.xml$/i);
+    if (hm && data.byteLength <= MAX_DOCX_HEADER_XML_BYTES) {
+      headerEntries.push({ num: hm[1] ? Number(hm[1]) : 0, data });
+    }
+  }
+
+  if (!documentBuf) {
+    throw new SourceIngestionError(
+      "Invalid or corrupt Word (.docx) file: missing word/document.xml",
+      400,
+    );
+  }
+
+  const blocksOut: string[] = [];
+  let paragraphCount = 0;
+  let tableCount = 0;
+
+  // Include compact unique document headers (e.g. course code, semester, instructor)
+  headerEntries.sort((a, b) => a.num - b.num);
+  const seenHeaders = new Set<string>();
+  for (const hdr of headerEntries) {
+    const hdrParagraphs = extractTopLevelXmlElements(hdr.data.toString("utf8"), new Set(["w:p"]))
+      .map(p => extractWordMlParagraphText(p.inner))
+      .filter(Boolean);
+    const hdrText = hdrParagraphs.join(" · ").trim();
+    if (hdrText && !seenHeaders.has(hdrText)) {
+      seenHeaders.add(hdrText);
+      blocksOut.push(hdrText);
+    }
+  }
+
+  const docXml = documentBuf.toString("utf8");
+  const bodyElems = extractTopLevelXmlElements(docXml, new Set(["w:body"]));
+  const bodyXml = bodyElems.length > 0 ? bodyElems[0].inner : docXml;
+
+  const topElements = extractTopLevelXmlElements(bodyXml, new Set(["w:tbl", "w:p"]));
+  for (const elem of topElements) {
+    if (elem.tag === "w:tbl") {
+      const rows = extractTopLevelXmlElements(elem.inner, new Set(["w:tr"])).map(tr =>
+        extractTopLevelXmlElements(tr.inner, new Set(["w:tc"])).map(tc =>
+          extractTopLevelXmlElements(tc.inner, new Set(["w:p"]))
+            .map(p => extractWordMlParagraphText(p.inner))
+            .filter(Boolean)
+            .join(" "),
+        ),
+      );
+      const mdTable = formatMarkdownPipeTable(rows);
+      if (mdTable) {
+        tableCount++;
+        blocksOut.push(mdTable);
+      }
+    } else {
+      const text = extractWordMlParagraphText(elem.inner, { includeHeadingPrefix: true });
+      if (text) {
+        paragraphCount++;
+        blocksOut.push(text);
+      }
+    }
+  }
+
+  return {
+    fullText: blocksOut.join("\n\n").trim(),
+    paragraphCount,
+    tableCount,
+  };
+}
+
+export function decodeBase64Payload(
   rawInput: string,
   maxBytes = MAX_USER_SOURCE_BYTES,
 ): { buffer: Buffer; cleanBase64: string; dataUrlMime?: string } {
@@ -1472,7 +2316,7 @@ function parseStructuredExtractionJson(
 }
 
 async function summarizeTextWithGemini(params: {
-  kind: "url" | "text" | "markdown";
+  kind: "url" | "text" | "markdown" | "pptx" | "docx";
   text: string;
   hintTitle?: string;
   url?: string;
@@ -1482,12 +2326,18 @@ async function summarizeTextWithGemini(params: {
   const focusLine = params.instructions?.trim()
     ? `User focus / instructions: ${cleanSingleLine(params.instructions, 400)}`
     : "";
+  const formatHint = params.kind === "pptx"
+    ? "Pay special attention to slide headings, formulas, definitions, and [Speaker Notes] where professors often share exam hints."
+    : params.kind === "docx"
+      ? "Preserve key tables, course schedules, grading policies, formulas, and structured takeaways faithfully."
+      : "";
 
   const prompt = [
     `You are Meeker's research ingestion analyst processing a user-provided ${formatSourceKindLabel(params.kind)}.`,
     params.url ? `Source URL: ${params.url}` : "",
     params.hintTitle ? `Hint Title: ${params.hintTitle}` : "",
     focusLine,
+    formatHint,
     "",
     "Extract a crisp, factual executive summary and key takeaways faithfully grounded ONLY in the source content below.",
     "Preserve exact metrics, dates, names, technical specs, and conclusions — never fabricate details.",
@@ -1652,6 +2502,38 @@ async function extractWebUrlSource(input: IngestSourceInput): Promise<UserSource
       dataBase64: fetched.body.toString("base64"),
       fileName: input.fileName || sanitizeFileName(new URL(fetched.finalUrl).pathname.split("/").pop()),
     });
+  }
+
+  // If the remote URL directly serves a .pptx or .docx Office archive (verified via ZIP structure), route natively
+  const remotePathLower = new URL(fetched.finalUrl).pathname.toLowerCase();
+  if (
+    hasZipMagicBytes(fetched.body)
+    && (
+      fetched.contentType === PPTX_MIME
+      || fetched.contentType === DOCX_MIME
+      || remotePathLower.endsWith(".pptx")
+      || remotePathLower.endsWith(".docx")
+    )
+  ) {
+    const officeKind: "pptx" | "docx" | null =
+      fetched.contentType === PPTX_MIME || remotePathLower.endsWith(".pptx")
+        ? "pptx"
+        : fetched.contentType === DOCX_MIME || remotePathLower.endsWith(".docx")
+          ? "docx"
+          : sniffOoxmlZipKind(fetched.body);
+    if (officeKind) {
+      return extractOfficeSource(
+        {
+          ...input,
+          kind: officeKind,
+          url: fetched.finalUrl,
+          mimeType: officeKind === "pptx" ? PPTX_MIME : DOCX_MIME,
+          dataBase64: fetched.body.toString("base64"),
+          fileName: input.fileName || sanitizeFileName(new URL(fetched.finalUrl).pathname.split("/").pop()),
+        },
+        officeKind,
+      );
+    }
   }
 
   const rawTextBody = fetched.body.toString("utf8");
@@ -1866,6 +2748,189 @@ async function extractTextOrMarkdownSource(
   };
 }
 
+async function extractOfficeSource(
+  input: IngestSourceInput,
+  kind: "pptx" | "docx",
+): Promise<UserSourceAttachment> {
+  const { buffer } = decodeBase64Payload(input.dataBase64 || "", MAX_USER_SOURCE_BYTES);
+  const fileName = sanitizeFileName(input.fileName);
+  const fileStemTitle = fileName
+    ? fileName.replace(/\.[a-z0-9]{1,6}$/i, "").replace(/[-_]+/g, " ").trim()
+    : "";
+
+  let extractedText = "";
+  let metadataPoints: string[] = [];
+  let defaultSummaryFallback = "";
+
+  if (kind === "pptx") {
+    const parsed = extractPptxArchive(buffer);
+    extractedText = parsed.fullText.trim();
+    metadataPoints = [
+      `Slides: ${parsed.slideCount}`,
+      ...(parsed.notesCount > 0 ? [`Speaker notes preserved on ${parsed.notesCount} slide${parsed.notesCount === 1 ? "" : "s"}`] : []),
+    ];
+    if (!extractedText) {
+      extractedText = `PowerPoint deck (${parsed.slideCount} slide${parsed.slideCount === 1 ? "" : "s"}) with no extractable text (slides may contain scanned images).`;
+    }
+    defaultSummaryFallback = `PowerPoint deck (${parsed.slideCount} slide${parsed.slideCount === 1 ? "" : "s"}${parsed.notesCount > 0 ? `, ${parsed.notesCount} with speaker notes` : ""}).`;
+  } else {
+    const parsed = extractDocxArchive(buffer);
+    extractedText = parsed.fullText.trim();
+    metadataPoints = [
+      `Paragraphs: ${parsed.paragraphCount}`,
+      ...(parsed.tableCount > 0 ? [`Tables preserved: ${parsed.tableCount}`] : []),
+    ];
+    if (!extractedText) {
+      extractedText = "Word document with no extractable text (document may contain embedded images only).";
+    }
+    defaultSummaryFallback = `Word document (${parsed.paragraphCount} paragraphs${parsed.tableCount > 0 ? `, ${parsed.tableCount} table${parsed.tableCount === 1 ? "" : "s"}` : ""}).`;
+  }
+
+  const preferredTitle = cleanSingleLine(input.title, 150)
+    || fileStemTitle
+    || (kind === "pptx" ? "PowerPoint Lecture Deck" : "Word Document");
+
+  const det = deterministicSummarizeText(extractedText, {
+    preferredTitle,
+    description: extractedText.length < 40 ? defaultSummaryFallback : undefined,
+    fallbackTitle: kind === "pptx" ? "PowerPoint Lecture Deck" : "Word Document",
+  });
+  const fallback: StructuredExtraction = {
+    title: det.title,
+    summary: det.summary || defaultSummaryFallback,
+    keyPoints: Array.from(new Set([...det.keyPoints, ...metadataPoints])).slice(0, 6),
+  };
+
+  const hasAiCreds = process.env.GOOGLE_GENAI_USE_VERTEXAI === "false"
+    ? Boolean(process.env.GEMINI_API_KEY)
+    : Boolean(process.env.GOOGLE_CLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID);
+
+  const structured = extractedText.length >= 160 && hasAiCreds
+    ? await summarizeTextWithGemini({
+        kind,
+        text: extractedText,
+        hintTitle: preferredTitle,
+        url: input.url,
+        instructions: input.instructions,
+        fallback,
+      })
+    : fallback;
+
+  const now = new Date().toISOString();
+  return {
+    id: `src_${crypto.randomUUID().slice(0, 12)}`,
+    kind,
+    title: cleanSingleLine(input.title, 150) || structured.title,
+    ...(input.url ? { url: input.url } : {}),
+    ...(fileName ? { fileName } : {}),
+    mimeType: kind === "pptx" ? PPTX_MIME : DOCX_MIME,
+    summary: structured.summary,
+    keyPoints: structured.keyPoints,
+    extractedExcerpt: truncateCleanly(extractedText, MAX_STORED_EXCERPT_CHARS),
+    wordCount: Math.max(1, countWords(extractedText)),
+    byteSize: buffer.byteLength,
+    addedAt: now,
+  };
+}
+
+async function extractAudioSource(input: IngestSourceInput): Promise<UserSourceAttachment> {
+  const { buffer, cleanBase64, dataUrlMime } = decodeBase64Payload(
+    input.dataBase64 || "",
+    MAX_AUDIO_SOURCE_BYTES,
+  );
+  const detected = detectAudioSourceMime(buffer, input.mimeType || dataUrlMime);
+  if (!detected) {
+    throw new SourceIngestionError(
+      "Unsupported or invalid audio file format. Allowed audio types: M4A/MP4, MP3, WAV, AAC, OGG, WebM, FLAC.",
+      400,
+    );
+  }
+
+  const fileName = sanitizeFileName(input.fileName);
+  const defaultTitle = cleanSingleLine(input.title, 150)
+    || (fileName ? fileName.replace(/\.[a-z0-9]{1,6}$/i, "").replace(/[-_]+/g, " ").trim() : "")
+    || "Lecture Audio Recording";
+  const focusLine = input.instructions?.trim()
+    ? `User focus / instructions: ${cleanSingleLine(input.instructions, 400)}`
+    : "";
+
+  const prompt = [
+    "You are Meeker's precision classroom & lecture audio analyst.",
+    fileName ? `Original File Name: ${fileName}` : "",
+    focusLine,
+    "",
+    "Listen carefully to this audio recording and produce structured, faithful study notes grounded ONLY in what was actually spoken:",
+    "1. A concise, descriptive lecture/recording title",
+    "2. A 2-4 sentence executive summary of the lecture or discussion",
+    "3. 5-8 concrete key takeaways (prioritizing exam hints, definitions, quantitative claims, and announced deadlines)",
+    "4. Structured Markdown notes (`extractedMarkdown`) with:",
+    "   - `### Key Concepts & Definitions` (verbatim definitions and terminology)",
+    "   - `### Formulas, Equations & Protocol Steps` (preserve verbatim equations, constants, units, and ordered clinical/lab steps if spoken)",
+    "   - `### Exam Hints & Deadlines Mentioned` (highlight anything emphasized for exams, quizzes, checkoffs, or assignments)",
+    "   - `### Cleaned Transcript Excerpt` (faithful cleaned transcript of the most substantive segments)",
+    "",
+    'Return ONLY valid JSON: { "title": "descriptive title (<= 110 chars)", "summary": "2-4 sentence summary (<= 550 chars)", "keyPoints": ["takeaway 1", "...up to 8"], "extractedMarkdown": "### Key Concepts & Definitions\\n...\\n### Formulas, Equations & Protocol Steps\\n...\\n### Exam Hints & Deadlines Mentioned\\n...\\n### Cleaned Transcript Excerpt\\n..." }',
+  ].filter(Boolean).join("\n");
+
+  let rawOutput = "";
+  try {
+    const ai = createGenAIClient();
+    const res = await withRetry(
+      () =>
+        ai.models.generateContent({
+          model: SOURCE_FAST_MODEL,
+          contents: [
+            {
+              role: "user",
+              parts: [
+                { inlineData: { data: cleanBase64, mimeType: detected.mimeType } },
+                { text: prompt },
+              ],
+            },
+          ],
+          config: {
+            responseMimeType: "application/json",
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            maxOutputTokens: 32_768,
+          },
+        }),
+      { maxAttempts: 2, baseDelayMs: 600, maxDelayMs: 5_000, timeoutMs: 90_000, label: "source-audio" },
+    );
+    rawOutput = (res.text || "").trim();
+  } catch (err: any) {
+    throw new SourceIngestionError(
+      `Failed to analyze lecture audio recording: ${err?.message || String(err)}`,
+      502,
+    );
+  }
+
+  const fallback: StructuredExtraction = {
+    title: defaultTitle,
+    summary: `Lecture audio recording analyzed from ${fileName || defaultTitle}.`,
+    keyPoints: [`Audio file: ${fileName || defaultTitle}`],
+    extractedMarkdown: "",
+  };
+
+  const structured = parseStructuredExtractionJson(rawOutput, fallback, { allowExtractedMarkdown: true });
+  const extractedContent = (structured.extractedMarkdown || structured.summary || "").trim();
+  const now = new Date().toISOString();
+
+  return {
+    id: `src_${crypto.randomUUID().slice(0, 12)}`,
+    kind: "audio",
+    title: cleanSingleLine(input.title, 150) || structured.title,
+    ...(input.url ? { url: input.url } : {}),
+    ...(fileName ? { fileName } : {}),
+    mimeType: detected.mimeType,
+    summary: structured.summary,
+    keyPoints: structured.keyPoints,
+    extractedExcerpt: truncateCleanly(extractedContent, MAX_STORED_EXCERPT_CHARS),
+    wordCount: Math.max(1, countWords(extractedContent)),
+    byteSize: buffer.byteLength,
+    addedAt: now,
+  };
+}
+
 export async function extractUserSource(input: IngestSourceInput): Promise<UserSourceAttachment> {
   if (!input || typeof input !== "object") {
     throw new SourceIngestionError("Source payload is required", 400);
@@ -1884,8 +2949,10 @@ export async function extractUserSource(input: IngestSourceInput): Promise<UserS
   }
 
   if (typeof input.dataBase64 === "string" && input.dataBase64.trim()) {
-    const lowerMime = (input.mimeType || "").split(";")[0].trim().toLowerCase();
+    const dataUrlMimeMatch = input.dataBase64.trim().match(/^data:([^;,]+)(?:;[^;,]*)*;base64,/i);
+    const lowerMime = (input.mimeType || dataUrlMimeMatch?.[1] || "").split(";")[0].trim().toLowerCase();
     const lowerName = (input.fileName || "").toLowerCase();
+
     const isExplicitTextUpload =
       input.kind === "text"
       || input.kind === "markdown"
@@ -1902,6 +2969,43 @@ export async function extractUserSource(input: IngestSourceInput): Promise<UserS
           : "text";
       return extractTextOrMarkdownSource(input, resolvedTextKind);
     }
+
+    if (input.kind === "pptx" || lowerMime === PPTX_MIME || lowerName.endsWith(".pptx")) {
+      return extractOfficeSource(input, "pptx");
+    }
+
+    if (input.kind === "docx" || lowerMime === DOCX_MIME || lowerName.endsWith(".docx")) {
+      return extractOfficeSource(input, "docx");
+    }
+
+    const isAudioUpload =
+      input.kind === "audio"
+      || SUPPORTED_AUDIO_MIMES.has(lowerMime)
+      || lowerMime.startsWith("audio/")
+      || /\.(m4a|mp3|wav|aac|ogg|flac)$/i.test(lowerName)
+      || (lowerName.endsWith(".webm") && lowerMime === "audio/webm");
+
+    if (isAudioUpload) {
+      return extractAudioSource(input);
+    }
+
+    // If kind wasn't explicitly constrained to PDF/image, sniff ZIP OOXML or audio magic bytes before falling back to PDF/image
+    if (input.kind !== "pdf" && input.kind !== "image") {
+      const { buffer, dataUrlMime } = decodeBase64Payload(input.dataBase64, MAX_AUDIO_SOURCE_BYTES);
+      if (hasZipMagicBytes(buffer)) {
+        const sniffedOffice = sniffOoxmlZipKind(buffer);
+        if (sniffedOffice) {
+          return extractOfficeSource(input, sniffedOffice);
+        }
+      }
+      if (!detectBinarySourceMime(buffer, lowerMime || dataUrlMime)) {
+        const sniffedAudio = detectAudioSourceMime(buffer, lowerMime || dataUrlMime);
+        if (sniffedAudio) {
+          return extractAudioSource(input);
+        }
+      }
+    }
+
     return extractBinarySource(input);
   }
 
@@ -2170,6 +3274,16 @@ function resolveBinaryBlobForPersistence(
   }
 }
 
+export interface StudyDeckAutoLaunchOptions {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  visualThemeId?: string;
+  subject?: TutorialSubject;
+  instructions?: string;
+  protocolStandard?: string;
+}
+
 export async function ingestUserSourceToNewResearch(opts: {
   store: DataStore;
   userId: string;
@@ -2178,15 +3292,28 @@ export async function ingestUserSourceToNewResearch(opts: {
   visualThemeId?: string;
   googleAccessToken?: string;
   publicBaseUrl?: string;
+  collectionName?: string;
+  targetDate?: string;
+  targetDateLabel?: string;
+  extraTags?: string[];
   extractOverride?: (input: IngestSourceInput) => Promise<UserSourceAttachment>;
   launchParallaxStoryOverride?: typeof generateParallaxStoryForReport;
   launchWhitePaperVariantOverride?: typeof generateWhitePaperVariantForReport;
+  launchStudyDeckOverride?: (opts: StudyDeckAutoLaunchOptions) => Promise<unknown>;
 }): Promise<{ item: ActionItemRecord; report: WhitePaperReport; source: UserSourceAttachment }> {
   const { store, userId, input, extractOverride } = opts;
   const rawSource = extractOverride ? await extractOverride(input) : await extractUserSource(input);
   let source = normalizeSourceAttachment(rawSource);
   const autoLaunchArtifact = opts.autoLaunchArtifact ?? input.autoLaunchArtifact;
   const visualThemeId = (opts.visualThemeId ?? input.visualThemeId)?.trim() || undefined;
+  const collectionName = cleanSingleLine(opts.collectionName, 64) || undefined;
+  const targetDate = cleanSingleLine(opts.targetDate, 32) || undefined;
+  const targetDateLabel = cleanSingleLine(opts.targetDateLabel, 48) || undefined;
+  const mergedTags = Array.from(
+    new Set(
+      ["source", source.kind, ...(opts.extraTags || []).map(t => cleanSingleLine(t, 40)).filter(Boolean)],
+    ),
+  );
 
   const prefs = await store.getPreferences(userId).catch(() => null);
   const now = new Date().toISOString();
@@ -2278,7 +3405,10 @@ export async function ingestUserSourceToNewResearch(opts: {
     ...(input.instructions?.trim()
       ? { deliverableInstructions: cleanSingleLine(input.instructions, 600) }
       : {}),
-    tags: ["source", source.kind],
+    ...(collectionName ? { collectionName } : {}),
+    ...(targetDate ? { targetDate } : {}),
+    ...(targetDateLabel ? { targetDateLabel } : {}),
+    tags: mergedTags,
     createdAt: now,
     updatedAt: now,
   };
@@ -2381,6 +3511,17 @@ export async function ingestUserSourceToNewResearch(opts: {
             coachingMode: input.tutorialCoachingMode || prefs?.defaultTutorialCoachingMode,
             instructions: input.instructions,
             googleAccessToken: cleanToken,
+          });
+        } else if (autoLaunchArtifact === "study_deck") {
+          const launchStudyDeck = opts.launchStudyDeckOverride
+            || (await import("./study-deck-studio")).generateStudyDeckForReport;
+          await launchStudyDeck({
+            store,
+            userId,
+            reportId: report.id,
+            visualThemeId: visualThemeId || prefs?.defaultTutorialThemeId,
+            subject: input.tutorialSubject,
+            instructions: input.instructions,
           });
         } else if (autoLaunchArtifact === "audio") {
           const { startFullWhitePaperAudioJob } = await import("./whitepaper-extras");
@@ -3588,6 +4729,305 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         const finalConc = (await store.getWhitePaperReport(userId, concReportId))!;
         assert.equal(finalConc.userSources?.length, MAX_SOURCES_PER_REPORT);
         assert.equal(reportSourceMutationLocks.size, 0, "Per-report lock map must drain cleanly after settlement");
+      }
+
+      // 8. Classroom Ingestion: Hardened OOXML ZIP parser (.pptx + .docx), audio magic bytes, & study_deck auto-launch
+      {
+        const { buildZipArchive } = await import("./zip-builder");
+
+        // Helper to craft raw (un-sanitized) ZIP buffers for security boundary tests (traversal, absolute, zip-bomb)
+        const buildRawUnsafeZip = (
+          entries: Array<{ name: string; rawData: Buffer; deflate?: boolean; spoofUncompressedSize?: number }>,
+        ): Buffer => {
+          const localParts: Buffer[] = [];
+          const centralParts: Buffer[] = [];
+          let offset = 0;
+          for (const e of entries) {
+            const nameBuf = Buffer.from(e.name, "utf8");
+            const method = e.deflate ? 8 : 0;
+            const payload = e.deflate ? zlib.deflateRawSync(e.rawData) : e.rawData;
+            const declaredUncompressed = e.spoofUncompressedSize ?? e.rawData.length;
+
+            const lh = Buffer.alloc(30);
+            lh.writeUInt32LE(ZIP_LOCAL_FILE_HEADER_SIG, 0);
+            lh.writeUInt16LE(20, 4);
+            lh.writeUInt16LE(method, 8);
+            lh.writeUInt32LE(payload.length, 18);
+            lh.writeUInt32LE(declaredUncompressed, 22);
+            lh.writeUInt16LE(nameBuf.length, 26);
+            localParts.push(lh, nameBuf, payload);
+
+            const ch = Buffer.alloc(46);
+            ch.writeUInt32LE(ZIP_CENTRAL_DIR_HEADER_SIG, 0);
+            ch.writeUInt16LE(20, 4);
+            ch.writeUInt16LE(20, 6);
+            ch.writeUInt16LE(method, 10);
+            ch.writeUInt32LE(payload.length, 20);
+            ch.writeUInt32LE(declaredUncompressed, 24);
+            ch.writeUInt16LE(nameBuf.length, 28);
+            ch.writeUInt32LE(offset, 42);
+            centralParts.push(ch, nameBuf);
+            offset += lh.length + nameBuf.length + payload.length;
+          }
+          const cdSize = centralParts.reduce((s, b) => s + b.length, 0);
+          const eocd = Buffer.alloc(22);
+          eocd.writeUInt32LE(ZIP_EOCD_SIG, 0);
+          eocd.writeUInt16LE(entries.length, 8);
+          eocd.writeUInt16LE(entries.length, 10);
+          eocd.writeUInt32LE(cdSize, 12);
+          eocd.writeUInt32LE(offset, 16);
+          return Buffer.concat([...localParts, ...centralParts, eocd]);
+        };
+
+        // 8a. Valid synthetic .pptx (2 slides + speaker notes mapped via _rels & numeric fallback + entities)
+        const syntheticPptx = buildZipArchive([
+          { name: "[Content_Types].xml", data: `<?xml version="1.0" encoding="UTF-8"?><Types/>` },
+          { name: "ppt/presentation.xml", data: `<?xml version="1.0" encoding="UTF-8"?><p:presentation/>` },
+          {
+            name: "ppt/slides/slide1.xml",
+            data: [
+              `<?xml version="1.0" encoding="UTF-8"?>`,
+              `<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">`,
+              `<p:cSld><p:spTree><p:sp><p:txBody>`,
+              `<a:p><a:r><a:t>CHEM 110 &amp; Quantum Orbitals &#x2014; Lecture 4</a:t></a:r></a:p>`,
+              `<a:p><a:r><a:t>Energy: E &lt; 0 for bound states</a:t></a:r><a:br/><a:r><a:t>n = 1, 2, 3</a:t></a:r></a:p>`,
+              `</p:txBody></p:sp></p:spTree></p:cSld></p:sld>`,
+            ].join(""),
+          },
+          {
+            // Explicitly map slide1 -> notesSlide9 via _rels (tests rels resolution over numeric match!)
+            name: "ppt/slides/_rels/slide1.xml.rels",
+            data: `<?xml version="1.0" encoding="UTF-8"?><Relationships><Relationship Id="rId1" Target="../notesSlides/notesSlide9.xml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide"/></Relationships>`,
+          },
+          {
+            name: "ppt/notesSlides/notesSlide9.xml",
+            data: `<p:notes><a:p><a:r><a:t>Exam 1 hint: memorize Rydberg &amp; de Broglie equations!</a:t></a:r></a:p><a:p><a:fld type="slidenum"><a:t>1</a:t></a:fld></a:p></p:notes>`,
+          },
+          {
+            name: "ppt/slides/slide2.xml",
+            data: `<p:sld><a:p><a:r><a:t>Photoelectric Effect</a:t></a:r></a:p><a:p><a:r><a:t>KE_max = h&#x3BD; - &#x3A6;</a:t></a:r></a:p></p:sld>`,
+          },
+          {
+            // Numeric index fallback (no slide2.xml.rels)
+            name: "ppt/notesSlides/notesSlide2.xml",
+            data: `<p:notes><a:p><a:r><a:t>Work function is metal-specific.</a:t></a:r></a:p></p:notes>`,
+          },
+          {
+            // Slide 10 tests numeric sorting (must come after slide 2, not before!)
+            name: "ppt/slides/slide10.xml",
+            data: `<p:sld><a:p><a:r><a:t>Summary &amp; Recitation Prep</a:t></a:r></a:p></p:sld>`,
+          },
+        ]);
+
+        const pptxParsed = extractPptxArchive(syntheticPptx);
+        assert.equal(pptxParsed.slideCount, 3);
+        assert.equal(pptxParsed.notesCount, 2);
+        assert.equal(pptxParsed.slides[0].index, 1);
+        assert.ok(pptxParsed.slides[0].text.includes("CHEM 110 & Quantum Orbitals — Lecture 4"));
+        assert.ok(pptxParsed.slides[0].text.includes("Energy: E < 0 for bound states\nn = 1, 2, 3"));
+        assert.equal(pptxParsed.slides[0].notes, "Exam 1 hint: memorize Rydberg & de Broglie equations!");
+        assert.ok(pptxParsed.slides[1].text.includes("KE_max = hν - Φ"));
+        assert.equal(pptxParsed.slides[1].notes, "Work function is metal-specific.");
+        assert.ok(pptxParsed.slides[2].text.includes("Summary & Recitation Prep"));
+        assert.ok(pptxParsed.fullText.includes("## Slide 1\n"));
+        assert.ok(pptxParsed.fullText.includes("[Speaker Notes]: Exam 1 hint: memorize Rydberg & de Broglie equations!"));
+        assert.ok(pptxParsed.fullText.includes("## Slide 3\nSummary & Recitation Prep"));
+
+        // 8b. Valid synthetic .docx (header + headings + tabs/breaks + Markdown pipe table)
+        const syntheticDocx = buildZipArchive([
+          { name: "[Content_Types].xml", data: `<?xml version="1.0" encoding="UTF-8"?><Types/>` },
+          {
+            name: "word/header1.xml",
+            data: `<w:hdr><w:p><w:r><w:t>CHEM 110 · Fall 2026</w:t></w:r></w:p></w:hdr>`,
+          },
+          {
+            name: "word/document.xml",
+            data: [
+              `<?xml version="1.0" encoding="UTF-8"?>`,
+              `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>`,
+              `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Chemical Principles I Syllabus</w:t></w:r></w:p>`,
+              `<w:p><w:r><w:t>Instructor:</w:t><w:tab/><w:t>Dr. Christopher Rumble</w:t><w:br/><w:t>Room: Science 117 &amp; Recitation 103</w:t></w:r></w:p>`,
+              `<w:tbl>`,
+              `<w:tr><w:tc><w:p><w:r><w:t>Assessment</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Date</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Weight</w:t></w:r></w:p></w:tc></w:tr>`,
+              `<w:tr><w:tc><w:p><w:r><w:t>Midterm 1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Oct 14, 2026</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>15%</w:t></w:r></w:p></w:tc></w:tr>`,
+              `<w:tr><w:tc><w:p><w:r><w:t>Final Exam</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Dec 15, 2026</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>25%</w:t></w:r></w:p></w:tc></w:tr>`,
+              `</w:tbl>`,
+              `</w:body></w:document>`,
+            ].join(""),
+          },
+        ]);
+
+        const docxParsed = extractDocxArchive(syntheticDocx);
+        assert.equal(docxParsed.paragraphCount, 2);
+        assert.equal(docxParsed.tableCount, 1);
+        assert.ok(docxParsed.fullText.includes("CHEM 110 · Fall 2026"));
+        assert.ok(docxParsed.fullText.includes("# Chemical Principles I Syllabus"));
+        assert.ok(docxParsed.fullText.includes("Instructor:\tDr. Christopher Rumble\nRoom: Science 117 & Recitation 103"));
+        assert.ok(docxParsed.fullText.includes("| Assessment | Date | Weight |"));
+        assert.ok(docxParsed.fullText.includes("| --- | --- | --- |"));
+        assert.ok(docxParsed.fullText.includes("| Midterm 1 | Oct 14, 2026 | 15% |"));
+
+        // 8c. Security rejections: path traversal, absolute path, entry cap (>400), zip-bomb (>8MB), & corrupt payloads
+        const traversalZip = buildRawUnsafeZip([
+          { name: "../evil.xml", rawData: Buffer.from("<x/>") },
+          { name: "word/document.xml", rawData: Buffer.from("<w:document><w:body/></w:document>") },
+        ]);
+        assert.throws(
+          () => extractDocxArchive(traversalZip),
+          (err: unknown) => err instanceof SourceIngestionError && err.statusCode === 400 && /traversal/i.test(err.message),
+        );
+
+        const absolutePathZip = buildRawUnsafeZip([
+          { name: "/etc/passwd", rawData: Buffer.from("root:x:0:0") },
+          { name: "ppt/presentation.xml", rawData: Buffer.from("<p:presentation/>") },
+        ]);
+        assert.throws(
+          () => extractPptxArchive(absolutePathZip),
+          (err: unknown) => err instanceof SourceIngestionError && err.statusCode === 400 && /Absolute path/i.test(err.message),
+        );
+
+        const tooManyEntriesZip = buildRawUnsafeZip(
+          Array.from({ length: MAX_ZIP_ENTRIES + 1 }, (_, i) => ({
+            name: `ppt/slides/slide${i + 1}.xml`,
+            rawData: Buffer.from("<p:sld/>"),
+          })),
+        );
+        assert.throws(
+          () => extractPptxArchive(tooManyEntriesZip),
+          (err: unknown) => err instanceof SourceIngestionError && err.statusCode === 400 && /maximum of 400 entries/i.test(err.message),
+        );
+
+        // Deflate zip-bomb: small compressed payload (~9 KB) expanding past 8 MB with spoofed small uncompressedSize
+        const zipBombRaw = Buffer.alloc(MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES + 65_536, 0x41);
+        const zipBombArchive = buildRawUnsafeZip([
+          { name: "word/document.xml", rawData: zipBombRaw, deflate: true, spoofUncompressedSize: 128 },
+        ]);
+        assert.ok(zipBombArchive.byteLength < 64_000, "Zip-bomb payload should compress tightly");
+        assert.throws(
+          () => extractDocxArchive(zipBombArchive),
+          (err: unknown) => err instanceof SourceIngestionError && err.statusCode === 400 && /zip-bomb/i.test(err.message),
+        );
+
+        // Multi-entry cumulative zip-bomb: 4 slides x 7 MB (each under 8 MB single-entry cap, total 28 MB > 24 MB XML cap)
+        const sevenMbSlide = Buffer.alloc(7 * 1024 * 1024, 0x20);
+        const totalCapBombZip = buildRawUnsafeZip([
+          { name: "ppt/slides/slide1.xml", rawData: sevenMbSlide, deflate: true },
+          { name: "ppt/slides/slide2.xml", rawData: sevenMbSlide, deflate: true },
+          { name: "ppt/slides/slide3.xml", rawData: sevenMbSlide, deflate: true },
+          { name: "ppt/slides/slide4.xml", rawData: sevenMbSlide, deflate: true },
+        ]);
+        assert.throws(
+          () => extractPptxArchive(totalCapBombZip),
+          (err: unknown) => err instanceof SourceIngestionError && err.statusCode === 400 && /zip-bomb/i.test(err.message),
+        );
+
+        // Empty-slide PPTX must never fail (e.g. image-only lecture slides)
+        const emptySlidesPptx = buildZipArchive([
+          { name: "ppt/presentation.xml", data: `<p:presentation/>` },
+          { name: "ppt/slides/slide1.xml", data: `<p:sld><p:cSld><p:spTree/></p:cSld></p:sld>` },
+        ]);
+        const emptyPptxParsed = extractPptxArchive(emptySlidesPptx);
+        assert.equal(emptyPptxParsed.slideCount, 1);
+        assert.equal(emptyPptxParsed.slides[0].text, "");
+        const emptyPptxSource = await extractUserSource({
+          fileName: "ImageOnlyDeck.pptx",
+          dataBase64: emptySlidesPptx.toString("base64"),
+        });
+        assert.equal(emptyPptxSource.kind, "pptx");
+        assert.ok(emptyPptxSource.extractedExcerpt.length > 0);
+
+        assert.throws(
+          () => extractPptxArchive(Buffer.from("not a zip archive at all")),
+          (err: unknown) => err instanceof SourceIngestionError && err.statusCode === 400,
+        );
+        assert.throws(
+          () => extractDocxArchive(syntheticPptx),
+          (err: unknown) => err instanceof SourceIngestionError && err.statusCode === 400 && /word\/document\.xml/i.test(err.message),
+        );
+
+        // 8d. Audio magic-byte validation
+        const m4aBuf = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypM4A "), Buffer.from([0, 0, 0, 0])]);
+        const mp3Id3Buf = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
+        const mp3SyncBuf = Buffer.from([0xff, 0xfb, 0x90, 0x64, 0x00, 0x00]);
+        const wavBuf = Buffer.concat([Buffer.from("RIFF"), Buffer.from([0x24, 0, 0, 0]), Buffer.from("WAVE"), Buffer.from("fmt ")]);
+        const oggBuf = Buffer.from("OggS\x00\x02\x00\x00", "latin1");
+        const aacAdtsBuf = Buffer.from([0xff, 0xf1, 0x50, 0x80, 0x02, 0x1f]);
+        const webmBuf = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42]);
+        assert.deepEqual(detectAudioSourceMime(m4aBuf, "audio/m4a"), { kind: "audio", mimeType: "audio/mp4" });
+        assert.deepEqual(detectAudioSourceMime(mp3Id3Buf), { kind: "audio", mimeType: "audio/mpeg" });
+        assert.deepEqual(detectAudioSourceMime(mp3SyncBuf), { kind: "audio", mimeType: "audio/mpeg" });
+        assert.deepEqual(detectAudioSourceMime(wavBuf), { kind: "audio", mimeType: "audio/wav" });
+        assert.deepEqual(detectAudioSourceMime(oggBuf), { kind: "audio", mimeType: "audio/ogg" });
+        assert.deepEqual(detectAudioSourceMime(aacAdtsBuf), { kind: "audio", mimeType: "audio/aac" });
+        assert.deepEqual(detectAudioSourceMime(webmBuf), { kind: "audio", mimeType: "audio/webm" });
+        assert.equal(detectAudioSourceMime(heicBuf), null, "HEIC ftyp image must never be classified as audio");
+        assert.equal(detectAudioSourceMime(pdfBuf), null);
+        assert.equal(detectAudioSourceMime(Buffer.from("plain text not audio")), null);
+
+        // 8e. End-to-end extractUserSource for .pptx & .docx (offline safe fallback) + invalid audio rejection
+        const extractedPptxSource = await extractUserSource({
+          fileName: "CHEM110_Lecture04.pptx",
+          mimeType: PPTX_MIME,
+          dataBase64: syntheticPptx.toString("base64"),
+        });
+        assert.equal(extractedPptxSource.kind, "pptx");
+        assert.equal(extractedPptxSource.mimeType, PPTX_MIME);
+        assert.ok(extractedPptxSource.extractedExcerpt.includes("[Speaker Notes]: Exam 1 hint"));
+
+        const extractedDocxSource = await extractUserSource({
+          fileName: "CHEM110_Syllabus.docx",
+          dataBase64: syntheticDocx.toString("base64"),
+        });
+        assert.equal(extractedDocxSource.kind, "docx");
+        assert.equal(extractedDocxSource.mimeType, DOCX_MIME);
+        assert.ok(extractedDocxSource.extractedExcerpt.includes("| Midterm 1 | Oct 14, 2026 | 15% |"));
+
+        await assert.rejects(
+          () =>
+            extractUserSource({
+              kind: "audio",
+              fileName: "fake_lecture.m4a",
+              dataBase64: Buffer.from("not valid audio bytes").toString("base64"),
+            }),
+          (err: unknown) => err instanceof SourceIngestionError && err.statusCode === 400,
+        );
+
+        // 8f. Verify autoLaunchArtifact: "study_deck" and optional course metadata on ingestUserSourceToNewResearch
+        const studyDeckLaunchCalls: Array<{ reportId: string; subject?: string; visualThemeId?: string }> = [];
+        const autoDeck = await ingestUserSourceToNewResearch({
+          store,
+          userId,
+          input: {
+            kind: "pptx",
+            fileName: "CHEM110_Lecture04.pptx",
+            dataBase64: syntheticPptx.toString("base64"),
+            autoLaunchArtifact: "study_deck",
+            tutorialSubject: "chemistry",
+            visualThemeId: "academic_clean",
+          },
+          collectionName: "CHEM 110 — Chemical Principles I",
+          targetDate: "2026-10-14",
+          targetDateLabel: "Midterm 1",
+          extraTags: ["syllabus", "CHEM 110"],
+          launchStudyDeckOverride: async launchOpts => {
+            studyDeckLaunchCalls.push({
+              reportId: launchOpts.reportId,
+              subject: launchOpts.subject,
+              visualThemeId: launchOpts.visualThemeId,
+            });
+          },
+        });
+        await new Promise(resolve => setTimeout(resolve, 15));
+        assert.equal(autoDeck.source.kind, "pptx");
+        assert.equal(autoDeck.item.requestedArtifact, "study_deck");
+        assert.equal(autoDeck.item.collectionName, "CHEM 110 — Chemical Principles I");
+        assert.equal(autoDeck.item.targetDate, "2026-10-14");
+        assert.equal(autoDeck.item.targetDateLabel, "Midterm 1");
+        assert.ok(autoDeck.item.tags?.includes("CHEM 110"));
+        assert.equal(studyDeckLaunchCalls.length, 1);
+        assert.equal(studyDeckLaunchCalls[0].reportId, autoDeck.report.id);
+        assert.equal(studyDeckLaunchCalls[0].subject, "chemistry");
+        assert.equal(studyDeckLaunchCalls[0].visualThemeId, "academic_clean");
       }
     } finally {
       unsub();

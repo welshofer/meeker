@@ -503,6 +503,15 @@ public enum MathMLRenderer {
                 }
             }
 
+            // Bare chemistry & SI macros outside $...$: \ce{...}, \qty{...}{...}, \SI{...}{...}, \si{...}
+            if chars[i] == "\\", let end = matchBareChemOrSIMacro(in: chars, at: i) {
+                let macroText = String(chars[i..<end])
+                flushText()
+                segments.append(.inlineMath(macroText))
+                i = end
+                continue
+            }
+
             textBuffer.append(chars[i])
             i += 1
         }
@@ -511,9 +520,95 @@ public enum MathMLRenderer {
         return segments
     }
 
+    private static func mayContainRenderableMath(_ text: String) -> Bool {
+        text.contains("$")
+            || text.contains("\\(")
+            || text.contains("\\[")
+            || text.contains("\\ce")
+            || text.contains("\\qty")
+            || text.contains("\\SI")
+            || text.contains("\\si")
+    }
+
+    /// Reads a balanced `{...}` group starting at `start` (which must point to `{`).
+    private static func readBalancedBraceGroup(
+        in chars: [Character],
+        from start: Int,
+        allowNewlines: Bool = true
+    ) -> (content: String, nextIndex: Int)? {
+        guard start < chars.count, chars[start] == "{" else { return nil }
+        var depth = 0
+        var j = start
+        while j < chars.count {
+            let ch = chars[j]
+            if !allowNewlines && (ch == "\n" || ch == "\r") {
+                return nil
+            }
+            if ch == "\\" && j + 1 < chars.count {
+                let escaped = chars[j + 1]
+                if escaped == "{" || escaped == "}" || escaped == "\\" {
+                    j += 2
+                    continue
+                }
+            }
+            if ch == "{" {
+                depth += 1
+            } else if ch == "}" {
+                depth -= 1
+                if depth == 0 {
+                    return (String(chars[(start + 1)..<j]), j + 1)
+                }
+            }
+            j += 1
+        }
+        return nil
+    }
+
+    /// Matches bare `\ce{...}`, `\si{...}`, `\qty{...}{...}`, or `\SI{...}{...}` outside `$...$`.
+    private static func matchBareChemOrSIMacro(in chars: [Character], at start: Int) -> Int? {
+        let n = chars.count
+        guard start < n, chars[start] == "\\" else { return nil }
+        var j = start + 1
+        guard j < n, chars[j].isLetter else { return nil }
+        var cmd = ""
+        while j < n && chars[j].isLetter {
+            cmd.append(chars[j])
+            j += 1
+        }
+        func skipHorizontalSpaces(_ idx: inout Int) {
+            while idx < n && (chars[idx] == " " || chars[idx] == "\t") {
+                idx += 1
+            }
+        }
+        switch cmd {
+        case "ce", "si":
+            skipHorizontalSpaces(&j)
+            guard let grp = readBalancedBraceGroup(in: chars, from: j, allowNewlines: false),
+                  !grp.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            return grp.nextIndex
+        case "qty", "SI":
+            skipHorizontalSpaces(&j)
+            guard let first = readBalancedBraceGroup(in: chars, from: j, allowNewlines: false) else {
+                return nil
+            }
+            var k = first.nextIndex
+            skipHorizontalSpaces(&k)
+            guard let second = readBalancedBraceGroup(in: chars, from: k, allowNewlines: false) else {
+                return nil
+            }
+            let hasContent = !first.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !second.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return hasContent ? second.nextIndex : nil
+        default:
+            return nil
+        }
+    }
+
     /// Returns `true` when `text` contains at least one renderable inline or display LaTeX expression.
     public static func containsRenderableMath(_ text: String) -> Bool {
-        guard text.contains("$") || text.contains("\\(") || text.contains("\\[") else { return false }
+        guard mayContainRenderableMath(text) else { return false }
         return splitInlineMath(text).contains { seg in
             switch seg {
             case .text: return false
@@ -555,6 +650,8 @@ public enum MathMLRenderer {
         (#"\\Rightarrow(?![A-Za-z])"#, "⇒"),
         (#"\\leftarrow(?![A-Za-z])"#, "←"),
         (#"\\leftrightarrow(?![A-Za-z])"#, "↔"),
+        (#"\\rightleftharpoons(?![A-Za-z])"#, "⇌"),
+        (#"\\leftrightharpoons(?![A-Za-z])"#, "⇋"),
         (#"\\partial(?![A-Za-z])"#, "∂"),
         (#"\\nabla(?![A-Za-z])"#, "∇"),
         (#"\\pi(?![A-Za-z])"#, "π"),
@@ -599,6 +696,10 @@ public enum MathMLRenderer {
         (#"\\approx\b"#, " approximately "),
         (#"\\to\b|\\rightarrow\b"#, " approaches "),
         (#"\\Rightarrow\b"#, " implies "),
+        (#"\\rightleftharpoons\b|\\leftrightharpoons\b"#, " in equilibrium with "),
+        (#"\\xrightarrow\b"#, " yields "),
+        (#"\\xleftarrow\b"#, " from "),
+        (#"\\xrightleftharpoons\b"#, " in equilibrium with "),
         (#"\\pi\b"#, " pi "),
         (#"\\theta\b"#, " theta "),
         (#"\\alpha\b"#, " alpha "),
@@ -764,11 +865,12 @@ public enum MathMLRenderer {
     private static let inlineBoldRegex = try? NSRegularExpression(pattern: #"\*\*([^*\n]+)\*\*"#)
     private static let inlineItalicRegex = try? NSRegularExpression(pattern: #"(?<!\*)\*([^*\n]+)\*(?!\*)"#)
 
-    /// Converts a string containing LaTeX math delimiters into clean Unicode mathematical text
+    /// Converts a string containing LaTeX math delimiters (or bare `\ce{...}`, `\qty{...}{...}`,
+    /// `\SI{...}{...}`, `\si{...}` chemistry/SI macros) into clean Unicode mathematical text
     /// suitable for single-line previews, titles, search snippets, and plain-text / PDF summaries.
     /// Returns the original string unchanged when no renderable math is present.
     public static func prettyPlainText(for text: String) -> String {
-        guard text.contains("$") || text.contains("\\(") || text.contains("\\[") else { return text }
+        guard mayContainRenderableMath(text) else { return text }
         let segments = splitInlineMath(text)
         var hasMath = false
         for seg in segments {
@@ -795,6 +897,8 @@ public enum MathMLRenderer {
     public static func unicodeMath(for rawLatex: String) -> String {
         var s = stripOuterDelimiters(rawLatex)
         if s.contains("\\") {
+            // Expand chemistry & SI macros (\ce, \qty, \SI, \si, \xrightarrow, \xleftarrow) first
+            s = expandChemAndSIMacrosToUnicode(s)
             // Unwrap \text{...}, \mathrm{...}, \mathbf{...}
             s = replaceCompiledRegex(s, regex: unicodeTextWrapperRegex, template: "$1")
             // Simple fractions \frac{a}{b} -> (a)/(b) or a/b
@@ -1492,6 +1596,7 @@ public enum MathMLRenderer {
     public static func accessibleSummary(for latex: String) -> String {
         var text = stripOuterDelimiters(latex)
         if text.contains("\\") {
+            text = expandChemAndSIMacrosToAccessible(text)
             for (rx, repl) in accessibleBackslashRules {
                 text = replaceCompiledRegex(text, regex: rx, template: repl)
                 if !text.contains("\\") { break }
@@ -1525,6 +1630,9 @@ public enum MathMLRenderer {
         case number(String)
         case letter(String)
         case symbol(String)
+        case chemRaw(String)
+        case siQty(value: String, unit: String)
+        case siUnit(String)
         case lbrace
         case rbrace
         case lbracket
@@ -1557,6 +1665,35 @@ public enum MathMLRenderer {
                     while i < chars.count && chars[i].isLetter {
                         name.append(chars[i])
                         i += 1
+                    }
+                    if name == "ce" {
+                        var k = i
+                        while k < chars.count && chars[k].isWhitespace { k += 1 }
+                        if let grp = readBalancedBraceGroup(in: chars, from: k) {
+                            tokens.append(.chemRaw(grp.content))
+                            i = grp.nextIndex
+                            continue
+                        }
+                    } else if name == "qty" || name == "SI" {
+                        var k = i
+                        while k < chars.count && chars[k].isWhitespace { k += 1 }
+                        if let first = readBalancedBraceGroup(in: chars, from: k) {
+                            var k2 = first.nextIndex
+                            while k2 < chars.count && chars[k2].isWhitespace { k2 += 1 }
+                            if let second = readBalancedBraceGroup(in: chars, from: k2) {
+                                tokens.append(.siQty(value: first.content, unit: second.content))
+                                i = second.nextIndex
+                                continue
+                            }
+                        }
+                    } else if name == "si" {
+                        var k = i
+                        while k < chars.count && chars[k].isWhitespace { k += 1 }
+                        if let grp = readBalancedBraceGroup(in: chars, from: k) {
+                            tokens.append(.siUnit(grp.content))
+                            i = grp.nextIndex
+                            continue
+                        }
                     }
                     tokens.append(.command(name))
                 } else {
@@ -1739,6 +1876,12 @@ public enum MathMLRenderer {
                     out += "}"
                 case .letter(let s), .number(let s), .symbol(let s):
                     out += s
+                case .chemRaw(let raw):
+                    out += raw
+                case .siQty(let val, let unit):
+                    out += formatSIQuantityUnicode(value: val, unit: unit)
+                case .siUnit(let unit):
+                    out += formatSIUnitUnicode(unit)
                 case .lbracket: out += "["
                 case .rbracket: out += "]"
                 case .caret: out += "^"
@@ -1776,6 +1919,12 @@ public enum MathMLRenderer {
                 return Atom(mathML: "<mn>\(escapeXML(n))</mn>", prefersUnderOver: false)
             case .letter(let s):
                 return Atom(mathML: "<mi>\(escapeXML(s))</mi>", prefersUnderOver: false)
+            case .chemRaw(let raw):
+                return Atom(mathML: compileChemistryMathML(raw), prefersUnderOver: false)
+            case .siQty(let value, let unit):
+                return Atom(mathML: compileSIQuantityMathML(value: value, unit: unit), prefersUnderOver: false)
+            case .siUnit(let unit):
+                return Atom(mathML: compileSIUnitMathML(unit), prefersUnderOver: false)
             case .lbracket:
                 return Atom(mathML: #"<mo stretchy="false">[</mo>"#, prefersUnderOver: false)
             case .rbracket:
@@ -1789,7 +1938,7 @@ public enum MathMLRenderer {
                         isPrefix = true
                     case .symbol(let ps) where ["=", "(", ",", "+", "-", "<", ">", ":", ";"].contains(ps):
                         isPrefix = true
-                    case .command(let pc) where ["left", "pm", "mp", "le", "leq", "ge", "geq", "neq", "approx", "equiv", "to", "rightarrow", "Rightarrow", "implies", "quad", "qquad"].contains(pc):
+                    case .command(let pc) where ["left", "pm", "mp", "le", "leq", "ge", "geq", "neq", "approx", "equiv", "to", "rightarrow", "Rightarrow", "rightleftharpoons", "leftrightharpoons", "xrightarrow", "xleftarrow", "xrightleftharpoons", "implies", "quad", "qquad"].contains(pc):
                         isPrefix = true
                     default:
                         isPrefix = false
@@ -1815,6 +1964,42 @@ public enum MathMLRenderer {
                 let num = parseGroupOrAtom()
                 let den = parseGroupOrAtom()
                 return Atom(mathML: "<mfrac>\(num)\(den)</mfrac>", prefersUnderOver: false)
+
+            case "xrightarrow", "xleftarrow", "xrightleftharpoons":
+                let arrow: String = {
+                    switch cmd {
+                    case "xleftarrow": return "←"
+                    case "xrightleftharpoons": return "⇌"
+                    default: return "→"
+                    }
+                }()
+                let below = parseOptionalBracketGroup()
+                let above = parseGroupOrAtom()
+                let hasBelow = below.map { !Self.isEmptyMathML($0) } ?? false
+                let hasAbove = !Self.isEmptyMathML(above)
+                let arrowML = #"<mo stretchy="true" lspace="0.28em" rspace="0.28em">\#(arrow)</mo>"#
+                if hasBelow, let below, hasAbove {
+                    return Atom(mathML: "<munderover>\(arrowML)\(below)\(above)</munderover>", prefersUnderOver: false)
+                } else if hasBelow, let below {
+                    return Atom(mathML: "<munder>\(arrowML)\(below)</munder>", prefersUnderOver: false)
+                } else if hasAbove {
+                    return Atom(mathML: "<mover>\(arrowML)\(above)</mover>", prefersUnderOver: false)
+                } else {
+                    return Atom(mathML: arrowML, prefersUnderOver: false)
+                }
+
+            case "ce":
+                let raw = parseRawGroupText()
+                return Atom(mathML: compileChemistryMathML(raw), prefersUnderOver: false)
+
+            case "qty", "SI":
+                let val = parseRawGroupText()
+                let unit = parseRawGroupText()
+                return Atom(mathML: compileSIQuantityMathML(value: val, unit: unit), prefersUnderOver: false)
+
+            case "si":
+                let unit = parseRawGroupText()
+                return Atom(mathML: compileSIUnitMathML(unit), prefersUnderOver: false)
 
             case "binom", "dbinom", "tbinom":
                 let top = parseGroupOrAtom()
@@ -2041,6 +2226,10 @@ public enum MathMLRenderer {
             return "<mrow>\(inner)</mrow>"
         }
 
+        private static func isEmptyMathML(_ ml: String) -> Bool {
+            ml.isEmpty || ml == "<mrow></mrow>"
+        }
+
         private static let integralSymbols: [String: String] = [
             "int": "∫", "iint": "∬", "iiint": "∭", "oint": "∮",
         ]
@@ -2055,7 +2244,7 @@ public enum MathMLRenderer {
             "ln", "log", "exp", "det", "arg", "deg", "dim", "gcd", "hom", "ker", "lg", "mod", "Pr",
         ]
 
-        private static let greekLetters: [String: String] = [
+        static let greekLetters: [String: String] = [
             "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ",
             "epsilon": "ϵ", "varepsilon": "ε", "zeta": "ζ", "eta": "η",
             "theta": "θ", "vartheta": "ϑ", "iota": "ι", "kappa": "κ",
@@ -2068,7 +2257,7 @@ public enum MathMLRenderer {
             "Phi": "Φ", "Psi": "Ψ", "Omega": "Ω",
         ]
 
-        private static let operatorSymbols: [String: String] = [
+        static let operatorSymbols: [String: String] = [
             "pm": "±", "mp": "∓", "times": "×", "cdot": "·", "div": "÷", "ast": "∗", "star": "⋆",
             "circ": "∘", "degree": "°", "bullet": "•",
             "neq": "≠", "ne": "≠", "leq": "≤", "le": "≤", "geq": "≥", "ge": "≥",
@@ -2076,6 +2265,7 @@ public enum MathMLRenderer {
             "ll": "≪", "gg": "≫",
             "infty": "∞", "partial": "∂", "nabla": "∇", "ell": "ℓ", "hbar": "ℏ",
             "to": "→", "rightarrow": "→", "leftarrow": "←", "leftrightarrow": "↔",
+            "rightleftharpoons": "⇌", "leftrightharpoons": "⇋",
             "Rightarrow": "⇒", "Leftarrow": "⇐", "Leftrightarrow": "⇔", "iff": "⇔", "implies": "⇒",
             "mapsto": "↦", "uparrow": "↑", "downarrow": "↓",
             "in": "∈", "notin": "∉", "ni": "∋", "subset": "⊂", "subseteq": "⊆",
@@ -2091,6 +2281,1297 @@ public enum MathMLRenderer {
         private static let blackboardBold: [Character: String] = [
             "C": "ℂ", "H": "ℍ", "N": "ℕ", "P": "ℙ", "Q": "ℚ", "R": "ℝ", "Z": "ℤ",
         ]
+    }
+
+    // MARK: - Chemistry (\ce) & SI Units (\qty, \SI, \si)
+
+    private static let siPrefixes: [String: String] = [
+        "giga": "G", "mega": "M", "kilo": "k", "hecto": "h", "deca": "da",
+        "deci": "d", "centi": "c", "milli": "m", "micro": "μ", "nano": "n", "pico": "p", "femto": "f",
+    ]
+
+    private static let siUnitSymbols: [String: String] = [
+        "mol": "mol", "mole": "mol",
+        "liter": "L", "litre": "L", "L": "L",
+        "gram": "g", "g": "g",
+        "kilogram": "kg", "kg": "kg",
+        "kelvin": "K", "K": "K",
+        "celsius": "°C", "degreeCelsius": "°C", "degree": "°",
+        "joule": "J", "J": "J",
+        "kilojoule": "kJ", "kJ": "kJ",
+        "meter": "m", "metre": "m", "m": "m",
+        "second": "s", "s": "s",
+        "minute": "min", "min": "min",
+        "hour": "h", "h": "h",
+        "pascal": "Pa", "Pa": "Pa",
+        "atmosphere": "atm", "atm": "atm",
+        "bar": "bar", "torr": "torr", "mmHg": "mmHg",
+        "molar": "M", "M": "M",
+        "hertz": "Hz", "Hz": "Hz",
+        "newton": "N", "N": "N",
+        "volt": "V", "V": "V",
+        "ampere": "A", "A": "A",
+        "coulomb": "C", "C": "C",
+        "watt": "W", "W": "W",
+        "ohm": "Ω", "angstrom": "Å", "percent": "%",
+        "calorie": "cal", "cal": "cal",
+        "electronvolt": "eV", "eV": "eV",
+        "amu": "u", "atomicmassunit": "u",
+    ]
+
+    private static let chemPhaseOrder: [String] = ["aq", "cr", "g", "l", "s"]
+
+    private static let unicodeSupChars: [Character: String] = [
+        "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
+        "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹",
+        "+": "⁺", "-": "⁻", "−": "⁻", "=": "⁼", "(": "⁽", ")": "⁾",
+        "n": "ⁿ", "i": "ⁱ", "*": "∗",
+    ]
+
+    private static let unicodeSubChars: [Character: String] = [
+        "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄",
+        "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉",
+        "+": "₊", "-": "₋", "−": "₋", "=": "₌", "(": "₍", ")": "₎",
+        "n": "ₙ", "i": "ᵢ", "x": "ₓ", "y": "ᵧ", "k": "ₖ", "a": "ₐ", "e": "ₑ",
+    ]
+
+    private static func mapToUnicodeScript(_ text: String, superscript: Bool) -> String {
+        let map = superscript ? unicodeSupChars : unicodeSubChars
+        var out = ""
+        for ch in text {
+            if let mapped = map[ch] {
+                out += mapped
+            } else {
+                out.append(ch)
+            }
+        }
+        return out
+    }
+
+    /// Compiles an `mhchem` `\ce{...}` body into native MathML Core presentation markup.
+    /// Supports stoichiometric coefficients, nested groups `Ca(NO3)2`, hydrates `CuSO4.5H2O`,
+    /// nuclide prescripts `^{14}_{6}C`, ionic charges (`^2+`, `^-`, `NH4+`, `SO4^2-`),
+    /// phases `(g)/(l)/(s)/(aq)`, and reaction arrows (`->`, `<=>`, `<-`, `<->`, `->[above][below]`).
+    private static func compileChemistryMathML(_ raw: String, depth: Int = 0) -> String {
+        guard depth < 12 else { return "<mtext>\(escapeXML(raw))</mtext>" }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let bounded = trimmed.count > 2048 ? String(trimmed.prefix(2048)) : trimmed
+        let chars = Array(bounded)
+        let n = chars.count
+
+        func matches(_ lit: String, at idx: Int) -> Bool {
+            let litChars = Array(lit)
+            guard idx + litChars.count <= n else { return false }
+            for k in 0..<litChars.count where chars[idx + k] != litChars[k] {
+                return false
+            }
+            return true
+        }
+
+        func matchPhase(at idx: Int) -> (label: String, nextIndex: Int)? {
+            guard idx < n, chars[idx] == "(" else { return nil }
+            for phase in chemPhaseOrder {
+                let pat = "(\(phase))"
+                if matches(pat, at: idx) {
+                    let after = idx + pat.count
+                    if after < n && chars[after].isNumber { return nil }
+                    return (phase, after)
+                }
+            }
+            return nil
+        }
+
+        func readBracketRaw(from start: Int) -> (content: String, nextIndex: Int)? {
+            guard start < n, chars[start] == "[" else { return nil }
+            var bDepth = 0
+            var cDepth = 0
+            var j = start
+            while j < n {
+                let ch = chars[j]
+                if ch == "{" {
+                    cDepth += 1
+                } else if ch == "}" && cDepth > 0 {
+                    cDepth -= 1
+                } else if cDepth == 0 {
+                    if ch == "[" {
+                        bDepth += 1
+                    } else if ch == "]" {
+                        bDepth -= 1
+                        if bDepth == 0 {
+                            return (String(chars[(start + 1)..<j]), j + 1)
+                        }
+                    }
+                }
+                j += 1
+            }
+            return nil
+        }
+
+        func findMatchingClose(_ open: Character, _ close: Character, from start: Int) -> Int? {
+            guard start < n, chars[start] == open else { return nil }
+            var level = 0
+            var j = start
+            while j < n {
+                if chars[j] == open {
+                    level += 1
+                } else if chars[j] == close {
+                    level -= 1
+                    if level == 0 { return j }
+                }
+                j += 1
+            }
+            return nil
+        }
+
+        func compileArrowLabel(_ rawLabel: String) -> String {
+            let clean = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return "" }
+            if clean.contains("\\") || clean.contains("_") || clean.contains("^") {
+                var p = Parser(tokens: tokenize(clean), displayMode: false)
+                let inner = p.parseSequence(stopAt: [])
+                return inner.isEmpty ? "" : "<mrow>\(inner)</mrow>"
+            }
+            if clean.contains(" ") || (clean.first?.isLowercase == true && clean.allSatisfy { $0.isLetter || $0 == "." }) {
+                return "<mtext>\(escapeXML(clean))</mtext>"
+            }
+            let chem = compileChemistryMathML(clean, depth: depth + 1)
+            return chem.isEmpty ? "<mtext>\(escapeXML(clean))</mtext>" : chem
+        }
+
+        func formatCharge(_ rawCharge: String) -> String {
+            let clean = rawCharge.trimmingCharacters(in: .whitespaces)
+            guard !clean.isEmpty else { return "<mrow></mrow>" }
+            if clean.contains("\\") {
+                var p = Parser(tokens: tokenize(clean), displayMode: false)
+                let inner = p.parseSequence(stopAt: [])
+                return inner.isEmpty ? "<mrow></mrow>" : "<mrow>\(inner)</mrow>"
+            }
+            var pieces: [String] = []
+            let arr = Array(clean)
+            var k = 0
+            while k < arr.count {
+                let ch = arr[k]
+                if ch.isNumber {
+                    var num = ""
+                    while k < arr.count && (arr[k].isNumber || arr[k] == ".") {
+                        num.append(arr[k])
+                        k += 1
+                    }
+                    pieces.append("<mn>\(escapeXML(num))</mn>")
+                } else if ch == "-" {
+                    pieces.append("<mo>−</mo>")
+                    k += 1
+                } else if ch == "+" {
+                    pieces.append("<mo>+</mo>")
+                    k += 1
+                } else if ch == "*" {
+                    pieces.append("<mo>∗</mo>")
+                    k += 1
+                } else if ch.isLetter {
+                    pieces.append("<mi>\(escapeXML(String(ch)))</mi>")
+                    k += 1
+                } else if ch.isWhitespace {
+                    k += 1
+                } else {
+                    pieces.append("<mo>\(escapeXML(String(ch)))</mo>")
+                    k += 1
+                }
+            }
+            if pieces.isEmpty { return "<mrow></mrow>" }
+            if pieces.count == 1 { return pieces[0] }
+            return "<mrow>\(pieces.joined())</mrow>"
+        }
+
+        func readScriptValue(afterCaret: Bool, index i: inout Int) -> String? {
+            guard i < n else { return nil }
+            if let grp = readBalancedBraceGroup(in: chars, from: i) {
+                i = grp.nextIndex
+                return afterCaret ? formatCharge(grp.content) : {
+                    let clean = grp.content.trimmingCharacters(in: .whitespaces)
+                    if !clean.isEmpty && clean.allSatisfy({ $0.isNumber }) {
+                        return "<mn>\(escapeXML(clean))</mn>"
+                    }
+                    var p = Parser(tokens: tokenize(grp.content), displayMode: false)
+                    let inner = p.parseSequence(stopAt: [])
+                    return inner.isEmpty ? nil : "<mrow>\(inner)</mrow>"
+                }()
+            }
+            if afterCaret {
+                var tok = ""
+                if chars[i].isNumber {
+                    while i < n && chars[i].isNumber {
+                        tok.append(chars[i]); i += 1
+                    }
+                    if i < n && (chars[i] == "+" || chars[i] == "-") {
+                        tok.append(chars[i]); i += 1
+                    }
+                } else if chars[i] == "+" || chars[i] == "-" {
+                    tok.append(chars[i]); i += 1
+                    while i < n && chars[i].isNumber {
+                        tok.append(chars[i]); i += 1
+                    }
+                } else {
+                    tok.append(chars[i]); i += 1
+                }
+                return formatCharge(tok)
+            } else {
+                if chars[i].isNumber {
+                    var digits = ""
+                    while i < n && chars[i].isNumber {
+                        digits.append(chars[i]); i += 1
+                    }
+                    return "<mn>\(escapeXML(digits))</mn>"
+                }
+                let ch = chars[i]; i += 1
+                return "<mi>\(escapeXML(String(ch)))</mi>"
+            }
+        }
+
+        func attachScripts(to baseML: String, index i: inout Int) -> String {
+            var subML: String? = nil
+            var supML: String? = nil
+
+            for _ in 0..<2 {
+                if i >= n { break }
+                if subML == nil && chars[i].isNumber {
+                    var digits = ""
+                    while i < n && chars[i].isNumber {
+                        digits.append(chars[i]); i += 1
+                    }
+                    subML = "<mn>\(escapeXML(digits))</mn>"
+                    continue
+                }
+                if subML == nil && chars[i] == "_" {
+                    i += 1
+                    subML = readScriptValue(afterCaret: false, index: &i)
+                    continue
+                }
+                if supML == nil && chars[i] == "^" {
+                    i += 1
+                    supML = readScriptValue(afterCaret: true, index: &i)
+                    continue
+                }
+                if supML == nil && (chars[i] == "+" || chars[i] == "-") {
+                    if chars[i] == "-" && i + 1 < n && chars[i + 1] == ">" {
+                        break
+                    }
+                    let nextIdx = i + 1
+                    let isChargeEnd: Bool = {
+                        if nextIdx >= n { return true }
+                        let nxt = chars[nextIdx]
+                        if nxt.isWhitespace || nxt == ")" || nxt == "]" || nxt == "}" || nxt == "," || nxt == ";" {
+                            return true
+                        }
+                        if matchPhase(at: nextIdx) != nil { return true }
+                        if matches("->", at: nextIdx) || matches("<-", at: nextIdx)
+                            || matches("<=>", at: nextIdx) || matches("<->", at: nextIdx) {
+                            return true
+                        }
+                        return false
+                    }()
+                    if isChargeEnd {
+                        let sign = chars[i]
+                        i += 1
+                        supML = sign == "-" ? "<mo>−</mo>" : "<mo>+</mo>"
+                        continue
+                    }
+                }
+                break
+            }
+
+            switch (subML, supML) {
+            case (nil, nil):
+                return baseML
+            case (let lo?, nil):
+                return "<msub>\(baseML)\(lo)</msub>"
+            case (nil, let hi?):
+                return "<msup>\(baseML)\(hi)</msup>"
+            case (let lo?, let hi?):
+                return "<msubsup>\(baseML)\(lo)\(hi)</msubsup>"
+            }
+        }
+
+        var parts: [String] = []
+        var i = 0
+        var expectCoefficient = true
+
+        while i < n {
+            let before = i
+            let ch = chars[i]
+
+            // 1. Whitespace
+            if ch.isWhitespace {
+                while i < n && chars[i].isWhitespace { i += 1 }
+                continue
+            }
+
+            // 2. Reaction arrows (with optional mhchem [above][below] labels)
+            let arrowMatch: (symbol: String, length: Int)? = {
+                if matches("<=>>", at: i) || matches("<<=>", at: i) { return ("⇌", 4) }
+                if matches("<=>", at: i) { return ("⇌", 3) }
+                if matches("<->", at: i) { return ("↔", 3) }
+                if matches("->", at: i) { return ("→", 2) }
+                if matches("<-", at: i) { return ("←", 2) }
+                return nil
+            }()
+            if let arrow = arrowMatch {
+                i += arrow.length
+                var aboveML = ""
+                var belowML = ""
+                if let firstBracket = readBracketRaw(from: i) {
+                    aboveML = compileArrowLabel(firstBracket.content)
+                    i = firstBracket.nextIndex
+                    if let secondBracket = readBracketRaw(from: i) {
+                        belowML = compileArrowLabel(secondBracket.content)
+                        i = secondBracket.nextIndex
+                    }
+                }
+                let arrowOp = #"<mo stretchy="true" lspace="0.28em" rspace="0.28em">\#(arrow.symbol)</mo>"#
+                if !aboveML.isEmpty && !belowML.isEmpty {
+                    parts.append("<munderover>\(arrowOp)\(belowML)\(aboveML)</munderover>")
+                } else if !aboveML.isEmpty {
+                    parts.append("<mover>\(arrowOp)\(aboveML)</mover>")
+                } else if !belowML.isEmpty {
+                    parts.append("<munder>\(arrowOp)\(belowML)</munder>")
+                } else {
+                    parts.append(#"<mo lspace="0.28em" rspace="0.28em">\#(arrow.symbol)</mo>"#)
+                }
+                expectCoefficient = true
+                continue
+            }
+
+            // 3. Leading nuclide / isotope pre-scripts: ^{14}_{6}C or _{6}^{14}C
+            if ch == "^" || ch == "_" {
+                var preSup: String? = nil
+                var preSub: String? = nil
+                for _ in 0..<2 {
+                    if i < n && chars[i] == "^" && preSup == nil {
+                        i += 1
+                        preSup = readScriptValue(afterCaret: true, index: &i)
+                    } else if i < n && chars[i] == "_" && preSub == nil {
+                        i += 1
+                        preSub = readScriptValue(afterCaret: false, index: &i)
+                    } else {
+                        break
+                    }
+                }
+                switch (preSub, preSup) {
+                case (let lo?, let hi?):
+                    parts.append("<msubsup><mrow></mrow>\(lo)\(hi)</msubsup>")
+                case (let lo?, nil):
+                    parts.append("<msub><mrow></mrow>\(lo)</msub>")
+                case (nil, let hi?):
+                    parts.append("<msup><mrow></mrow>\(hi)</msup>")
+                case (nil, nil):
+                    break
+                }
+                expectCoefficient = false
+                continue
+            }
+
+            // 4. Hydrate dot (CuSO4.5H2O, CuSO4*5H2O, CuSO4·5H2O)
+            if ch == "*" || ch == "·" || (ch == "." && !expectCoefficient) {
+                parts.append("<mo>·</mo>")
+                i += 1
+                expectCoefficient = true
+                continue
+            }
+
+            // 5. Stoichiometric coefficient (2, 0.5, 1/2)
+            if expectCoefficient && ch.isNumber {
+                var num = ""
+                var seenDot = false
+                while i < n {
+                    if chars[i].isNumber {
+                        num.append(chars[i]); i += 1
+                    } else if chars[i] == "." && !seenDot && i + 1 < n && chars[i + 1].isNumber {
+                        seenDot = true; num.append(chars[i]); i += 1
+                    } else {
+                        break
+                    }
+                }
+                if !seenDot && i < n && chars[i] == "/" && i + 1 < n && chars[i + 1].isNumber {
+                    i += 1
+                    var den = ""
+                    while i < n && chars[i].isNumber {
+                        den.append(chars[i]); i += 1
+                    }
+                    parts.append(#"<mfrac><mn>\#(escapeXML(num))</mn><mn>\#(escapeXML(den))</mn></mfrac><mspace width="0.14em" />"#)
+                } else {
+                    parts.append("<mn>\(escapeXML(num))</mn>")
+                }
+                expectCoefficient = false
+                continue
+            }
+
+            // 6. Phase annotation: (g), (l), (s), (aq), (cr)
+            if let phase = matchPhase(at: i) {
+                parts.append(#"<mrow><mo stretchy="false">(</mo><mi mathvariant="normal">\#(escapeXML(phase.label))</mi><mo stretchy="false">)</mo></mrow>"#)
+                i = phase.nextIndex
+                expectCoefficient = false
+                continue
+            }
+
+            // 7. Parenthesized or bracketed chemical group: (NO3)2, [Fe(CN)6]^4-, [H^+]
+            if ch == "(" || ch == "[" {
+                let closeCh: Character = ch == "(" ? ")" : "]"
+                if let closeIdx = findMatchingClose(ch, closeCh, from: i) {
+                    let inner = String(chars[(i + 1)..<closeIdx])
+                    let innerML = compileChemistryMathML(inner, depth: depth + 1)
+                    let baseML = #"<mrow><mo stretchy="false">\#(ch)</mo>\#(innerML)<mo stretchy="false">\#(closeCh)</mo></mrow>"#
+                    i = closeIdx + 1
+                    parts.append(attachScripts(to: baseML, index: &i))
+                    expectCoefficient = false
+                    continue
+                }
+                parts.append(#"<mo stretchy="false">\#(ch)</mo>"#)
+                i += 1
+                expectCoefficient = false
+                continue
+            }
+
+            // 8. Element symbol: Uppercase letter + optional lowercase letter (Ca, Cl, Fe, O, H...)
+            if ch.isUppercase {
+                var sym = String(ch)
+                i += 1
+                if i < n && chars[i].isLowercase {
+                    sym.append(chars[i])
+                    i += 1
+                }
+                let baseML = #"<mi mathvariant="normal">\#(escapeXML(sym))</mi>"#
+                parts.append(attachScripts(to: baseML, index: &i))
+                expectCoefficient = false
+                continue
+            }
+
+            // 9. LaTeX command inside \ce{...} (e.g. \Delta, \frac{1}{2}, \text{heat}, \uparrow)
+            if ch == "\\" {
+                i += 1
+                if i < n {
+                    if chars[i].isLetter {
+                        var cmd = ""
+                        while i < n && chars[i].isLetter {
+                            cmd.append(chars[i]); i += 1
+                        }
+                        if cmd == "frac" || cmd == "dfrac" || cmd == "tfrac" {
+                            let first = readBalancedBraceGroup(in: chars, from: i)
+                            if let first {
+                                i = first.nextIndex
+                                let second = readBalancedBraceGroup(in: chars, from: i)
+                                if let second {
+                                    i = second.nextIndex
+                                    var p1 = Parser(tokens: tokenize(first.content), displayMode: false)
+                                    var p2 = Parser(tokens: tokenize(second.content), displayMode: false)
+                                    parts.append("<mfrac><mrow>\(p1.parseSequence(stopAt: []))</mrow><mrow>\(p2.parseSequence(stopAt: []))</mrow></mfrac>")
+                                    expectCoefficient = false
+                                    continue
+                                }
+                            }
+                        } else if cmd == "text" || cmd == "textrm" || cmd == "mathrm" {
+                            if let grp = readBalancedBraceGroup(in: chars, from: i) {
+                                i = grp.nextIndex
+                                parts.append("<mtext>\(escapeXML(grp.content))</mtext>")
+                                expectCoefficient = false
+                                continue
+                            }
+                        } else if cmd == "rightleftharpoons" || cmd == "leftrightharpoons" {
+                            let sym = cmd == "leftrightharpoons" ? "⇋" : "⇌"
+                            parts.append(#"<mo lspace="0.28em" rspace="0.28em">\#(sym)</mo>"#)
+                            expectCoefficient = true
+                            continue
+                        } else if cmd == "rightarrow" || cmd == "to" || cmd == "leftarrow" || cmd == "leftrightarrow" {
+                            let sym = Parser.operatorSymbols[cmd] ?? "→"
+                            parts.append(#"<mo lspace="0.28em" rspace="0.28em">\#(sym)</mo>"#)
+                            expectCoefficient = true
+                            continue
+                        } else if let greek = Parser.greekLetters[cmd] {
+                            let isUpper = cmd.first?.isUppercase == true
+                            let baseML = isUpper
+                                ? #"<mi mathvariant="normal">\#(greek)</mi>"#
+                                : "<mi>\(greek)</mi>"
+                            parts.append(attachScripts(to: baseML, index: &i))
+                            expectCoefficient = false
+                            continue
+                        } else if let op = Parser.operatorSymbols[cmd] {
+                            parts.append("<mo>\(escapeXML(op))</mo>")
+                            expectCoefficient = (cmd == "cdot")
+                            continue
+                        } else {
+                            parts.append(#"<mi mathvariant="normal">\#(escapeXML(cmd))</mi>"#)
+                            expectCoefficient = false
+                            continue
+                        }
+                    } else {
+                        let esc = chars[i]; i += 1
+                        if esc == " " || esc == "," || esc == ";" || esc == ":" {
+                            parts.append(#"<mspace width="0.18em" />"#)
+                        } else {
+                            parts.append("<mo>\(escapeXML(String(esc)))</mo>")
+                        }
+                        continue
+                    }
+                }
+                continue
+            }
+
+            // 10. Lowercase particles (e^-, p^+, n^0) or lowercase words (heat, aq)
+            if ch.isLowercase {
+                if (ch == "e" || ch == "p" || ch == "n"),
+                   i + 1 < n,
+                   (chars[i + 1] == "^" || chars[i + 1] == "+" || chars[i + 1] == "-") {
+                    i += 1
+                    let baseML = #"<mi mathvariant="normal">\#(ch)</mi>"#
+                    parts.append(attachScripts(to: baseML, index: &i))
+                    expectCoefficient = false
+                    continue
+                }
+                var word = ""
+                while i < n && chars[i].isLowercase {
+                    word.append(chars[i]); i += 1
+                }
+                parts.append(#"<mi mathvariant="normal">\#(escapeXML(word))</mi>"#)
+                expectCoefficient = false
+                continue
+            }
+
+            // 11. Operators & bonds (+, -, =, #, ,, ;)
+            if ch == "+" {
+                parts.append("<mo>+</mo>")
+                i += 1
+                expectCoefficient = true
+                continue
+            }
+            if ch == "-" {
+                parts.append("<mo>−</mo>")
+                i += 1
+                expectCoefficient = false
+                continue
+            }
+            if ch == "=" {
+                parts.append("<mo>=</mo>")
+                i += 1
+                expectCoefficient = true
+                continue
+            }
+            if ch == "#" {
+                parts.append("<mo>≡</mo>")
+                i += 1
+                expectCoefficient = false
+                continue
+            }
+            if ch == "," || ch == ";" {
+                parts.append("<mo>\(ch)</mo>")
+                i += 1
+                expectCoefficient = true
+                continue
+            }
+            if ch == "{" {
+                if let grp = readBalancedBraceGroup(in: chars, from: i) {
+                    parts.append(compileChemistryMathML(grp.content, depth: depth + 1))
+                    i = grp.nextIndex
+                    expectCoefficient = false
+                    continue
+                }
+            }
+            if ch.isNumber {
+                var num = ""
+                while i < n && chars[i].isNumber {
+                    num.append(chars[i]); i += 1
+                }
+                parts.append("<mn>\(escapeXML(num))</mn>")
+                expectCoefficient = false
+                continue
+            }
+
+            parts.append("<mo>\(escapeXML(String(ch)))</mo>")
+            i += 1
+            if i == before { i += 1 }
+        }
+
+        let joined = parts.joined()
+        return joined.isEmpty ? "<mrow></mrow>" : "<mrow>\(joined)</mrow>"
+    }
+
+    private struct SIUnitToken {
+        var text: String
+        var power: String?
+    }
+
+    private struct ParsedSIUnit {
+        var numerator: [SIUnitToken]
+        var denominator: [SIUnitToken]
+    }
+
+    /// Parses an `siunitx` unit specification (macro-based like `\kilo\joule\per\mol` or literal like `g/mol`)
+    /// into structured numerator & denominator unit tokens.
+    private static func parseSIUnit(_ rawUnit: String) -> ParsedSIUnit {
+        let trimmed = rawUnit.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ParsedSIUnit(numerator: [], denominator: []) }
+        let chars = Array(trimmed)
+        let n = chars.count
+
+        var numerator: [SIUnitToken] = []
+        var denominator: [SIUnitToken] = []
+        var inDenominator = false
+        var pendingPrefix = ""
+        var pendingPower: String? = nil
+
+        func appendUnit(_ symbol: String) {
+            let full = pendingPrefix + symbol
+            pendingPrefix = ""
+            let tok = SIUnitToken(text: full, power: pendingPower)
+            pendingPower = nil
+            if inDenominator {
+                denominator.append(tok)
+            } else {
+                numerator.append(tok)
+            }
+        }
+
+        func attachPowerToLast(_ pow: String) {
+            if inDenominator {
+                if !denominator.isEmpty {
+                    denominator[denominator.count - 1].power = pow
+                    return
+                }
+            } else if !numerator.isEmpty {
+                numerator[numerator.count - 1].power = pow
+                return
+            }
+            pendingPower = pow
+        }
+
+        var i = 0
+        while i < n {
+            let before = i
+            let ch = chars[i]
+            if ch.isWhitespace || ch == "." || ch == "*" || ch == "·" || ch == "~" {
+                i += 1
+                continue
+            }
+            if ch == "/" {
+                inDenominator = true
+                i += 1
+                continue
+            }
+            if ch == "^" {
+                i += 1
+                if i < n {
+                    if let grp = readBalancedBraceGroup(in: chars, from: i) {
+                        attachPowerToLast(grp.content.trimmingCharacters(in: .whitespaces))
+                        i = grp.nextIndex
+                    } else {
+                        var pStr = ""
+                        if chars[i] == "-" || chars[i] == "+" {
+                            pStr.append(chars[i]); i += 1
+                        }
+                        while i < n && chars[i].isNumber {
+                            pStr.append(chars[i]); i += 1
+                        }
+                        if pStr.isEmpty && i < n {
+                            pStr.append(chars[i]); i += 1
+                        }
+                        if !pStr.isEmpty { attachPowerToLast(pStr) }
+                    }
+                }
+                continue
+            }
+            if ch == "\\" {
+                i += 1
+                guard i < n else { break }
+                if chars[i].isLetter {
+                    var cmd = ""
+                    while i < n && chars[i].isLetter {
+                        cmd.append(chars[i]); i += 1
+                    }
+                    if cmd == "per" {
+                        inDenominator = true
+                    } else if cmd == "squared" {
+                        attachPowerToLast("2")
+                    } else if cmd == "cubed" {
+                        attachPowerToLast("3")
+                    } else if cmd == "tothe" {
+                        var k = i
+                        while k < n && chars[k].isWhitespace { k += 1 }
+                        if let grp = readBalancedBraceGroup(in: chars, from: k) {
+                            attachPowerToLast(grp.content.trimmingCharacters(in: .whitespaces))
+                            i = grp.nextIndex
+                        }
+                    } else if cmd == "raiseto" {
+                        var k = i
+                        while k < n && chars[k].isWhitespace { k += 1 }
+                        if let grp = readBalancedBraceGroup(in: chars, from: k) {
+                            pendingPower = grp.content.trimmingCharacters(in: .whitespaces)
+                            i = grp.nextIndex
+                        }
+                    } else if cmd == "cdot" || cmd == "times" {
+                        continue
+                    } else if let prefix = siPrefixes[cmd] {
+                        pendingPrefix += prefix
+                    } else if let unit = siUnitSymbols[cmd] {
+                        appendUnit(unit)
+                    } else if let greek = Parser.greekLetters[cmd] {
+                        appendUnit(greek)
+                    } else {
+                        appendUnit(cmd)
+                    }
+                } else {
+                    let esc = chars[i]; i += 1
+                    if esc == "%" { appendUnit("%") }
+                }
+                continue
+            }
+            if ch.isLetter || ch == "°" || ch == "%" || ch == "μ" || ch == "Ω" || ch == "Å" {
+                var text = ""
+                while i < n && (chars[i].isLetter || chars[i] == "°" || chars[i] == "%" || chars[i] == "μ" || chars[i] == "Ω" || chars[i] == "Å") {
+                    text.append(chars[i]); i += 1
+                }
+                appendUnit(text)
+                continue
+            }
+            if ch == "(" || ch == ")" {
+                i += 1
+                continue
+            }
+            if ch.isNumber {
+                var num = ""
+                while i < n && chars[i].isNumber {
+                    num.append(chars[i]); i += 1
+                }
+                appendUnit(num)
+                continue
+            }
+            i += 1
+            if i == before { i += 1 }
+        }
+
+        if !pendingPrefix.isEmpty {
+            appendUnit("")
+        }
+        return ParsedSIUnit(numerator: numerator, denominator: denominator)
+    }
+
+    private static func formatPowerMathML(_ rawPower: String) -> String {
+        let p = rawPower.trimmingCharacters(in: .whitespaces)
+        guard !p.isEmpty else { return "<mrow></mrow>" }
+        if p.hasPrefix("-") {
+            let rest = String(p.dropFirst())
+            if !rest.isEmpty && rest.allSatisfy({ $0.isNumber }) {
+                return "<mrow><mo>−</mo><mn>\(escapeXML(rest))</mn></mrow>"
+            }
+        }
+        if p.allSatisfy({ $0.isNumber }) {
+            return "<mn>\(escapeXML(p))</mn>"
+        }
+        var parser = Parser(tokens: tokenize(p), displayMode: false)
+        let inner = parser.parseSequence(stopAt: [])
+        return inner.isEmpty ? "<mn>\(escapeXML(p))</mn>" : "<mrow>\(inner)</mrow>"
+    }
+
+    private static func compileSIUnitMathML(_ rawUnit: String) -> String {
+        let parsed = parseSIUnit(rawUnit)
+        func renderToken(_ tok: SIUnitToken, negatePower: Bool = false) -> String {
+            let base = #"<mi mathvariant="normal">\#(escapeXML(tok.text))</mi>"#
+            if negatePower {
+                let negated: String = {
+                    guard let existing = tok.power, !existing.isEmpty else { return "-1" }
+                    return existing.hasPrefix("-") ? String(existing.dropFirst()) : "-\(existing)"
+                }()
+                return "<msup>\(base)\(formatPowerMathML(negated))</msup>"
+            }
+            guard let pow = tok.power, !pow.isEmpty else { return base }
+            return "<msup>\(base)\(formatPowerMathML(pow))</msup>"
+        }
+
+        var parts: [String] = []
+        if !parsed.numerator.isEmpty {
+            parts.append(parsed.numerator.map { renderToken($0) }.joined(separator: "<mo>·</mo>"))
+            if !parsed.denominator.isEmpty {
+                parts.append("<mo>/</mo>")
+                if parsed.denominator.count == 1 {
+                    parts.append(renderToken(parsed.denominator[0]))
+                } else {
+                    let denom = parsed.denominator.map { renderToken($0) }.joined(separator: "<mo>·</mo>")
+                    parts.append(#"<mo stretchy="false">(</mo>\#(denom)<mo stretchy="false">)</mo>"#)
+                }
+            }
+        } else if !parsed.denominator.isEmpty {
+            parts.append(parsed.denominator.map { renderToken($0, negatePower: true) }.joined(separator: "<mo>·</mo>"))
+        } else {
+            let clean = rawUnit.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                parts.append(#"<mi mathvariant="normal">\#(escapeXML(clean))</mi>"#)
+            }
+        }
+        let joined = parts.joined()
+        return joined.isEmpty ? "<mrow></mrow>" : "<mrow>\(joined)</mrow>"
+    }
+
+    private static func parseScientificNumber(_ raw: String) -> (negative: Bool, mantissa: String, expNegative: Bool, exponent: String)? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        let chars = Array(s)
+        var i = 0
+        var negative = false
+        if chars[i] == "-" || chars[i] == "−" {
+            negative = true; i += 1
+        } else if chars[i] == "+" {
+            i += 1
+        }
+        var mantissa = ""
+        var seenDot = false
+        while i < chars.count {
+            if chars[i].isNumber {
+                mantissa.append(chars[i]); i += 1
+            } else if chars[i] == "." && !seenDot {
+                seenDot = true; mantissa.append(chars[i]); i += 1
+            } else {
+                break
+            }
+        }
+        guard !mantissa.isEmpty, i < chars.count, (chars[i] == "e" || chars[i] == "E") else { return nil }
+        i += 1
+        guard i < chars.count else { return nil }
+        var expNeg = false
+        if chars[i] == "-" || chars[i] == "−" {
+            expNeg = true; i += 1
+        } else if chars[i] == "+" {
+            i += 1
+        }
+        var expDigits = ""
+        while i < chars.count && chars[i].isNumber {
+            expDigits.append(chars[i]); i += 1
+        }
+        guard !expDigits.isEmpty, i == chars.count else { return nil }
+        return (negative, mantissa, expNeg, expDigits)
+    }
+
+    private static func compileSIValueMathML(_ rawValue: String) -> String {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let sci = parseScientificNumber(trimmed) {
+            let signML = sci.negative ? #"<mo form="prefix" lspace="0em" rspace="0.08em">−</mo>"# : ""
+            let expML = sci.expNegative
+                ? "<mrow><mo>−</mo><mn>\(escapeXML(sci.exponent))</mn></mrow>"
+                : "<mn>\(escapeXML(sci.exponent))</mn>"
+            return "\(signML)<mn>\(escapeXML(sci.mantissa))</mn><mo>×</mo><msup><mn>10</mn>\(expML)</msup>"
+        }
+        // Plain signed decimal number
+        var body = trimmed
+        var negative = false
+        if body.hasPrefix("-") || body.hasPrefix("−") {
+            negative = true
+            body = String(body.dropFirst()).trimmingCharacters(in: .whitespaces)
+        } else if body.hasPrefix("+") {
+            body = String(body.dropFirst()).trimmingCharacters(in: .whitespaces)
+        }
+        if !body.isEmpty && body.allSatisfy({ $0.isNumber || $0 == "." || $0 == "," }) {
+            let signML = negative ? #"<mo form="prefix" lspace="0em" rspace="0.08em">−</mo>"# : ""
+            return "\(signML)<mn>\(escapeXML(body))</mn>"
+        }
+        var p = Parser(tokens: tokenize(trimmed), displayMode: false)
+        return p.parseSequence(stopAt: [])
+    }
+
+    private static func compileSIQuantityMathML(value: String, unit: String) -> String {
+        let valML = compileSIValueMathML(value)
+        let unitML = compileSIUnitMathML(unit)
+        let hasUnit = !unit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if valML.isEmpty { return unitML }
+        if !hasUnit { return "<mrow>\(valML)</mrow>" }
+        return #"<mrow>\#(valML)<mspace width="0.18em" />\#(unitML)</mrow>"#
+    }
+
+    private static func formatSIUnitUnicode(_ rawUnit: String) -> String {
+        let parsed = parseSIUnit(rawUnit)
+        func fmt(_ tok: SIUnitToken, negatePower: Bool = false) -> String {
+            if negatePower {
+                let negated: String = {
+                    guard let existing = tok.power, !existing.isEmpty else { return "-1" }
+                    return existing.hasPrefix("-") ? String(existing.dropFirst()) : "-\(existing)"
+                }()
+                return tok.text + mapToUnicodeScript(negated, superscript: true)
+            }
+            guard let pow = tok.power, !pow.isEmpty else { return tok.text }
+            return tok.text + mapToUnicodeScript(pow, superscript: true)
+        }
+        if !parsed.numerator.isEmpty {
+            let num = parsed.numerator.map { fmt($0) }.joined(separator: "·")
+            if parsed.denominator.isEmpty { return num }
+            if parsed.denominator.count == 1 {
+                return "\(num)/\(fmt(parsed.denominator[0]))"
+            }
+            let den = parsed.denominator.map { fmt($0) }.joined(separator: "·")
+            return "\(num)/(\(den))"
+        }
+        if !parsed.denominator.isEmpty {
+            return parsed.denominator.map { fmt($0, negatePower: true) }.joined(separator: "·")
+        }
+        return rawUnit.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func formatSIValueUnicode(_ rawValue: String) -> String {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let sci = parseScientificNumber(trimmed) {
+            let sign = sci.negative ? "−" : ""
+            let expSign = sci.expNegative ? "⁻" : ""
+            return "\(sign)\(sci.mantissa) × 10\(expSign)\(mapToUnicodeScript(sci.exponent, superscript: true))"
+        }
+        if trimmed.hasPrefix("-") {
+            return "−" + trimmed.dropFirst()
+        }
+        return trimmed
+    }
+
+    private static func formatSIQuantityUnicode(value: String, unit: String) -> String {
+        let val = formatSIValueUnicode(value)
+        let u = formatSIUnitUnicode(unit)
+        if val.isEmpty { return u }
+        if u.isEmpty { return val }
+        return "\(val) \(u)"
+    }
+
+    /// Formats a `\ce{...}` body into compact Unicode chemistry notation (e.g. `2H₂(g) + O₂(g) → 2H₂O(l)`).
+    private static func formatChemistryUnicode(_ raw: String, depth: Int = 0) -> String {
+        guard depth < 12 else { return raw }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let chars = Array(trimmed)
+        let n = chars.count
+
+        func matches(_ lit: String, at idx: Int) -> Bool {
+            let litChars = Array(lit)
+            guard idx + litChars.count <= n else { return false }
+            for k in 0..<litChars.count where chars[idx + k] != litChars[k] { return false }
+            return true
+        }
+
+        func matchPhase(at idx: Int) -> (label: String, nextIndex: Int)? {
+            guard idx < n, chars[idx] == "(" else { return nil }
+            for phase in chemPhaseOrder {
+                let pat = "(\(phase))"
+                if matches(pat, at: idx) {
+                    let after = idx + pat.count
+                    if after < n && chars[after].isNumber { return nil }
+                    return (phase, after)
+                }
+            }
+            return nil
+        }
+
+        func findClose(_ open: Character, _ close: Character, from start: Int) -> Int? {
+            var level = 0
+            var j = start
+            while j < n {
+                if chars[j] == open { level += 1 }
+                else if chars[j] == close {
+                    level -= 1
+                    if level == 0 { return j }
+                }
+                j += 1
+            }
+            return nil
+        }
+
+        func readSupOrSubUnicode(superscript: Bool, index i: inout Int) -> String {
+            guard i < n else { return "" }
+            if let grp = readBalancedBraceGroup(in: chars, from: i) {
+                i = grp.nextIndex
+                return mapToUnicodeScript(grp.content.trimmingCharacters(in: .whitespaces), superscript: superscript)
+            }
+            var tok = ""
+            if superscript {
+                if chars[i].isNumber {
+                    while i < n && chars[i].isNumber { tok.append(chars[i]); i += 1 }
+                    if i < n && (chars[i] == "+" || chars[i] == "-") { tok.append(chars[i]); i += 1 }
+                } else if chars[i] == "+" || chars[i] == "-" {
+                    tok.append(chars[i]); i += 1
+                    while i < n && chars[i].isNumber { tok.append(chars[i]); i += 1 }
+                } else {
+                    tok.append(chars[i]); i += 1
+                }
+            } else {
+                if chars[i].isNumber {
+                    while i < n && chars[i].isNumber { tok.append(chars[i]); i += 1 }
+                } else {
+                    tok.append(chars[i]); i += 1
+                }
+            }
+            return mapToUnicodeScript(tok, superscript: superscript)
+        }
+
+        func attachUnicodeScripts(index i: inout Int) -> String {
+            var sub = ""
+            var sup = ""
+            for _ in 0..<2 {
+                if i >= n { break }
+                if sub.isEmpty && chars[i].isNumber {
+                    var digits = ""
+                    while i < n && chars[i].isNumber { digits.append(chars[i]); i += 1 }
+                    sub = mapToUnicodeScript(digits, superscript: false)
+                    continue
+                }
+                if sub.isEmpty && chars[i] == "_" {
+                    i += 1
+                    sub = readSupOrSubUnicode(superscript: false, index: &i)
+                    continue
+                }
+                if sup.isEmpty && chars[i] == "^" {
+                    i += 1
+                    sup = readSupOrSubUnicode(superscript: true, index: &i)
+                    continue
+                }
+                if sup.isEmpty && (chars[i] == "+" || chars[i] == "-") {
+                    if chars[i] == "-" && i + 1 < n && chars[i + 1] == ">" { break }
+                    let nextIdx = i + 1
+                    let isEnd = nextIdx >= n
+                        || chars[nextIdx].isWhitespace
+                        || chars[nextIdx] == ")" || chars[nextIdx] == "]" || chars[nextIdx] == ","
+                        || matchPhase(at: nextIdx) != nil
+                        || matches("->", at: nextIdx) || matches("<-", at: nextIdx) || matches("<=>", at: nextIdx)
+                    if isEnd {
+                        sup = chars[i] == "-" ? "⁻" : "⁺"
+                        i += 1
+                        continue
+                    }
+                }
+                break
+            }
+            return sub + sup
+        }
+
+        var out = ""
+        var i = 0
+        var expectCoeff = true
+
+        while i < n {
+            let before = i
+            let ch = chars[i]
+            if ch.isWhitespace {
+                while i < n && chars[i].isWhitespace { i += 1 }
+                if !out.isEmpty && !out.hasSuffix(" ") { out += " " }
+                continue
+            }
+            if matches("<=>>", at: i) || matches("<<=>", at: i) {
+                out = out.trimmingCharacters(in: .whitespaces) + " ⇌ "
+                i += 4; expectCoeff = true; continue
+            }
+            if matches("<=>", at: i) {
+                out = out.trimmingCharacters(in: .whitespaces) + " ⇌ "
+                i += 3; expectCoeff = true; continue
+            }
+            if matches("<->", at: i) {
+                out = out.trimmingCharacters(in: .whitespaces) + " ↔ "
+                i += 3; expectCoeff = true; continue
+            }
+            if matches("->", at: i) {
+                out = out.trimmingCharacters(in: .whitespaces) + " → "
+                i += 2; expectCoeff = true; continue
+            }
+            if matches("<-", at: i) {
+                out = out.trimmingCharacters(in: .whitespaces) + " ← "
+                i += 2; expectCoeff = true; continue
+            }
+            if ch == "^" || ch == "_" {
+                let isSup = ch == "^"
+                i += 1
+                out += readSupOrSubUnicode(superscript: isSup, index: &i)
+                expectCoeff = false
+                continue
+            }
+            if ch == "*" || ch == "·" || (ch == "." && !expectCoeff) {
+                out += "·"
+                i += 1; expectCoeff = true; continue
+            }
+            if expectCoeff && ch.isNumber {
+                while i < n && (chars[i].isNumber || chars[i] == "." || chars[i] == "/") {
+                    out.append(chars[i]); i += 1
+                }
+                expectCoeff = false; continue
+            }
+            if let phase = matchPhase(at: i) {
+                out += "(\(phase.label))"
+                i = phase.nextIndex; expectCoeff = false; continue
+            }
+            if ch == "(" || ch == "[" {
+                let closeCh: Character = ch == "(" ? ")" : "]"
+                if let closeIdx = findClose(ch, closeCh, from: i) {
+                    let inner = String(chars[(i + 1)..<closeIdx])
+                    out += "\(ch)\(formatChemistryUnicode(inner, depth: depth + 1))\(closeCh)"
+                    i = closeIdx + 1
+                    out += attachUnicodeScripts(index: &i)
+                    expectCoeff = false; continue
+                }
+            }
+            if ch.isUppercase {
+                out.append(ch); i += 1
+                if i < n && chars[i].isLowercase { out.append(chars[i]); i += 1 }
+                out += attachUnicodeScripts(index: &i)
+                expectCoeff = false; continue
+            }
+            if (ch == "e" || ch == "p" || ch == "n"),
+               i + 1 < n,
+               (chars[i + 1] == "^" || chars[i + 1] == "+" || chars[i + 1] == "-") {
+                out.append(ch); i += 1
+                out += attachUnicodeScripts(index: &i)
+                expectCoeff = false; continue
+            }
+            if ch == "+" {
+                out = out.trimmingCharacters(in: .whitespaces) + " + "
+                i += 1; expectCoeff = true; continue
+            }
+            if ch == "#" {
+                out += "≡"; i += 1; expectCoeff = false; continue
+            }
+            if ch == "\\" {
+                i += 1
+                var cmd = ""
+                while i < n && chars[i].isLetter { cmd.append(chars[i]); i += 1 }
+                if let sym = Parser.greekLetters[cmd] ?? Parser.operatorSymbols[cmd] {
+                    out += sym
+                } else {
+                    out += cmd
+                }
+                expectCoeff = false; continue
+            }
+            out.append(ch)
+            i += 1
+            if i == before { i += 1 }
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func expandChemAndSIMacrosToUnicode(_ input: String) -> String {
+        let chars = Array(input)
+        let n = chars.count
+        var out = ""
+        var i = 0
+
+        func skipSpaces(_ idx: inout Int) {
+            while idx < n && chars[idx].isWhitespace { idx += 1 }
+        }
+
+        while i < n {
+            if chars[i] == "\\" && i + 1 < n && chars[i + 1].isLetter {
+                var j = i + 1
+                var cmd = ""
+                while j < n && chars[j].isLetter {
+                    cmd.append(chars[j]); j += 1
+                }
+                if cmd == "ce" {
+                    var k = j; skipSpaces(&k)
+                    if let grp = readBalancedBraceGroup(in: chars, from: k) {
+                        out += formatChemistryUnicode(grp.content)
+                        i = grp.nextIndex
+                        continue
+                    }
+                } else if cmd == "qty" || cmd == "SI" {
+                    var k = j; skipSpaces(&k)
+                    if let first = readBalancedBraceGroup(in: chars, from: k) {
+                        var k2 = first.nextIndex; skipSpaces(&k2)
+                        if let second = readBalancedBraceGroup(in: chars, from: k2) {
+                            out += formatSIQuantityUnicode(value: first.content, unit: second.content)
+                            i = second.nextIndex
+                            continue
+                        }
+                    }
+                } else if cmd == "si" {
+                    var k = j; skipSpaces(&k)
+                    if let grp = readBalancedBraceGroup(in: chars, from: k) {
+                        out += formatSIUnitUnicode(grp.content)
+                        i = grp.nextIndex
+                        continue
+                    }
+                } else if cmd == "xrightarrow" || cmd == "xleftarrow" || cmd == "xrightleftharpoons" {
+                    let arrow: String = {
+                        switch cmd {
+                        case "xleftarrow": return "←"
+                        case "xrightleftharpoons": return "⇌"
+                        default: return "→"
+                        }
+                    }()
+                    var k = j; skipSpaces(&k)
+                    if k < n && chars[k] == "[" {
+                        var bDepth = 0
+                        while k < n {
+                            if chars[k] == "[" { bDepth += 1 }
+                            else if chars[k] == "]" {
+                                bDepth -= 1
+                                if bDepth == 0 { k += 1; break }
+                            }
+                            k += 1
+                        }
+                        skipSpaces(&k)
+                    }
+                    if let above = readBalancedBraceGroup(in: chars, from: k) {
+                        let label = unicodeMath(for: above.content)
+                        out += label.isEmpty ? " \(arrow) " : " \(arrow)(\(label)) "
+                        i = above.nextIndex
+                        continue
+                    }
+                }
+            }
+            out.append(chars[i])
+            i += 1
+        }
+        return out
+    }
+
+    private static func expandChemAndSIMacrosToAccessible(_ input: String) -> String {
+        let chars = Array(input)
+        let n = chars.count
+        var out = ""
+        var i = 0
+
+        func skipSpaces(_ idx: inout Int) {
+            while idx < n && chars[idx].isWhitespace { idx += 1 }
+        }
+
+        while i < n {
+            if chars[i] == "\\" && i + 1 < n && chars[i + 1].isLetter {
+                var j = i + 1
+                var cmd = ""
+                while j < n && chars[j].isLetter {
+                    cmd.append(chars[j]); j += 1
+                }
+                if cmd == "ce" {
+                    var k = j; skipSpaces(&k)
+                    if let grp = readBalancedBraceGroup(in: chars, from: k) {
+                        let spoken = grp.content
+                            .replacingOccurrences(of: "<=>", with: " in equilibrium with ")
+                            .replacingOccurrences(of: "<->", with: " resonates with ")
+                            .replacingOccurrences(of: "->", with: " yields ")
+                            .replacingOccurrences(of: "<-", with: " from ")
+                            .replacingOccurrences(of: " + ", with: " plus ")
+                        out += " \(spoken) "
+                        i = grp.nextIndex
+                        continue
+                    }
+                } else if cmd == "qty" || cmd == "SI" {
+                    var k = j; skipSpaces(&k)
+                    if let first = readBalancedBraceGroup(in: chars, from: k) {
+                        var k2 = first.nextIndex; skipSpaces(&k2)
+                        if let second = readBalancedBraceGroup(in: chars, from: k2) {
+                            out += " \(formatSIQuantityUnicode(value: first.content, unit: second.content)) "
+                            i = second.nextIndex
+                            continue
+                        }
+                    }
+                } else if cmd == "si" {
+                    var k = j; skipSpaces(&k)
+                    if let grp = readBalancedBraceGroup(in: chars, from: k) {
+                        out += " \(formatSIUnitUnicode(grp.content)) "
+                        i = grp.nextIndex
+                        continue
+                    }
+                }
+            }
+            out.append(chars[i])
+            i += 1
+        }
+        return out
     }
 
     // MARK: - XML / MathML Sanitization Helpers

@@ -383,6 +383,7 @@ final class LiveCompanionEngine {
     var onSessionSaved: (@MainActor (MeekerSession) -> Void)?
     var onSessionSaveFailed: (@MainActor () -> Void)?
     var onDeviceToolRequest: (@MainActor (String, [String: Any]) async -> [String: Any])?
+    var onCheckoffProgress: (@MainActor (LiveCheckoffSession) -> Void)?
 
     private static let reconnectBackoffMs: [Int] = [600, 1_400, 3_000, 5_500]
     private static let maxInFlightAudioSends = 8
@@ -446,6 +447,8 @@ final class LiveCompanionEngine {
         deviceReminderLists: [[String: Any]] = [],
         defaultReminderListName: String? = nil,
         tutorialContext: LiveTutorialContext? = nil,
+        tutorialDrillMode: TutorialDrillMode? = nil,
+        tutorialProtocolStandard: String? = nil,
         preserveTurns: Bool = false
     ) async {
         // Always tear down any prior stale/wedged connection cleanly before starting fresh.
@@ -514,6 +517,21 @@ final class LiveCompanionEngine {
             }
             if let pid = tutorialContext.problemId, !pid.isEmpty {
                 tutObj["problemId"] = pid
+            }
+            if let tutorialDrillMode {
+                tutObj["drillMode"] = tutorialDrillMode.rawValue
+            }
+            if let std = tutorialProtocolStandard?.trimmingCharacters(in: .whitespacesAndNewlines), !std.isEmpty {
+                tutObj["protocolStandard"] = std
+            }
+            startPayload["tutorialContext"] = tutObj
+        } else if tutorialDrillMode == .scenarioCheckoff || (tutorialProtocolStandard?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) {
+            var tutObj: [String: Any] = [:]
+            if let tutorialDrillMode {
+                tutObj["drillMode"] = tutorialDrillMode.rawValue
+            }
+            if let std = tutorialProtocolStandard?.trimmingCharacters(in: .whitespacesAndNewlines), !std.isEmpty {
+                tutObj["protocolStandard"] = std
             }
             startPayload["tutorialContext"] = tutObj
         }
@@ -1687,6 +1705,13 @@ final class LiveCompanionEngine {
                 )
             }
 
+        case "checkoff_progress":
+            if let sessionObj = obj["session"],
+               let sessionData = try? JSONSerialization.data(withJSONObject: sessionObj),
+               let decoded = try? JSONDecoder().decode(LiveCheckoffSession.self, from: sessionData) {
+                onCheckoffProgress?(decoded)
+            }
+
         case "action_upsert":
             if let itemObj = obj["item"],
                let itemData = try? JSONSerialization.data(withJSONObject: itemObj),
@@ -1828,6 +1853,9 @@ final class LiveCompanionEngine {
         case "refine_google_sheet": return "Updating Google Sheet in place..."
         case "refine_white_paper": return "Refining White Paper..."
         case "create_tutorial": return "Building Tutorial Guide..."
+        case "create_study_deck": return "Building Study Deck..."
+        case "start_scenario_drill": return "Starting practical checkoff..."
+        case "score_checkoff_step": return "Scoring checkoff step..."
         case "update_tutorial_mastery": return "Saving problem mastery..."
         case "focus_tutorial_problem": return "Switching active problem..."
         case "list_apple_reminders": return "Reading Apple Reminders..."
