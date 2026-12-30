@@ -2576,22 +2576,12 @@ struct ProjectWorkspaceSheet: View {
         guard let appModel else { return }
         let targetItem = liveItem
         Task {
-            switch artifact.kind {
-            case .video:
-                await appModel.deleteVideoVariant(
-                    for: targetItem,
-                    reportId: artifact.reportId,
-                    variantId: artifact.variantId
-                )
-            case .infographic:
-                await appModel.deleteInfographicVariant(
-                    for: targetItem,
-                    reportId: artifact.reportId,
-                    variantId: artifact.variantId
-                )
-            default:
-                break
-            }
+            await appModel.deleteArtifact(
+                for: targetItem,
+                reportId: artifact.reportId,
+                kind: artifact.kind,
+                variantId: artifact.variantId
+            )
         }
     }
 
@@ -2818,7 +2808,7 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                     .presentationDetents([.medium, .large])
             }
             .confirmationDialog(
-                "Delete this version?",
+                "Delete \(pendingDeleteArtifact?.kind.displayName ?? "artifact")?",
                 isPresented: Binding(
                     get: { pendingDeleteArtifact != nil },
                     set: { if !$0 { pendingDeleteArtifact = nil } }
@@ -2834,7 +2824,7 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                     pendingDeleteArtifact = nil
                 }
             } message: {
-                Text("Only this version will be removed. Your other versions will stay in Artifacts.")
+                Text("This permanently removes this artifact from your project. Other artifacts in this project will stay.")
             }
     }
 }
@@ -4111,9 +4101,7 @@ private struct WorkspaceArtifactsTabView: View {
                                     onTap: { onOpenArtifact(artifact) },
                                     onCreateAnother: { onCreateArtifact(artifact.kind) },
                                     onRefineVideo: artifact.kind == .video ? { onRefineVideo(artifact) } : nil,
-                                    onDeleteVariant: (artifact.kind == .video || artifact.kind == .infographic)
-                                        ? { onDeleteArtifact(artifact) }
-                                        : nil
+                                    onDeleteVariant: { onDeleteArtifact(artifact) }
                                 )
                             }
                         }
@@ -4131,9 +4119,7 @@ private struct WorkspaceArtifactsTabView: View {
                                     onTap: { onOpenArtifact(artifact) },
                                     onCreateAnother: { onCreateArtifact(artifact.kind) },
                                     onRefineVideo: artifact.kind == .video ? { onRefineVideo(artifact) } : nil,
-                                    onDeleteVariant: (artifact.kind == .video || artifact.kind == .infographic)
-                                        ? { onDeleteArtifact(artifact) }
-                                        : nil
+                                    onDeleteVariant: { onDeleteArtifact(artifact) }
                                 )
                             }
                         }
@@ -4880,7 +4866,7 @@ private struct StudioArtifactListRow: View {
         if let onDeleteVariant {
             Divider()
             Button(role: .destructive, action: onDeleteVariant) {
-                Label("Delete version", systemImage: "trash")
+                Label("Delete \(artifact.kind.displayName)", systemImage: "trash")
             }
         }
     }
@@ -4961,7 +4947,7 @@ private struct StudioArtifactGridCard: View {
             if let onDeleteVariant {
                 Divider()
                 Button(role: .destructive, action: onDeleteVariant) {
-                    Label("Delete version", systemImage: "trash")
+                    Label("Delete \(artifact.kind.displayName)", systemImage: "trash")
                 }
             }
     }

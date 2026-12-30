@@ -99,6 +99,10 @@ import {
   cleanupSessionLinkedActions,
 } from "./services/live-companion";
 import {
+  deleteReportArtifact,
+  normalizeDeletableArtifactKind,
+} from "./services/artifact-delete";
+import {
   MAX_TTS_INPUT_CHARS,
   TTS_MODEL,
   synthesizeSpeechWav,
@@ -2734,6 +2738,31 @@ api.delete("/research/reports/:reportId/video/variants/:variantId", asyncHandler
   } catch (error: any) {
     const msg = String(error?.message || "Could not delete video variant");
     const status = /not found/i.test(msg) ? 404 : 500;
+    res.status(status).json({ error: msg });
+  }
+}));
+
+api.delete("/research/reports/:reportId/artifacts/:kind/:variantId", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const kind = normalizeDeletableArtifactKind(req.params.kind);
+  const variantId = safeSeg(req.params.variantId, "");
+  if (!kind) {
+    res.status(400).json({ error: `Unsupported artifact kind: ${String(req.params.kind || "")}` });
+    return;
+  }
+  try {
+    const report = await deleteReportArtifact({
+      store,
+      userId,
+      reportId,
+      kind,
+      variantId: variantId || undefined,
+    });
+    res.status(200).json({ ok: true, report });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not delete artifact");
+    const status = /not found/i.test(msg) ? 404 : /required|invalid/i.test(msg) ? 400 : 500;
     res.status(status).json({ error: msg });
   }
 }));
