@@ -183,4 +183,49 @@ struct ParallaxStoryWebPolicyTests {
         #expect(indexValues.isExcludedFromBackup == true)
         #expect(layerValues.isExcludedFromBackup == true)
     }
+
+    @Test("Tutorial cache isolates each variant and extension in its own directory for WebView read-access scoping")
+    func tutorialFilesAreIsolatedPerVariantAndExtension() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("meeker-tut-iso-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let cache = ParallaxStoryCache(rootDirectory: root, maxDiskBytes: 10 * 1024 * 1024)
+        let htmlA = try cache.writeTutorialFile(
+            reportId: "rep-a",
+            variantId: "var-1",
+            ext: "html",
+            data: Data("<html><body>A</body></html>".utf8)
+        )
+        let pdfA = try cache.writeTutorialFile(
+            reportId: "rep-a",
+            variantId: "var-1",
+            ext: "pdf",
+            data: Data("%PDF-1.7".utf8)
+        )
+        let htmlB = try cache.writeTutorialFile(
+            reportId: "rep-b",
+            variantId: "var-2",
+            ext: "html",
+            data: Data("<html><body>B</body></html>".utf8)
+        )
+
+        let dirA = htmlA.deletingLastPathComponent().standardizedFileURL
+        let dirPdfA = pdfA.deletingLastPathComponent().standardizedFileURL
+        let dirB = htmlB.deletingLastPathComponent().standardizedFileURL
+
+        #expect(dirA != cache.tutorialsRootDirectory.standardizedFileURL)
+        #expect(dirA != dirPdfA, "HTML and PDF sharing report/variant IDs must still live in separate directories")
+        #expect(dirA != dirB, "Tutorials from different reports must not share a parent directory")
+        #expect(ParallaxStoryWebPolicy.isAllowedFileNavigation(url: htmlA, bundleRoot: dirA))
+        #expect(!ParallaxStoryWebPolicy.isAllowedFileNavigation(url: pdfA, bundleRoot: dirA))
+        #expect(!ParallaxStoryWebPolicy.isAllowedFileNavigation(url: htmlB, bundleRoot: dirA))
+        #expect(cache.cachedTutorialFileURL(reportId: "rep-a", variantId: "var-1", ext: "html") == htmlA)
+
+        let htmlValues = try htmlA.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        #expect(htmlValues.isExcludedFromBackup == true)
+
+        cache.clearAll()
+        #expect(cache.cachedTutorialFileURL(reportId: "rep-a", variantId: "var-1", ext: "html") == nil)
+    }
 }
