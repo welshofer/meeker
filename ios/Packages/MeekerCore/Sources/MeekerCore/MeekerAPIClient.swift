@@ -1450,6 +1450,27 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: Res.self).report
     }
 
+    /// Deletes any peer artifact variant (tutorial, study deck, white paper, parallax story, slides,
+    /// Google Doc, Google Sheet, audio, video, or infographic) and returns the updated `WhitePaperReport`.
+    public func deleteArtifact(
+        reportId: String,
+        kind: PeerArtifactKind,
+        variantId: String
+    ) async throws -> WhitePaperReport {
+        struct Res: Decodable {
+            let ok: Bool?
+            let report: WhitePaperReport
+        }
+        let cleanVariant = variantId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedVariant = cleanVariant.isEmpty ? "primary" : cleanVariant
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/artifacts/\(encodePathSegment(kind.rawValue))/\(encodePathSegment(resolvedVariant))",
+            method: "DELETE",
+            timeout: 30
+        )
+        return try await perform(req, as: Res.self).report
+    }
+
     private func performDataGetWithResponse(
         _ req: URLRequest,
         defaultErrorMessage: String

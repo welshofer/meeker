@@ -8023,6 +8023,107 @@ final class MeekerAppModel {
         }
     }
 
+    func deleteArtifact(
+        for item: ActionItem,
+        reportId: String,
+        kind: PeerArtifactKind,
+        variantId: String
+    ) async {
+        switch kind {
+        case .video:
+            await deleteVideoVariant(for: item, reportId: reportId, variantId: variantId)
+            return
+        case .infographic:
+            await deleteInfographicVariant(for: item, reportId: reportId, variantId: variantId)
+            return
+        default:
+            break
+        }
+
+        await ensureFirebaseAuthSession()
+        do {
+            let updated = try await performAuthedCloudCall {
+                try await self.api.deleteArtifact(reportId: reportId, kind: kind, variantId: variantId)
+            }
+
+            if kind == .audio {
+                let audioPlayerId = "full-audio-\(reportId)"
+                if AudioBriefPlayer.shared.activeItemId == audioPlayerId {
+                    AudioBriefPlayer.shared.stop()
+                }
+            }
+
+            whitePaperReports[reportId] = updated
+            wpCache.saveReport(updated)
+
+            if var linked = actionItems.first(where: { $0.id == item.id }),
+               linked.status != .dismissed, linked.status != .undone {
+                let isStandaloneBrief = reportId.hasPrefix("wp_tut_")
+                    || reportId.hasPrefix("wp_deck_")
+                    || reportId.hasPrefix("wp_ps_")
+                    || reportId.hasPrefix("wp_vid_")
+                    || reportId.hasPrefix("wp_info_")
+                    || reportId.hasPrefix("wp_slides_")
+                    || reportId.hasPrefix("wp_sheet_")
+                linked.applyArtifactMetadata(from: updated, isStandaloneBrief: isStandaloneBrief)
+                switch kind {
+                case .tutorial:
+                    let count = updated.tutorialVariants?.count ?? 0
+                    linked.tutorialCount = count == 0 ? nil : count
+                    linked.tutorialStatus = updated.tutorialStatus
+                    linked.tutorialProgress = updated.tutorialProgress
+                    linked.tutorialProblemCount = updated.tutorialProblemCount
+                    linked.tutorialDriveUrl = updated.tutorialDriveUrl
+                case .studyDeck:
+                    let count = updated.studyDeckVariants?.count ?? 0
+                    linked.studyDeckCount = count == 0 ? nil : count
+                    linked.studyDeckStatus = updated.studyDeckStatus
+                    linked.studyDeckProgress = updated.studyDeckProgress
+                    linked.studyDeckCardCount = updated.studyDeckCardCount
+                    linked.studyDeckDueCount = updated.studyDeckDueCount
+                case .parallaxStory:
+                    let count = updated.parallaxStoryVariants?.count ?? 0
+                    linked.parallaxStoryCount = count == 0 ? nil : count
+                    linked.parallaxStoryStatus = updated.parallaxStoryStatus
+                case .slides:
+                    let count = updated.slidesVariants?.count ?? 0
+                    linked.slidesVariantCount = count == 0 ? nil : count
+                    linked.googleSlidesUrl = updated.googleSlidesUrl
+                    linked.googleSlidesStatus = updated.googleSlidesStatus
+                    linked.googleSlidesProgress = updated.googleSlidesProgress
+                    linked.googleSlidesCount = updated.googleSlidesCount
+                case .googleDoc:
+                    let count = updated.googleDocVariants?.count ?? 0
+                    linked.googleDocVariantCount = count == 0 ? nil : count
+                    linked.googleDocUrl = updated.googleDocUrl
+                case .googleSheet:
+                    linked.googleSheetUrl = updated.googleSheetUrl
+                    linked.googleSheetStatus = updated.googleSheetStatus
+                    linked.googleSheetProgress = updated.googleSheetProgress
+                    linked.googleSheetTabCount = updated.googleSheetTabCount
+                case .audio:
+                    linked.fullAudioStatus = updated.fullAudioStatus
+                    linked.fullAudioProgress = updated.fullAudioProgress
+                    linked.fullAudioDurationSeconds = updated.fullAudioDurationSeconds
+                    linked.fullAudioFormat = updated.fullAudioFormat
+                case .whitePaper:
+                    linked.whitePaperWordCount = updated.wordCount
+                case .video, .infographic:
+                    break
+                }
+                linked.updatedAt = updated.updatedAt
+                replaceItem(linked)
+            }
+
+            persistAndReloadWidgets()
+            MeekerHaptics.lightTap()
+            showToast("Deleted \(kind.displayName)")
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Could not delete \(kind.displayName): \(error.localizedDescription)")
+        }
+    }
+
     private func startPollingVideo(reportId: String, itemId: String, isStandaloneBrief: Bool) {
         let bgKey = "meeker-video-\(reportId)"
         let token = UUID()

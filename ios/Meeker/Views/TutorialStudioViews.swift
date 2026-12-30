@@ -3,7 +3,25 @@ import PDFKit
 import PencilKit
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
+
+private struct TutorialExportPDFDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.pdf] }
+    let data: Data
+
+    init(data: Data) {
+        self.data = data
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        self.data = configuration.file.regularFileContents ?? Data()
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
 
 // MARK: - Presentation & Visual Identity
 
@@ -165,6 +183,10 @@ struct TutorialReaderSheet: View {
     @State private var worksheetDriveUrlString: String?
     @State private var errorMessage: String?
     @State private var shareFileURL: URL?
+    @State private var isPreparingExport = false
+    @State private var exportFileDocument: TutorialExportPDFDocument?
+    @State private var exportSuggestedFilename: String = "Meeker-Tutorial.pdf"
+    @State private var showFileExporter = false
 
     // Modals & Interactive Tooling (Features #2, #3, #5, #7)
     @State private var outline: TutorialGuideOutline?
@@ -319,7 +341,8 @@ struct TutorialReaderSheet: View {
                     Button("Done") { dismiss() }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    // Feature #2: Problem Navigator & Mastery Drawer
+                    // Keep trailing toolbar concise (max 4 items) so iPhone/iPad Liquid Glass never overflows or drops Share/Export PDF!
+                    // 1. Problem Navigator & Mastery Drawer
                     Button {
                         MeekerHaptics.lightTap()
                         showNavigator = true
@@ -339,44 +362,7 @@ struct TutorialReaderSheet: View {
                     }
                     .accessibilityLabel("Problems and Mastery Tracker")
 
-                    // Wave 3 (#1): Live Camera + Voice Socratic Tutor
-                    if activeVariant.jsonAssetId != nil && activeVariant.isCramSheet != true {
-                        Button {
-                            MeekerHaptics.lightTap()
-                            openLiveTutor(problem: outline?.problems.first)
-                        } label: {
-                            Image(systemName: "video.bubble.fill")
-                                .foregroundStyle(TutorialStudioPalette.teal)
-                        }
-                        .accessibilityLabel("Start Live Camera and Voice Socratic Tutor")
-                    }
-
-                    // Built-in offline CHEM 110 Quick Reference Sheet for Chemistry & STEM tutorials
-                    if activeVariant.parsedSubject == .chemistry || activeVariant.parsedSubject == .stem {
-                        Button {
-                            MeekerHaptics.lightTap()
-                            showChemistryReference = true
-                        } label: {
-                            Image(systemName: "flask.fill")
-                                .foregroundStyle(TutorialStudioPalette.teal)
-                        }
-                        .accessibilityLabel("Chemistry Quick Reference")
-                    }
-
-                    // Feature #5: Live Tutor Coach / Check Scratch Work
-                    Button {
-                        MeekerHaptics.lightTap()
-                        coachInitialProblemId = outline?.problems.first?.id
-                        showCoachSheet = true
-                        if outline == nil {
-                            Task { await loadOutline(force: false) }
-                        }
-                    } label: {
-                        Image(systemName: "sparkles")
-                    }
-                    .accessibilityLabel("Live Tutor Coach and Check Scratch Work")
-
-                    // Feature #7: Apple Pencil / Finger Markup Mode (on PDF & Worksheet)
+                    // 2. Contextual quick tool (Apple Pencil Markup on PDF/Worksheet, or Chemistry Reference on Interactive)
                     if mode.isPDFMode {
                         Button {
                             MeekerHaptics.lightTap()
@@ -390,186 +376,257 @@ struct TutorialReaderSheet: View {
                                 .foregroundStyle(isMarkupActive ? TutorialStudioPalette.teal : .primary)
                         }
                         .accessibilityLabel(isMarkupActive ? "Finish PDF Markup" : "Annotate PDF with Pencil")
-
-                        // Feature #2: Full-Text PDF Search
-                        Button {
-                            MeekerHaptics.lightTap()
-                            showSearchBar.toggle()
-                            if showSearchBar {
-                                isMarkupActive = false
-                            } else {
-                                searchQuery = ""
-                                pdfController.clearSearch()
-                            }
-                        } label: {
-                            Image(systemName: showSearchBar ? "magnifyingglass.circle.fill" : "magnifyingglass")
-                                .foregroundStyle(showSearchBar ? TutorialStudioPalette.teal : .primary)
-                        }
-                        .accessibilityLabel("Search PDF")
-                    }
-
-                    Button {
-                        Task { await shareActivePDF() }
-                    } label: {
-                        Image(systemName: "square.and.arrow.up")
-                    }
-                    .disabled(isLoadingPDF || isLoadingWorksheet || isRetypesetting)
-                    .accessibilityLabel("Share PDF")
-
-                    Menu {
-                        Button {
-                            Task { await printActivePDF() }
-                        } label: {
-                            Label(
-                                mode == .worksheet ? "Print Student Worksheet" : "Print Tutor PDF",
-                                systemImage: "printer"
-                            )
-                        }
-                        .disabled(isLoadingPDF || isLoadingWorksheet || isRetypesetting)
-
+                    } else if activeVariant.parsedSubject == .chemistry || activeVariant.parsedSubject == .stem {
                         Button {
                             MeekerHaptics.lightTap()
                             showChemistryReference = true
                         } label: {
-                            Label("Chemistry Quick Reference", systemImage: "flask.fill")
+                            Image(systemName: "flask.fill")
+                                .foregroundStyle(TutorialStudioPalette.teal)
+                        }
+                        .accessibilityLabel("Chemistry Quick Reference")
+                    }
+
+                    // 3. Direct Share / Export PDF button (always visible, never clipped)
+                    Button {
+                        Task { await shareActivePDF() }
+                    } label: {
+                        if isPreparingExport {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+                    }
+                    .disabled(isLoadingPDF || isLoadingWorksheet || isRetypesetting || isPreparingExport)
+                    .accessibilityLabel("Share or Export PDF")
+
+                    // 4. Overflow Menu with Export/Save/Print at the very top
+                    Menu {
+                        Section("Export & Print PDF") {
+                            Button {
+                                Task { await shareActivePDF() }
+                            } label: {
+                                Label(
+                                    mode == .worksheet ? "Share Worksheet PDF…" : "Share / Export Tutor PDF…",
+                                    systemImage: "square.and.arrow.up"
+                                )
+                            }
+                            .disabled(isLoadingPDF || isLoadingWorksheet || isRetypesetting || isPreparingExport)
+
+                            Button {
+                                Task { await saveActivePDFToFiles() }
+                            } label: {
+                                Label(
+                                    mode == .worksheet ? "Save Worksheet PDF to Files…" : "Save Tutor PDF to Files…",
+                                    systemImage: "folder.badge.plus"
+                                )
+                            }
+                            .disabled(isLoadingPDF || isLoadingWorksheet || isRetypesetting || isPreparingExport)
+
+                            Button {
+                                Task { await printActivePDF() }
+                            } label: {
+                                Label(
+                                    mode == .worksheet ? "Print Student Worksheet" : "Print Tutor PDF",
+                                    systemImage: "printer"
+                                )
+                            }
+                            .disabled(isLoadingPDF || isLoadingWorksheet || isRetypesetting || isPreparingExport)
+
+                            if !hasInkOnActiveDoc, let existingDrive = activeDriveURL, let url = URL(string: existingDrive) {
+                                Button {
+                                    openURL(url)
+                                } label: {
+                                    Label(
+                                        mode == .worksheet ? "Open Worksheet in Drive" : "Open in Google Drive",
+                                        systemImage: "arrow.up.right.square"
+                                    )
+                                }
+                            } else {
+                                Button {
+                                    Task { await exportToGoogleDrive() }
+                                } label: {
+                                    Label(
+                                        isExportingDrive
+                                            ? "Saving to Drive…"
+                                            : (hasInkOnActiveDoc
+                                                ? "Save Annotated PDF to Drive"
+                                                : (mode == .worksheet ? "Save Worksheet PDF to Drive" : "Save Tutor PDF to Drive")),
+                                        systemImage: "icloud.and.arrow.up"
+                                    )
+                                }
+                                .disabled(isExportingDrive || isRetypesetting)
+                            }
                         }
 
-                        Button {
-                            Task { await launchStudyDeckFromTutorial() }
-                        } label: {
-                            Label(
-                                isGeneratingStudyDeck ? "Generating Study Deck…" : "Generate Study Deck",
-                                systemImage: "rectangle.on.rectangle.angled"
-                            )
+                        if mode.isPDFMode {
+                            Section("PDF Tools") {
+                                Button {
+                                    MeekerHaptics.lightTap()
+                                    showSearchBar.toggle()
+                                    if showSearchBar {
+                                        isMarkupActive = false
+                                    } else {
+                                        searchQuery = ""
+                                        pdfController.clearSearch()
+                                    }
+                                } label: {
+                                    Label(
+                                        showSearchBar ? "Hide PDF Search" : "Search PDF…",
+                                        systemImage: "magnifyingglass"
+                                    )
+                                }
+
+                                Button {
+                                    MeekerHaptics.lightTap()
+                                    isMarkupActive.toggle()
+                                    if isMarkupActive {
+                                        showSearchBar = false
+                                        pdfController.clearSearch()
+                                    }
+                                } label: {
+                                    Label(
+                                        isMarkupActive ? "Finish Pencil Markup" : "Annotate PDF with Pencil",
+                                        systemImage: "pencil.tip.crop.circle"
+                                    )
+                                }
+                            }
                         }
-                        .disabled(isGeneratingStudyDeck)
+
+                        Section("Tutoring & Study Tools") {
+                            if activeVariant.jsonAssetId != nil && activeVariant.isCramSheet != true {
+                                Button {
+                                    openLiveTutor(problem: outline?.problems.first)
+                                } label: {
+                                    Label("Live Camera + Voice Tutor", systemImage: "video.bubble.fill")
+                                }
+                            }
+
+                            Button {
+                                MeekerHaptics.lightTap()
+                                coachInitialProblemId = outline?.problems.first?.id
+                                showCoachSheet = true
+                                if outline == nil {
+                                    Task { await loadOutline(force: false) }
+                                }
+                            } label: {
+                                Label("Live Tutor Coach / Check Scratch Work", systemImage: "sparkles")
+                            }
+
+                            Button {
+                                MeekerHaptics.lightTap()
+                                showChemistryReference = true
+                            } label: {
+                                Label("Chemistry Quick Reference", systemImage: "flask.fill")
+                            }
+
+                            Button {
+                                Task { await launchStudyDeckFromTutorial() }
+                            } label: {
+                                Label(
+                                    isGeneratingStudyDeck ? "Generating Study Deck…" : "Generate Study Deck",
+                                    systemImage: "rectangle.on.rectangle.angled"
+                                )
+                            }
+                            .disabled(isGeneratingStudyDeck)
+
+                            if activeVariant.jsonAssetId != nil {
+                                Button {
+                                    Task { await toggleCommuteAudioReview() }
+                                } label: {
+                                    let audioId = "tut-audio-\(activeVariant.id)"
+                                    let playing = AudioBriefPlayer.shared.isCurrentlyPlaying(id: audioId)
+                                    Label(
+                                        isLoadingAudioWalkthrough
+                                            ? "Preparing Commute Audio…"
+                                            : (playing ? "Pause Commute Audio" : "Listen: Commute Audio Review"),
+                                        systemImage: playing ? "pause.circle.fill" : "headphones"
+                                    )
+                                }
+                                .disabled(isLoadingAudioWalkthrough)
+                            }
+                        }
 
                         if activeVariant.jsonAssetId != nil {
-                            Button {
-                                openLiveTutor(problem: outline?.problems.first)
-                            } label: {
-                                Label("Live Camera + Voice Tutor", systemImage: "video.bubble.fill")
-                            }
-
-                            Button {
-                                Task { await toggleCommuteAudioReview() }
-                            } label: {
-                                let audioId = "tut-audio-\(activeVariant.id)"
-                                let playing = AudioBriefPlayer.shared.isCurrentlyPlaying(id: audioId)
-                                Label(
-                                    isLoadingAudioWalkthrough
-                                        ? "Preparing Commute Audio…"
-                                        : (playing ? "Pause Commute Audio" : "Listen: Commute Audio Review"),
-                                    systemImage: playing ? "pause.circle.fill" : "headphones"
-                                )
-                            }
-                            .disabled(isLoadingAudioWalkthrough)
-
-                            Divider()
-
-                            Button {
-                                showDrillSheet = true
-                                if outline == nil {
-                                    Task { await loadOutline(force: false) }
+                            Section("Practice & Layout") {
+                                Button {
+                                    showDrillSheet = true
+                                    if outline == nil {
+                                        Task { await loadOutline(force: false) }
+                                    }
+                                } label: {
+                                    Label(
+                                        totalPoolWeakSpots > 0
+                                            ? "Drill Weak Spots (\(totalPoolWeakSpots) Ready)"
+                                            : "Drill Weak Spots (Spaced Repetition)…",
+                                        systemImage: "flame.fill"
+                                    )
                                 }
-                            } label: {
-                                Label(
-                                    totalPoolWeakSpots > 0
-                                        ? "Drill Weak Spots (\(totalPoolWeakSpots) Ready)"
-                                        : "Drill Weak Spots (Spaced Repetition)…",
-                                    systemImage: "flame.fill"
-                                )
-                            }
 
-                            Button {
-                                Task { await launchExamCramSheet() }
-                            } label: {
-                                Label("Build Exam Cram Sheet (2-Col PDF)", systemImage: "doc.plaintext.fill")
-                            }
-
-                            Button {
-                                practiceInitialProblemIds = outline?.problems.filter { $0.status.needsPractice }.map(\.id) ?? []
-                                showPracticeSheet = true
-                                if outline == nil {
-                                    Task { await loadOutline(force: false) }
+                                Button {
+                                    Task { await launchExamCramSheet() }
+                                } label: {
+                                    Label("Build Exam Cram Sheet (2-Col PDF)", systemImage: "doc.plaintext.fill")
                                 }
-                            } label: {
-                                Label(
-                                    weakSpotCount > 0 ? "Generate Practice Set (\(weakSpotCount) Weak Spots)" : "Generate Practice Exam Twin…",
-                                    systemImage: "doc.on.doc.fill"
-                                )
-                            }
 
-                            Button {
-                                showQualitySheet = true
-                                if outline == nil {
-                                    Task { await loadOutline(force: false) }
+                                Button {
+                                    practiceInitialProblemIds = outline?.problems.filter { $0.status.needsPractice }.map(\.id) ?? []
+                                    showPracticeSheet = true
+                                    if outline == nil {
+                                        Task { await loadOutline(force: false) }
+                                    }
+                                } label: {
+                                    Label(
+                                        weakSpotCount > 0 ? "Generate Practice Set (\(weakSpotCount) Weak Spots)" : "Generate Practice Exam Twin…",
+                                        systemImage: "doc.on.doc.fill"
+                                    )
                                 }
-                            } label: {
-                                Label("Verification & Quality Report…", systemImage: "checkmark.seal.fill")
-                            }
 
-                            Divider()
+                                Button {
+                                    showQualitySheet = true
+                                    if outline == nil {
+                                        Task { await loadOutline(force: false) }
+                                    }
+                                } label: {
+                                    Label("Verification & Quality Report…", systemImage: "checkmark.seal.fill")
+                                }
 
-                            Button {
-                                Task { await retypesetTutorial(coachingMode: nil, learnerName: nil) }
-                            } label: {
-                                Label(
-                                    isRetypesetting ? "Re-typesetting…" : "Re-typeset PDFs (Latest Layout)",
-                                    systemImage: "arrow.triangle.2.circlepath.doc.on.clipboard"
-                                )
-                            }
-                            .disabled(isRetypesetting)
+                                Button {
+                                    Task { await retypesetTutorial(coachingMode: nil, learnerName: nil) }
+                                } label: {
+                                    Label(
+                                        isRetypesetting ? "Re-typesetting…" : "Re-typeset PDFs (Latest Layout)",
+                                        systemImage: "arrow.triangle.2.circlepath.doc.on.clipboard"
+                                    )
+                                }
+                                .disabled(isRetypesetting)
 
-                            Button {
-                                draftCoachingMode = TutorialCoachingMode(rawValue: activeVariant.coachingMode) ?? .tutor
-                                draftLearnerName = activeVariant.learnerName ?? ""
-                                showRetypesetSheet = true
-                            } label: {
-                                Label("Switch Mode / Learner Name…", systemImage: "slider.horizontal.3")
-                            }
-                            .disabled(isRetypesetting)
-
-                            Divider()
-                        }
-
-                        if !hasInkOnActiveDoc, let existingDrive = activeDriveURL, let url = URL(string: existingDrive) {
-                            Button {
-                                openURL(url)
-                            } label: {
-                                Label(
-                                    mode == .worksheet ? "Open Worksheet in Drive" : "Open in Google Drive",
-                                    systemImage: "arrow.up.right.square"
-                                )
-                            }
-                        } else {
-                            Button {
-                                Task { await exportToGoogleDrive() }
-                            } label: {
-                                Label(
-                                    isExportingDrive
-                                        ? "Saving to Drive…"
-                                        : (hasInkOnActiveDoc
-                                            ? "Save Annotated PDF to Drive"
-                                            : (mode == .worksheet ? "Save Worksheet PDF to Drive" : "Save Tutor PDF to Drive")),
-                                    systemImage: "icloud.and.arrow.up"
-                                )
-                            }
-                            .disabled(isExportingDrive || isRetypesetting)
-                        }
-
-                        if let onShareLink {
-                            Button {
-                                onShareLink()
-                            } label: {
-                                Label("Share Web Link", systemImage: "link")
+                                Button {
+                                    draftCoachingMode = TutorialCoachingMode(rawValue: activeVariant.coachingMode) ?? .tutor
+                                    draftLearnerName = activeVariant.learnerName ?? ""
+                                    showRetypesetSheet = true
+                                } label: {
+                                    Label("Switch Mode / Learner Name…", systemImage: "slider.horizontal.3")
+                                }
+                                .disabled(isRetypesetting)
                             }
                         }
 
-                        Button {
-                            Task { await copyStudentStudyPortalLink() }
-                        } label: {
-                            Label("Copy Student Study Link (Spoiler-Free)", systemImage: "person.badge.shield.checkmark.fill")
+                        Section("Share Links") {
+                            if let onShareLink {
+                                Button {
+                                    onShareLink()
+                                } label: {
+                                    Label("Share Web Link", systemImage: "link")
+                                }
+                            }
+
+                            Button {
+                                Task { await copyStudentStudyPortalLink() }
+                            } label: {
+                                Label("Copy Student Study Link (Spoiler-Free)", systemImage: "person.badge.shield.checkmark.fill")
+                            }
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
@@ -729,6 +786,25 @@ struct TutorialReaderSheet: View {
             )) { wrapped in
                 PDFActivityShareSheet(url: wrapped.url)
                     .presentationDetents([.medium, .large])
+            }
+            .fileExporter(
+                isPresented: $showFileExporter,
+                document: exportFileDocument,
+                contentType: .pdf,
+                defaultFilename: exportSuggestedFilename
+            ) { result in
+                exportFileDocument = nil
+                switch result {
+                case .success:
+                    MeekerHaptics.actionApproved()
+                    appModel?.showToast("PDF saved to Files!")
+                case .failure(let err):
+                    let nsErr = err as NSError
+                    if nsErr.domain != NSCocoaErrorDomain || nsErr.code != NSUserCancelledError {
+                        MeekerHaptics.warning()
+                        appModel?.showToast("Could not save PDF: \(err.localizedDescription)")
+                    }
+                }
             }
             .task(id: mode) {
                 if !mode.isPDFMode {
@@ -938,6 +1014,78 @@ struct TutorialReaderSheet: View {
                     }
                 }
                 .pickerStyle(.segmented)
+
+                Menu {
+                    Button {
+                        Task { await shareActivePDF() }
+                    } label: {
+                        Label(
+                            mode == .worksheet ? "Share Worksheet PDF…" : "Share Tutor PDF…",
+                            systemImage: "square.and.arrow.up"
+                        )
+                    }
+                    Button {
+                        Task { await saveActivePDFToFiles() }
+                    } label: {
+                        Label(
+                            mode == .worksheet ? "Save Worksheet PDF to Files…" : "Save Tutor PDF to Files…",
+                            systemImage: "folder.badge.plus"
+                        )
+                    }
+                    Button {
+                        Task { await printActivePDF() }
+                    } label: {
+                        Label(
+                            mode == .worksheet ? "Print Student Worksheet…" : "Print Tutor PDF…",
+                            systemImage: "printer"
+                        )
+                    }
+                    Divider()
+                    if !hasInkOnActiveDoc, let existingDrive = activeDriveURL, let url = URL(string: existingDrive) {
+                        Button {
+                            openURL(url)
+                        } label: {
+                            Label(
+                                mode == .worksheet ? "Open Worksheet in Drive" : "Open PDF in Google Drive",
+                                systemImage: "arrow.up.right.square"
+                            )
+                        }
+                    } else {
+                        Button {
+                            Task { await exportToGoogleDrive() }
+                        } label: {
+                            Label(
+                                isExportingDrive
+                                    ? "Saving to Drive…"
+                                    : (mode == .worksheet ? "Save Worksheet to Drive" : "Save PDF to Google Drive"),
+                                systemImage: "icloud.and.arrow.up"
+                            )
+                        }
+                        .disabled(isExportingDrive)
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if isPreparingExport {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.caption.weight(.bold))
+                        }
+                        Text("Export PDF")
+                            .font(.caption.weight(.bold))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(TutorialStudioPalette.teal, in: Capsule())
+                    .foregroundStyle(.white)
+                } primaryAction: {
+                    Task { await shareActivePDF() }
+                }
+                .disabled(isLoadingPDF || isLoadingWorksheet || isRetypesetting || isPreparingExport)
+                .accessibilityLabel("Export or Share PDF")
             }
 
             HStack(spacing: 6) {
@@ -1476,6 +1624,17 @@ struct TutorialReaderSheet: View {
         }
     }
 
+    private var suggestedExportPDFFilename: String {
+        let baseTitle = activeVariant.title
+            .replacingOccurrences(of: #"[/\\:*?"<>|\n\r]+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let stem = baseTitle.isEmpty ? "Meeker Tutorial" : String(baseTitle.prefix(80))
+        let suffix = mode == .worksheet ? " - Worksheet" : " - Tutorial"
+        let inkTag = hasInkOnActiveDoc ? " (Annotated)" : ""
+        return "\(stem)\(suffix)\(inkTag).pdf"
+    }
+
     private func resolveActiveExportPDFURL() async -> URL? {
         let baseURL: URL?
         if mode == .worksheet {
@@ -1491,23 +1650,46 @@ struct TutorialReaderSheet: View {
         }
         guard let baseURL else { return nil }
         // Automatically burn Apple Pencil annotations onto the PDF when present!
-        if let annotated = TutorialAnnotationStore.shared.flattenedAnnotatedPDFURL(
+        let resolvedSource = TutorialAnnotationStore.shared.flattenedAnnotatedPDFURL(
             sourcePDFURL: baseURL,
             reportId: reportId,
             docKey: activeAnnotationDocKey
-        ) {
-            return annotated
+        ) ?? baseURL
+        // Copy to a clean human-readable .pdf filename for Share Sheet / AirDrop / Files / Mail
+        if let namedCopy = try? TemporaryExport.copy(from: resolvedSource, filename: suggestedExportPDFFilename) {
+            return namedCopy
         }
-        return baseURL
+        return resolvedSource
     }
 
     private func shareActivePDF() async {
+        guard !isPreparingExport else { return }
+        isPreparingExport = true
+        defer { isPreparingExport = false }
         guard let url = await resolveActiveExportPDFURL() else {
             MeekerHaptics.warning()
+            appModel?.showToast("Could not prepare PDF for export. Try again in a moment.")
             return
         }
         MeekerHaptics.lightTap()
         shareFileURL = url
+    }
+
+    private func saveActivePDFToFiles() async {
+        guard !isPreparingExport else { return }
+        isPreparingExport = true
+        defer { isPreparingExport = false }
+        guard let url = await resolveActiveExportPDFURL(),
+              let data = try? Data(contentsOf: url),
+              !data.isEmpty else {
+            MeekerHaptics.warning()
+            appModel?.showToast("Could not load PDF data to save.")
+            return
+        }
+        exportSuggestedFilename = suggestedExportPDFFilename
+        exportFileDocument = TutorialExportPDFDocument(data: data)
+        MeekerHaptics.lightTap()
+        showFileExporter = true
     }
 
     private func printActivePDF() async {

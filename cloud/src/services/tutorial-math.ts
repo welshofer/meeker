@@ -2186,7 +2186,23 @@ function normalizeUnitKey(u: string): string {
     .toLowerCase();
 }
 
+function splitCompoundStartUnit(unitRaw: string): { numUnit: string; denUnit: string } | null {
+  const s = String(unitRaw || "").trim();
+  if (!s || s.includes("(") || s.includes(")")) return null;
+  const parts = s.split("/");
+  if (parts.length !== 2) return null;
+  const numUnit = parts[0].trim();
+  const denUnit = parts[1].trim();
+  if (!numUnit || !denUnit) return null;
+  return { numUnit, denUnit };
+}
+
 function resolveTrainTrackCancellations(tt: TutorialTrainTrackSpec): {
+  startTopUnit: string;
+  startBottomValue: string;
+  startBottomUnit: string;
+  startTopCancelled: boolean;
+  startBottomCancelled: boolean;
   startCancelled: boolean;
   factors: Array<{ cancelTop: boolean; cancelBottom: boolean }>;
 } {
@@ -2196,10 +2212,21 @@ function resolveTrainTrackCancellations(tt: TutorialTrainTrackSpec): {
     cancelBottom: typeof f.cancelBottom === "boolean" ? f.cancelBottom : false,
   }));
 
+  // If the starting unit is a simple rate like "g/cm^3" or "mol/L" and a factor cancels the denominator
+  // unit on top, split it into textbook factor-label form (startValue + numUnit on top, 1 + denUnit on bottom).
+  const compound = splitCompoundStartUnit(tt.startUnit);
+  const compoundDenMatchesTop = Boolean(
+    compound
+    && factors.some(f => normalizeUnitKey(f.topUnit) === normalizeUnitKey(compound.denUnit)),
+  );
+  const startTopUnit = compound && compoundDenMatchesTop ? compound.numUnit : tt.startUnit;
+  const startBottomValue = compound && compoundDenMatchesTop ? "1" : "1";
+  const startBottomUnit = compound && compoundDenMatchesTop ? compound.denUnit : "";
+
   // Auto-detect matching units when explicit cancelTop/cancelBottom flags are omitted
   const availableTops: Array<{ idx: number; key: string; used: boolean }> = [];
-  const startKey = normalizeUnitKey(tt.startUnit);
-  if (startKey) availableTops.push({ idx: -1, key: startKey, used: false });
+  const startTopKey = normalizeUnitKey(startTopUnit);
+  if (startTopKey) availableTops.push({ idx: -1, key: startTopKey, used: false });
   factors.forEach((f, idx) => {
     const key = normalizeUnitKey(f.topUnit);
     if (key && f.cancelTop !== false) {
@@ -2207,28 +2234,54 @@ function resolveTrainTrackCancellations(tt: TutorialTrainTrackSpec): {
     }
   });
 
-  let startCancelled = false;
+  const availableBottoms: Array<{ idx: number; key: string; used: boolean }> = [];
+  const startBotKey = normalizeUnitKey(startBottomUnit);
+  if (startBotKey) availableBottoms.push({ idx: -1, key: startBotKey, used: false });
   factors.forEach((f, idx) => {
-    if (f.cancelBottom === false) return;
-    const botKey = normalizeUnitKey(f.bottomUnit);
-    if (!botKey) return;
-    const match = availableTops.find(t => !t.used && t.idx !== idx && t.key === botKey);
+    const key = normalizeUnitKey(f.bottomUnit);
+    if (key && f.cancelBottom !== false) {
+      availableBottoms.push({ idx, key, used: false });
+    }
+  });
+
+  let startTopCancelled = false;
+  let startBottomCancelled = false;
+
+  for (const bot of availableBottoms) {
+    const match = availableTops.find(t => !t.used && t.idx !== bot.idx && t.key === bot.key);
     if (match) {
       match.used = true;
-      if (typeof f.cancelBottom !== "boolean") res[idx].cancelBottom = true;
+      bot.used = true;
+      if (bot.idx === -1) {
+        startBottomCancelled = true;
+      } else if (typeof factors[bot.idx].cancelBottom !== "boolean") {
+        res[bot.idx].cancelBottom = true;
+      }
       if (match.idx === -1) {
-        startCancelled = true;
+        startTopCancelled = true;
       } else if (typeof factors[match.idx].cancelTop !== "boolean") {
         res[match.idx].cancelTop = true;
       }
     }
-  });
-  // If user explicitly flagged first factor bottom cancelled and start unit matches, cancel start unit too
-  if (!startCancelled && startKey && factors.some((f, idx) => res[idx].cancelBottom && normalizeUnitKey(f.bottomUnit) === startKey)) {
-    startCancelled = true;
   }
 
-  return { startCancelled, factors: res };
+  // Respect explicit cancellation flags when matching start units
+  if (!startTopCancelled && startTopKey && factors.some((f, idx) => res[idx].cancelBottom && normalizeUnitKey(f.bottomUnit) === startTopKey)) {
+    startTopCancelled = true;
+  }
+  if (!startBottomCancelled && startBotKey && factors.some((f, idx) => res[idx].cancelTop && normalizeUnitKey(f.topUnit) === startBotKey)) {
+    startBottomCancelled = true;
+  }
+
+  return {
+    startTopUnit,
+    startBottomValue,
+    startBottomUnit,
+    startTopCancelled,
+    startBottomCancelled,
+    startCancelled: startTopCancelled,
+    factors: res,
+  };
 }
 
 function renderTrainTrackSvg(spec: TutorialPlotSpec, palette: TutorialPalette): string {
@@ -2241,14 +2294,16 @@ function renderTrainTrackSvg(spec: TutorialPlotSpec, palette: TutorialPalette): 
   };
   const cancels = resolveTrainTrackCancellations(tt);
   const startVal = formatPrettyPlotText(tt.startValue);
-  const startUnit = formatPrettyPlotText(tt.startUnit);
+  const startTopUnit = formatPrettyPlotText(cancels.startTopUnit);
+  const startBotVal = cancels.startBottomValue;
+  const startBotUnit = formatPrettyPlotText(cancels.startBottomUnit);
   const resVal = formatPrettyPlotText(tt.resultValue);
   const resUnit = formatPrettyPlotText(tt.resultUnit);
 
   const cellWidthFor = (val: string, unit: string) =>
     Math.max(88, Math.ceil((val.length + unit.length + 1) * 7.1 + 26));
 
-  const startW = cellWidthFor(startVal, startUnit);
+  const startW = Math.max(cellWidthFor(startVal, startTopUnit), cellWidthFor(startBotVal, startBotUnit));
   const factorCols = (tt.factors || []).map((f, idx) => {
     const topV = formatPrettyPlotText(f.topValue);
     const topU = formatPrettyPlotText(f.topUnit);
@@ -2309,8 +2364,12 @@ function renderTrainTrackSvg(spec: TutorialPlotSpec, palette: TutorialPalette): 
   };
 
   // Starting cell
-  drawEntry(startX + startW / 2, topY, startVal, startUnit, cancels.startCancelled);
-  parts.push(`<text x="${(startX + startW / 2).toFixed(1)}" y="${botY}" text-anchor="middle" font-size="11.5" font-weight="600" fill="${palette.mutedHex}">1</text>`);
+  drawEntry(startX + startW / 2, topY, startVal, startTopUnit, cancels.startTopCancelled);
+  if (startBotUnit) {
+    drawEntry(startX + startW / 2, botY, startBotVal, startBotUnit, cancels.startBottomCancelled);
+  } else {
+    parts.push(`<text x="${(startX + startW / 2).toFixed(1)}" y="${botY}" text-anchor="middle" font-size="11.5" font-weight="600" fill="${palette.mutedHex}">1</text>`);
+  }
 
   // Factor cells & vertical dividers
   let curX = startX + startW;
@@ -3749,7 +3808,16 @@ function renderTrainTrackPgfTex(spec: TutorialPlotSpec): string {
   const cancels = resolveTrainTrackCancellations(tt);
   const factors = tt.factors || [];
   const colWidths = [
-    Math.max(2.1, Math.min(3.4, (tt.startValue.length + tt.startUnit.length) * 0.14 + 0.7)),
+    Math.max(
+      2.1,
+      Math.min(
+        3.6,
+        Math.max(
+          tt.startValue.length + cancels.startTopUnit.length,
+          cancels.startBottomValue.length + cancels.startBottomUnit.length,
+        ) * 0.14 + 0.75,
+      ),
+    ),
     ...factors.map(f => {
       const topLen = f.topValue.length + f.topUnit.length;
       const botLen = f.bottomValue.length + f.bottomUnit.length;
@@ -3773,17 +3841,20 @@ function renderTrainTrackPgfTex(spec: TutorialPlotSpec): string {
 
   const emitCellNode = (nodeId: string, cx: number, cy: number, val: string, unit: string, cancelled: boolean) => {
     const valTex = val ? `\\textbf{${escapeTexPlotText(val)}}` : "";
-    const unitTex = unit ? `{\\color{${cancelled ? "TutMuted" : "TutAccent"}}${escapeTexPlotText(unit)}}` : "";
+    const unitBody = unit ? `{\\color{${cancelled ? "TutMuted" : "TutAccent"}}${escapeTexPlotText(unit)}}` : "";
+    // Slash ONLY the cancelled unit via \TutCancel (never strike through the numeric value like 1000 or 10^6!)
+    const unitTex = unitBody ? (cancelled ? `\\TutCancel{${unitBody}}` : unitBody) : "";
     const content = [valTex, unitTex].filter(Boolean).join("\\,");
     lines.push(`\\node[font=\\scriptsize, text=TutInk, inner sep=1.5pt] (${nodeId}) at (${cx.toFixed(3)},${cy.toFixed(3)}) {${content}};`);
-    if (cancelled && unit) {
-      lines.push(`\\draw[TutSecondary, line width=0.95pt] (${nodeId}.south west) -- (${nodeId}.north east);`);
-    }
   };
 
   // Starting cell
-  emitCellNode("tt_start", colWidths[0] / 2, 0.38, tt.startValue, tt.startUnit, cancels.startCancelled);
-  lines.push(`\\node[font=\\scriptsize, text=TutMuted] at (${(colWidths[0] / 2).toFixed(3)},-0.38) {1};`);
+  emitCellNode("tt_start_t", colWidths[0] / 2, 0.38, tt.startValue, cancels.startTopUnit, cancels.startTopCancelled);
+  if (cancels.startBottomUnit) {
+    emitCellNode("tt_start_b", colWidths[0] / 2, -0.38, cancels.startBottomValue, cancels.startBottomUnit, cancels.startBottomCancelled);
+  } else {
+    lines.push(`\\node[font=\\scriptsize, text=TutMuted] at (${(colWidths[0] / 2).toFixed(3)},-0.38) {1};`);
+  }
 
   // Factor columns
   let curX = colWidths[0];
@@ -5019,6 +5090,27 @@ function renderSiUnitToMathML(unitRaw: string): string {
         nodes.push(`<msup>${base}<mrow>${renderLatexInnerToMathML(arg.content)}</mrow></msup>`);
         continue;
       }
+      if (cmd === "frac" || cmd === "dfrac" || cmd === "tfrac") {
+        const num = readBracedArg(s, i);
+        const den = readBracedArg(s, num.next);
+        i = den.next;
+        nodes.push(`<mfrac>${renderSiUnitToMathML(num.content)}${renderSiUnitToMathML(den.content)}</mfrac>`);
+        continue;
+      }
+      if (cmd === "text" || cmd === "textrm" || cmd === "mathrm") {
+        const arg = readBracedArg(s, i);
+        i = arg.next;
+        nodes.push(renderSiUnitToMathML(arg.content));
+        continue;
+      }
+      if (cmd === "circ") {
+        nodes.push(`<mo>°</mo>`);
+        continue;
+      }
+      if (cmd === "%") {
+        nodes.push(`<mo>%</mo>`);
+        continue;
+      }
       if (cmd === "cdot") {
         nodes.push(`<mo lspace="0.12em" rspace="0.12em">·</mo>`);
         continue;
@@ -5926,6 +6018,15 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     "\\qty{2.45e-3}{\\mol\\per\\liter} must render scientific notation + upright SI units",
   );
 
+  const qtyDfracMl = renderLatexToMathML("\\qty{7.865517}{\\dfrac{g}{cm^3}} \\times \\dfrac{\\qty{10^6}{cm^3}}{\\qty{1}{m^3}}", true);
+  assert.ok(
+    qtyDfracMl.includes("<mfrac>")
+      && !qtyDfracMl.includes(">dfrac<")
+      && qtyDfracMl.includes("7.865517")
+      && qtyDfracMl.includes("<msup>"),
+    "\\qty with nested \\dfrac unit and 10^6 value must render cleanly in MathML without raw macro tokens",
+  );
+
   const arrowCmdsMl = renderLatexToMathML("A \\rightleftharpoons B \\xrightarrow{\\text{heat}} C \\xleftarrow[\\text{cool}]{\\text{rev}} D", true);
   assert.ok(arrowCmdsMl.includes("⇌") && arrowCmdsMl.includes("<mover>") && arrowCmdsMl.includes("<munderover>"), "\\rightleftharpoons, \\xrightarrow, and \\xleftarrow must render natively");
 
@@ -5971,7 +6072,28 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   const trainSvg = renderPlotToSvg(trainSpec);
   const trainTex = renderPlotToPgfplotsTex(trainSpec);
   assert.ok(trainSvg.startsWith("<svg") && trainSvg.includes("3 sig figs") && trainSvg.includes("8.36e23"), "Train track SVG must render conversion rail, cancellations, and sig figs badge");
-  assert.ok(trainTex.includes("\\begin{minipage}{\\linewidth}\\centering") && trainTex.includes("tt_start.south west") && !trainTex.includes("\\usetikzlibrary"), "Train track TikZ must render pure-TikZ rail and diagonal cancel slashes");
+  assert.ok(trainTex.includes("\\begin{minipage}{\\linewidth}\\centering") && trainTex.includes("\\TutCancel{") && !trainTex.includes("tt_start.south west") && !trainTex.includes("\\usetikzlibrary"), "Train track TikZ must render pure-TikZ rail and unit-only \\TutCancel slashes (never crossing out numbers)");
+
+  const densityTrainSpec: TutorialPlotSpec = {
+    kind: "train_track",
+    title: "Dimensional Analysis Train-Track: g/cm^3 to kg/m^3",
+    trainTrack: {
+      startValue: "7.8655",
+      startUnit: "g/cm^3",
+      factors: [
+        { topValue: "1", topUnit: "kg", bottomValue: "1000", bottomUnit: "g", cancelBottom: true },
+        { topValue: "10^6", topUnit: "cm^3", bottomValue: "1", bottomUnit: "m^3", cancelTop: true },
+      ],
+      resultValue: "7.9 \\times 10^3",
+      resultUnit: "kg/m^3",
+      sigFigs: 2,
+    },
+  };
+  const densityTrainTex = renderPlotToPgfplotsTex(densityTrainSpec);
+  const densityTrainSvg = renderPlotToSvg(densityTrainSpec);
+  assert.ok(densityTrainTex.includes("\\textbf{7.8655}\\,\\TutCancel{") && densityTrainTex.includes("\\textbf{1}\\,\\TutCancel{"), "Compound startUnit g/cm^3 must split into top g and bottom 1 cm^3 with unit-only cancellations");
+  assert.ok(densityTrainTex.includes("\\textbf{1000}\\,\\TutCancel{") && densityTrainTex.includes("\\textbf{$10^{6}$}\\,\\TutCancel{"), "Train track must keep numeric values 1000 and 10^6 outside \\TutCancel");
+  assert.ok(densityTrainSvg.includes("7.8655") && densityTrainSvg.includes("cm³"), "Compound train track SVG must render split start rate cleanly");
 
   const orbitalSpec: TutorialPlotSpec = {
     kind: "orbital_diagram",
