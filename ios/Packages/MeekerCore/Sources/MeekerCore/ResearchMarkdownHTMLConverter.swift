@@ -399,11 +399,23 @@ public enum ResearchMarkdownHTMLConverter {
 
         var metricsHTML = ""
         if let metrics = report.keyMetrics, !metrics.isEmpty {
+            let sparkAccent = chosenStyle == .tufte ? "#A62C2B" : "#0F766E"
             let cards = metrics.prefix(4).map { m -> String in
-                let noteHTML = (m.note?.isEmpty == false) ? "<div class=\"metric-note\">\(escapeHTML(m.note!))</div>" : ""
+                let valParsed = extractInlineSparkline(m.value)
+                let noteParsed = extractInlineSparkline(m.note ?? "")
+                let sparkValues = valParsed.values ?? noteParsed.values
+                let sparkSVG = sparkValues.map {
+                    renderInlineSparklineSVG($0, width: 74, height: 18, accentHex: sparkAccent, inkHex: "#444444")
+                } ?? ""
+                let cleanVal = valParsed.cleaned.isEmpty ? m.value : valParsed.cleaned
+                let cleanNote = noteParsed.cleaned
+                let noteHTML = !cleanNote.isEmpty ? "<div class=\"metric-note\">\(escapeHTML(cleanNote))</div>" : ""
+                let valInline = sparkSVG.isEmpty
+                    ? escapeHTML(cleanVal)
+                    : "<span class=\"tufte-spark-wrap\"><span>\(escapeHTML(cleanVal))</span>\(sparkSVG)</span>"
                 return """
                 <div class="metric-card">
-                  <div class="metric-val">\(escapeHTML(m.value))</div>
+                  <div class="metric-val">\(valInline)</div>
                   <div class="metric-label">\(escapeHTML(m.label))</div>
                   \(noteHTML)
                 </div>
@@ -1027,7 +1039,7 @@ public enum ResearchMarkdownHTMLConverter {
         body.tufte-mode table {
           border-top: 1.15pt solid #111111;
           border-bottom: 1.15pt solid #111111;
-          font-variant-numeric: tabular-nums;
+          font-variant-numeric: tabular-nums lining-nums;
         }
         body.tufte-mode th {
           background: transparent;
@@ -1041,6 +1053,21 @@ public enum ResearchMarkdownHTMLConverter {
           border: none;
           border-bottom: 0.4pt solid #e5e1d4;
           padding: 5.5px 9px 5.5px 2px;
+        }
+        .tufte-spark-wrap {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          vertical-align: middle;
+        }
+        .tufte-sparkline {
+          display: inline-block;
+          vertical-align: middle;
+          overflow: visible;
+        }
+        th.num, td.num {
+          text-align: right;
+          font-variant-numeric: tabular-nums lining-nums;
         }
         body.tufte-mode tbody tr:last-child td { border-bottom: none; }
         body.tufte-mode tbody tr:nth-child(even) { background: transparent; }
@@ -2159,17 +2186,197 @@ public enum ResearchMarkdownHTMLConverter {
         }
     }
 
+    private static let inlineSparklineRegex = try! NSRegularExpression(
+        pattern: #"(?i)\bspark(?:\s*:\s*\[([^\]]+)\]|(?:\s*\(([^)]+)\)))"#
+    )
+    private static let numericCellRegex = try! NSRegularExpression(
+        pattern: #"^[+\-−~≈$€£¥]?\s*\d[\d,]*(?:\.\d+)?(?:\s*[%xXkKmMbBtT]|\s*(?:bp|bps|pts?|ms|s|yr|yrs|mo|GB|TB|GW|MW|MWh))?(?:\s*(?:→|->|–|-)\s*[+\-−~≈$€£¥]?\d[\d,]*(?:\.\d+)?(?:\s*[%xXkKmMbBtT])?)?$"#
+    )
+
+    /// Extracts compact Tufte inline sparkline data (`spark(10, 14, 22, 35)` or `spark:[10, 14, 22, 35]`)
+    /// from KPI metric values/notes or Markdown table cells. Returns 3..40 finite values plus cleaned text.
+    public static func extractInlineSparkline(_ raw: String) -> (cleaned: String, values: [Double]?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.lowercased().contains("spark") else {
+            return (trimmed, nil)
+        }
+        let ns = trimmed as NSString
+        guard let match = inlineSparklineRegex.firstMatch(
+            in: trimmed,
+            options: [],
+            range: NSRange(location: 0, length: ns.length)
+        ) else {
+            return (trimmed, nil)
+        }
+        let bodyRange = match.range(at: 1).location != NSNotFound ? match.range(at: 1) : match.range(at: 2)
+        guard bodyRange.location != NSNotFound else { return (trimmed, nil) }
+        let body = ns.substring(with: bodyRange)
+        let parsed = body
+            .split(whereSeparator: { $0 == "," || $0 == ";" || $0.isWhitespace })
+            .compactMap { token -> Double? in
+                let s = String(token)
+                    .replacingOccurrences(of: "−", with: "-")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let v = Double(s), v.isFinite else { return nil }
+                return v
+            }
+        guard parsed.count >= 3, parsed.count <= 40 else { return (trimmed, nil) }
+        let before = ns.substring(to: match.range.location)
+        let after = ns.substring(from: match.range.location + match.range.length)
+        let cleaned = (before + " " + after)
+            .replacingOccurrences(of: #"\s{2,}"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·|;-–—")))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cleaned, parsed)
+    }
+
+    /// Renders a word-sized Edward Tufte inline SVG sparkline with min/max dots and crimson endpoint dot.
+    public static func renderInlineSparklineSVG(
+        _ values: [Double],
+        width: Double = 72,
+        height: Double = 18,
+        accentHex: String = "#A62C2B",
+        inkHex: String = "#444444"
+    ) -> String {
+        let finite = values.filter(\.isFinite).prefix(40)
+        guard finite.count >= 2 else { return "" }
+        let pts = Array(finite)
+        let minV = pts.min() ?? 0
+        let maxV = pts.max() ?? 1
+        let span = max(1e-9, maxV - minV)
+        let padX = 3.0
+        let padY = 3.0
+        let plotW = max(8.0, width - padX * 2)
+        let plotH = max(6.0, height - padY * 2)
+        let coords: [(x: Double, y: Double, v: Double)] = pts.enumerated().map { idx, val in
+            let x = padX + (plotW * Double(idx)) / Double(max(1, pts.count - 1))
+            let y = maxV == minV ? height / 2.0 : padY + plotH * (1.0 - (val - minV) / span)
+            return (x, y, val)
+        }
+        let polyPoints = coords.map { String(format: "%.1f,%.1f", $0.x, $0.y) }.joined(separator: " ")
+        var minIdx = 0
+        var maxIdx = 0
+        for i in pts.indices {
+            if pts[i] < pts[minIdx] { minIdx = i }
+            if pts[i] > pts[maxIdx] { maxIdx = i }
+        }
+        let last = coords[coords.count - 1]
+        var dots = ""
+        if minIdx != coords.count - 1 {
+            let c = coords[minIdx]
+            dots += String(format: "<circle cx=\"%.1f\" cy=\"%.1f\" r=\"1.6\" fill=\"#666666\"/>", c.x, c.y)
+        }
+        if maxIdx != coords.count - 1 && maxIdx != minIdx {
+            let c = coords[maxIdx]
+            dots += String(format: "<circle cx=\"%.1f\" cy=\"%.1f\" r=\"1.6\" fill=\"#666666\"/>", c.x, c.y)
+        }
+        dots += String(format: "<circle cx=\"%.1f\" cy=\"%.1f\" r=\"2.2\" fill=\"%@\" />", last.x, last.y, escapeHTML(accentHex))
+        return String(
+            format: "<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"tufte-sparkline\" viewBox=\"0 0 %.0f %.0f\" width=\"%.0f\" height=\"%.0f\" aria-hidden=\"true\"><polyline fill=\"none\" stroke=\"%@\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\" points=\"%@\"/>%@</svg>",
+            width, height, width, height, escapeHTML(inkHex), polyPoints, dots
+        )
+    }
+
+    /// Replaces inline `spark(v1, v2, ...)` / `spark:[...]` tokens in Markdown text with crisp Unicode block sparklines
+    /// (`▂▄▆█ 10 → 35`) for native SwiftUI `Markdown` views while leaving inline code spans untouched.
+    public static func formatSparklineUnicode(_ raw: String) -> String {
+        guard raw.lowercased().contains("spark") else { return raw }
+        let bars = Array("▁▂▃▄▅▆▇█")
+        let segments = raw.split(separator: "`", omittingEmptySubsequences: false)
+        var out: [String] = []
+        out.reserveCapacity(segments.count)
+        for (idx, seg) in segments.enumerated() {
+            let str = String(seg)
+            if idx % 2 == 1 {
+                out.append(str)
+                continue
+            }
+            var replaced = str
+            var cursor = 0
+            while cursor < (replaced as NSString).length {
+                let ns = replaced as NSString
+                guard let match = inlineSparklineRegex.firstMatch(
+                    in: replaced,
+                    options: [],
+                    range: NSRange(location: cursor, length: ns.length - cursor)
+                ) else { break }
+                let token = ns.substring(with: match.range)
+                let parsed = extractInlineSparkline(token)
+                if let vals = parsed.values, let first = vals.first, let last = vals.last {
+                    let lo = vals.min() ?? 0
+                    let hi = vals.max() ?? 1
+                    let span = max(1e-9, hi - lo)
+                    let glyph = vals.map { v -> Character in
+                        let norm = hi == lo ? 0.5 : (v - lo) / span
+                        let bi = min(bars.count - 1, max(0, Int((norm * Double(bars.count - 1)).rounded())))
+                        return bars[bi]
+                    }
+                    let fmt = { (v: Double) -> String in
+                        v.rounded() == v ? String(Int(v)) : String(format: "%.1f", v)
+                    }
+                    let pretty = "\(String(glyph)) \(fmt(first)) → \(fmt(last))"
+                    replaced = ns.replacingCharacters(in: match.range, with: pretty)
+                    cursor = match.range.location + (pretty as NSString).length
+                } else {
+                    cursor = match.range.location + match.range.length
+                }
+            }
+            out.append(replaced)
+        }
+        return out.joined(separator: "`")
+    }
+
+    private static func isNumericTableCell(_ raw: String) -> Bool {
+        let extracted = extractInlineSparkline(raw)
+        if extracted.values != nil { return true }
+        let cleaned = extracted.cleaned
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "*", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return false }
+        return matchesRegex(cleaned, regex: numericCellRegex)
+    }
+
+    private static func renderTableCellInline(_ raw: String) -> String {
+        let parsed = extractInlineSparkline(raw)
+        guard let values = parsed.values else {
+            return renderInline(raw)
+        }
+        let svg = renderInlineSparklineSVG(values, width: 68, height: 16, accentHex: "#A62C2B", inkHex: "#444444")
+        if parsed.cleaned.isEmpty {
+            return "<span class=\"tufte-spark-wrap\">\(svg)</span>"
+        }
+        return "<span class=\"tufte-spark-wrap\"><span>\(renderInline(parsed.cleaned))</span>\(svg)</span>"
+    }
+
     private static func renderTable(headers: [String], alignments: [String], rows: [[String]]) -> String {
+        let numericCols: Set<Int> = Set(headers.indices.filter { col in
+            if col < alignments.count && alignments[col] == "right" { return true }
+            let nonEmpty = rows.compactMap { row -> String? in
+                guard col < row.count else { return nil }
+                let s = row[col].trimmingCharacters(in: .whitespacesAndNewlines)
+                return s.isEmpty || s == "—" || s == "-" || s == "N/A" ? nil : s
+            }
+            guard !nonEmpty.isEmpty else { return false }
+            let numericCount = nonEmpty.filter(isNumericTableCell).count
+            return Double(numericCount) / Double(nonEmpty.count) >= 0.7
+        })
+
         let ths = headers.enumerated().map { idx, text in
-            let align = idx < alignments.count ? alignments[idx] : "left"
-            return "<th style=\"text-align:\(align)\">\(renderInline(text))</th>"
+            let isNum = numericCols.contains(idx)
+            let align = isNum ? "right" : (idx < alignments.count ? alignments[idx] : "left")
+            let cls = isNum ? " class=\"num\"" : ""
+            return "<th\(cls) style=\"text-align:\(align)\">\(renderInline(text))</th>"
         }.joined()
 
         let trs = rows.map { cells in
             let tds = headers.indices.map { idx in
                 let value = idx < cells.count ? cells[idx] : ""
-                let align = idx < alignments.count ? alignments[idx] : "left"
-                return "<td style=\"text-align:\(align)\">\(renderInline(value))</td>"
+                let isNum = numericCols.contains(idx)
+                let align = isNum ? "right" : (idx < alignments.count ? alignments[idx] : "left")
+                let cls = isNum ? " class=\"num\"" : ""
+                return "<td\(cls) style=\"text-align:\(align)\">\(renderTableCellInline(value))</td>"
             }.joined()
             return "<tr>\(tds)</tr>"
         }.joined(separator: "\n")

@@ -1182,20 +1182,35 @@ private struct WhitePaperReaderMetricsGrid: View {
 
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 10)], spacing: 10) {
                 ForEach(metrics.prefix(6)) { metric in
+                    let valParsed = ResearchMarkdownHTMLConverter.extractInlineSparkline(metric.value)
+                    let noteParsed = ResearchMarkdownHTMLConverter.extractInlineSparkline(metric.note ?? "")
+                    let sparkValues = valParsed.values ?? noteParsed.values
+                    let cleanValue = valParsed.cleaned.isEmpty ? metric.value : valParsed.cleaned
+                    let cleanNote = noteParsed.cleaned
+
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(MathMLRenderer.prettyPlainText(for: metric.value))
-                            .font(.title3.weight(.bold))
-                            .foregroundStyle(MeekerTheme.amber)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
+                        HStack(alignment: .center, spacing: 8) {
+                            Text(MathMLRenderer.prettyPlainText(for: cleanValue))
+                                .font(.title3.weight(.bold))
+                                .monospacedDigit()
+                                .foregroundStyle(MeekerTheme.amber)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+
+                            if let sparkValues, sparkValues.count >= 2 {
+                                CrispyInlineSparklineView(values: sparkValues, accent: MeekerTheme.amber)
+                                    .frame(width: 56, height: 16)
+                                    .accessibilityHidden(true)
+                            }
+                        }
 
                         Text(MathMLRenderer.prettyPlainText(for: metric.label))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(2)
 
-                        if let note = metric.note, !note.isEmpty {
-                            Text(MathMLRenderer.prettyPlainText(for: note))
+                        if !cleanNote.isEmpty {
+                            Text(MathMLRenderer.prettyPlainText(for: cleanNote))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
@@ -1209,6 +1224,39 @@ private struct WhitePaperReaderMetricsGrid: View {
                             .stroke(MeekerTheme.amber.opacity(0.22), lineWidth: 1)
                     )
                 }
+            }
+        }
+    }
+}
+
+private struct CrispyInlineSparklineView: View {
+    let values: [Double]
+    let accent: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let finite = values.filter(\.isFinite)
+            guard finite.count >= 2 else { return }
+            let lo = finite.min() ?? 0
+            let hi = finite.max() ?? 1
+            let span = max(1e-9, hi - lo)
+            let pad: CGFloat = 2.5
+            let plotW = max(4, size.width - pad * 2)
+            let plotH = max(4, size.height - pad * 2)
+            let pts: [CGPoint] = finite.enumerated().map { idx, val in
+                let x = pad + plotW * CGFloat(idx) / CGFloat(max(1, finite.count - 1))
+                let y = hi == lo ? size.height / 2 : pad + plotH * CGFloat(1 - (val - lo) / span)
+                return CGPoint(x: x, y: y)
+            }
+            var path = Path()
+            path.move(to: pts[0])
+            for pt in pts.dropFirst() {
+                path.addLine(to: pt)
+            }
+            ctx.stroke(path, with: .color(.secondary.opacity(0.85)), style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round))
+            if let last = pts.last {
+                let r: CGFloat = 2.2
+                ctx.fill(Path(ellipseIn: CGRect(x: last.x - r, y: last.y - r, width: r * 2, height: r * 2)), with: .color(accent))
             }
         }
     }
@@ -1429,10 +1477,11 @@ private struct WhitePaperReaderSectionSliceView: View {
             ForEach(blocks) { block in
                 switch block {
                 case let .markdown(_, text):
-                    if MathMLRenderer.containsRenderableMath(text) {
-                        MarkdownOutlineView(markdown: text)
+                    let formattedText = ResearchMarkdownHTMLConverter.formatSparklineUnicode(text)
+                    if MathMLRenderer.containsRenderableMath(formattedText) {
+                        MarkdownOutlineView(markdown: formattedText)
                     } else {
-                        Markdown(text)
+                        Markdown(formattedText)
                             .markdownTheme(.meekerEditorial)
                             .textSelection(.enabled)
                     }
