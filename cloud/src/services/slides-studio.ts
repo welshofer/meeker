@@ -40,9 +40,11 @@ import type { DataStore } from "./firebase";
 import { buildResearchPrompt, cleanJsonString, splitTiers, usesOnlyProjectSources } from "../utils/server-utils";
 import { normalizeReportStyle } from "./report-html";
 import {
+  auditTufteChartSpec,
   renderPublicationChartSVG,
   reportChartForSlide,
   type ChartKind,
+  type ChartSlopeItem,
   type PublicationChartSpec,
 } from "./chart-svg";
 import {
@@ -1496,7 +1498,15 @@ const VALID_LAYOUTS = new Set<SlideLayoutKind>([
   "process_chevron_flow",
 ]);
 
-const VALID_CHART_KINDS = new Set<ChartKind>(["bar", "horizontalBar", "line", "donut", "waterfall"]);
+const VALID_CHART_KINDS = new Set<ChartKind>([
+  "bar",
+  "horizontalBar",
+  "line",
+  "donut",
+  "waterfall",
+  "slopegraph",
+  "dotPlot",
+]);
 
 function stripMd(raw: unknown): string {
   return String(raw || "")
@@ -1541,7 +1551,49 @@ export function clampAtWordBoundary(
   return useEllipsis ? `${trimmed}…` : trimmed;
 }
 
-function sanitizeChartSpec(raw: any, fallbackTitle: string): PublicationChartSpec | undefined {
+function enforceSingleFocalHighlight<T extends { highlight?: boolean }>(items: T[]): T[] {
+  let seen = false;
+  return items.map(item => {
+    if (item.highlight) {
+      if (!seen) {
+        seen = true;
+        return item;
+      }
+      return { ...item, highlight: false };
+    }
+    return item;
+  });
+}
+
+function finalizeTufteSlideChartSpec(spec: PublicationChartSpec, contextLabel: string): PublicationChartSpec {
+  const audit = auditTufteChartSpec(spec);
+  if (spec.kind === "donut") {
+    spec.kind = "dotPlot";
+    if (Array.isArray(spec.points)) {
+      spec.points = [...spec.points].sort((a, b) => b.value - a.value);
+    }
+  }
+  if (Array.isArray(spec.points)) {
+    spec.points = enforceSingleFocalHighlight(spec.points);
+  }
+  if (Array.isArray(spec.slopeItems)) {
+    spec.slopeItems = enforceSingleFocalHighlight(spec.slopeItems);
+  }
+  if (audit.autoFixesApplied.length > 0 || !audit.passed) {
+    console.info(
+      `[slides-studio][tufte-integrity] ${contextLabel} (${spec.kind}): passed=${audit.passed}`
+      + (audit.autoFixesApplied.length > 0 ? ` autoFixes=[${audit.autoFixesApplied.join("; ")}]` : "")
+      + (audit.issues.length > 0 ? ` issues=[${audit.issues.join("; ")}]` : ""),
+    );
+  }
+  return spec;
+}
+
+function sanitizeChartSpec(
+  raw: any,
+  fallbackTitle: string,
+  opts?: { isTufte?: boolean },
+): PublicationChartSpec | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   let kind: ChartKind = VALID_CHART_KINDS.has(raw.kind) ? raw.kind : "bar";
   const title = clampAtWordBoundary(raw.title || fallbackTitle, 96);
@@ -1549,6 +1601,52 @@ function sanitizeChartSpec(raw: any, fallbackTitle: string): PublicationChartSpe
   const unit = raw.unit ? clampAtWordBoundary(raw.unit, 18) : undefined;
   const rawSource = raw.sourceNote ? clampAtWordBoundary(raw.sourceNote, 120) : undefined;
   const sourceNote = rawSource && !/nano\s*banana/i.test(rawSource) ? rawSource : undefined;
+
+  if (kind === "slopegraph") {
+    const slopeItems: ChartSlopeItem[] = Array.isArray(raw.slopeItems)
+      ? raw.slopeItems
+          .slice(0, 10)
+          .filter(
+            (item: any) =>
+              item?.label !== undefined
+              && stripMd(item.label).length > 0
+              && Number.isFinite(Number(item?.startValue))
+              && Number.isFinite(Number(item?.endValue)),
+          )
+          .map((item: any) => ({
+            label: clampAtWordBoundary(item.label, 48),
+            startValue: Number(item.startValue),
+            endValue: Number(item.endValue),
+            ...(item.highlight ? { highlight: true } : {}),
+          }))
+      : [];
+    const slopeColumns: [string, string] | undefined =
+      Array.isArray(raw.slopeColumns)
+      && raw.slopeColumns.length >= 2
+      && stripMd(raw.slopeColumns[0]).length > 0
+      && stripMd(raw.slopeColumns[1]).length > 0
+        ? [
+            clampAtWordBoundary(raw.slopeColumns[0], 24),
+            clampAtWordBoundary(raw.slopeColumns[1], 24),
+          ]
+        : undefined;
+    const hasNonZero = slopeItems.some(
+      item => Math.abs(item.startValue) > 1e-9 || Math.abs(item.endValue) > 1e-9,
+    );
+    if (slopeItems.length >= 2 && hasNonZero) {
+      const spec: PublicationChartSpec = {
+        kind,
+        title,
+        subtitle,
+        unit,
+        sourceNote,
+        slopeItems,
+        ...(slopeColumns ? { slopeColumns } : {}),
+      };
+      return opts?.isTufte ? finalizeTufteSlideChartSpec(spec, `"${title}"`) : spec;
+    }
+    return undefined;
+  }
 
   if (kind === "line") {
     const categories = Array.isArray(raw.categories)
@@ -1566,7 +1664,8 @@ function sanitizeChartSpec(raw: any, fallbackTitle: string): PublicationChartSpe
       : [];
     const hasNonZero = series.some((s: any) => s.values.some((v: number) => Number.isFinite(v) && v !== 0));
     if (categories.length >= 2 && series.length >= 1 && hasNonZero) {
-      return { kind, title, subtitle, unit, sourceNote, categories, series };
+      const spec: PublicationChartSpec = { kind, title, subtitle, unit, sourceNote, categories, series };
+      return opts?.isTufte ? finalizeTufteSlideChartSpec(spec, `"${title}"`) : spec;
     }
     return undefined;
   }
@@ -1589,7 +1688,7 @@ function sanitizeChartSpec(raw: any, fallbackTitle: string): PublicationChartSpe
   if (kind === "donut") {
     const positiveOnly = points.filter((p: { value: number }) => p.value > 0);
     if (positiveOnly.length < 2) {
-      kind = "horizontalBar";
+      kind = opts?.isTufte ? "dotPlot" : "horizontalBar";
     } else {
       points = positiveOnly;
       const sum = points.reduce((acc: number, p: { value: number }) => acc + p.value, 0);
@@ -1606,7 +1705,8 @@ function sanitizeChartSpec(raw: any, fallbackTitle: string): PublicationChartSpe
   const label = typeof reference?.label === "string" ? stripMd(reference.label).trim() : "";
   const benchmark = kind === "horizontalBar" && label && label.length <= 24 && Number.isFinite(reference?.value)
     ? { label, value: Number(reference.value) } : undefined;
-  return { kind, title, subtitle, unit, sourceNote, points, ...(benchmark ? { benchmark } : {}) };
+  const spec: PublicationChartSpec = { kind, title, subtitle, unit, sourceNote, points, ...(benchmark ? { benchmark } : {}) };
+  return opts?.isTufte ? finalizeTufteSlideChartSpec(spec, `"${title}"`) : spec;
 }
 
 function normalizeBulletsList(raw: any, maxItems: number): SlideBullet[] | undefined {
@@ -1748,6 +1848,7 @@ export function normalizeDeckStoryboard(
   const dateCtx = getCurrentDateContext();
   const modeMeta = SLIDE_DECK_MODE_META[deckMode] || SLIDE_DECK_MODE_META.strategy;
   const theme = getSlideTheme(style, undefined, visualTheme?.id);
+  const isTufteDeck = style === "tufte" || visualTheme?.id === "tufte_evidence";
   const effectiveTarget = clampTargetSlideCount(targetSlideCount);
   const resolvedTone: PresentationTone = audienceTone
     || (raw?.audienceTone === "educational" || raw?.audienceTone === "general" || raw?.audienceTone === "executive"
@@ -1935,7 +2036,7 @@ export function normalizeDeckStoryboard(
         && s.visual.existingAssetId
         && existingIds.has(String(s.visual.existingAssetId));
       const cleanChartSpec = s.visual.source === "render_chart"
-        ? sanitizeChartSpec(s.visual.chartSpec, title)
+        ? sanitizeChartSpec(s.visual.chartSpec, title, { isTufte: isTufteDeck })
         : undefined;
 
       if (wantExisting) {
@@ -2281,11 +2382,12 @@ async function planPresentationStoryboard(
     ? report.sources.slice(0, 12).map((s, idx) => `[${idx + 1}] ${s.title} (${s.uri})`).join("\n")
     : "(Cite only sources explicitly identified in the research. Omit unsupported attributions.)";
 
+  const isTufteDeck = style === "tufte" || visualTheme?.id === "tufte_evidence";
   const prompt = `${personaIntro}
 
 DATE: ${dateCtx.fullDate}. Prefer the latest verified measurements available for the question. Preserve the dates attached to the data. Distinguish forecasts from observations.
 DECK MODE: ${modeMeta.name} (${deckMode})${tone === "executive" ? ` — ${modeMeta.guidance}` : ""}${audienceBlock}${instructionsBlock}
-STYLE THEME: ${theme.name} (${visualTheme ? visualTheme.id : style}${theme.isDark ? " · DARK MODE" : ""}) — content slide canvas ${theme.canvasBgHex}, dark cover/divider canvas ${theme.darkBgHex}, accent ${theme.accentHex}.${(style === "tufte" || visualTheme?.id === "tufte_evidence") ? "\nTUFTE EVIDENCE DIRECTIVE (Homage to The Cognitive Style of PowerPoint): Favor high-resolution quantitative exhibits (chart_split, full_visual_showcase, table_highlight, comparison_columns) over generic bullet slides; write declarative empirical sentence headlines; keep copy concise, factual, and free of corporate pitch slogans or figure numbers; use exact units and explicit source attributions." : ""}
+STYLE THEME: ${theme.name} (${visualTheme ? visualTheme.id : style}${theme.isDark ? " · DARK MODE" : ""}) — content slide canvas ${theme.canvasBgHex}, dark cover/divider canvas ${theme.darkBgHex}, accent ${theme.accentHex}.${isTufteDeck ? "\nTUFTE / CRISPY EVIDENCE DIRECTIVE (Homage to The Cognitive Style of PowerPoint & Tufte Graphical Integrity): Favor high-resolution quantitative exhibits (split_visual_right, split_visual_left, full_visual_showcase, comparison_table, two_column_contrast) over generic bullet slides; write finding-first declarative empirical headlines on EVERY slide and chart (e.g., \"AI Capex Tripled to $300B While Entry-Level Hiring Stalled\" — NEVER generic variable titles like \"Capex by Year\"); prefer `slopegraph`, `dotPlot`, sorted `horizontalBar`, or `line` with direct inline labels; NEVER request `donut`/pie charts or dual y-axes; set `highlight: true` on the single focal takeaway bar/point/slope item per chart (gray-first peers + single crimson accent); keep copy concise, factual, and free of corporate pitch slogans or figure numbers; use exact units and explicit source attributions." : ""}
 THEME ART DIRECTION MEDIUM (MANDATORY FOR ALL SUPPORTING VISUALS): ${artDir}
 TOPIC TITLE: ${report.title}
 SUBTITLE: ${report.subtitle || ""}
@@ -2363,10 +2465,12 @@ DESIGN & STORYTELLING RULES (STRICT — FOLLOW EVERY ONE):
    - Commission **${nanoTargetLabel}** (\`source: "generate_nano_banana"\`):
      * \`nano_banana_3\` for pure editorial/conceptual art ("zero text, zero letters, zero numbers, zero watermarks") matching the theme art medium. Use \`"3:4"\` on \`cover\` & \`section_divider\` (explicitly on a deep dark ${theme.darkBgHex} background!), \`"4:3"\` on split slides (subject filling 80–85% of frame on clean ${theme.canvasBgHex}).
      * \`nano_banana_pro\` for crisp conceptual diagrams (\`"16:9"\` on \`full_visual_showcase\`).
-   - Where the evidence supports it, use ${chartTargetLabel} via \`source: "render_chart"\` and \`chartSpec\` (\`bar | horizontalBar | line | donut | waterfall\`). Use ONLY verified numbers. Otherwise choose a qualitative layout.
-     * The chart title names the measure and scope in up to 6 words. Let the slide headline explain the result. State units once, keep labels short and order categories by value unless they have a natural sequence. Highlight only the point that supports the claim.
+   - Where the evidence supports it, use ${chartTargetLabel} via \`source: "render_chart"\` and \`chartSpec\` (${isTufteDeck ? `\`slopegraph | dotPlot | horizontalBar | line | bar | waterfall\` — NEVER \`donut\` or dual y-axes!` : `\`bar | horizontalBar | line | donut | waterfall | slopegraph | dotPlot\``}). Use ONLY verified numbers. Otherwise choose a qualitative layout.
+     * ${isTufteDeck ? "Under Crispy, write finding-first empirical titles on every chart (stating the takeaway, never a generic label). State units once, keep labels short, order categories by value unless naturally ordered, and set `highlight: true` on AT MOST ONE single focal takeaway bar/point/slope item." : "The chart title names the measure and scope in up to 6 words. Let the slide headline explain the result. State units once, keep labels short and order categories by value unless they have a natural sequence. Highlight only the point that supports the claim."}
+     * For \`slopegraph\` (ideal for 2-period before/after comparisons across 3–8 items), supply \`slopeColumns: ["Start Period", "End Period"]\` and \`slopeItems: [{ "label": "Segment", "startValue": 12, "endValue": 38, "highlight": true }]\` in shared units, with \`highlight: true\` on at most ONE focal item.
+     * For \`dotPlot\` (ideal for clean ranked comparisons across categories), supply 3–8 ordered \`points\` with \`highlight: true\` on the single focal takeaway point.
      * For \`line\`, provide ordered \`categories\` and \`series\` with a name and one numeric value per category. Use \`points\` for other chart types.
-     * For \`donut\` with \`unit: "%"\`, values MUST be whole percentages summing to ~100 (e.g., 60, 20, 10, 10 — NEVER 0.6, 0.2!).
+     * ${isTufteDeck ? "NEVER emit `donut` or dual y-axes under Crispy — replace part-to-whole or share comparisons with `dotPlot`, sorted `horizontalBar`, or `slopegraph`." : "For `donut` with `unit: \"%\"`, values MUST be whole percentages summing to ~100 (e.g., 60, 20, 10, 10 — NEVER 0.6, 0.2!)."}
      * For \`horizontalBar\` / \`bar\`, negative values (e.g. -18% GDP contraction) and positive values are BOTH supported cleanly — NEVER supply all zeros!
      * On \`horizontalBar\` only, include \`benchmark\` when the research provides a relevant median, target or comparison value. Use a short label (up to 24 characters, omit the number) and its verified numeric value in the chart's units. Highlight the group that supports the claim. Omit the benchmark when unavailable.
      * For \`waterfall\`, supply baseline (positive), intermediate deltas (negative for reductions, positive for additions), and final target/net bar with \`highlight: true\`.
@@ -2426,12 +2530,14 @@ Return ONLY valid JSON. The schema below shows field types. Replace all illustra
         "aspectRatio": "3:4 | 4:3 | 16:9",
         "prompt": "Show one specific subject or relationship in the chosen medium.",
         "chartSpec": {
-          "kind": "bar | horizontalBar | line | donut | waterfall",
-          "title": "Measure and scope",
+          "kind": "${isTufteDeck ? "slopegraph | dotPlot | horizontalBar | line | bar | waterfall" : "bar | horizontalBar | line | donut | waterfall | slopegraph | dotPlot"}",
+          "title": "${isTufteDeck ? "Finding-first empirical chart headline" : "Measure and scope"}",
           "subtitle": "Optional subtitle",
           "unit": "$ | % | Gt | ppm | °C",
           "benchmark": { "label": "Reference group", "value": 45 },
           "points": [{ "label": "Group A", "value": 50 }, { "label": "Group B", "value": 42 }, { "label": "Group C", "value": 32, "highlight": true }],
+          "slopeColumns": ["2023", "2026"],
+          "slopeItems": [{ "label": "Segment A", "startValue": 14, "endValue": 48, "highlight": true }, { "label": "Segment B", "startValue": 22, "endValue": 26 }],
           "sourceNote": "Source: Authoritative Institution (Year)"
         },
         "caption": "Concise visual caption (optional)",
@@ -2942,8 +3048,12 @@ async function refinePresentationStoryboardWithGemini(
     slides: existing.slides.map((s, idx) => ({ slideNumber: idx + 1, ...s })),
   };
 
+  const isTufteRefine = style === "tufte" || custom.visualTheme?.id === "tufte_evidence";
   const themeArtNote = custom.visualTheme
     ? `\n6. **Visual Theme Art Direction (${custom.visualTheme.name})**: Ensure \`visualArtBible\` and any new/updated Nano Banana image prompts follow this medium: ${custom.visualTheme.slidesArtDirection}${custom.visualTheme.isDark ? ` (DARK MODE canvas ${custom.visualTheme.canvasBgHex} / ${custom.visualTheme.darkBgHex} — never request white/cream backgrounds).` : ""}`
+    : "";
+  const tufteRefineNote = isTufteRefine
+    ? `\n7. **Crispy / Tufte Chart & Headline Discipline**: Use finding-first empirical headlines, prefer \`slopegraph\` (with \`slopeColumns\` + \`slopeItems\`), \`dotPlot\`, sorted \`horizontalBar\`, or \`line\` with direct labels, NEVER request \`donut\` or dual y-axes, and set \`highlight: true\` on at most ONE focal takeaway item per chart.`
     : "";
 
   const prompt = `You are a Principal Presentation Editor applying SURGICAL ITERATIVE REFINEMENTS to an existing Google Slides storyboard (${dateCtx.fullDate}).
@@ -2954,9 +3064,9 @@ USER'S REFINEMENT REQUEST (EXECUTE EVERY SINGLE CHANGE ACCURATELY):
 RULES:
 1. **Surgical Fidelity**: Preserve slides the user did NOT ask to change! Apply the user's requested edits cleanly (splitting dense slides, converting text slides into charts/visuals, adding new slides at the requested position, updating tone/data, tightening bullets, or revising speaker notes).
 2. **Slide Count**: ${explicitTarget ? `Target EXACTLY ${explicitTarget} slides.` : "Keep the deck length natural for the requested additions/removals (within 5–30 slides, keeping Slide 1 as `cover` and final slide as `closing_takeaways`)."}
-3. **15-Layout Toolkit & Zero Broken Charts**: Follow the exact same JSON schema and rules — zero consecutive duplicate layouts, <= 3 \`section_divider\` slides, 4–5 rows on \`comparison_table\` with a bottom \`callout\`, dark background prompts on \`cover\`/\`section_divider\`, whole percentages on \`donut\`, non-zero values on every \`render_chart\`, and ZERO "Nano Banana" branding or meta-commentary ("this slide shows") in visible copy.
+3. **15-Layout Toolkit & Zero Broken Charts**: Follow the exact same JSON schema and rules — zero consecutive duplicate layouts, <= 3 \`section_divider\` slides, 4–5 rows on \`comparison_table\` with a bottom \`callout\`, dark background prompts on \`cover\`/\`section_divider\`, ${isTufteRefine ? "no `donut` charts (use `slopegraph`/`dotPlot`/sorted `horizontalBar`)" : "whole percentages on `donut`"}, non-zero values on every \`render_chart\`, and ZERO "Nano Banana" branding or meta-commentary ("this slide shows") in visible copy.
 4. **Audience Voice (${tone})**: ${tone === "educational" ? "Keep clear, factual, engaging university-lecture tone with ZERO corporate jargon." : "Keep sharp executive publication tone."}
-5. **Fresh Grounded Evidence**: Incorporate ONLY verified facts and numbers from the research context below wherever the user asked for new topics, comparisons, or updated metrics.${themeArtNote}
+5. **Fresh Grounded Evidence**: Incorporate ONLY verified facts and numbers from the research context below wherever the user asked for new topics, comparisons, or updated metrics.${themeArtNote}${tufteRefineNote}
 
 Apply these standards to new and edited material only. Legacy decoration fields are optional. Preserve the substance of any labels needed to interpret the evidence in the main copy.
 ${SLIDE_EDITORIAL_STANDARD}
@@ -3079,8 +3189,16 @@ async function materializeSlideImages(opts: {
         // Path A: On-demand bespoke vector SVG chart -> 2400px theme-matched borderless PNG
         // Omit redundant Google Slides caption/source band because the SVG chart already renders its own title, subtitle, and source footer!
         if (directive.source === "render_chart" && directive.chartSpec) {
+          const isTufteChart = style === "tufte" || activeVisualTheme?.id === "tufte_evidence";
+          const renderSpec: PublicationChartSpec = {
+            ...directive.chartSpec,
+            sourceNote: directive.chartSpec.sourceNote || sourceNote,
+          };
+          if (isTufteChart) {
+            finalizeTufteSlideChartSpec(renderSpec, slide.id);
+          }
           let svgStr = renderPublicationChartSVG(
-            { ...directive.chartSpec, sourceNote: directive.chartSpec.sourceNote || sourceNote },
+            renderSpec,
             style,
             {
               canvasBgHex: theme.canvasBgHex,
@@ -6431,6 +6549,88 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.equal(benchmarkChart(94.2)?.benchmark?.value, 94.2);
   assert.equal(benchmarkChart(72.6)?.benchmark, undefined);
   assert.equal(benchmarkChart(null)?.benchmark, undefined);
+
+  // Crispy / Tufte slopegraph, dotPlot preservation, donut auto-promotion & single-highlight enforcement
+  {
+    const tufteThemeDef = resolveVisualTheme("tufte_evidence", "tufte");
+    const crispyDeck = normalizeDeckStoryboard(
+      {
+        slides: [
+          {
+            layout: "split_visual_right",
+            title: "AI Infrastructure Capex Tripled to $300B While Hiring Stalled",
+            bullets: [{ lead: "Capex Surge", body: "Hyperscaler capex rose from $98B to $302B." }],
+            visual: {
+              source: "render_chart",
+              chartSpec: {
+                kind: "slopegraph",
+                title: "AI Infrastructure Capex Tripled to $300B While Hiring Stalled",
+                unit: "$B",
+                slopeColumns: ["2023", "2026"],
+                slopeItems: [
+                  { label: "AI Capex", startValue: 98, endValue: 302, highlight: true },
+                  { label: "Cloud Core", startValue: 74, endValue: 112, highlight: true },
+                  { label: "Broken", startValue: Number.NaN, endValue: 10 },
+                ],
+              },
+            },
+          },
+          {
+            layout: "split_visual_left",
+            title: "Custom ASICs Cut Median Inference Cost 68%",
+            bullets: [{ lead: "Efficiency", body: "ASIC clusters average $1.4/M tokens." }],
+            visual: {
+              source: "render_chart",
+              chartSpec: {
+                kind: "dotPlot",
+                title: "Custom ASICs Cut Median Inference Cost 68%",
+                unit: "$",
+                points: [
+                  { label: "Custom ASIC", value: 1.4, highlight: true },
+                  { label: "H200 Cluster", value: 4.3 },
+                ],
+              },
+            },
+          },
+          {
+            layout: "split_visual_right",
+            title: "Enterprise Compute Share Shifted Toward Inference",
+            bullets: [{ lead: "Share", body: "Inference accounts for 65% of cluster hours." }],
+            visual: {
+              source: "render_chart",
+              chartSpec: {
+                kind: "donut",
+                title: "Enterprise Compute Share Shifted Toward Inference",
+                unit: "%",
+                points: [
+                  { label: "Training", value: 0.35 },
+                  { label: "Inference", value: 0.65, highlight: true },
+                ],
+              },
+            },
+          },
+        ],
+      },
+      sampleReport,
+      "tufte",
+      "strategy",
+      undefined,
+      undefined,
+      tufteThemeDef,
+    );
+    const chartSpecs = crispyDeck.slides.map(s => s.visual?.chartSpec).filter(Boolean);
+    const slopeSpec = chartSpecs.find(c => c!.kind === "slopegraph");
+    assert.ok(slopeSpec, "Crispy deck must preserve slopegraph chartSpec");
+    assert.deepEqual(slopeSpec!.slopeColumns, ["2023", "2026"]);
+    assert.equal(slopeSpec!.slopeItems?.length, 2, "Must filter invalid NaN slopeItems");
+    assert.equal(slopeSpec!.slopeItems?.filter(i => i.highlight).length, 1, "Crispy must enforce at most 1 focal highlight");
+
+    const dotSpecs = chartSpecs.filter(c => c!.kind === "dotPlot");
+    assert.equal(dotSpecs.length, 2, "Crispy deck must preserve dotPlot AND promote donut -> dotPlot");
+    assert.equal(chartSpecs.some(c => c!.kind === "donut"), false, "Crispy deck must never emit a donut chart");
+    const promotedDonut = dotSpecs.find(c => c!.title.includes("Compute Share"));
+    assert.ok(promotedDonut && promotedDonut.points?.[0].value === 65, "Promoted donut must normalize fractional % and sort descending");
+  }
   const fourMetrics = storyboard.slides[1];
   assert.ok(!canIllustrateSummary(fourMetrics));
   const feature = normalizeDeckStoryboard({

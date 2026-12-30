@@ -31,9 +31,12 @@ import type {
 import { briefSlidesReportIdForItem, type DataStore } from "./firebase";
 import { cleanJsonString, hydrateReportAssetsBounded, safeSeg, usesOnlyProjectSources } from "../utils/server-utils";
 import {
+  auditTufteChartSpec,
   renderAnnotatedCutoutSVG,
   renderPublicationChartSVG,
   type AnnotatedCutoutCallout,
+  type ChartKind,
+  type ChartSlopeItem,
   type PublicationChartSpec,
 } from "./chart-svg";
 import { buildWhitePaperExportMarkdown, normalizeReportStyle, renderWhitePaperStandaloneHTML } from "./report-html";
@@ -746,6 +749,8 @@ interface FigureSlotSpec {
 
 export type VisualRenderMode =
   | "svg_chart"
+  | "svg_slopegraph"
+  | "svg_dot_plot"
   | "svg_flow"
   | "svg_timeline"
   | "svg_small_multiples"
@@ -1270,7 +1275,11 @@ REQUIREMENTS FOR "markdown":
    - {{FIGURE:fig-3}}
    - {{FIGURE:fig-4}}
    ${style === "tufte"
-     ? "NEVER refer to visuals by figure number (NEVER write \"Figure 1\", \"as shown in Figure 3\", or \"Table 1\") — place each {{FIGURE:fig-N}} anchor directly adjacent to the paragraph discussing its subject and refer directly to the data itself, while ensuring every entry in \"figureSlots\" matches what the surrounding prose depicts!"
+     ? [
+         "NEVER refer to visuals by figure number (NEVER write \"Figure 1\", \"as shown in Figure 3\", or \"Table 1\") — place each {{FIGURE:fig-N}} anchor directly adjacent to the paragraph discussing its subject and refer directly to the data itself, while ensuring every entry in \"figureSlots\" matches what the surrounding prose depicts!",
+         "   - CRISPY / TUFTE FINDING-FIRST EXHIBITS: Write every `figureSlots[].expectedTopic` as a declarative empirical takeaway with verified numbers (e.g., \"AI Infrastructure Capex Tripled to $300B While Entry-Level Hiring Stalled\"), NEVER a generic variable label (\"Capex by Year\"). Favor 2-period before/after comparisons (`slopegraph`), ranked category comparisons (`dotPlot`), or shared-unit `smallMultiples` — NEVER request pie/donut charts or dual y-axes.",
+         "   - CRISPY INLINE SPARKLINES: When a booktabs comparison table cell or `keyMetrics[].note` summarizes a verified 4–12 point sequential series from sources, you may emit compact inline `spark(v1, v2, ...)` trend notation (e.g., `spark(14, 19, 27, 41, 58)`), which renders as a word-sized inline SVG sparkline directly beside the numerals.",
+       ].join("\n")
      : "Reference each figure accurately in surrounding prose (e.g., \"As illustrated in Figure 1, ...\") and ensure every entry in \"figureSlots\" matches what the prose says that figure depicts!"}
 6. End with a concrete, numbered Strategic Roadmap / Actionable Playbook section (avoid mixing nested unordered bullets inside top-level numbered steps; use crisp bold lead-ins per numbered item). Do NOT include a References section in markdown (it is appended automatically from the verified catalog).`;
 
@@ -1886,12 +1895,22 @@ async function planVisualAssets(
     ].filter(Boolean).join("\n"))
     .join("\n\n");
 
+  const isTufte = style === "tufte";
+  const tufteVisualRules = isTufte
+    ? `\nCRISPY / TUFTE DATA-VIZ INTEGRITY CONTRACT (MANDATORY FOR THIS EDITION):
+- FINDING-FIRST TITLES: Every chart title MUST state the empirical takeaway or finding (e.g., "AI Infrastructure Capex Tripled to $300B While Entry-Level Hiring Stalled"), NEVER a generic variable label ("Capex by Year", "Metric Comparison").
+- TUFTE-NATIVE CHART SELECTION: Prefer \`slopegraph\` (renderMode="svg_slopegraph") for 2-period before/after comparisons, \`dotPlot\` (renderMode="svg_dot_plot") for ranked comparisons across categories, and \`smallMultiples\` (renderMode="svg_small_multiples") with SHARED IDENTICAL UNITS across panels (NEVER dual y-axes!).
+- ZERO PIE / DONUT CHARTS: NEVER emit \`chartSpec.kind="donut"\` under Crispy — always express composition or ranked shares using \`dotPlot\`, sorted \`horizontalBar\`, or \`slopegraph\`.
+- GRAY-FIRST FOCAL HIGHLIGHTING: Set \`highlight: true\` on AT MOST ONE focal point/item/node per chart so Crispy renders a single vermilion-crimson (#A62C2B) highlight against calm neutral gray peers.
+- INLINE SPARKLINES CONTEXT: Booktabs tables and KPI notes in the manuscript may already carry word-sized inline \`spark(v1, v2, ...)\` trends — never duplicate a table's numbers in a redundant chart.\n`
+    : "";
+
   const prompt = `You are a Publication Visual Art Director trained in subtractive research visualization (one unboxed subject at full scale on seamless #FFFFFF ground, tabular numbers, single restrained focal accent, zero chartjunk).
 
 TITLE: ${draft.title}
 SUBTITLE: ${draft.subtitle}
 VISUAL STYLE SYSTEM: ${artDir}
-
+${tufteVisualRules}
 MANDATORY FIGURE SLOT CONTRACT (CRITICAL — DO NOT SWAP OR DEVIATE FROM EACH FIGURE'S EXACT TOPIC):
 ${slotContractText}
 
@@ -1901,8 +1920,10 @@ ${draft.markdown.slice(0, 14_000)}
 ROUTING BY VISUAL FAMILY (CHOOSE THE BEST FIT FOR EACH SLOT):
 1. Tables & spec matrices ALREADY live as native Markdown tables in the white paper — NEVER create a chart or image that duplicates an adjacent Markdown table!
 2. Quantitative charts, multi-metric comparisons, timelines, and software/process flows -> EXACT DETERMINISTIC SVG ("chartSpec"):
-   - Quantitative data (>=3 verified numbers from the white paper): kind="chart", renderMode="svg_chart", chartSpec.kind in ["bar","horizontalBar","line","donut","waterfall"].
-   - Comparing 2-4 related metrics across categories (ALWAYS prefer over dual axes!): kind="chart", renderMode="svg_small_multiples", chartSpec.kind="smallMultiples" with "panels": [{ "title", "unit", "categories", "values", "highlightIndex" }].
+   - 2-period before/after comparisons across 3-8 items (HIGHEST priority for before/after shifts): kind="chart", renderMode="svg_slopegraph", chartSpec.kind="slopegraph" with "slopeColumns": ["Start Period", "End Period"] and "slopeItems": [{ "label": "Segment", "startValue": 12, "endValue": 38, "highlight": true }].
+   - Ranked comparisons across categories (high data-ink ratio): kind="chart", renderMode="svg_dot_plot", chartSpec.kind="dotPlot" with "points": [{ "label": "Category", "value": 42, "highlight": true }].
+   - Quantitative data (>=3 verified numbers from the white paper): kind="chart", renderMode="svg_chart", chartSpec.kind in ${isTufte ? `["horizontalBar","bar","line","waterfall","slopegraph","dotPlot"] (NEVER "donut"!)` : `["bar","horizontalBar","line","donut","waterfall","slopegraph","dotPlot"]`}.
+   - Comparing 2-4 related metrics across categories (ALWAYS prefer over dual axes; keep SHARED IDENTICAL UNITS across panels!): kind="chart", renderMode="svg_small_multiples", chartSpec.kind="smallMultiples" with "panels": [{ "title", "unit", "categories", "values", "highlightIndex" }].
    - Chronological milestones / roadmaps: kind="chart", renderMode="svg_timeline", chartSpec.kind="timeline" with "milestones": [{ "date", "label", "detail", "highlight" }].
    - Software pipelines, AI agent loops, architecture stacks, decision workflows (crisp exact text, zero garbled raster labels!): kind="diagram", renderMode="svg_flow", chartSpec.kind="flow" with "nodes": [{ "id", "label", "sublabel", "lane", "highlight" }] and "edges": [{ "from", "to", "label" }].
 3. Hardware cutaways, physical assemblies, layered devices, anatomy -> TRANSPARENT CUTOUT + SVG LEADER CALLOUTS ("cutout_annotated"):
@@ -1914,8 +1935,8 @@ ROUTING BY VISUAL FAMILY (CHOOSE THE BEST FIT FOR EACH SLOT):
 ADAPTIVE RESTRAINT & VARIETY:
 - Always emit "cover" PLUS 2 to 4 figure assets (subset of fig-1..fig-4).
 - Include all 4 figures when the white paper has 4 distinct, evidence-backed visual opportunities; emit 2 to 3 figures on text-first conceptual topics rather than forcing filler.
-- NEVER repeat the same chart kind twice (e.g. pair a horizontalBar with smallMultiples, flow, timeline, or cutout_annotated).
-- Use concise declarative sentence-case titles ("Solid-state cells reach 450 Wh/kg", not generic "Chart of Density"). Avoid subtitles, buzzwords, raw slugs, or em dashes.
+- NEVER repeat the same chart kind twice (e.g. pair a slopegraph or dotPlot with smallMultiples, flow, timeline, or cutout_annotated).
+- Use concise finding-first declarative sentence-case titles ("AI Infrastructure Capex Tripled to $300B While Entry-Level Hiring Stalled", NOT generic "Capex by Year"). Avoid subtitles, buzzwords, raw slugs, or em dashes.
 
 Return valid JSON:
 {
@@ -1931,11 +1952,11 @@ Return valid JSON:
     {
       "id": "fig-1",
       "kind": "chart | diagram | infographic | photo",
-      "renderMode": "svg_chart | svg_small_multiples | svg_timeline | svg_flow | cutout_annotated | nano_banana_direct",
-      "title": "Concise declarative sentence-case title fulfilling fig-1 slot contract",
+      "renderMode": "svg_chart | svg_slopegraph | svg_dot_plot | svg_small_multiples | svg_timeline | svg_flow | cutout_annotated | nano_banana_direct",
+      "title": "Concise finding-first declarative sentence-case title fulfilling fig-1 slot contract",
       "caption": "1-2 sentence publication caption interpreting what Figure 1 shows. DO NOT start with 'Figure 1:' and DO NOT include '(Source: ...)' inside caption.",
       "sourceNote": "Source: Named sources from the white paper [1][2]",
-      "chartSpec": { "...include for svg_chart / svg_small_multiples / svg_timeline / svg_flow..." },
+      "chartSpec": { "...include for svg_chart / svg_slopegraph / svg_dot_plot / svg_small_multiples / svg_timeline / svg_flow..." },
       "cutoutSpec": { "...include ONLY for cutout_annotated..." },
       "prompt": "...include ONLY for nano_banana_direct..."
     }
@@ -1944,7 +1965,7 @@ Return valid JSON:
 
 STRICT ALIGNMENT & QUALITY RULES:
 1. NEVER mismatch a figure with its surrounding prose! Every asset fig-1..fig-4 MUST depict the exact topic stated in its slot contract and Exact Surrounding Prose above.
-2. For any numeric chartSpec, EVERY number MUST come directly from verified figures in the white paper text above. Keep labels concise and uniquely distinguishing. Use highlight: true on the single focal bar/milestone/node carrying the main takeaway.
+2. For any numeric chartSpec, EVERY number MUST come directly from verified figures in the white paper text above. Keep labels concise and uniquely distinguishing. Set \`highlight: true\` on AT MOST ONE focal bar/point/slope item/milestone/node carrying the main takeaway.
 3. NEVER prefix captions with "Figure N:" and NEVER append "(Source: ...)" inside "caption" (put attribution exclusively in "sourceNote").`;
 
   const res = await ai.models.generateContent({
@@ -1962,6 +1983,8 @@ STRICT ALIGNMENT & QUALITY RULES:
   const validKinds = new Set<WhitePaperAssetKind>(["cover", "chart", "diagram", "infographic", "photo"]);
   const validRenderModes = new Set<VisualRenderMode>([
     "svg_chart",
+    "svg_slopegraph",
+    "svg_dot_plot",
     "svg_flow",
     "svg_timeline",
     "svg_small_multiples",
@@ -2002,15 +2025,19 @@ STRICT ALIGNMENT & QUALITY RULES:
     }
 
     const matchedSlot = slotById.get(id.toLowerCase());
+    const cleanTitle = String(item?.title || draft.title).slice(0, 140);
+    const chartSpec = item?.chartSpec && typeof item.chartSpec === "object"
+      ? sanitizeWhitePaperChartSpec(item.chartSpec as PublicationChartSpec, cleanTitle, sourceNote, renderMode)
+      : undefined;
     out.push({
       id,
       kind,
       renderMode,
-      title: String(item?.title || draft.title).slice(0, 140),
+      title: cleanTitle,
       caption: cleanedCaption,
       sourceNote,
       prompt: item?.prompt ? String(item.prompt).slice(0, 1600) : undefined,
-      chartSpec: item?.chartSpec && typeof item.chartSpec === "object" ? item.chartSpec : undefined,
+      chartSpec,
       cutoutSpec,
       surroundingContext: matchedSlot?.surroundingContext,
     });
@@ -2036,6 +2063,15 @@ export function hasValidChartData(spec?: PublicationChartSpec): boolean {
     return Array.isArray(spec.categories) && spec.categories.length >= 2
       && Array.isArray(spec.series) && spec.series.length >= 1
       && spec.series.some(s => Array.isArray(s.values) && s.values.filter(v => Number.isFinite(Number(v))).length >= 2);
+  }
+  if (spec.kind === "slopegraph") {
+    return Array.isArray(spec.slopeItems)
+      && spec.slopeItems.filter(
+        item =>
+          String(item?.label || "").trim().length > 0
+          && Number.isFinite(Number(item?.startValue))
+          && Number.isFinite(Number(item?.endValue)),
+      ).length >= 2;
   }
   if (spec.kind === "timeline") {
     const validMilestones = Array.isArray(spec.milestones)
@@ -2356,18 +2392,73 @@ Set severity="ok" and pass=true when the visual is publication-ready (minor styl
   }
 }
 
-function buildSvgAssetFromChartSpec(
-  brief: VisualBrief,
-  figureNumber: number | undefined,
-  style: ReportStyle,
-  now: string,
-  slug: string,
-): { meta: WhitePaperAsset; blob: WhitePaperAssetBlob } {
-  const rawSpec = brief.chartSpec!;
-  const cleanSpec: PublicationChartSpec = {
+const VALID_WHITEPAPER_CHART_KINDS = new Set<ChartKind>([
+  "bar",
+  "horizontalBar",
+  "line",
+  "donut",
+  "waterfall",
+  "timeline",
+  "flow",
+  "smallMultiples",
+  "slopegraph",
+  "dotPlot",
+]);
+
+export function sanitizeWhitePaperChartSpec(
+  rawSpec: PublicationChartSpec,
+  fallbackTitle: string,
+  fallbackSourceNote?: string,
+  renderMode?: VisualRenderMode,
+): PublicationChartSpec {
+  const inferredKind: ChartKind =
+    VALID_WHITEPAPER_CHART_KINDS.has(rawSpec.kind)
+      ? rawSpec.kind
+      : renderMode === "svg_slopegraph"
+        ? "slopegraph"
+        : renderMode === "svg_dot_plot"
+          ? "dotPlot"
+          : renderMode === "svg_small_multiples"
+            ? "smallMultiples"
+            : renderMode === "svg_timeline"
+              ? "timeline"
+              : renderMode === "svg_flow"
+                ? "flow"
+                : "horizontalBar";
+
+  const slopeItems: ChartSlopeItem[] | undefined = Array.isArray(rawSpec.slopeItems)
+    ? rawSpec.slopeItems
+        .filter(
+          item =>
+            String(item?.label || "").trim().length > 0
+            && Number.isFinite(Number(item?.startValue))
+            && Number.isFinite(Number(item?.endValue)),
+        )
+        .slice(0, 12)
+        .map(item => ({
+          label: String(item.label).trim().slice(0, 64),
+          startValue: Number(item.startValue),
+          endValue: Number(item.endValue),
+          ...(item.highlight ? { highlight: true } : {}),
+        }))
+    : undefined;
+
+  const slopeColumns: [string, string] | undefined =
+    Array.isArray(rawSpec.slopeColumns)
+    && rawSpec.slopeColumns.length >= 2
+    && String(rawSpec.slopeColumns[0] ?? "").trim().length > 0
+    && String(rawSpec.slopeColumns[1] ?? "").trim().length > 0
+      ? [
+          String(rawSpec.slopeColumns[0]).trim().slice(0, 32),
+          String(rawSpec.slopeColumns[1]).trim().slice(0, 32),
+        ]
+      : undefined;
+
+  return {
     ...rawSpec,
-    title: rawSpec.title || brief.title,
-    sourceNote: rawSpec.sourceNote || brief.sourceNote,
+    kind: inferredKind,
+    title: rawSpec.title || fallbackTitle,
+    sourceNote: rawSpec.sourceNote || fallbackSourceNote,
     points: rawSpec.points?.map(p => ({
       label: String(p.label ?? ""),
       value: Number(p.value),
@@ -2402,7 +2493,32 @@ function buildSvgAssetFromChartSpec(
       values: (p.values || []).map(Number),
       highlightIndex: typeof p.highlightIndex === "number" && Number.isFinite(p.highlightIndex) ? p.highlightIndex : undefined,
     })),
+    ...(slopeItems && slopeItems.length > 0 ? { slopeItems } : { slopeItems: undefined }),
+    ...(slopeColumns ? { slopeColumns } : { slopeColumns: undefined }),
   };
+}
+
+function buildSvgAssetFromChartSpec(
+  brief: VisualBrief,
+  figureNumber: number | undefined,
+  style: ReportStyle,
+  now: string,
+  slug: string,
+  visualThemeId?: string,
+): { meta: WhitePaperAsset; blob: WhitePaperAssetBlob } {
+  const rawSpec = brief.chartSpec!;
+  const cleanSpec = sanitizeWhitePaperChartSpec(rawSpec, brief.title, brief.sourceNote, brief.renderMode);
+  const isTufte = style === "tufte" || visualThemeId === "tufte_evidence";
+  if (isTufte) {
+    const tufteAudit = auditTufteChartSpec(cleanSpec);
+    if (tufteAudit.autoFixesApplied.length > 0 || !tufteAudit.passed) {
+      console.info(
+        `[whitepaper][tufte-integrity] "${brief.id}" (${cleanSpec.kind}): passed=${tufteAudit.passed}`
+        + (tufteAudit.autoFixesApplied.length > 0 ? ` autoFixes=[${tufteAudit.autoFixesApplied.join("; ")}]` : "")
+        + (tufteAudit.issues.length > 0 ? ` issues=[${tufteAudit.issues.join("; ")}]` : ""),
+      );
+    }
+  }
   const svg = renderPublicationChartSVG(cleanSpec, style, { subtractive: true });
   const data = Buffer.from(svg, "utf8");
   const fileName = `${brief.id}-${slug}.svg`;
@@ -2432,26 +2548,31 @@ export async function materializeVisualAsset(
   brief: VisualBrief,
   figureNumber: number | undefined,
   style: ReportStyle,
+  visualThemeId?: string,
 ): Promise<{ meta: WhitePaperAsset; blob: WhitePaperAssetBlob } | null> {
   const now = new Date().toISOString();
   const slug = slugifyTitle(brief.title).slice(0, 32);
 
-  // 1. Deterministic Vector SVG for exact quantitative charts, timelines, small multiples & flows
+  // 1. Deterministic Vector SVG for exact quantitative charts, slopegraphs, dot plots, timelines, small multiples & flows
   const prefersSvgChart =
     hasValidChartData(brief.chartSpec)
     && brief.renderMode !== "cutout_annotated"
     && (
       brief.kind === "chart"
       || brief.renderMode === "svg_chart"
+      || brief.renderMode === "svg_slopegraph"
+      || brief.renderMode === "svg_dot_plot"
       || brief.renderMode === "svg_flow"
       || brief.renderMode === "svg_timeline"
       || brief.renderMode === "svg_small_multiples"
+      || brief.chartSpec?.kind === "slopegraph"
+      || brief.chartSpec?.kind === "dotPlot"
       || brief.chartSpec?.kind === "flow"
       || brief.chartSpec?.kind === "timeline"
       || brief.chartSpec?.kind === "smallMultiples"
     );
   if (prefersSvgChart) {
-    return buildSvgAssetFromChartSpec(brief, figureNumber, style, now, slug);
+    return buildSvgAssetFromChartSpec(brief, figureNumber, style, now, slug, visualThemeId);
   }
 
   // 2. Transparent RGBA Nano Banana 3 Cutout + Crisp SVG Hairline Leader-Line Callouts (image + code)
@@ -3462,6 +3583,11 @@ export async function refineWhitePaperJob(opts: {
         .map(a => `- ![Figure ${a.figureNumber ?? ""}: ${a.title}](assets/${a.fileName})`)
         .join("\n");
 
+      const activeVariantThemeId = existing.whitePaperVariants?.find(
+        v => v.id === existing.whitePaperActiveVariantId,
+      )?.visualThemeId;
+      const isCrispyRefine = chosenStyle === "tufte" || activeVariantThemeId === "tufte_evidence";
+
       const voiceProfile = EDITORIAL_VOICES[chosenVoice];
       const refinePrompt = [
         `You are a Principal Research Editor applying SURGICAL ITERATIVE REFINEMENTS to a publication-grade White Paper (${dateCtx.fullDate}).`,
@@ -3477,7 +3603,9 @@ export async function refineWhitePaperJob(opts: {
         "RULES:",
         "- Preserve existing sections, verified facts, inline citations [1]..[N], and existing `![Figure ...](assets/...)` image links unless the user asked to replace or cut them.",
         "- Integrate new sections, tighter phrasing, tone shifts, or comparative tables seamlessly in clean GitHub-Flavored Markdown.",
-        "- If the user explicitly asks for a new chart/graph (or a new quantitative comparison strongly benefits from one), include ONE `newChartSpec` object (`kind`: bar|horizontalBar|line|donut|waterfall, `title`, `subtitle`, `unit`, `points` or `categories`+`series`, `sourceNote`) and place `{{NEW_CHART}}` where it belongs in `markdown`. Otherwise omit `newChartSpec`.",
+        isCrispyRefine
+          ? "- CRISPY / TUFTE DATA-VIZ RULES: If adding a chart via `newChartSpec`, write a finding-first empirical title (never a generic label), prefer `slopegraph` (with `slopeColumns` + `slopeItems`), `dotPlot`, `smallMultiples` (shared identical units, never dual y-axes), sorted `horizontalBar`, or `line`, NEVER emit `donut`, and set `highlight: true` on at most ONE focal item. In booktabs tables or `keyMetrics[].note`, you may use compact inline `spark(v1, v2, ...)` trend notation for verified 4–12 point sequential series. Place `{{NEW_CHART}}` where the chart belongs."
+          : "- If the user explicitly asks for a new chart/graph (or a new quantitative comparison strongly benefits from one), include ONE `newChartSpec` object (`kind`: bar|horizontalBar|line|donut|waterfall|slopegraph|dotPlot, `title`, `subtitle`, `unit`, `points` or `categories`+`series` or `slopeColumns`+`slopeItems`, `sourceNote`) and place `{{NEW_CHART}}` where it belongs in `markdown`. Otherwise omit `newChartSpec`.",
         "- Return ONLY valid JSON:",
         `{
   "title": "Updated or preserved paper title",
@@ -3527,38 +3655,56 @@ export async function refineWhitePaperJob(opts: {
       // 3. Optional deterministic SVG chart rendering if requested
       if (parsed.newChartSpec && typeof parsed.newChartSpec === "object") {
         try {
-          const spec = parsed.newChartSpec as PublicationChartSpec;
-          const svg = renderPublicationChartSVG(spec, chosenStyle, { brandKit, subtractive: true });
-          if (svg.includes("<svg")) {
-            const maxFig = nextAssets.reduce((m, a) => Math.max(m, a.figureNumber || 0), 0);
-            const nextFig = maxFig + 1;
-            const assetId = `fig-${nextFig}-rev-${String(Date.now()).slice(-4)}`;
-            const fileName = `${assetId}-${slugifyTitle(spec.title || "chart").slice(0, 28)}.svg`;
-            const buf = Buffer.from(svg, "utf8");
-            await store.saveWhitePaperAssetBlob(userId, current.id, {
-              assetId,
-              fileName,
-              mimeType: "image/svg+xml",
-              data: buf,
-            });
-            const chartAsset: WhitePaperAsset = {
-              id: assetId,
-              kind: "chart",
-              figureNumber: nextFig,
-              title: String(spec.title || `Figure ${nextFig}`).slice(0, 90),
-              caption: cleanFigureCaption(String(spec.subtitle || spec.title || ""), spec.sourceNote),
-              sourceNote: spec.sourceNote ? String(spec.sourceNote).slice(0, 120) : undefined,
-              fileName,
-              mimeType: "image/svg+xml",
-              byteSize: buf.length,
-              createdAt: new Date().toISOString(),
-            };
-            nextAssets.push(chartAsset);
-            const figBlock = `\n\n![Figure ${nextFig}: ${chartAsset.title}](assets/${fileName})\n*Figure ${nextFig}: ${chartAsset.caption}*\n\n`;
-            if (nextMarkdown.includes("{{NEW_CHART}}")) {
-              nextMarkdown = nextMarkdown.replace("{{NEW_CHART}}", figBlock.trim());
-            } else {
-              nextMarkdown = `${nextMarkdown}${figBlock}`;
+          const spec = sanitizeWhitePaperChartSpec(
+            parsed.newChartSpec as PublicationChartSpec,
+            existing.title,
+            undefined,
+          );
+          if (hasValidChartData(spec)) {
+            if (isCrispyRefine) {
+              const tufteAudit = auditTufteChartSpec(spec);
+              if (tufteAudit.autoFixesApplied.length > 0 || !tufteAudit.passed) {
+                console.info(
+                  `[whitepaper][tufte-integrity] refine newChartSpec (${spec.kind}): passed=${tufteAudit.passed}`
+                  + (tufteAudit.autoFixesApplied.length > 0 ? ` autoFixes=[${tufteAudit.autoFixesApplied.join("; ")}]` : "")
+                  + (tufteAudit.issues.length > 0 ? ` issues=[${tufteAudit.issues.join("; ")}]` : ""),
+                );
+              }
+            }
+            const svg = renderPublicationChartSVG(spec, chosenStyle, { brandKit, subtractive: true });
+            if (svg.includes("<svg")) {
+              const maxFig = nextAssets.reduce((m, a) => Math.max(m, a.figureNumber || 0), 0);
+              const nextFig = maxFig + 1;
+              const assetId = `fig-${nextFig}-rev-${String(Date.now()).slice(-4)}`;
+              const fileName = `${assetId}-${slugifyTitle(spec.title || "chart").slice(0, 28)}.svg`;
+              const buf = Buffer.from(svg, "utf8");
+              await store.saveWhitePaperAssetBlob(userId, current.id, {
+                assetId,
+                fileName,
+                mimeType: "image/svg+xml",
+                data: buf,
+              });
+              const chartAsset: WhitePaperAsset = {
+                id: assetId,
+                kind: "chart",
+                figureNumber: isCrispyRefine ? undefined : nextFig,
+                title: String(spec.title || `Figure ${nextFig}`).slice(0, 90),
+                caption: cleanFigureCaption(String(spec.subtitle || spec.title || ""), spec.sourceNote),
+                sourceNote: spec.sourceNote ? String(spec.sourceNote).slice(0, 120) : undefined,
+                fileName,
+                mimeType: "image/svg+xml",
+                byteSize: buf.length,
+                createdAt: new Date().toISOString(),
+              };
+              nextAssets.push(chartAsset);
+              const figBlock = isCrispyRefine
+                ? `\n\n![${chartAsset.title}](assets/${fileName})\n*${chartAsset.caption}*\n\n`
+                : `\n\n![Figure ${nextFig}: ${chartAsset.title}](assets/${fileName})\n*Figure ${nextFig}: ${chartAsset.caption}*\n\n`;
+              if (nextMarkdown.includes("{{NEW_CHART}}")) {
+                nextMarkdown = nextMarkdown.replace("{{NEW_CHART}}", figBlock.trim());
+              } else {
+                nextMarkdown = `${nextMarkdown}${figBlock}`;
+              }
             }
           }
         } catch (chartErr: any) {
@@ -3828,7 +3974,7 @@ function styleAuthoringGuidance(style: ReportStyle): string {
     case "minimalist":
       return "Swiss Modernist Executive Monograph: high-density signal-only clarity, crisp short paragraphs, scannable comparative tables, and zero throat-clearing or filler.";
     case "tufte":
-      return "Edward Tufte Evidence Monograph (Graphics Press / Beautiful Evidence): high information density with micro/macro analytical clarity, radical spatial proximity (NEVER write 'Figure 1', 'Table 2', or 'see below' — discuss each adjacent visual directly where it sits), crisp comparative tables with exact tabular numbers and units, inline cited evidence [n] ready for right-margin sidenotes, and zero fluff, sloganizing, or decorative filler.";
+      return "Edward Tufte Evidence Monograph (Graphics Press / Beautiful Evidence / Crispy): high information density with micro/macro analytical clarity, finding-first declarative headings and exhibits (state the empirical takeaway, never generic labels like 'Capex by Year'), radical spatial proximity (NEVER write 'Figure 1', 'Table 2', or 'see below' — discuss each adjacent visual directly where it sits), crisp booktabs comparative tables with exact tabular numbers and units, optional compact inline `spark(v1, v2, ...)` trend notation in table cells or KPI notes when summarizing a verified 4–12 point sequential series from sources, inline cited evidence [n] ready for right-margin sidenotes, and zero fluff, sloganizing, pie/donut charts, or decorative filler.";
     case "editorial":
     default:
       return "Flagship Editorial Magazine Feature (The Economist / Financial Times Weekend): compelling analytical narrative arc, authoritative thesis-driven prose, provocative pull-quote blockquotes, sharp comparative tables, and unmistakable strategic stakes.";
@@ -5268,6 +5414,115 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(droppedWithFlowFallback!.meta.model, "meeker-svg-diagram");
     assert.equal(droppedWithFlowFallback!.meta.kind, "diagram");
     assert.ok(droppedWithFlowFallback!.blob.data.toString("utf8").includes("meeker-flow-arrow"));
+
+    // 9e. Crispy / Tufte slopegraph + dotPlot sanitization, validation & auditTufteChartSpec rendering
+    {
+      const dirtySlopeSpec = sanitizeWhitePaperChartSpec(
+        {
+          kind: "slopegraph",
+          title: "AI Infrastructure Capex Tripled to $300B While Entry-Level Hiring Stalled",
+          unit: "$B",
+          slopeColumns: ["2023", "2026"],
+          slopeItems: [
+            { label: "AI Capex", startValue: 98, endValue: 302, highlight: true },
+            { label: "Cloud Core", startValue: 74, endValue: 112 },
+            { label: "", startValue: 10, endValue: 20 },
+            { label: "Corrupt", startValue: Number.NaN, endValue: 40 },
+          ],
+        },
+        "Fallback",
+        "Source: Industry Filings [1]",
+        "svg_slopegraph",
+      );
+      assert.equal(dirtySlopeSpec.kind, "slopegraph");
+      assert.deepEqual(dirtySlopeSpec.slopeColumns, ["2023", "2026"]);
+      assert.equal(dirtySlopeSpec.slopeItems?.length, 2, "Must strip empty-label and NaN slopeItems");
+      assert.equal(dirtySlopeSpec.slopeItems?.[0].highlight, true);
+      assert.equal(hasValidChartData(dirtySlopeSpec), true);
+      assert.equal(
+        hasValidChartData({
+          kind: "slopegraph",
+          title: "Too few",
+          slopeItems: [{ label: "Only One", startValue: 1, endValue: 2 }],
+        }),
+        false,
+        "Slopegraph with < 2 valid items must fail validation",
+      );
+
+      const slopeRendered = await materializeVisualAsset(
+        fakeAiAlwaysDrop,
+        {
+          id: "fig-slope",
+          kind: "chart",
+          renderMode: "svg_slopegraph",
+          title: "AI Infrastructure Capex Tripled to $300B While Entry-Level Hiring Stalled",
+          caption: "Hyperscaler capital investment surged while junior recruiting stayed flat.",
+          sourceNote: "Source: SEC 10-K Filings [1]",
+          chartSpec: dirtySlopeSpec,
+        },
+        undefined,
+        "tufte",
+        "tufte_evidence",
+      );
+      assert.ok(slopeRendered, "Crispy slopegraph should render directly to SVG");
+      assert.equal(slopeRendered!.meta.mimeType, "image/svg+xml");
+      assert.ok(slopeRendered!.blob.data.toString("utf8").includes("<svg"));
+
+      const dotRendered = await materializeVisualAsset(
+        fakeAiAlwaysDrop,
+        {
+          id: "fig-dot",
+          kind: "chart",
+          renderMode: "svg_dot_plot",
+          title: "Inference Cost Fell 68% Faster on Custom Accelerators",
+          caption: "Median dollar cost per million tokens across deployment tiers.",
+          sourceNote: "Source: Benchmark Consortium [2]",
+          chartSpec: {
+            kind: "dotPlot",
+            title: "Inference Cost Fell 68% Faster on Custom Accelerators",
+            unit: "$",
+            points: [
+              { label: "Custom ASIC", value: 1.4, highlight: true },
+              { label: "H200 Cluster", value: 4.3 },
+              { label: "Legacy GPU", value: 7.8 },
+            ],
+          },
+        },
+        undefined,
+        "tufte",
+        "tufte_evidence",
+      );
+      assert.ok(dotRendered, "Crispy dotPlot should render directly to SVG");
+      assert.equal(dotRendered!.meta.mimeType, "image/svg+xml");
+      assert.ok(dotRendered!.blob.data.toString("utf8").includes("<svg"));
+
+      const tufteDonutRendered = await materializeVisualAsset(
+        fakeAiAlwaysDrop,
+        {
+          id: "fig-donut-tufte",
+          kind: "chart",
+          renderMode: "svg_chart",
+          title: "Inference Accounts for 68% of Production Cluster Hours",
+          caption: "Workloads shifted heavily from training to inference.",
+          sourceNote: "Source: Cloud Telemetry [3]",
+          chartSpec: {
+            kind: "donut",
+            title: "Inference Accounts for 68% of Production Cluster Hours",
+            unit: "%",
+            points: [
+              { label: "Inference", value: 68, highlight: true },
+              { label: "Training", value: 32 },
+            ],
+          },
+        },
+        undefined,
+        "tufte",
+        "tufte_evidence",
+      );
+      assert.ok(tufteDonutRendered, "Crispy donut spec should render via Tufte dot-plot auto-promotion");
+      const tufteDonutSvg = tufteDonutRendered!.blob.data.toString("utf8");
+      assert.ok(tufteDonutSvg.includes("<svg") && tufteDonutSvg.includes("<circle "), "Tufte donut must auto-promote to Cleveland dot plot circles");
+    }
 
     // 10. synthesizeLegacyWhitePaperVariants + getWhitePaperVariantContent + rolling variant cap
     const longMarkdown = "## 1. Executive Context\n\n" + "Verified 2026 findings across enterprise infrastructure show dramatic efficiency improvements across production deployments. ".repeat(14);

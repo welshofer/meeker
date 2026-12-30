@@ -13,7 +13,9 @@ export type ChartKind =
   | "waterfall"
   | "timeline"
   | "flow"
-  | "smallMultiples";
+  | "smallMultiples"
+  | "slopegraph"
+  | "dotPlot";
 
 export interface ChartRenderOptions {
   /** Override outer SVG canvas background (e.g. matching a slide theme's canvasBgHex seamlessly). */
@@ -81,6 +83,19 @@ export interface ChartSmallMultiplePanel {
   highlightIndex?: number;
 }
 
+export interface ChartSlopeItem {
+  label: string;
+  startValue: number;
+  endValue: number;
+  highlight?: boolean;
+}
+
+export interface TufteIntegrityReport {
+  passed: boolean;
+  issues: string[];
+  autoFixesApplied: string[];
+}
+
 export interface AnnotatedCutoutCallout {
   label: string;
   detail?: string;
@@ -115,6 +130,8 @@ export interface PublicationChartSpec {
   nodes?: ChartFlowNode[];
   edges?: ChartFlowEdge[];
   panels?: ChartSmallMultiplePanel[];
+  slopeItems?: ChartSlopeItem[];
+  slopeColumns?: [string, string];
   /** Optional factual reference in the same units as the horizontal slide bars. */
   benchmark?: { label: string; value: number };
 }
@@ -122,6 +139,7 @@ export interface PublicationChartSpec {
 interface StylePalette {
   slide?: boolean;
   subtractive?: boolean;
+  tufte?: boolean;
   bg: string;
   cardBg: string;
   border: string;
@@ -325,6 +343,7 @@ function subtractivePalette(basePal: StylePalette, canvasBgHex?: string, brandKi
     : "-apple-system, BlinkMacSystemFont, 'Inter', 'Helvetica Neue', Arial, sans-serif";
   return {
     subtractive: true,
+    tufte: isTufte,
     bg: ground,
     cardBg: ground,
     border: isTufte ? "#D6D3C8" : "#D8DCE0",
@@ -350,6 +369,104 @@ function subtractiveBarFill(p: ChartDataPoint, points: ChartDataPoint[], pal: St
     return p.highlight ? pal.primary : "#CBD5E1";
   }
   return pal.primary;
+}
+
+function tufteBarFocus(points: ChartDataPoint[]): { hasExplicit: boolean; autoFocusIdx: number } {
+  const hasExplicit = points.some(pt => Boolean(pt.highlight));
+  if (hasExplicit) return { hasExplicit: true, autoFocusIdx: -1 };
+  let bestPosIdx = -1;
+  let bestPosVal = -Infinity;
+  points.forEach((pt, i) => {
+    if (pt.value > 0 && pt.value > bestPosVal) {
+      bestPosVal = pt.value;
+      bestPosIdx = i;
+    }
+  });
+  if (bestPosIdx >= 0) return { hasExplicit: false, autoFocusIdx: bestPosIdx };
+  let bestNegIdx = 0;
+  let bestNegMag = -1;
+  points.forEach((pt, i) => {
+    const mag = Math.abs(pt.value);
+    if (mag > bestNegMag) {
+      bestNegMag = mag;
+      bestNegIdx = i;
+    }
+  });
+  return { hasExplicit: false, autoFocusIdx: bestNegIdx };
+}
+
+function tufteBarStyle(
+  p: ChartDataPoint,
+  idx: number,
+  points: ChartDataPoint[],
+  pal: StylePalette,
+  allNegative = false,
+): { fill: string; isFocused: boolean } {
+  const { hasExplicit, autoFocusIdx } = tufteBarFocus(points);
+  const isFocused = hasExplicit ? Boolean(p.highlight) : idx === autoFocusIdx;
+  if (p.value < 0) {
+    if (allNegative) {
+      return { fill: isFocused ? "#991B1B" : "#A8A69F", isFocused };
+    }
+    return { fill: "#991B1B", isFocused: true };
+  }
+  return { fill: isFocused ? pal.primary : "#A8A69F", isFocused };
+}
+
+function relaxVerticalLabels(
+  items: Array<{ id: number; targetY: number }>,
+  minY: number,
+  maxY: number,
+  minGap: number,
+): Map<number, number> {
+  const result = new Map<number, number>();
+  if (!items.length) return result;
+  const sorted = [...items].sort((a, b) => (a.targetY - b.targetY) || (a.id - b.id));
+  const n = sorted.length;
+  const avail = Math.max(0, maxY - minY);
+  const gap = n > 1 ? Math.min(minGap, avail / (n - 1)) : 0;
+  const ys = sorted.map(it => Math.max(minY, Math.min(maxY, it.targetY)));
+
+  for (let iter = 0; iter < 30; iter++) {
+    let moved = false;
+    for (let i = 1; i < n; i++) {
+      const diff = ys[i] - ys[i - 1];
+      if (diff < gap - 1e-4) {
+        const push = (gap - diff) / 2;
+        ys[i - 1] -= push;
+        ys[i] += push;
+        moved = true;
+      }
+    }
+    if (ys[0] < minY) {
+      ys[0] = minY;
+      moved = true;
+    }
+    if (ys[n - 1] > maxY) {
+      ys[n - 1] = maxY;
+      moved = true;
+    }
+    if (!moved) break;
+  }
+
+  // Final deterministic guarantee pass so adjacent labels always respect gap within [minY, maxY]
+  ys[0] = Math.max(minY, Math.min(maxY, ys[0]));
+  for (let i = 1; i < n; i++) {
+    if (ys[i] < ys[i - 1] + gap) ys[i] = ys[i - 1] + gap;
+  }
+  if (ys[n - 1] > maxY) {
+    ys[n - 1] = maxY;
+    for (let i = n - 2; i >= 0; i--) {
+      if (ys[i] > ys[i + 1] - gap) ys[i] = ys[i + 1] - gap;
+    }
+  }
+  if (ys[0] < minY && n > 1) {
+    const even = avail / (n - 1);
+    for (let i = 0; i < n; i++) ys[i] = minY + i * even;
+  }
+
+  sorted.forEach((it, i) => result.set(it.id, ys[i]));
+  return result;
 }
 
 function formatNumber(n: number, unit?: string, slide = false): string {
@@ -447,12 +564,13 @@ export function renderPublicationChartSVG(
   const brandedSeries = bk && isValidHexColor(bk.primaryHex) && isValidHexColor(bk.secondaryHex)
     ? [bk.primaryHex, bk.secondaryHex, ...basePal.series.slice(2)]
     : basePal.series;
+  const isTufte = style === "tufte";
   const reportPalette: StylePalette = {
     ...basePal,
+    tufte: isTufte,
     ...(bk && isValidHexColor(bk.primaryHex) ? { primary: bk.primaryHex, series: brandedSeries } : {}),
     ...(opts?.canvasBgHex ? { bg: opts.canvasBgHex, cardBg: opts.canvasBgHex } : {}),
   };
-  const isTufte = style === "tufte";
   const slide = opts?.slide;
   const isSubtractive = Boolean(!slide && opts?.subtractive);
   const pal = slide
@@ -518,10 +636,33 @@ export function renderPublicationChartSVG(
     bodySvg = renderFlowDiagram(spec.nodes, spec.edges || [], pal, W, plotTop, plotBottom, padX);
   } else if (spec.kind === "smallMultiples" && spec.panels && spec.panels.length >= 2) {
     bodySvg = renderSmallMultiplesChart(spec.panels, spec.unit, pal, W, plotTop, plotBottom, padX);
+  } else if (spec.kind === "slopegraph" && (
+    (spec.slopeItems && spec.slopeItems.length >= 2)
+    || (spec.series && spec.series.filter(s => Array.isArray(s.values) && s.values.filter(Number.isFinite).length >= 2).length >= 2)
+  )) {
+    bodySvg = renderSlopegraphChart(spec, pal, W, plotTop, plotBottom, padX);
+  } else if (spec.kind === "dotPlot" && (
+    (spec.points && spec.points.length >= 2)
+    || (spec.categories && spec.categories.length >= 2 && spec.series?.[0]?.values && spec.series[0].values.length >= 2)
+  )) {
+    const dotPts: ChartDataPoint[] = (spec.points && spec.points.length >= 2)
+      ? spec.points
+      : (spec.categories || []).map((label, idx) => ({
+          label,
+          value: Number(spec.series?.[0]?.values?.[idx] ?? 0),
+        }));
+    bodySvg = renderDotPlotChart(dotPts, spec.unit, pal, W, plotTop, plotBottom);
   } else if (spec.kind === "line" && spec.series && spec.series.length > 0 && spec.categories && spec.categories.length >= 2) {
     bodySvg = renderLineChart(spec.categories, spec.series, spec.unit, pal, W, plotTop, plotBottom);
   } else if (spec.kind === "donut" && spec.points && spec.points.length >= 2) {
-    bodySvg = renderDonutChart(spec.points, spec.unit, pal, W, plotTop, plotBottom);
+    if (isTufte && !slide) {
+      const posPts = spec.points
+        .filter(p => Number.isFinite(p.value) && p.value > 0)
+        .sort((a, b) => b.value - a.value);
+      bodySvg = renderDotPlotChart(posPts, spec.unit, pal, W, plotTop, plotBottom, { showSharePct: true });
+    } else {
+      bodySvg = renderDonutChart(spec.points, spec.unit, pal, W, plotTop, plotBottom);
+    }
   } else if (spec.kind === "waterfall" && spec.points && spec.points.length >= 2) {
     bodySvg = renderWaterfallChart(spec.points, spec.unit, pal, W, plotTop, plotBottom);
   } else if (spec.kind === "horizontalBar" && spec.points && spec.points.length > 0) {
@@ -552,7 +693,7 @@ export function renderPublicationChartSVG(
        <text x="${padX}" y="${H - 13}" font-family="${escXml(pal.fontBody)}" font-size="12.5" fill="${pal.muted}">${escXml(source)}</text>`
     : "";
 
-  const svgStyleAttr = isSubtractive ? ` style="font-variant-numeric: tabular-nums;"` : "";
+  const svgStyleAttr = (isSubtractive || isTufte) ? ` style="font-variant-numeric: tabular-nums;"` : "";
   return [
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${escXml(title)}"${svgStyleAttr}>`,
     ...headerLines,
@@ -643,6 +784,88 @@ function renderVerticalBarChart(
   if (pal.slide) return renderSlideColumns(safePts.map(p => ({
     label: p.label, startVal: 0, endVal: p.value, rawVal: p.value, isTotal: true,
   })), unit, pal, W, top, bottom, safePts);
+
+  if (pal.tufte) {
+    const left = 36;
+    const right = W - 36;
+    const chartW = right - left;
+    const rawMax = Math.max(...safePts.map(p => p.value), 0);
+    const rawMin = Math.min(...safePts.map(p => p.value), 0);
+    const hasNeg = rawMin < 0;
+    const allNeg = hasNeg && rawMax <= 0;
+    const maxVal = rawMax > 0 ? niceUpperBound(rawMax * 1.08) : 0;
+    const minVal = hasNeg ? -niceUpperBound(Math.abs(rawMin) * 1.08) : 0;
+    const span = Math.max(1e-6, maxVal - minVal);
+    const bottomLabelPad = hasNeg ? 62 : 52;
+    const chartH = Math.max(120, bottom - top - bottomLabelPad);
+    const yOf = (v: number) => top + chartH * (1 - (v - minVal) / span);
+    const zeroY = yOf(0);
+    const slotW = chartW / safePts.length;
+    const barW = Math.min(82, Math.max(28, slotW * 0.56));
+    const maxCharsPerLine = Math.max(10, Math.min(18, Math.floor((slotW - 10) / 8.2)));
+    const out: string[] = [];
+
+    const bars = safePts.map((p, idx) => {
+      const v = p.value;
+      const yVal = yOf(v);
+      const yTop = Math.min(zeroY, yVal);
+      const yBot = Math.max(zeroY, yVal);
+      const h = Math.max(3, yBot - yTop);
+      const x = left + idx * slotW + (slotW - barW) / 2;
+      const styleInfo = tufteBarStyle(p, idx, safePts, pal, allNeg);
+      return { p, v, x, yTop, yBot, h, ...styleInfo };
+    });
+
+    // 1. Crisp square-cornered gray-first bars with selective crimson highlight
+    for (const b of bars) {
+      out.push(`<rect x="${b.x.toFixed(1)}" y="${b.yTop.toFixed(1)}" width="${barW.toFixed(1)}" height="${b.h.toFixed(1)}" rx="0" fill="${b.fill}"/>`);
+    }
+
+    // 2. Tufte signature subtle white hairline reference ticks slicing across bars at 25%, 50%, 75%
+    const refBound = maxVal > 0 ? maxVal : minVal;
+    if (Math.abs(refBound) > 1e-6) {
+      const pureWhiteGround = pal.cardBg.toUpperCase() === "#FFFFFF";
+      for (const frac of [0.25, 0.5, 0.75]) {
+        const wy = yOf(refBound * frac);
+        if (pureWhiteGround) {
+          out.push(`<line x1="${left}" y1="${wy.toFixed(1)}" x2="${right}" y2="${wy.toFixed(1)}" stroke="#FFFFFF" stroke-width="1.5"/>`);
+        } else {
+          for (const b of bars) {
+            if (wy > b.yTop + 1 && wy < b.yBot - 1) {
+              out.push(`<line x1="${b.x.toFixed(1)}" y1="${wy.toFixed(1)}" x2="${(b.x + barW).toFixed(1)}" y2="${wy.toFixed(1)}" stroke="#FFFFFF" stroke-width="1.5"/>`);
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Delicate zero baseline (no background gridlines, no redundant left y-axis numbers)
+    out.push(`<line x1="${left}" y1="${zeroY.toFixed(1)}" x2="${right}" y2="${zeroY.toFixed(1)}" stroke="#111111" stroke-width="1"/>`);
+
+    // 4. Direct value labels + wrapped category labels
+    for (const b of bars) {
+      const labelY = b.v < 0
+        ? Math.min(top + chartH + 15, b.yBot + 17)
+        : Math.max(top + 15, b.yTop - 8);
+      const valFill = b.v < 0 ? "#991B1B" : (b.isFocused ? pal.title : pal.axis);
+      out.push(`<text x="${(b.x + barW / 2).toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" font-family="${escXml(pal.fontBody)}" font-size="15.5" font-weight="${b.isFocused ? 700 : 500}" fill="${valFill}">${escXml(formatNumber(b.v, unit))}</text>`);
+      const wrapped = wrapLabelLines(b.p.label, maxCharsPerLine, 2);
+      out.push(renderWrappedText({
+        x: b.x + barW / 2,
+        y: top + chartH + (hasNeg ? 32 : 22),
+        lines: wrapped,
+        lineHeight: 16.5,
+        anchor: "middle",
+        fontFamily: pal.fontBody,
+        fontSize: 14,
+        fontWeight: b.isFocused ? 700 : 500,
+        fill: b.isFocused ? pal.title : pal.axis,
+      }));
+    }
+
+    return out.join("\n");
+  }
+
   const left = 96;
   const right = W - 28;
   const chartW = right - left;
@@ -787,7 +1010,7 @@ function renderHorizontalBarChart(
   const left = Math.min(300, Math.max(190, Math.round(longest * 8.6 + 34)));
   const right = W - 112;
   const chartW = Math.max(200, right - left);
-  const chartH = Math.max(140, bottom - top - 28);
+  const chartH = Math.max(140, bottom - top - (pal.tufte ? 8 : 28));
   const rowH = chartH / safePts.length;
   const barH = Math.min(42, Math.max(20, rowH * 0.58));
   const maxCharsPerLine = Math.max(16, Math.floor((left - 24) / 8.5));
@@ -809,17 +1032,22 @@ function renderHorizontalBarChart(
     const xOf = (v: number) => plotLeft + ((v - minVal) / span) * plotW;
     const zeroX = xOf(0);
 
-    for (let i = 0; i <= 4; i++) {
-      const val = minVal + span * (i / 4);
-      const x = xOf(val);
-      out.push(`<line x1="${x.toFixed(1)}" y1="${top}" x2="${x.toFixed(1)}" y2="${(top + chartH).toFixed(1)}" stroke="${pal.grid}" stroke-width="1"/>`);
-      out.push(`<text x="${x.toFixed(1)}" y="${(top + chartH + 20).toFixed(1)}" text-anchor="middle" font-family="${escXml(pal.fontBody)}" font-size="13.5" fill="${pal.muted}">${escXml(formatNumber(val, unit))}</text>`);
+    if (!pal.tufte) {
+      for (let i = 0; i <= 4; i++) {
+        const val = minVal + span * (i / 4);
+        const x = xOf(val);
+        out.push(`<line x1="${x.toFixed(1)}" y1="${top}" x2="${x.toFixed(1)}" y2="${(top + chartH).toFixed(1)}" stroke="${pal.grid}" stroke-width="1"/>`);
+        out.push(`<text x="${x.toFixed(1)}" y="${(top + chartH + 20).toFixed(1)}" text-anchor="middle" font-family="${escXml(pal.fontBody)}" font-size="13.5" fill="${pal.muted}">${escXml(formatNumber(val, unit))}</text>`);
+      }
+      out.push(`<line x1="${zeroX.toFixed(1)}" y1="${top}" x2="${zeroX.toFixed(1)}" y2="${(top + chartH).toFixed(1)}" stroke="${pal.axis}" stroke-width="1.5"/>`);
+    } else {
+      out.push(`<line x1="${zeroX.toFixed(1)}" y1="${top}" x2="${zeroX.toFixed(1)}" y2="${(top + chartH).toFixed(1)}" stroke="#111111" stroke-width="1"/>`);
     }
-    out.push(`<line x1="${zeroX.toFixed(1)}" y1="${top}" x2="${zeroX.toFixed(1)}" y2="${(top + chartH).toFixed(1)}" stroke="${pal.axis}" stroke-width="1.5"/>`);
 
     safePts.forEach((p, idx) => {
       const y = top + idx * rowH + (rowH - barH) / 2;
       const wrapped = wrapLabelLines(p.label, maxCharsPerLine, 2);
+      const tStyle = pal.tufte ? tufteBarStyle(p, idx, safePts, pal, false) : undefined;
       out.push(renderWrappedText({
         x: left - 12,
         y: y + barH / 2 + 5,
@@ -828,21 +1056,25 @@ function renderHorizontalBarChart(
         anchor: "end",
         fontFamily: pal.fontBody,
         fontSize: 15,
-        fontWeight: 600,
-        fill: pal.title,
+        fontWeight: tStyle ? (tStyle.isFocused ? 700 : 500) : 600,
+        fill: tStyle && !tStyle.isFocused ? pal.axis : pal.title,
         verticalCenter: true,
       }));
       const xVal = xOf(p.value);
       const bx = Math.min(zeroX, xVal);
       const bw = Math.max(4, Math.abs(xVal - zeroX));
-      const fill = pal.subtractive
-        ? subtractiveBarFill(p, safePts, pal, p.value < 0)
-        : (p.value < 0 ? "#DC2626" : p.highlight ? pal.series[0] : pal.series[idx % pal.series.length]);
-      out.push(`<rect x="${bx.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${barH.toFixed(1)}" rx="${pal.subtractive ? 2 : 6}" fill="${fill}"${pal.subtractive ? "" : ' opacity="0.93"'}/>`);
+      const fill = tStyle
+        ? tStyle.fill
+        : pal.subtractive
+          ? subtractiveBarFill(p, safePts, pal, p.value < 0)
+          : (p.value < 0 ? "#DC2626" : p.highlight ? pal.series[0] : pal.series[idx % pal.series.length]);
+      const barRx = pal.tufte ? 1 : (pal.subtractive ? 2 : 6);
+      out.push(`<rect x="${bx.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${barH.toFixed(1)}" rx="${barRx}" fill="${fill}"${(pal.subtractive || pal.tufte) ? "" : ' opacity="0.93"'}/>`);
       const labelX = p.value < 0 ? bx - 8 : bx + bw + 8;
       const anchor = p.value < 0 ? "end" : "start";
-      const valHalo = pal.subtractive ? ` paint-order="stroke" stroke="${pal.bg}" stroke-width="4.5" stroke-linejoin="round"` : "";
-      out.push(`<text x="${labelX.toFixed(1)}" y="${(y + barH / 2 + 5).toFixed(1)}" text-anchor="${anchor}" font-family="${escXml(pal.fontBody)}" font-size="15" font-weight="700" fill="${p.value < 0 ? "#B91C1C" : pal.title}"${valHalo}>${escXml(formatNumber(p.value, unit))}</text>`);
+      const valHalo = pal.subtractive && !pal.tufte ? ` paint-order="stroke" stroke="${pal.bg}" stroke-width="4.5" stroke-linejoin="round"` : "";
+      const valFill = p.value < 0 ? (pal.tufte ? "#991B1B" : "#B91C1C") : (tStyle && !tStyle.isFocused ? pal.axis : pal.title);
+      out.push(`<text x="${labelX.toFixed(1)}" y="${(y + barH / 2 + 5).toFixed(1)}" text-anchor="${anchor}" font-family="${escXml(pal.fontBody)}" font-size="15" font-weight="${tStyle && !tStyle.isFocused ? 500 : 700}" fill="${valFill}"${valHalo}>${escXml(formatNumber(p.value, unit))}</text>`);
     });
     return out.join("\n");
   }
@@ -853,24 +1085,31 @@ function renderHorizontalBarChart(
   );
   const lossRamp = ["#B91C1C", "#DC2626", "#EA580C", "#D97706", "#991B1B", "#C2410C"];
 
-  for (let i = 0; i <= 4; i++) {
-    const frac = i / 4;
-    const x = left + chartW * frac;
-    const tickVal = allNegative ? -maxMag * frac : maxMag * frac;
-    out.push(`<line x1="${x.toFixed(1)}" y1="${top}" x2="${x.toFixed(1)}" y2="${(top + chartH).toFixed(1)}" stroke="${pal.grid}" stroke-width="1"/>`);
-    out.push(`<text x="${x.toFixed(1)}" y="${(top + chartH + 20).toFixed(1)}" text-anchor="middle" font-family="${escXml(pal.fontBody)}" font-size="13.5" fill="${pal.muted}">${escXml(formatNumber(tickVal, unit))}</text>`);
+  if (!pal.tufte) {
+    for (let i = 0; i <= 4; i++) {
+      const frac = i / 4;
+      const x = left + chartW * frac;
+      const tickVal = allNegative ? -maxMag * frac : maxMag * frac;
+      out.push(`<line x1="${x.toFixed(1)}" y1="${top}" x2="${x.toFixed(1)}" y2="${(top + chartH).toFixed(1)}" stroke="${pal.grid}" stroke-width="1"/>`);
+      out.push(`<text x="${x.toFixed(1)}" y="${(top + chartH + 20).toFixed(1)}" text-anchor="middle" font-family="${escXml(pal.fontBody)}" font-size="13.5" fill="${pal.muted}">${escXml(formatNumber(tickVal, unit))}</text>`);
+    }
+    out.push(`<line x1="${left}" y1="${top}" x2="${left}" y2="${(top + chartH).toFixed(1)}" stroke="${pal.axis}" stroke-width="1.3"/>`);
+  } else {
+    out.push(`<line x1="${left}" y1="${top}" x2="${left}" y2="${(top + chartH).toFixed(1)}" stroke="#111111" stroke-width="1"/>`);
   }
-  out.push(`<line x1="${left}" y1="${top}" x2="${left}" y2="${(top + chartH).toFixed(1)}" stroke="${pal.axis}" stroke-width="1.3"/>`);
 
   safePts.forEach((p, idx) => {
     const mag = Math.abs(p.value);
     const w = (mag / maxMag) * chartW;
     const y = top + idx * rowH + (rowH - barH) / 2;
-    const fill = pal.subtractive
-      ? (allNegative ? (p.highlight ? "#991B1B" : "#CBD5E1") : subtractiveBarFill(p, safePts, pal, false))
-      : allNegative
-        ? (p.highlight ? "#991B1B" : lossRamp[idx % lossRamp.length])
-        : (p.highlight ? pal.series[0] : pal.series[idx % pal.series.length]);
+    const tStyle = pal.tufte ? tufteBarStyle(p, idx, safePts, pal, allNegative) : undefined;
+    const fill = tStyle
+      ? tStyle.fill
+      : pal.subtractive
+        ? (allNegative ? (p.highlight ? "#991B1B" : "#CBD5E1") : subtractiveBarFill(p, safePts, pal, false))
+        : allNegative
+          ? (p.highlight ? "#991B1B" : lossRamp[idx % lossRamp.length])
+          : (p.highlight ? pal.series[0] : pal.series[idx % pal.series.length]);
     const wrapped = wrapLabelLines(p.label, maxCharsPerLine, 2);
     out.push(renderWrappedText({
       x: left - 14,
@@ -880,14 +1119,23 @@ function renderHorizontalBarChart(
       anchor: "end",
       fontFamily: pal.fontBody,
       fontSize: 15,
-      fontWeight: pal.subtractive && safePts.some(pt => pt.highlight) ? (p.highlight ? 700 : 500) : 600,
-      fill: pal.subtractive && safePts.some(pt => pt.highlight) && !p.highlight ? pal.axis : pal.title,
+      fontWeight: tStyle
+        ? (tStyle.isFocused ? 700 : 500)
+        : (pal.subtractive && safePts.some(pt => pt.highlight) ? (p.highlight ? 700 : 500) : 600),
+      fill: tStyle
+        ? (tStyle.isFocused ? pal.title : pal.axis)
+        : (pal.subtractive && safePts.some(pt => pt.highlight) && !p.highlight ? pal.axis : pal.title),
       verticalCenter: true,
     }));
-    out.push(`<rect x="${left}" y="${y.toFixed(1)}" width="${Math.max(4, w).toFixed(1)}" height="${barH.toFixed(1)}" rx="${pal.subtractive ? 2 : 6}" fill="${fill}"${pal.subtractive ? "" : ' opacity="0.93"'}/>`);
-    const valHalo = pal.subtractive ? ` paint-order="stroke" stroke="${pal.bg}" stroke-width="4.5" stroke-linejoin="round"` : "";
-    const valFill = allNegative ? "#991B1B" : (pal.subtractive && safePts.some(pt => pt.highlight) && !p.highlight ? pal.axis : pal.title);
-    out.push(`<text x="${(left + Math.max(4, w) + 10).toFixed(1)}" y="${(y + barH / 2 + 5.5).toFixed(1)}" text-anchor="start" font-family="${escXml(pal.fontBody)}" font-size="15.5" font-weight="${pal.subtractive && safePts.some(pt => pt.highlight) && !p.highlight ? 600 : 700}" fill="${valFill}"${valHalo}>${escXml(formatNumber(p.value, unit))}</text>`);
+    const barRx = pal.tufte ? 1 : (pal.subtractive ? 2 : 6);
+    out.push(`<rect x="${left}" y="${y.toFixed(1)}" width="${Math.max(4, w).toFixed(1)}" height="${barH.toFixed(1)}" rx="${barRx}" fill="${fill}"${(pal.subtractive || pal.tufte) ? "" : ' opacity="0.93"'}/>`);
+    const valHalo = pal.subtractive && !pal.tufte ? ` paint-order="stroke" stroke="${pal.bg}" stroke-width="4.5" stroke-linejoin="round"` : "";
+    const valFill = allNegative
+      ? "#991B1B"
+      : tStyle
+        ? (tStyle.isFocused ? pal.title : pal.axis)
+        : (pal.subtractive && safePts.some(pt => pt.highlight) && !p.highlight ? pal.axis : pal.title);
+    out.push(`<text x="${(left + Math.max(4, w) + 10).toFixed(1)}" y="${(y + barH / 2 + 5.5).toFixed(1)}" text-anchor="start" font-family="${escXml(pal.fontBody)}" font-size="15.5" font-weight="${tStyle ? (tStyle.isFocused ? 700 : 500) : (pal.subtractive && safePts.some(pt => pt.highlight) && !p.highlight ? 600 : 700)}" fill="${valFill}"${valHalo}>${escXml(formatNumber(p.value, unit))}</text>`);
   });
 
   return out.join("\n");
@@ -906,6 +1154,107 @@ function renderLineChart(
   const safeSeries = series.slice(0, 4);
   const allVals = safeSeries.flatMap(s => s.values.slice(0, safeCats.length)).filter(Number.isFinite);
   if (safeCats.length < 2 || !allVals.length) return "";
+
+  if (pal.tufte && !pal.slide) {
+    const dataMax = Math.max(...allVals);
+    const dataMin = Math.min(...allVals);
+    const maxVal = dataMax > 0 ? niceUpperBound(dataMax * 1.06) : (dataMin < 0 ? 0 : 1);
+    const minVal = dataMin < 0 ? -niceUpperBound(Math.abs(dataMin) * 1.08) : 0;
+    const span = Math.max(1e-6, maxVal - minVal);
+
+    // Rule 1: Zero top legend box (legendH = 0), clean right margin for direct collision-relaxed labels
+    const legendH = 0;
+    const plotTop = top + legendH + 14;
+    const chartH = Math.max(130, bottom - plotTop - 36);
+    const minLbl = formatNumber(dataMin, unit);
+    const maxLbl = formatNumber(dataMax, unit);
+    const left = Math.max(76, Math.min(116, Math.max(labelWidth(minLbl, 13), labelWidth(maxLbl, 13)) + 28));
+    const right = W - 188;
+    const chartW = Math.max(160, right - left);
+    const yOf = (v: number) => plotTop + chartH * (1 - (v - minVal) / span);
+    const out: string[] = [];
+
+    // Tufte Range-Frame Y-Axis spanning strictly from yOf(dataMin) to yOf(dataMax)
+    const axisX = left - 10;
+    const yMax = yOf(dataMax);
+    const yMin = yOf(dataMin);
+    out.push(`<line x1="${axisX.toFixed(1)}" y1="${yMax.toFixed(1)}" x2="${axisX.toFixed(1)}" y2="${yMin.toFixed(1)}" stroke="${pal.axis}" stroke-width="1"/>`);
+    out.push(`<line x1="${(axisX - 5).toFixed(1)}" y1="${yMax.toFixed(1)}" x2="${axisX.toFixed(1)}" y2="${yMax.toFixed(1)}" stroke="${pal.axis}" stroke-width="1"/>`);
+    out.push(`<text x="${(axisX - 9).toFixed(1)}" y="${(yMax + 4.5).toFixed(1)}" text-anchor="end" font-family="${escXml(pal.fontBody)}" font-size="13" fill="${pal.axis}">${escXml(maxLbl)}</text>`);
+    if (Math.abs(yMin - yMax) >= 16) {
+      out.push(`<line x1="${(axisX - 5).toFixed(1)}" y1="${yMin.toFixed(1)}" x2="${axisX.toFixed(1)}" y2="${yMin.toFixed(1)}" stroke="${pal.axis}" stroke-width="1"/>`);
+      out.push(`<text x="${(axisX - 9).toFixed(1)}" y="${(yMin + 4.5).toFixed(1)}" text-anchor="end" font-family="${escXml(pal.fontBody)}" font-size="13" fill="${pal.axis}">${escXml(minLbl)}</text>`);
+    }
+
+    // Quiet horizontal baseline spanning from first x-coordinate to last x-coordinate
+    const baseY = plotTop + chartH;
+    out.push(`<line x1="${left.toFixed(1)}" y1="${baseY.toFixed(1)}" x2="${right.toFixed(1)}" y2="${baseY.toFixed(1)}" stroke="${pal.border}" stroke-width="1"/>`);
+    if (minVal < 0 && maxVal > 0) {
+      const zeroY = yOf(0);
+      out.push(`<line x1="${left.toFixed(1)}" y1="${zeroY.toFixed(1)}" x2="${right.toFixed(1)}" y2="${zeroY.toFixed(1)}" stroke="${pal.border}" stroke-width="0.9" stroke-dasharray="2 3"/>`);
+    }
+
+    safeCats.forEach((cat, idx) => {
+      const x = left + (chartW * idx) / (safeCats.length - 1);
+      out.push(`<line x1="${x.toFixed(1)}" y1="${baseY.toFixed(1)}" x2="${x.toFixed(1)}" y2="${(baseY + 4).toFixed(1)}" stroke="${pal.border}" stroke-width="1"/>`);
+      out.push(`<text x="${x.toFixed(1)}" y="${(baseY + 20).toFixed(1)}" text-anchor="middle" font-family="${escXml(pal.fontBody)}" font-size="13.5" font-weight="500" fill="${pal.axis}">${escXml(truncateLabel(cat, 11))}</text>`);
+    });
+
+    // Gray-First, Highlight Selectively: crimson focal series, slate secondary, refined grays
+    const tufteColors = [pal.primary, "#355C7D", "#6B7280", "#9CA3AF"];
+    const tufteLabelColors = [pal.primary, "#355C7D", "#4B5563", "#6B7280"];
+    const tufteWidths = [2.8, 2.1, 1.8, 1.8];
+
+    const seriesMeta = safeSeries.map((s, sIdx) => {
+      const coords = safeCats.map((_, idx) => {
+        const val = Number.isFinite(s.values[idx]) ? s.values[idx] : 0;
+        const x = left + (chartW * idx) / (safeCats.length - 1);
+        const y = yOf(val);
+        return { x, y, val };
+      });
+      return {
+        s,
+        sIdx,
+        color: tufteColors[sIdx % tufteColors.length],
+        labelColor: tufteLabelColors[sIdx % tufteLabelColors.length],
+        strokeW: tufteWidths[sIdx % tufteWidths.length],
+        coords,
+        first: coords[0],
+        last: coords[coords.length - 1],
+      };
+    });
+
+    // Draw supporting series first so series 0 (crimson) sits cleanly on top; endpoint dots only
+    for (let i = seriesMeta.length - 1; i >= 0; i--) {
+      const m = seriesMeta[i];
+      const d = m.coords.map((c, idx) => `${idx === 0 ? "M" : "L"} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(" ");
+      out.push(`<path d="${d}" fill="none" stroke="${m.color}" stroke-width="${m.strokeW}" stroke-linecap="round" stroke-linejoin="round"/>`);
+      const dotR = m.sIdx === 0 ? 3.5 : 2.8;
+      out.push(`<circle cx="${m.first.x.toFixed(1)}" cy="${m.first.y.toFixed(1)}" r="${dotR}" fill="${m.color}"/>`);
+      out.push(`<circle cx="${m.last.x.toFixed(1)}" cy="${m.last.y.toFixed(1)}" r="${dotR}" fill="${m.color}"/>`);
+    }
+
+    // Collision-relaxed direct right-edge labels (minGap = 20px) + subtle leader when shifted > 4px
+    const relaxed = relaxVerticalLabels(
+      seriesMeta.map(m => ({ id: m.sIdx, targetY: m.last.y })),
+      plotTop + 8,
+      baseY - 4,
+      20,
+    );
+    for (const m of seriesMeta) {
+      const labelY = relaxed.get(m.sIdx) ?? m.last.y;
+      if (Math.abs(labelY - m.last.y) > 4) {
+        out.push(`<line x1="${(right + 3.5).toFixed(1)}" y1="${m.last.y.toFixed(1)}" x2="${(right + 8.5).toFixed(1)}" y2="${labelY.toFixed(1)}" stroke="${m.color}" stroke-width="0.9" opacity="0.75"/>`);
+      }
+      const endValStr = formatNumber(m.last.val, unit);
+      const rawName = String(m.s.name || "").trim();
+      const maxNameChars = Math.max(6, Math.floor((W - right - 22) / 7.2) - endValStr.length - 3);
+      const displayText = rawName ? `${truncateLabel(rawName, maxNameChars)} · ${endValStr}` : endValStr;
+      out.push(`<text x="${(right + 10).toFixed(1)}" y="${(labelY + 4.5).toFixed(1)}" text-anchor="start" font-family="${escXml(pal.fontBody)}" font-size="13.5" font-weight="${m.sIdx === 0 ? 700 : 500}" fill="${m.labelColor}">${escXml(displayText)}</text>`);
+    }
+
+    return out.join("\n");
+  }
 
   const rawMax = Math.max(...allVals, 1);
   const rawMin = Math.min(...allVals);
@@ -1583,6 +1932,18 @@ function renderSmallMultiplesChart(
     .slice(0, 4);
   if (safePanels.length < 2) return "";
 
+  const normUnit = (u?: string) => String(u ?? defaultUnit ?? "").trim().toLowerCase();
+  const sharedScale = new Set(safePanels.map(p => normUnit(p.unit))).size === 1;
+  const panelItems = safePanels.map(panel => {
+    const count = Math.min(panel.categories.length, panel.values.length, 6);
+    return Array.from({ length: count }, (_, i) => ({
+      label: String(panel.categories[i] ?? ""),
+      value: Number.isFinite(Number(panel.values[i])) ? Number(panel.values[i]) : 0,
+    }));
+  });
+  const globalMaxRaw = Math.max(0, ...panelItems.flatMap(items => items.map(it => Math.abs(it.value))));
+  const sharedMaxMag = globalMaxRaw > 0 ? niceUpperBound(globalMaxRaw * 1.08) : 1;
+
   const cols = safePanels.length === 3 ? 3 : 2;
   const rows = Math.ceil(safePanels.length / cols);
   const gapX = 34;
@@ -1599,17 +1960,22 @@ function renderSmallMultiplesChart(
     const x0 = padX + col * (cellW + gapX);
     const y0 = top + row * (cellH + gapY);
     const unit = panel.unit ?? defaultUnit;
+    const unitClean = String(unit ?? "").trim();
+    const hasUnitInTitle = unitClean ? panel.title.toLowerCase().includes(`(${unitClean.toLowerCase()})`) : false;
+    const showScaleTag = !sharedScale && Boolean(unitClean) && !hasUnitInTitle;
+    const scaleTagText = showScaleTag ? `(${unitClean})` : "";
+    const titleBudgetW = showScaleTag ? Math.max(80, cellW - labelWidth(scaleTagText, 12) - 10) : cellW;
 
     // Quiet hairline top rule separating panel (no outer card box!)
     out.push(`<line x1="${x0.toFixed(1)}" y1="${y0.toFixed(1)}" x2="${(x0 + cellW).toFixed(1)}" y2="${y0.toFixed(1)}" stroke="${pal.border}" stroke-width="1"/>`);
-    out.push(`<text x="${x0.toFixed(1)}" y="${(y0 + 20).toFixed(1)}" font-family="${escXml(pal.fontBody)}" font-size="14.5" font-weight="700" fill="${pal.title}">${escXml(truncateLabel(panel.title, Math.floor(cellW / 8.5)))}</text>`);
+    out.push(`<text x="${x0.toFixed(1)}" y="${(y0 + 20).toFixed(1)}" font-family="${escXml(pal.fontBody)}" font-size="14.5" font-weight="700" fill="${pal.title}">${escXml(truncateLabel(panel.title, Math.floor(titleBudgetW / 8.5)))}</text>`);
+    if (showScaleTag) {
+      out.push(`<text x="${(x0 + cellW).toFixed(1)}" y="${(y0 + 20).toFixed(1)}" text-anchor="end" font-family="${escXml(pal.fontBody)}" font-size="12" font-weight="500" fill="${pal.muted}">${escXml(scaleTagText)}</text>`);
+    }
 
-    const count = Math.min(panel.categories.length, panel.values.length, 6);
-    const items = Array.from({ length: count }, (_, i) => ({
-      label: String(panel.categories[i] ?? ""),
-      value: Number.isFinite(Number(panel.values[i])) ? Number(panel.values[i]) : 0,
-    }));
-    const maxMag = niceUpperBound(Math.max(...items.map(it => Math.abs(it.value)), 1) * 1.08);
+    const items = panelItems[pIdx];
+    const localMaxRaw = Math.max(0, ...items.map(it => Math.abs(it.value)));
+    const maxMag = sharedScale ? sharedMaxMag : (localMaxRaw > 0 ? niceUpperBound(localMaxRaw * 1.08) : 1);
     const hiIdx = typeof panel.highlightIndex === "number" && panel.highlightIndex >= 0 && panel.highlightIndex < items.length
       ? panel.highlightIndex
       : items.reduce((best, it, i) => (Math.abs(it.value) > Math.abs(items[best].value) ? i : best), 0);
@@ -1623,6 +1989,10 @@ function renderSmallMultiplesChart(
     const barLeft = x0 + labelW + 8;
     const barMaxW = Math.max(48, cellW - labelW - valW - 14);
     const maxCatChars = Math.max(8, Math.floor(labelW / 7.5));
+    const neutralFill = pal.tufte ? "#A8A69F" : "#CBD5E1";
+    const hiFill = pal.tufte ? (pal.primary || "#A62C2B") : pal.primary;
+    const negFill = pal.tufte ? "#991B1B" : "#B91C1C";
+    const barRx = pal.tufte ? 1 : 2;
 
     out.push(`<line x1="${barLeft.toFixed(1)}" y1="${pTop.toFixed(1)}" x2="${barLeft.toFixed(1)}" y2="${(pTop + rowH * items.length).toFixed(1)}" stroke="${pal.border}" stroke-width="1"/>`);
 
@@ -1630,15 +2000,409 @@ function renderSmallMultiplesChart(
       const cy = pTop + i * rowH + rowH / 2;
       const bw = Math.max(3, (Math.abs(it.value) / maxMag) * barMaxW);
       const isHi = i === hiIdx;
-      const fill = it.value < 0 ? "#B91C1C" : isHi ? pal.primary : "#CBD5E1";
+      const fill = it.value < 0 ? negFill : isHi ? hiFill : neutralFill;
 
       out.push(`<text x="${(barLeft - 8).toFixed(1)}" y="${(cy + 4.5).toFixed(1)}" text-anchor="end" font-family="${escXml(pal.fontBody)}" font-size="12.5" font-weight="${isHi ? 700 : 500}" fill="${isHi ? pal.title : pal.axis}">${escXml(truncateLabel(it.label, maxCatChars))}</text>`);
-      out.push(`<rect x="${barLeft.toFixed(1)}" y="${(cy - barH / 2).toFixed(1)}" width="${bw.toFixed(1)}" height="${barH.toFixed(1)}" rx="2" fill="${fill}"/>`);
-      out.push(`<text x="${(barLeft + bw + 7).toFixed(1)}" y="${(cy + 4.5).toFixed(1)}" text-anchor="start" font-family="${escXml(pal.fontBody)}" font-size="12.5" font-weight="${isHi ? 700 : 600}" fill="${it.value < 0 ? "#B91C1C" : isHi ? pal.title : pal.axis}" paint-order="stroke" stroke="${pal.bg}" stroke-width="4" stroke-linejoin="round">${escXml(formatNumber(it.value, unit))}</text>`);
+      out.push(`<rect x="${barLeft.toFixed(1)}" y="${(cy - barH / 2).toFixed(1)}" width="${bw.toFixed(1)}" height="${barH.toFixed(1)}" rx="${barRx}" fill="${fill}"/>`);
+      out.push(`<text x="${(barLeft + bw + 7).toFixed(1)}" y="${(cy + 4.5).toFixed(1)}" text-anchor="start" font-family="${escXml(pal.fontBody)}" font-size="12.5" font-weight="${isHi ? 700 : 600}" fill="${it.value < 0 ? negFill : isHi ? pal.title : pal.axis}" paint-order="stroke" stroke="${pal.bg}" stroke-width="4" stroke-linejoin="round">${escXml(formatNumber(it.value, unit))}</text>`);
     });
   });
 
   return out.join("\n");
+}
+
+function renderSlopegraphChart(
+  spec: PublicationChartSpec,
+  pal: StylePalette,
+  W: number,
+  top: number,
+  bottom: number,
+  padX: number,
+): string {
+  let items: ChartSlopeItem[] = [];
+  if (spec.slopeItems && spec.slopeItems.length >= 2) {
+    items = spec.slopeItems.filter(
+      it => String(it?.label || "").trim().length > 0 && Number.isFinite(it.startValue) && Number.isFinite(it.endValue),
+    );
+  } else if (spec.series && spec.series.length >= 2) {
+    items = spec.series
+      .map(s => {
+        const finiteVals = (s.values || []).filter(Number.isFinite);
+        if (finiteVals.length < 2) return null;
+        return {
+          label: String(s.name || "").trim(),
+          startValue: finiteVals[0],
+          endValue: finiteVals[finiteVals.length - 1],
+        };
+      })
+      .filter((it): it is ChartSlopeItem => Boolean(it && it.label));
+  }
+  items = items.slice(0, 10);
+  if (items.length < 2) return "";
+
+  const leftColHeader = (spec.slopeColumns?.[0] || spec.categories?.[0] || "Start").trim();
+  const rightColHeader = (
+    spec.slopeColumns?.[1]
+    || (spec.categories && spec.categories.length > 0 ? spec.categories[spec.categories.length - 1] : undefined)
+    || "End"
+  ).trim();
+
+  const sideMargin = Math.max(220, Math.round(W * 0.27));
+  const xLeft = sideMargin;
+  const xRight = W - sideMargin;
+  const headerY = top + 20;
+  const plotTop = top + 40;
+  const plotBottom = Math.max(plotTop + 120, bottom - 16);
+
+  const allVals = items.flatMap(it => [it.startValue, it.endValue]);
+  const minVal = Math.min(...allVals);
+  const maxVal = Math.max(...allVals);
+  const span = maxVal - minVal;
+  const yOf = (v: number) =>
+    span > 1e-9
+      ? plotBottom - ((v - minVal) / span) * (plotBottom - plotTop)
+      : (plotTop + plotBottom) / 2;
+
+  const hasExplicitHi = items.some(it => Boolean(it.highlight));
+  const maxDeltaIdx = hasExplicitHi
+    ? -1
+    : items.reduce((best, it, i) =>
+        Math.abs(it.endValue - it.startValue) > Math.abs(items[best].endValue - items[best].startValue) ? i : best,
+      0);
+
+  const headerFont = pal.tufte ? pal.fontHeading : "Georgia, 'Times New Roman', serif";
+  const hiColor = pal.tufte ? (pal.primary || "#A62C2B") : pal.primary;
+  const baseColor = "#6B7280";
+  const out: string[] = [];
+
+  // Bold serif column headers + two crisp vertical hairlines
+  out.push(`<text x="${xLeft.toFixed(1)}" y="${headerY.toFixed(1)}" text-anchor="middle" font-family="${escXml(headerFont)}" font-size="15.5" font-weight="700" fill="${pal.title}">${escXml(truncateLabel(leftColHeader, 20))}</text>`);
+  out.push(`<text x="${xRight.toFixed(1)}" y="${headerY.toFixed(1)}" text-anchor="middle" font-family="${escXml(headerFont)}" font-size="15.5" font-weight="700" fill="${pal.title}">${escXml(truncateLabel(rightColHeader, 20))}</text>`);
+  out.push(`<line x1="${xLeft.toFixed(1)}" y1="${(plotTop - 6).toFixed(1)}" x2="${xLeft.toFixed(1)}" y2="${(plotBottom + 6).toFixed(1)}" stroke="${pal.border}" stroke-width="1"/>`);
+  out.push(`<line x1="${xRight.toFixed(1)}" y1="${(plotTop - 6).toFixed(1)}" x2="${xRight.toFixed(1)}" y2="${(plotBottom + 6).toFixed(1)}" stroke="${pal.border}" stroke-width="1"/>`);
+
+  // Collision-relax both left and right label stacks (minGap = 20px)
+  const leftRelaxed = relaxVerticalLabels(
+    items.map((it, idx) => ({ id: idx, targetY: yOf(it.startValue) })),
+    plotTop,
+    plotBottom,
+    20,
+  );
+  const rightRelaxed = relaxVerticalLabels(
+    items.map((it, idx) => ({ id: idx, targetY: yOf(it.endValue) })),
+    plotTop,
+    plotBottom,
+    20,
+  );
+
+  // Draw baseline lines first so highlighted crimson lines sit cleanly on top
+  const drawOrder = items
+    .map((it, idx) => ({ it, idx, isHi: hasExplicitHi ? Boolean(it.highlight) : idx === maxDeltaIdx }))
+    .sort((a, b) => Number(a.isHi) - Number(b.isHi));
+
+  for (const entry of drawOrder) {
+    const { it, idx, isHi } = entry;
+    const y1 = yOf(it.startValue);
+    const y2 = yOf(it.endValue);
+    const color = isHi ? hiColor : baseColor;
+    const strokeW = isHi ? 2.4 : 1.4;
+
+    out.push(`<line x1="${xLeft.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${xRight.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${color}" stroke-width="${strokeW}" stroke-linecap="round"/>`);
+    out.push(`<circle cx="${xLeft.toFixed(1)}" cy="${y1.toFixed(1)}" r="3.2" fill="${color}"/>`);
+    out.push(`<circle cx="${xRight.toFixed(1)}" cy="${y2.toFixed(1)}" r="3.2" fill="${color}"/>`);
+
+    const ly1 = leftRelaxed.get(idx) ?? y1;
+    if (Math.abs(ly1 - y1) > 4) {
+      out.push(`<line x1="${(xLeft - 3.5).toFixed(1)}" y1="${y1.toFixed(1)}" x2="${(xLeft - 9).toFixed(1)}" y2="${ly1.toFixed(1)}" stroke="${color}" stroke-width="0.85" opacity="0.65"/>`);
+    }
+    const startValStr = formatNumber(it.startValue, spec.unit);
+    const maxLeftChars = Math.max(8, Math.floor((xLeft - padX - 20) / 7.4) - startValStr.length - 2);
+    const leftText = `${truncateLabel(it.label, maxLeftChars)}  ${startValStr}`;
+    out.push(`<text x="${(xLeft - 12).toFixed(1)}" y="${(ly1 + 4.5).toFixed(1)}" text-anchor="end" font-family="${escXml(pal.fontBody)}" font-size="13.5" font-weight="${isHi ? 700 : 500}" fill="${isHi ? color : pal.axis}">${escXml(leftText)}</text>`);
+
+    const ly2 = rightRelaxed.get(idx) ?? y2;
+    if (Math.abs(ly2 - y2) > 4) {
+      out.push(`<line x1="${(xRight + 3.5).toFixed(1)}" y1="${y2.toFixed(1)}" x2="${(xRight + 9).toFixed(1)}" y2="${ly2.toFixed(1)}" stroke="${color}" stroke-width="0.85" opacity="0.65"/>`);
+    }
+    const endValStr = formatNumber(it.endValue, spec.unit);
+    const maxRightChars = Math.max(8, Math.floor((W - xRight - padX - 20) / 7.4) - endValStr.length - 2);
+    const rightText = `${endValStr}  ${truncateLabel(it.label, maxRightChars)}`;
+    out.push(`<text x="${(xRight + 12).toFixed(1)}" y="${(ly2 + 4.5).toFixed(1)}" text-anchor="start" font-family="${escXml(pal.fontBody)}" font-size="13.5" font-weight="${isHi ? 700 : 500}" fill="${isHi ? color : pal.axis}">${escXml(rightText)}</text>`);
+  }
+
+  return out.join("\n");
+}
+
+function renderDotPlotChart(
+  points: ChartDataPoint[],
+  unit: string | undefined,
+  pal: StylePalette,
+  W: number,
+  top: number,
+  bottom: number,
+  opts?: { showSharePct?: boolean },
+): string {
+  let safePts = points.filter(p => Number.isFinite(p.value)).slice(0, 12);
+  if (opts?.showSharePct) {
+    safePts = safePts.filter(p => p.value > 0).sort((a, b) => b.value - a.value);
+  }
+  if (!safePts.length) return "";
+
+  const totalPos = safePts.reduce((acc, p) => acc + Math.max(0, p.value), 0);
+  const isPercentOf100 = (unit || "").trim() === "%" && Math.abs(totalPos - 100) <= 3;
+  const formatDotVal = (v: number): string => {
+    if (opts?.showSharePct && totalPos > 0 && !isPercentOf100) {
+      const pct = Math.round((v / totalPos) * 100);
+      return `${formatNumber(v, unit)} (${pct}%)`;
+    }
+    return formatNumber(v, unit);
+  };
+
+  const formattedVals = safePts.map(p => formatDotVal(p.value));
+  const longest = Math.max(...safePts.map(p => String(p.label || "").trim().length), 10);
+  const left = Math.min(280, Math.max(176, Math.round(longest * 8.2 + 30)));
+  const maxValW = Math.max(...formattedVals.map(s => labelWidth(s, 14)), 64);
+  const right = W - Math.min(188, Math.max(96, maxValW + 26));
+  const chartW = Math.max(180, right - left);
+
+  const dataMin = Math.min(...safePts.map(p => p.value));
+  const dataMax = Math.max(...safePts.map(p => p.value));
+  const rawSpan = dataMax - dataMin;
+  const scaleMin = dataMin >= 0 && dataMax > 0 && dataMin <= dataMax * 0.35
+    ? 0
+    : rawSpan > 1e-9
+      ? dataMin - rawSpan * 0.08
+      : dataMin - 1;
+  const scaleMax = rawSpan > 1e-9 ? dataMax : dataMax + 1;
+  const scaleSpan = Math.max(1e-6, scaleMax - scaleMin);
+  const xOf = (v: number) =>
+    rawSpan > 1e-9
+      ? left + ((v - scaleMin) / scaleSpan) * chartW
+      : left + chartW / 2;
+
+  const axisY = bottom - 22;
+  const plotH = Math.max(110, axisY - top - 12);
+  const rowH = plotH / safePts.length;
+  const maxCharsPerLine = Math.max(14, Math.floor((left - 24) / 8.3));
+
+  const hasExplicitHi = safePts.some(p => Boolean(p.highlight));
+  const leaderIdx = hasExplicitHi
+    ? -1
+    : safePts.reduce((best, p, i) => (p.value > safePts[best].value ? i : best), 0);
+  const hiColor = pal.tufte ? (pal.primary || "#A62C2B") : pal.primary;
+  const out: string[] = [];
+
+  // Rows: direct category label, whisper-thin dashed leader hairline, solid dot, direct value label
+  safePts.forEach((p, idx) => {
+    const cy = top + 6 + idx * rowH + rowH / 2;
+    const cx = xOf(p.value);
+    const isHi = hasExplicitHi ? Boolean(p.highlight) : idx === leaderIdx;
+    const dotColor = p.value < 0 ? "#991B1B" : isHi ? hiColor : "#374151";
+    const wrapped = wrapLabelLines(p.label, maxCharsPerLine, 2);
+
+    out.push(renderWrappedText({
+      x: left - 14,
+      y: cy + 5,
+      lines: wrapped,
+      lineHeight: 16.5,
+      anchor: "end",
+      fontFamily: pal.fontBody,
+      fontSize: 14.5,
+      fontWeight: isHi ? 700 : 500,
+      fill: isHi ? pal.title : pal.axis,
+      verticalCenter: true,
+    }));
+
+    if (cx > left + 7) {
+      out.push(`<line x1="${left.toFixed(1)}" y1="${cy.toFixed(1)}" x2="${(cx - 7).toFixed(1)}" y2="${cy.toFixed(1)}" stroke="#E2DFD7" stroke-width="1" stroke-dasharray="2 3"/>`);
+    }
+    out.push(`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="5.5" fill="${dotColor}"/>`);
+    out.push(`<text x="${(cx + 11).toFixed(1)}" y="${(cy + 4.5).toFixed(1)}" text-anchor="start" font-family="${escXml(pal.fontBody)}" font-size="14" font-weight="${isHi ? 700 : 600}" fill="${p.value < 0 ? "#991B1B" : isHi ? pal.title : pal.axis}">${escXml(formattedVals[idx])}</text>`);
+  });
+
+  // Tufte Range-Frame X-Axis spanning strictly from min(values) to max(values)
+  const xMin = xOf(dataMin);
+  const xMax = xOf(dataMax);
+  out.push(`<line x1="${xMin.toFixed(1)}" y1="${axisY.toFixed(1)}" x2="${xMax.toFixed(1)}" y2="${axisY.toFixed(1)}" stroke="${pal.axis}" stroke-width="1"/>`);
+  out.push(`<line x1="${xMin.toFixed(1)}" y1="${axisY.toFixed(1)}" x2="${xMin.toFixed(1)}" y2="${(axisY + 5).toFixed(1)}" stroke="${pal.axis}" stroke-width="1"/>`);
+  out.push(`<text x="${xMin.toFixed(1)}" y="${(axisY + 19).toFixed(1)}" text-anchor="middle" font-family="${escXml(pal.fontBody)}" font-size="12.5" fill="${pal.axis}">${escXml(formatNumber(dataMin, unit))}</text>`);
+  if (Math.abs(xMax - xMin) >= 36) {
+    out.push(`<line x1="${xMax.toFixed(1)}" y1="${axisY.toFixed(1)}" x2="${xMax.toFixed(1)}" y2="${(axisY + 5).toFixed(1)}" stroke="${pal.axis}" stroke-width="1"/>`);
+    out.push(`<text x="${xMax.toFixed(1)}" y="${(axisY + 19).toFixed(1)}" text-anchor="middle" font-family="${escXml(pal.fontBody)}" font-size="12.5" fill="${pal.axis}">${escXml(formatNumber(dataMax, unit))}</text>`);
+  }
+
+  return out.join("\n");
+}
+
+/**
+ * Renders a compact word-sized Tufte inline sparkline SVG for prose or table cells.
+ * Returns empty string if fewer than 2 finite points are provided.
+ */
+export function renderInlineSparklineSVG(
+  values: number[],
+  opts?: { width?: number; height?: number; accentHex?: string; inkHex?: string; showMinMax?: boolean; label?: string },
+): string {
+  const pts = (Array.isArray(values) ? values : []).filter(Number.isFinite).slice(0, 60);
+  if (pts.length < 2) return "";
+
+  const w = Math.max(24, Math.min(320, Math.round(Number.isFinite(opts?.width) ? Number(opts!.width) : 72)));
+  const h = Math.max(10, Math.min(80, Math.round(Number.isFinite(opts?.height) ? Number(opts!.height) : 18)));
+  const accent = opts?.accentHex && isValidHexColor(opts.accentHex) ? opts.accentHex : "#A62C2B";
+  const ink = opts?.inkHex && isValidHexColor(opts.inkHex) ? opts.inkHex : "#444444";
+  const showMinMax = opts?.showMinMax !== false;
+
+  const padX = 3;
+  const padY = 3;
+  const innerW = Math.max(4, w - padX * 2);
+  const innerH = Math.max(4, h - padY * 2);
+
+  let minVal = pts[0];
+  let maxVal = pts[0];
+  let minIdx = 0;
+  let maxIdx = 0;
+  for (let i = 1; i < pts.length; i++) {
+    if (pts[i] < minVal) {
+      minVal = pts[i];
+      minIdx = i;
+    }
+    if (pts[i] > maxVal) {
+      maxVal = pts[i];
+      maxIdx = i;
+    }
+  }
+  const span = maxVal - minVal;
+  const coords = pts.map((v, i) => ({
+    x: padX + (innerW * i) / (pts.length - 1),
+    y: span > 1e-9 ? padY + innerH * (1 - (v - minVal) / span) : padY + innerH / 2,
+  }));
+
+  const polyPoints = coords.map(c => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
+  const last = coords[coords.length - 1];
+  const aria = opts?.label?.trim()
+    ? opts.label.trim()
+    : `Sparkline trend from ${formatNumber(pts[0])} to ${formatNumber(pts[pts.length - 1])}`;
+
+  const parts: string[] = [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" class="tufte-sparkline" role="img" aria-label="${escXml(aria)}" style="display:inline-block;vertical-align:middle;overflow:visible">`,
+    `<polyline points="${polyPoints}" fill="none" stroke="${ink}" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>`,
+  ];
+
+  if (showMinMax && span > 1e-9) {
+    if (minIdx !== pts.length - 1) {
+      parts.push(`<circle cx="${coords[minIdx].x.toFixed(1)}" cy="${coords[minIdx].y.toFixed(1)}" r="1.6" fill="#666666"/>`);
+    }
+    if (maxIdx !== pts.length - 1 && maxIdx !== minIdx) {
+      parts.push(`<circle cx="${coords[maxIdx].x.toFixed(1)}" cy="${coords[maxIdx].y.toFixed(1)}" r="1.6" fill="#666666"/>`);
+    }
+  }
+  parts.push(`<circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="2.2" fill="${accent}"/>`);
+  parts.push(`</svg>`);
+  return parts.join("");
+}
+
+/**
+ * Automated Tufte visual integrity auditor inspecting chart specs for generic non-finding titles,
+ * donut auto-promotion, palette/category overcrowding, mixed-unit Lie Factor risk, and missing/invalid data.
+ */
+export function auditTufteChartSpec(spec: PublicationChartSpec): TufteIntegrityReport {
+  const issues: string[] = [];
+  const autoFixesApplied: string[] = [];
+
+  const title = String(spec?.title || "").trim();
+  if (!title) {
+    issues.push("Missing chart title; provide a declarative finding-first title.");
+  } else {
+    const startsGeneric = /^(?:chart|graph|figure|overview|comparison|summary)\b/i.test(title);
+    const endsByDimension = /\bby\s+(?:year|month|quarter|category|region)s?\s*$/i.test(title);
+    const hasNumber = /\d/.test(title);
+    const hasFindingVerb = /\b(?:rose|fell|grew|surged|dropped|declined|exceeds|exceeded|outperforms|outperformed|leads|led|doubles|doubled|triples|tripled|reaches|reached|cut|cuts|drives|drove|dominates|dominated|lags|lagged|beats|beat|rises|falls|grows|shrinks|shrank|captures|captured|accounts|accounted|outpaces|outpaced|diverges|diverge|converges|converge|widens|widened|narrows|narrowed|accelerates|accelerated|slows|slowed|rivals|surpasses|surpassed)\b/i.test(title);
+    if (startsGeneric || (endsByDimension && !hasNumber && !hasFindingVerb)) {
+      issues.push("Generic non-finding title; rewrite as a declarative finding with a verb or concrete magnitude.");
+    }
+  }
+
+  if (spec.kind === "donut") {
+    autoFixesApplied.push("Donut chart auto-promoted to Cleveland dot plot under Crispy style (zero ring, zero legend box).");
+    if (spec.points?.some(p => Number.isFinite(p.value) && p.value < 0)) {
+      issues.push("Donut chart contains negative values; part-to-whole shares require strictly positive values.");
+    }
+  }
+
+  if (spec.series && spec.series.length > 4) {
+    issues.push(`Series count (${spec.series.length}) exceeds Tufte palette cap of 4; split into small multiples.`);
+  }
+
+  if (spec.points && spec.points.length > 10) {
+    issues.push(`Point count (${spec.points.length}) exceeds 10 categories; consolidate tail categories or use small multiples.`);
+  }
+
+  if (spec.slopeItems && spec.slopeItems.length > 10) {
+    issues.push(`Slopegraph item count (${spec.slopeItems.length}) exceeds 10; focus on key comparisons.`);
+  }
+
+  if (spec.kind === "smallMultiples" && spec.panels && spec.panels.length >= 2) {
+    const normUnit = (u?: string) => String(u ?? spec.unit ?? "").trim().toLowerCase();
+    const distinctUnits = new Set(spec.panels.map(p => normUnit(p.unit)));
+    if (distinctUnits.size > 1) {
+      issues.push(`Small multiples panels mix units (${[...distinctUnits].map(u => u || "unitless").join(", ")}); explicit per-panel scale tags are required to avoid Lie Factor distortion.`);
+    }
+  }
+
+  // Validate presence of finite data points for each chart kind
+  if (spec.points?.some(p => !Number.isFinite(p.value))) {
+    issues.push("Chart points contain missing or non-finite numeric values.");
+  }
+
+  if (spec.kind === "line") {
+    const catLen = spec.categories?.length ?? 0;
+    const seriesCount = spec.series?.length ?? 0;
+    if (catLen < 2 || seriesCount < 1) {
+      issues.push("Line chart requires at least 2 categories and 1 data series.");
+    } else if (spec.series!.some(s => (s.values || []).slice(0, catLen).filter(Number.isFinite).length < catLen)) {
+      issues.push("Line chart series contains missing or non-finite data points.");
+    }
+  } else if (spec.kind === "slopegraph") {
+    const validSlopeItems = (spec.slopeItems || []).filter(
+      it => Number.isFinite(it.startValue) && Number.isFinite(it.endValue),
+    ).length;
+    const validSeriesFallback = (spec.series || []).filter(
+      s => (s.values || []).filter(Number.isFinite).length >= 2,
+    ).length;
+    if (validSlopeItems < 2 && validSeriesFallback < 2) {
+      issues.push("Slopegraph requires at least 2 items with finite start and end values.");
+    }
+  } else if (spec.kind === "smallMultiples") {
+    const validPanels = (spec.panels || []).filter(
+      p => Array.isArray(p.categories) && Array.isArray(p.values) && p.categories.length >= 2 && p.values.filter(Number.isFinite).length >= 2,
+    ).length;
+    if (validPanels < 2) {
+      issues.push("Small multiples chart requires at least 2 populated panels.");
+    }
+  } else if (spec.kind === "timeline") {
+    const validMilestones = (spec.milestones || []).filter(m => String(m?.label || "").trim().length > 0).length;
+    const validPts = (spec.points || []).filter(p => Number.isFinite(p.value)).length;
+    if (validMilestones < 2 && validPts < 2) {
+      issues.push("Timeline chart requires at least 2 milestones.");
+    }
+  } else if (spec.kind === "flow") {
+    const validNodes = (spec.nodes || []).filter(n => String(n?.id || "").trim() && String(n?.label || "").trim()).length;
+    if (validNodes < 2) {
+      issues.push("Flow diagram requires at least 2 nodes.");
+    }
+  } else {
+    const minNeeded = (spec.kind === "donut" || spec.kind === "waterfall" || spec.kind === "dotPlot") ? 2 : 1;
+    const finitePts = (spec.points || []).filter(p => Number.isFinite(p.value)).length;
+    const seriesFallback = (spec.categories?.length ?? 0) >= 2 && ((spec.series?.[0]?.values || []).filter(Number.isFinite).length >= 2);
+    if (finitePts < minNeeded && !seriesFallback) {
+      issues.push(`Chart kind "${spec.kind}" is missing required finite data points.`);
+    }
+  }
+
+  return {
+    passed: issues.length === 0,
+    issues,
+    autoFixesApplied,
+  };
 }
 
 /**
@@ -2032,6 +2796,269 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   // Verify close left-side targetY (0.28 and 0.30) were relaxed apart to prevent label overlap
   const leftYs = [...new Set([...cutoutSvg.matchAll(/<polyline points="220\.0,([\d.]+)/g)].map(m => Number(m[1])))];
   assert.ok(leftYs.length === 2 && Math.abs(leftYs[1] - leftYs[0]) >= 60, `Expected relaxed callout spacing, got ${leftYs}`);
+
+  // --- Crispy / Tufte Engine Upgrades Self-Checks ---
+
+  // Rule 1: Crispy multi-series line chart (zero top legend, range-frame y-axis, collision-relaxed right-edge direct labels, endpoint dots only)
+  const tufteLine = renderPublicationChartSVG({
+    kind: "line",
+    title: "AI Capex Surged to $300B While Legacy IT Flattened",
+    unit: "$",
+    categories: ["2023", "2024", "2025", "2026"],
+    series: [
+      { name: "AI Capex", values: [90_000_000_000, 150_000_000_000, 230_000_000_000, 300_000_000_000] },
+      { name: "Cloud Infra", values: [180_000_000_000, 215_000_000_000, 260_000_000_000, 295_000_000_000] },
+      { name: "Legacy IT", values: [275_000_000_000, 282_000_000_000, 288_000_000_000, 291_000_000_000] },
+      { name: "On-Prem", values: [110_000_000_000, 98_000_000_000, 88_000_000_000, 80_000_000_000] },
+    ],
+  }, "tufte");
+  assert.ok(tufteLine.includes("font-variant-numeric: tabular-nums"), "Tufte SVG must enable tabular-nums");
+  assert.ok(!tufteLine.includes('r="6"'), "Crispy line chart must omit top legend circles");
+  assert.ok(!tufteLine.includes('stroke="#EAEAEA"'), "Crispy line chart must omit full background gray gridlines");
+  assert.ok(tufteLine.includes("AI Capex · $300B") && tufteLine.includes("Cloud Infra · $295B") && tufteLine.includes("On-Prem · $80B"), "Crispy line chart must render direct right-edge Series · EndValue labels");
+  assert.ok(tufteLine.includes('stroke="#A62C2B" stroke-width="2.8"') && tufteLine.includes('stroke="#355C7D" stroke-width="2.1"') && tufteLine.includes('stroke="#6B7280" stroke-width="1.8"') && tufteLine.includes('stroke="#9CA3AF" stroke-width="1.8"'), "Crispy line chart must apply Gray-First + crimson/slate/gray hierarchy");
+  assert.equal((tufteLine.match(/<circle /g) || []).length, 8, "Crispy 4-series line chart must draw ONLY first & last endpoint dots (8 total)");
+  const rightLabelYs = [...tufteLine.matchAll(/<text x="742\.0" y="([\d.]+)" text-anchor="start"/g)].map(m => Number(m[1])).sort((a, b) => a - b);
+  assert.equal(rightLabelYs.length, 4, `Expected 4 right-edge direct labels at x=742.0, got ${rightLabelYs.length}`);
+  for (let i = 1; i < rightLabelYs.length; i++) {
+    assert.ok(rightLabelYs[i] - rightLabelYs[i - 1] >= 19.5, `Crispy line labels collided: ${rightLabelYs}`);
+  }
+  assert.ok(tufteLine.includes('x1="735.5"'), "Shifted right-edge labels must emit subtle hairline leader segments");
+  // Verify Tufte Range-Frame Y-Axis spans strictly [yOf(dataMax), yOf(dataMin)] (shorter than full plot height)
+  const rfMatch = tufteLine.match(/<line x1="([\d.]+)" y1="([\d.]+)" x2="\1" y2="([\d.]+)" stroke="#444444" stroke-width="1"\/>/);
+  assert.ok(rfMatch, "Crispy line chart must draw Tufte Range-Frame vertical Y-axis hairline");
+  assert.ok(Number(rfMatch[2]) > 74 && Number(rfMatch[3]) < 458, `Range-frame Y-axis must span strictly data range, got y1=${rfMatch[2]}, y2=${rfMatch[3]}`);
+  // Verify Tufte + subtractive mode preserves pal.tufte upgrades on 960x640 canvas
+  const tufteSubLine = renderPublicationChartSVG({
+    kind: "line",
+    title: "AI Capex Surged to $300B",
+    unit: "$",
+    categories: ["2024", "2026"],
+    series: [{ name: "AI Capex", values: [150, 300] }, { name: "Cloud", values: [215, 295] }],
+  }, "tufte", { subtractive: true });
+  assert.ok(tufteSubLine.includes('viewBox="0 0 960 640"') && tufteSubLine.includes('x="782.0"') && !tufteSubLine.includes('r="6"'));
+
+  // Rule 2a: Crispy vertical bars (gray-first + auto max crimson highlight, white cutouts at 25/50/75%, zero gray gridlines, crisp rx="0")
+  const tufteVertBar = renderPublicationChartSVG({
+    kind: "bar",
+    title: "Solid-state cells reach 450 Wh/kg",
+    unit: "Wh/kg",
+    points: [
+      { label: "LFP", value: 180 },
+      { label: "NMC 811", value: 280 },
+      { label: "Solid-State", value: 450 },
+    ],
+  }, "tufte");
+  assert.equal((tufteVertBar.match(/stroke="#FFFFFF" stroke-width="1\.5"/g) || []).length, 3, "Crispy vertical bars must draw 3 white cutout reference ticks");
+  assert.ok(tufteVertBar.includes('stroke="#111111" stroke-width="1"'), "Crispy vertical bars must draw delicate #111111 zero baseline");
+  assert.ok(!tufteVertBar.includes('stroke="#EAEAEA"'), "Crispy vertical bars must omit background gray gridlines");
+  assert.equal((tufteVertBar.match(/fill="#A62C2B"/g) || []).length, 1, "Crispy vertical bars must highlight only single max positive bar in crimson");
+  assert.equal((tufteVertBar.match(/fill="#A8A69F"/g) || []).length, 2, "Crispy vertical bars must render supporting bars in neutral gray");
+  assert.ok(tufteVertBar.includes('rx="0"') && !tufteVertBar.includes('rx="6"'), "Crispy vertical bars must use crisp square corners");
+
+  // Rule 2b: Crispy horizontal bars (gray-first + crimson highlight, zero gridlines, zero bottom tick axis, #111111 zero spine, rx="1")
+  const tufteHorizBar = renderPublicationChartSVG({
+    kind: "horizontalBar",
+    title: "Autonomous SDLC reaches 92% resolution rate",
+    unit: "%",
+    points: [
+      { label: "Standard Loop", value: 78 },
+      { label: "Multi-Agent", value: 86 },
+      { label: "Autonomous SDLC", value: 92, highlight: true },
+    ],
+  }, "tufte");
+  assert.ok(!tufteHorizBar.includes('stroke="#EAEAEA"'), "Crispy horizontal bars must omit vertical gray gridlines");
+  assert.ok(tufteHorizBar.includes('stroke="#111111" stroke-width="1"'), "Crispy horizontal bars must keep delicate #111111 zero spine");
+  assert.ok(tufteHorizBar.includes('rx="1"') && tufteHorizBar.includes('fill="#A62C2B"') && tufteHorizBar.includes('fill="#A8A69F"'));
+  assert.ok(!tufteHorizBar.includes('>0%<') && !tufteHorizBar.includes('>100%<'), "Crispy horizontal bars must omit redundant bottom tick axis numbers");
+
+  // Rule 2c: Crispy negative bar uses #991B1B
+  const tufteNegBar = renderPublicationChartSVG({
+    kind: "bar",
+    title: "Regional yield shifts diverge sharply",
+    unit: "%",
+    points: [
+      { label: "North", value: 12 },
+      { label: "Central", value: 5 },
+      { label: "Tropics", value: -18 },
+    ],
+  }, "tufte");
+  assert.ok(tufteNegBar.includes('fill="#991B1B"'), "Crispy negative bars must render in #991B1B");
+
+  // Rule 3: Crispy auto-promotes donut to Cleveland Dot Plot (zero <path arc slices, zero legend box, sorted descending, no 60% (60%))
+  const tufteDonutPct = renderPublicationChartSVG({
+    kind: "donut",
+    title: "Renewables capture 60% of 2050 electricity mix",
+    unit: "%",
+    points: [
+      { label: "Coal", value: 10 },
+      { label: "Renewables", value: 60 },
+      { label: "Natural Gas", value: 20 },
+      { label: "Nuclear", value: 10 },
+    ],
+  }, "tufte");
+  assert.ok(!tufteDonutPct.includes("<path "), "Crispy auto-promoted donut must have ZERO <path arc slices");
+  assert.ok(!tufteDonutPct.includes(">TOTAL<"), "Crispy auto-promoted donut must omit donut TOTAL center");
+  assert.ok(tufteDonutPct.includes('r="5.5"') && tufteDonutPct.includes('stroke="#E2DFD7"') && tufteDonutPct.includes('fill="#A62C2B"') && tufteDonutPct.includes('fill="#374151"'), "Crispy donut must render as Cleveland Dot Plot");
+  assert.ok(tufteDonutPct.includes("60%") && !tufteDonutPct.includes("60% (60%)"), "Crispy auto-promoted % donut must never double-print 60% (60%)");
+  assert.ok(tufteDonutPct.indexOf("Renewables") < tufteDonutPct.indexOf("Natural Gas") && tufteDonutPct.indexOf("Natural Gas") < tufteDonutPct.indexOf("Coal"), "Crispy auto-promoted donut must sort points descending");
+
+  const tufteDonutDollar = renderPublicationChartSVG({
+    kind: "donut",
+    title: "Cloud leads segment revenue at $120B",
+    unit: "$",
+    points: [
+      { label: "Hardware", value: 80_000_000_000 },
+      { label: "Cloud", value: 120_000_000_000 },
+    ],
+  }, "tufte");
+  assert.ok(!tufteDonutDollar.includes("<path ") && tufteDonutDollar.includes("$120B (60%)") && tufteDonutDollar.includes("$80B (40%)"), "Non-% Crispy donut must include value and percentage share");
+
+  // Slide mode donut under tufte MUST still preserve slide donut renderer
+  const tufteSlideDonut = renderPublicationChartSVG({
+    kind: "donut",
+    title: "Mix",
+    unit: "%",
+    points: [{ label: "A", value: 60 }, { label: "B", value: 40 }],
+  }, "tufte", { slide });
+  assert.ok(tufteSlideDonut.includes("<path "), "Slide donut under tufte must preserve slide renderer");
+
+  // Rule 4: Small Multiples shared-scale Lie Factor fix + mixed-unit header scale tags + Tufte palette
+  const smShared = renderPublicationChartSVG({
+    kind: "smallMultiples",
+    title: "Enterprise revenue doubles SMB across quarters",
+    unit: "$",
+    panels: [
+      { title: "SMB Tier", categories: ["Q1", "Q2"], values: [25, 50] },
+      { title: "Enterprise Tier", categories: ["Q1", "Q2"], values: [50, 100] },
+    ],
+  }, "tufte");
+  const smBarWidths = [...smShared.matchAll(/<rect x="[\d.]+" y="[\d.]+" width="([\d.]+)" height="[\d.]+" rx="1" fill="(?:#A62C2B|#A8A69F)"/g)].map(m => Number(m[1]));
+  assert.equal(smBarWidths.length, 4, `Expected 4 Tufte small-multiple bars, got ${smBarWidths.length}`);
+  assert.ok(Math.abs(smBarWidths[1] / smBarWidths[3] - 0.5) < 0.02, `Shared-scale small multiples violated proportionality (Lie Factor): 50 vs 100 widths = ${smBarWidths[1]} vs ${smBarWidths[3]}`);
+  assert.ok(smShared.includes('fill="#A8A69F"') && smShared.includes('fill="#A62C2B"') && !smShared.includes('fill="#CBD5E1"'), "Tufte small multiples must use #A8A69F neutral and #A62C2B highlight");
+  assert.ok(smSvg.includes("(ms)") && smSvg.includes("($)"), "Mixed-unit small multiples must append quiet (unit) scale tags on panel headers");
+
+  // Rule 5a: Slopegraph with colliding values + series fallback
+  const slopeSvg = renderPublicationChartSVG({
+    kind: "slopegraph",
+    title: "AI Inference Cost Collapsed Between 2024 and 2026",
+    unit: "$",
+    slopeColumns: ["2024", "2026"],
+    slopeItems: [
+      { label: "Frontier", startValue: 15.0, endValue: 1.5, highlight: true },
+      { label: "Mid-Tier", startValue: 5.0, endValue: 1.4 },
+      { label: "Mini", startValue: 4.9, endValue: 1.3 },
+      { label: "Nano", startValue: 4.8, endValue: 0.4 },
+    ],
+  }, "tufte");
+  assert.ok(slopeSvg.includes(">2024<") && slopeSvg.includes(">2026<") && slopeSvg.includes('stroke="#A62C2B" stroke-width="2.4"') && slopeSvg.includes('stroke="#6B7280" stroke-width="1.4"') && slopeSvg.includes('r="3.2"'));
+  const slopeLeftYs = [...slopeSvg.matchAll(/<text x="236\.0" y="([\d.]+)" text-anchor="end"/g)].map(m => Number(m[1])).sort((a, b) => a - b);
+  const slopeRightYs = [...slopeSvg.matchAll(/<text x="684\.0" y="([\d.]+)" text-anchor="start"/g)].map(m => Number(m[1])).sort((a, b) => a - b);
+  assert.equal(slopeLeftYs.length, 4);
+  assert.equal(slopeRightYs.length, 4);
+  for (let i = 1; i < 4; i++) {
+    assert.ok(slopeLeftYs[i] - slopeLeftYs[i - 1] >= 19.5, `Slopegraph left labels collided: ${slopeLeftYs}`);
+    assert.ok(slopeRightYs[i] - slopeRightYs[i - 1] >= 19.5, `Slopegraph right labels collided: ${slopeRightYs}`);
+  }
+
+  const slopeFallback = renderPublicationChartSVG({
+    kind: "slopegraph",
+    title: "GCP share rose 12 points from 2020 to 2026",
+    unit: "%",
+    categories: ["2020", "2023", "2026"],
+    series: [
+      { name: "AWS", values: [41, 38, 34] },
+      { name: "GCP", values: [9, 13, 21] },
+    ],
+  }, "tufte");
+  assert.ok(slopeFallback.includes(">2020<") && slopeFallback.includes(">2026<") && slopeFallback.includes("GCP  9%") && slopeFallback.includes("21%  GCP"), "Slopegraph must cleanly fall back to series first/last + categories");
+
+  // Rule 5b: Direct dotPlot with range-frame x-axis
+  const dotPlotSvg = renderPublicationChartSVG({
+    kind: "dotPlot",
+    title: "Dry-coated cathodes lead cycle life at 2,400 cycles",
+    unit: "cycles",
+    points: [
+      { label: "Wet Slurry", value: 1400 },
+      { label: "Semi-Dry", value: 1850 },
+      { label: "Dry-Coated", value: 2400, highlight: true },
+    ],
+  }, "tufte");
+  assert.ok(dotPlotSvg.includes('r="5.5"') && dotPlotSvg.includes('stroke-dasharray="2 3"') && dotPlotSvg.includes("1400 cycles") && dotPlotSvg.includes("2400 cycles"));
+
+  // Rule 5c: Inline Sparkline SVG
+  assert.equal(renderInlineSparklineSVG([42]), "", "Sparkline with < 2 finite values must return empty string");
+  assert.equal(renderInlineSparklineSVG([NaN, Infinity]), "", "Sparkline with non-finite values must return empty string");
+  const spark = renderInlineSparklineSVG([12, 18, 9, 25, 22, 31], { label: "Weekly throughput" });
+  assert.ok(spark.includes('class="tufte-sparkline"') && spark.includes('width="72" height="18"') && spark.includes('stroke-width="1.25"') && spark.includes('r="1.6" fill="#666666"') && spark.includes('r="2.2" fill="#A62C2B"'));
+  const sparkNoMinMax = renderInlineSparklineSVG([10, 20, 15], { showMinMax: false, width: 90, height: 22 });
+  assert.ok(sparkNoMinMax.includes('width="90" height="22"') && !sparkNoMinMax.includes('r="1.6"'));
+
+  // Rule 6: Automated Tufte Integrity Auditor
+  const cleanAudit = auditTufteChartSpec({
+    kind: "bar",
+    title: "Solid-state cells reach 450 Wh/kg",
+    unit: "Wh/kg",
+    points: [{ label: "LFP", value: 180 }, { label: "Solid-State", value: 450 }],
+  });
+  assert.equal(cleanAudit.passed, true);
+  assert.equal(cleanAudit.issues.length, 0);
+
+  const genericTitleAudit = auditTufteChartSpec({
+    kind: "bar",
+    title: "Revenue by Year",
+    points: [{ label: "2024", value: 10 }, { label: "2025", value: 12 }],
+  });
+  assert.equal(genericTitleAudit.passed, false);
+  assert.ok(genericTitleAudit.issues.some(i => i.toLowerCase().includes("generic")));
+
+  const donutAudit = auditTufteChartSpec({
+    kind: "donut",
+    title: "Overview of Mix",
+    unit: "%",
+    points: [{ label: "A", value: 80 }, { label: "B", value: -20 }],
+  });
+  assert.equal(donutAudit.passed, false);
+  assert.ok(donutAudit.autoFixesApplied.some(f => f.toLowerCase().includes("dot plot")));
+  assert.ok(donutAudit.issues.some(i => i.toLowerCase().includes("negative")));
+  assert.ok(donutAudit.issues.some(i => i.toLowerCase().includes("generic")));
+
+  const crowdedAudit = auditTufteChartSpec({
+    kind: "line",
+    title: "Five curves diverge sharply by 2030",
+    categories: ["2025", "2030"],
+    series: [
+      { name: "S1", values: [1, 2] },
+      { name: "S2", values: [2, 3] },
+      { name: "S3", values: [3, 4] },
+      { name: "S4", values: [4, 5] },
+      { name: "S5", values: [5, 6] },
+    ],
+    points: Array.from({ length: 11 }, (_, i) => ({ label: `P${i}`, value: i })),
+  });
+  assert.equal(crowdedAudit.passed, false);
+  assert.ok(crowdedAudit.issues.some(i => i.includes("palette cap of 4")));
+  assert.ok(crowdedAudit.issues.some(i => i.includes("exceeds 10 categories")));
+
+  const mixedSmAudit = auditTufteChartSpec({
+    kind: "smallMultiples",
+    title: "Latency and cost diverge across tiers",
+    panels: [
+      { title: "Latency", unit: "ms", categories: ["A", "B"], values: [100, 200] },
+      { title: "Cost", unit: "$", categories: ["A", "B"], values: [1, 2] },
+    ],
+  });
+  assert.equal(mixedSmAudit.passed, false);
+  assert.ok(mixedSmAudit.issues.some(i => i.toLowerCase().includes("mix units")));
+
+  const missingDataAudit = auditTufteChartSpec({
+    kind: "bar",
+    title: "Output grew 40% in Q4",
+    points: [],
+  });
+  assert.equal(missingDataAudit.passed, false);
+  assert.ok(missingDataAudit.issues.some(i => i.toLowerCase().includes("missing")));
 
   console.log("chart-svg self-check ✓");
 }
