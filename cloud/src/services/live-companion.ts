@@ -4085,14 +4085,8 @@ export async function executeLiveToolCall(
         await ctx.generateStudyDeck(deckOpts);
         return;
       }
-      const modPath = "./study-deck-studio";
-      const mod = (await import(modPath)) as {
-        generateStudyDeckForReport?: (o: typeof deckOpts) => Promise<unknown>;
-      };
-      if (typeof mod.generateStudyDeckForReport !== "function") {
-        throw new Error("Study Deck Studio module is not available.");
-      }
-      await mod.generateStudyDeckForReport(deckOpts);
+      const { generateStudyDeckForReport } = await import("./study-deck-studio");
+      await generateStudyDeckForReport(deckOpts);
     };
 
     let matchedReport: WhitePaperReport | null = null;
