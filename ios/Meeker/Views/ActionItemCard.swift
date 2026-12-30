@@ -28,6 +28,7 @@ struct ActionItemCard: View {
     var onOpenWorkspace: ((ProjectWorkspaceInitialLaunch) -> Void)? = nil
 
     private static let infographicIndigo = Color(red: 0.42, green: 0.30, blue: 0.84)
+    private static let studyDeckIndigo = Color(red: 0.39, green: 0.40, blue: 0.95)
     private static let videoRose = Color(red: 0.78, green: 0.22, blue: 0.44)
     private static let parallaxStoryIndigo = Color(red: 0.44, green: 0.30, blue: 0.86)
 
@@ -480,6 +481,10 @@ struct ActionItemCard: View {
                         systemImage: "film.stack",
                         color: Self.videoRose
                     )
+                } else if effectiveRequestedArtifact == .tutorial && !item.hasCompletedTutorial && !item.isGeneratingTutorial {
+                    PillBadge("Tutorial", systemImage: "graduationcap.fill", color: TutorialStudioPalette.teal)
+                } else if effectiveRequestedArtifact == .studyDeck && !item.hasCompletedStudyDeck && !item.isGeneratingStudyDeck {
+                    PillBadge("Study Deck", systemImage: "rectangle.on.rectangle.angled", color: Self.studyDeckIndigo)
                 } else if effectiveRequestedArtifact == .whitepaper && !item.hasCompletedWhitePaper && !item.isWhitePaperGenerating {
                     PillBadge("White Paper", systemImage: "book.pages.fill", color: MeekerTheme.amber)
                 }
@@ -518,6 +523,12 @@ struct ActionItemCard: View {
             if effectiveRequestedArtifact == .video {
                 return item.status == .failed ? "Retry Video" : "Render Video"
             }
+            if effectiveRequestedArtifact == .tutorial {
+                return item.status == .failed ? "Retry Tutorial" : "Build Tutorial"
+            }
+            if effectiveRequestedArtifact == .studyDeck {
+                return item.status == .failed ? "Retry Study Deck" : "Build Study Deck"
+            }
             if effectiveRequestedArtifact == .whitepaper {
                 return item.status == .failed ? "Retry White Paper" : "Write White Paper"
             }
@@ -533,6 +544,8 @@ struct ActionItemCard: View {
         case .sheet: return "tablecells.fill"
         case .infographic: return item.requestedInfographicOrientation?.iconName ?? "rectangle.3.group.fill"
         case .video: return "film.stack"
+        case .tutorial: return "graduationcap.fill"
+        case .studyDeck: return "rectangle.on.rectangle.angled"
         case .whitepaper: return "book.pages.fill"
         default: return "sparkles"
         }
@@ -545,6 +558,8 @@ struct ActionItemCard: View {
         case .sheet: return MeekerTheme.sheetsGreen
         case .infographic: return Self.infographicIndigo
         case .video: return Self.videoRose
+        case .tutorial: return TutorialStudioPalette.teal
+        case .studyDeck: return Self.studyDeckIndigo
         default: return accentColor
         }
     }
@@ -846,6 +861,8 @@ private struct ResearchLiveProgressBannerView: View {
             return Color(red: 0.44, green: 0.30, blue: 0.86)
         case .tutorial:
             return TutorialStudioPalette.teal
+        case .studyDeck:
+            return Color(red: 0.39, green: 0.40, blue: 0.95)
         case .audio:
             return MeekerTheme.sage
         }
@@ -949,6 +966,7 @@ private struct DeliverableQuickLaunchPill: View {
         switch artifact.kind {
         case .whitePaper: return MeekerTheme.amber
         case .tutorial: return TutorialStudioPalette.teal
+        case .studyDeck: return Color(red: 0.39, green: 0.40, blue: 0.95)
         case .video: return Color(red: 0.78, green: 0.22, blue: 0.44)
         case .parallaxStory: return Color(red: 0.44, green: 0.30, blue: 0.86)
         case .audio: return MeekerTheme.sage

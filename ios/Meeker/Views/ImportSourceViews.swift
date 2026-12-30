@@ -32,6 +32,7 @@ private enum ImportSourceMode: String, CaseIterable, Identifiable {
 private enum PostImportStudioAction: String, CaseIterable, Identifiable {
     case importOnly
     case tutorial
+    case studyDeck = "study_deck"
     case video
     case parallaxStory = "parallax_story"
     case infographic
@@ -45,6 +46,7 @@ private enum PostImportStudioAction: String, CaseIterable, Identifiable {
         switch self {
         case .importOnly: return "Brief only"
         case .tutorial: return "Tutorial"
+        case .studyDeck: return "Study Deck"
         case .video: return "Video"
         case .parallaxStory: return "Interactive story"
         case .infographic: return "Infographic"
@@ -58,6 +60,7 @@ private enum PostImportStudioAction: String, CaseIterable, Identifiable {
         switch self {
         case .importOnly: return "tray.and.arrow.down.fill"
         case .tutorial: return "graduationcap.fill"
+        case .studyDeck: return "rectangle.on.rectangle.angled"
         case .video: return "film.stack.fill"
         case .parallaxStory: return "square.3.layers.3d.top.filled"
         case .infographic: return "rectangle.3.group.fill"
@@ -161,6 +164,122 @@ private enum DocumentPhotoProcessor {
 
 private enum ImportSourceFormatting {
     static let maxFileBytes: Int = 18 * 1024 * 1024
+    static let maxAudioBytes: Int = 24 * 1024 * 1024
+
+    static let pptxMimeType = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    static let docxMimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+    static func allowedClassroomFileTypes(includeAudio: Bool) -> [UTType] {
+        var types: [UTType] = [.pdf, .plainText, .utf8PlainText, .text]
+
+        func appendUnique(_ type: UTType?) {
+            guard let type, !types.contains(type) else { return }
+            types.append(type)
+        }
+
+        appendUnique(UTType(filenameExtension: "md"))
+        appendUnique(UTType("org.openxmlformats.presentationml.presentation"))
+        appendUnique(UTType(filenameExtension: "pptx"))
+        appendUnique(UTType("org.openxmlformats.wordprocessingml.document"))
+        appendUnique(UTType(filenameExtension: "docx"))
+
+        if includeAudio {
+            for audioType in [UTType.audio, .mpeg4Audio, .mp3, .wav] {
+                appendUnique(audioType)
+            }
+            for ext in ["m4a", "aac", "ogg", "flac", "webm"] {
+                appendUnique(UTType(filenameExtension: ext))
+            }
+        }
+        return types
+    }
+
+    static func inferFileKindAndMime(for url: URL) -> (kind: UserSourceKind, mimeType: String, isTextBased: Bool) {
+        let ext = url.pathExtension.lowercased()
+        switch ext {
+        case "pdf":
+            return (.pdf, "application/pdf", false)
+        case "pptx":
+            return (.pptx, pptxMimeType, false)
+        case "docx":
+            return (.docx, docxMimeType, false)
+        case "m4a", "mp4":
+            return (.audio, "audio/mp4", false)
+        case "mp3":
+            return (.audio, "audio/mpeg", false)
+        case "wav", "wave":
+            return (.audio, "audio/wav", false)
+        case "aac":
+            return (.audio, "audio/aac", false)
+        case "ogg", "oga":
+            return (.audio, "audio/ogg", false)
+        case "flac":
+            return (.audio, "audio/flac", false)
+        case "webm":
+            return (.audio, "audio/webm", false)
+        case "md", "markdown":
+            return (.markdown, "text/markdown", true)
+        default:
+            if let ut = UTType(filenameExtension: ext) {
+                if ut.conforms(to: .pdf) {
+                    return (.pdf, "application/pdf", false)
+                }
+                if ut.identifier == "org.openxmlformats.presentationml.presentation" {
+                    return (.pptx, pptxMimeType, false)
+                }
+                if ut.identifier == "org.openxmlformats.wordprocessingml.document" {
+                    return (.docx, docxMimeType, false)
+                }
+                if ut.conforms(to: .audio) {
+                    return (.audio, ut.preferredMIMEType ?? "audio/mp4", false)
+                }
+            }
+            return (.text, "text/plain", true)
+        }
+    }
+
+    static func loadSelectedFile(from url: URL, allowAudio: Bool) throws -> SelectedFileAttachment {
+        let didAccess = url.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let inferred = inferFileKindAndMime(for: url)
+        if inferred.kind == .audio && !allowAudio {
+            throw ImportValidationError.audioNotSupportedHere
+        }
+
+        let byteLimit = inferred.kind == .audio ? maxAudioBytes : maxFileBytes
+        let limitMB = inferred.kind == .audio ? 24 : 18
+
+        // Check file size metadata BEFORE reading the entire file into RAM on @MainActor.
+        if let resourceValues = try? url.resourceValues(forKeys: [.fileSizeKey]),
+           let reportedSize = resourceValues.fileSize,
+           reportedSize > byteLimit {
+            let sizeStr = byteCountLabel(reportedSize)
+            throw ImportValidationError.fileTooLarge(sizeLabel: sizeStr, limitMB: limitMB)
+        }
+
+        let data = try Data(contentsOf: url)
+        guard !data.isEmpty else {
+            throw ImportValidationError.emptyFile
+        }
+        if data.count > byteLimit {
+            let sizeStr = byteCountLabel(data.count)
+            throw ImportValidationError.fileTooLarge(sizeLabel: sizeStr, limitMB: limitMB)
+        }
+
+        let utf8Text: String? = inferred.isTextBased ? String(data: data, encoding: .utf8) : nil
+        return SelectedFileAttachment(
+            kind: inferred.kind,
+            fileName: url.lastPathComponent,
+            mimeType: inferred.mimeType,
+            data: data,
+            utf8Text: utf8Text
+        )
+    }
 
     static func byteCountLabel(_ bytes: Int) -> String {
         let formatter = ByteCountFormatter()
@@ -213,6 +332,9 @@ private enum ImportSourceFormatting {
         case .url: return MeekerTheme.cobalt
         case .image: return MeekerTheme.sage
         case .text, .markdown: return MeekerTheme.amber
+        case .pptx: return MeekerTheme.slidesGold
+        case .docx: return MeekerTheme.cobalt
+        case .audio: return TutorialStudioPalette.teal
         }
     }
 }
@@ -290,13 +412,7 @@ struct ImportSourceSheet: View {
         _showCamera = State(initialValue: start == .camera && UIImagePickerController.isSourceTypeAvailable(.camera))
     }
 
-    private static let allowedFileTypes: [UTType] = {
-        var types: [UTType] = [.pdf, .plainText, .utf8PlainText, .text]
-        if let md = UTType(filenameExtension: "md") {
-            types.append(md)
-        }
-        return types
-    }()
+    private static let allowedFileTypes: [UTType] = ImportSourceFormatting.allowedClassroomFileTypes(includeAudio: true)
 
     private var isAttachMode: Bool {
         targetReportId != nil && targetItem != nil
@@ -546,59 +662,12 @@ struct ImportSourceSheet: View {
             errorMessage = "Could not open file: \(error.localizedDescription)"
         case .success(let urls):
             guard let url = urls.first else { return }
-            let didAccess = url.startAccessingSecurityScopedResource()
-            defer {
-                if didAccess {
-                    url.stopAccessingSecurityScopedResource()
-                }
-            }
             do {
-                // Check file size metadata BEFORE reading the entire file into RAM on @MainActor.
-                if let resourceValues = try? url.resourceValues(forKeys: [.fileSizeKey]),
-                   let reportedSize = resourceValues.fileSize,
-                   reportedSize > ImportSourceFormatting.maxFileBytes {
-                    let sizeStr = ImportSourceFormatting.byteCountLabel(reportedSize)
-                    errorMessage = "File is too large (\(sizeStr)). Maximum supported size is 18 MB."
-                    MeekerHaptics.warning()
-                    return
-                }
-                let data = try Data(contentsOf: url)
-                guard !data.isEmpty else {
-                    errorMessage = "Selected file is empty."
-                    return
-                }
-                if data.count > ImportSourceFormatting.maxFileBytes {
-                    let sizeStr = ImportSourceFormatting.byteCountLabel(data.count)
-                    errorMessage = "File is too large (\(sizeStr)). Maximum supported size is 18 MB."
-                    MeekerHaptics.warning()
-                    return
-                }
-                let fileName = url.lastPathComponent
-                let ext = url.pathExtension.lowercased()
-                let kind: UserSourceKind
-                let mimeType: String
-                let utf8Text: String?
-                if ext == "pdf" {
-                    kind = .pdf
-                    mimeType = "application/pdf"
-                    utf8Text = nil
-                } else if ext == "md" || ext == "markdown" {
-                    kind = .markdown
-                    mimeType = "text/markdown"
-                    utf8Text = String(data: data, encoding: .utf8)
-                } else {
-                    kind = .text
-                    mimeType = "text/plain"
-                    utf8Text = String(data: data, encoding: .utf8)
-                }
-                selectedFile = SelectedFileAttachment(
-                    kind: kind,
-                    fileName: fileName,
-                    mimeType: mimeType,
-                    data: data,
-                    utf8Text: utf8Text
-                )
+                selectedFile = try ImportSourceFormatting.loadSelectedFile(from: url, allowAudio: true)
                 MeekerHaptics.actionApproved()
+            } catch let validationError as ImportValidationError {
+                MeekerHaptics.warning()
+                errorMessage = validationError.localizedDescription
             } catch {
                 MeekerHaptics.warning()
                 errorMessage = "Could not read file: \(error.localizedDescription)"
@@ -660,10 +729,10 @@ struct ImportSourceSheet: View {
             guard let file = selectedFile else {
                 return .failure(ImportValidationError.missingFile)
             }
-            if file.kind == .pdf {
+            if file.kind == .pdf || file.kind == .pptx || file.kind == .docx || file.kind == .audio {
                 return .success(
                     PreparedSourcePayload(
-                        kind: .pdf,
+                        kind: file.kind,
                         url: nil,
                         fileName: file.fileName,
                         mimeType: file.mimeType,
@@ -853,6 +922,16 @@ struct ImportSourceSheet: View {
                         coachingMode: model.preferences.defaultTutorialCoachingMode,
                         forceRegenerate: false
                     )
+                case .studyDeck:
+                    _ = await model.generateStudyDeck(
+                        for: report.id,
+                        subject: .auto,
+                        cardCount: 18,
+                        visualThemeId: model.preferences.defaultTutorialThemeId,
+                        instructions: nil,
+                        protocolStandard: nil,
+                        force: false
+                    )
                 case .video:
                     _ = try await model.startVideo(for: item)
                 case .parallaxStory:
@@ -889,17 +968,26 @@ private enum ImportValidationError: LocalizedError {
     case missingFile
     case missingPhoto
     case textTooShort
+    case emptyFile
+    case fileTooLarge(sizeLabel: String, limitMB: Int)
+    case audioNotSupportedHere
 
     var errorDescription: String? {
         switch self {
         case .invalidURL:
             return "Enter a valid web article or YouTube URL (e.g., https://...)."
         case .missingFile:
-            return "Choose a PDF, Markdown, or text file first."
+            return "Choose a PowerPoint (.pptx), Word (.docx), PDF, lecture audio, Markdown, or text file first."
         case .missingPhoto:
             return "Pick a document or whiteboard photo first."
         case .textTooShort:
             return "Paste at least a sentence of notes or text (12+ characters)."
+        case .emptyFile:
+            return "Selected file is empty."
+        case .fileTooLarge(let sizeLabel, let limitMB):
+            return "File is too large (\(sizeLabel)). Maximum supported size is \(limitMB) MB."
+        case .audioNotSupportedHere:
+            return "Choose a PDF, Word (.docx), PowerPoint (.pptx), text, or Markdown syllabus file."
         }
     }
 }
@@ -915,8 +1003,8 @@ private struct ImportModeHeaderCard: View {
             Text(isAttachMode ? "Add to this project" : "Start with your sources")
                 .font(.title2.bold())
             Text(isAttachMode
-                 ? "Attach a link, YouTube video, PDF, photo or text for future questions and creations."
-                 : "Meeker reads what you provide to prepare a brief. Web research stays off until you add it.")
+                 ? "Attach Canvas PowerPoints (.pptx), Word worksheets (.docx), PDFs, photos, YouTube links, lecture audio (.m4a/.mp3), or text."
+                 : "Drop Canvas PowerPoints (.pptx), Word worksheets (.docx), PDFs, photos, YouTube links, or lecture audio (.m4a/.mp3). Web research stays off until you add it.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -1031,11 +1119,11 @@ private struct ImportFilePanelView: View {
                 Image(systemName: "doc.richtext.fill")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(MeekerTheme.coral)
-                Text("PDF, text or Markdown")
+                Text("Slides, Docs, PDFs, Audio or Notes")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.primary)
                 Spacer()
-                Text("Up to 18 MB")
+                Text("18 MB · 24 MB audio")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
             }
@@ -1089,10 +1177,10 @@ private struct ImportFilePanelView: View {
                         Image(systemName: "doc.badge.plus")
                             .font(.title2.weight(.semibold))
                             .foregroundStyle(MeekerTheme.amber)
-                        Text("Choose PDF or Text File")
+                        Text("Choose PPTX, DOCX, PDF or Audio")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
-                        Text("PDF reports, papers, .txt, or .md files (max 18 MB)")
+                        Text("Canvas PowerPoints (.pptx), Word worksheets (.docx), PDFs, lecture audio (.m4a/.mp3/.wav), or .txt/.md notes")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -2218,7 +2306,7 @@ struct AttachedSourcesStripView: View {
                 Image(systemName: "paperclip.badge.ellipsis")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(MeekerTheme.amber)
-                Text("+ Attach PDF, URL, or YouTube Source")
+                Text("+ Attach PPTX, DOCX, PDF, Audio or Link")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
@@ -2238,7 +2326,7 @@ struct AttachedSourcesStripView: View {
             )
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Attach PDF, web article, or YouTube source to this report")
+        .accessibilityLabel("Attach PowerPoint, Word document, PDF, lecture audio, web article, or YouTube source to this report")
     }
 
     private var populatedCard: some View {
@@ -2254,7 +2342,7 @@ struct AttachedSourcesStripView: View {
                     Text("Imported Sources (\(sources.count))")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.primary)
-                    Text("Grounded across Slides, Sheets, Infographics, Video & 2.5D Story")
+                    Text("Grounded across Tutorials, Study Decks, Slides, Sheets, Infographics & Video")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -2455,6 +2543,1357 @@ private struct AttachedSourceRowView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+        )
+    }
+}
+
+// MARK: - 3. Week-1 Course Syllabus Auto-Importer Sheet
+
+private enum SyllabusInputMode: String, CaseIterable, Identifiable {
+    case file
+    case photo
+    case text
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .file: return "File"
+        case .photo: return "Photo / Scan"
+        case .text: return "Paste Text"
+        }
+    }
+}
+
+private enum SyllabusFormatting {
+    static let allowedSyllabusTypes: [UTType] = ImportSourceFormatting.allowedClassroomFileTypes(includeAudio: false)
+
+    static func displayCourseTitle(for result: SyllabusImportResult, overrideName: String) -> String {
+        let trimmedOverride = overrideName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedOverride.isEmpty {
+            return trimmedOverride
+        }
+        let name = result.courseName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = result.courseCode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !code.isEmpty && !name.lowercased().hasPrefix(code.lowercased()) {
+            return "\(code) — \(name)"
+        }
+        return name.isEmpty ? (code.isEmpty ? "Imported Course" : code) : name
+    }
+
+    static func parseISODate(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let datePart = String(trimmed.prefix(10))
+        let parts = datePart.split(separator: "-")
+        guard parts.count == 3,
+              let year = Int(parts[0]),
+              let month = Int(parts[1]),
+              let day = Int(parts[2]),
+              year >= 2000 && year <= 2100,
+              month >= 1 && month <= 12,
+              day >= 1 && day <= 31 else {
+            return nil
+        }
+        var comps = DateComponents()
+        comps.calendar = Calendar.current
+        comps.year = year
+        comps.month = month
+        comps.day = day
+        comps.hour = 12
+        return comps.date
+    }
+
+    static func formattedDateBadge(_ raw: String) -> (month: String, day: String, fullLabel: String, relativeLabel: String?) {
+        guard let date = parseISODate(raw) else {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (month: "DATE", day: clean.isEmpty ? "—" : String(clean.prefix(6)), fullLabel: clean.isEmpty ? "TBD" : clean, relativeLabel: nil)
+        }
+        let month = date.formatted(.dateTime.month(.abbreviated)).uppercased()
+        let day = date.formatted(.dateTime.day())
+        let full = date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
+
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        let target = cal.startOfDay(for: date)
+        let diff = cal.dateComponents([.day], from: today, to: target).day
+        let relative: String?
+        if let diff {
+            if diff == 0 {
+                relative = "Today"
+            } else if diff == 1 {
+                relative = "Tomorrow"
+            } else if diff > 1 && diff <= 180 {
+                relative = "In \(diff)d"
+            } else if diff == -1 {
+                relative = "Yesterday"
+            } else if diff < -1 && diff >= -30 {
+                relative = "\(-diff)d ago"
+            } else {
+                relative = nil
+            }
+        } else {
+            relative = nil
+        }
+        return (month: month, day: day, fullLabel: full, relativeLabel: relative)
+    }
+
+    static func milestoneKindDisplay(_ rawKind: String) -> (label: String, icon: String, color: Color) {
+        switch rawKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "final":
+            return ("Final", "flag.checkered", MeekerTheme.coral)
+        case "midterm":
+            return ("Midterm", "exclamationmark.circle.fill", MeekerTheme.coral)
+        case "exam":
+            return ("Exam", "doc.text.magnifyingglass", MeekerTheme.amber)
+        case "practical":
+            return ("Practical", "stethoscope", TutorialStudioPalette.teal)
+        case "quiz":
+            return ("Quiz", "checkmark.circle.fill", MeekerTheme.cobalt)
+        case "project":
+            return ("Project", "hammer.fill", MeekerTheme.sage)
+        case "deadline":
+            return ("Deadline", "calendar.badge.exclamationmark", MeekerTheme.amber)
+        default:
+            let pretty = rawKind.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (pretty.isEmpty ? "Milestone" : pretty.capitalized, "calendar", MeekerTheme.cobalt)
+        }
+    }
+
+    static func weightBadge(_ weight: Double?) -> String? {
+        guard let weight, weight > 0 else { return nil }
+        if abs(weight - weight.rounded()) < 0.05 {
+            return "\(Int(weight.rounded()))%"
+        }
+        return String(format: "%.1f%%", weight)
+    }
+
+    static func subjectAccent(_ subject: TutorialSubject) -> Color {
+        switch subject {
+        case .chemistry, .stem: return TutorialStudioPalette.teal
+        case .math: return MeekerTheme.cobalt
+        case .coding: return MeekerTheme.sage
+        case .emergencyCare: return MeekerTheme.coral
+        case .filmMedia: return MeekerTheme.slidesGold
+        case .humanities, .auto: return MeekerTheme.amber
+        }
+    }
+}
+
+struct CourseSyllabusImporterSheet: View {
+    private let explicitModel: MeekerAppModel?
+    let onImported: ((SyllabusImportResult) -> Void)?
+
+    @Environment(MeekerAppModel.self) private var envModel: MeekerAppModel?
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var inputMode: SyllabusInputMode = .file
+    @State private var selectedFile: SelectedFileAttachment?
+    @State private var showFileImporter = false
+    @State private var showPageComposer = false
+
+    @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var selectedPhoto: SelectedPhotoAttachment?
+    @State private var showCamera = false
+    @State private var isProcessingPhoto = false
+
+    @State private var pastedText: String = ""
+    @State private var courseNameOverride: String = ""
+    @State private var createStudyDeck: Bool = false
+
+    @State private var previewResult: SyllabusImportResult?
+    @State private var showAllTopics = false
+    @State private var isAnalyzing = false
+    @State private var isCreating = false
+    @State private var errorMessage: String?
+
+    init(onImported: ((SyllabusImportResult) -> Void)? = nil) {
+        self.explicitModel = nil
+        self.onImported = onImported
+    }
+
+    init(model: MeekerAppModel, onImported: ((SyllabusImportResult) -> Void)? = nil) {
+        self.explicitModel = model
+        self.onImported = onImported
+    }
+
+    private var resolvedModel: MeekerAppModel? {
+        explicitModel ?? envModel
+    }
+
+    private var isBusy: Bool {
+        isAnalyzing || isCreating
+    }
+
+    private var hasSyllabusSource: Bool {
+        switch inputMode {
+        case .file:
+            return selectedFile != nil
+        case .photo:
+            return selectedPhoto != nil
+        case .text:
+            return pastedText.trimmingCharacters(in: .whitespacesAndNewlines).count >= 24
+        }
+    }
+
+    private var canAnalyze: Bool {
+        !isBusy && !isProcessingPhoto && !showPageComposer && hasSyllabusSource && resolvedModel != nil
+    }
+
+    private var canCommit: Bool {
+        !isBusy && previewResult != nil && resolvedModel != nil
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    SyllabusStepIndicatorBar(
+                        isReviewStep: previewResult != nil,
+                        canReturnToStep1: !isBusy,
+                        onTapStep1: {
+                            MeekerHaptics.lightTap()
+                            errorMessage = nil
+                            previewResult = nil
+                        }
+                    )
+
+                    if let preview = previewResult {
+                        reviewStepContent(preview)
+                    } else {
+                        pickStepContent
+                    }
+
+                    if let errorMessage, !errorMessage.isEmpty {
+                        ImportErrorBanner(message: errorMessage)
+                    }
+                }
+                .padding(16)
+            }
+            .background(MeekerTheme.groupedBackground)
+            .navigationTitle(previewResult == nil ? "Import Course Syllabus" : "Review Syllabus Plan")
+            .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(isBusy)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    if previewResult != nil {
+                        Button("Back") {
+                            MeekerHaptics.lightTap()
+                            errorMessage = nil
+                            previewResult = nil
+                        }
+                        .disabled(isBusy)
+                    } else {
+                        Button("Cancel") { dismiss() }
+                            .disabled(isBusy)
+                    }
+                }
+                if previewResult != nil {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Cancel") { dismiss() }
+                            .disabled(isBusy)
+                    }
+                }
+            }
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: SyllabusFormatting.allowedSyllabusTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                handleSyllabusFileImport(result)
+            }
+            .sheet(isPresented: $showPageComposer) {
+                PageComposer(replacing: selectedFile != nil) { data in
+                    guard showPageComposer, !isBusy else { return }
+                    selectedFile = SelectedFileAttachment(
+                        kind: .pdf,
+                        fileName: "Scanned Syllabus.pdf",
+                        mimeType: "application/pdf",
+                        data: data,
+                        utf8Text: nil
+                    )
+                    inputMode = .file
+                    errorMessage = nil
+                    showPageComposer = false
+                }
+            }
+            .fullScreenCover(isPresented: $showCamera) {
+                SourceCamera { image in
+                    showCamera = false
+                    guard let image else { return }
+                    isProcessingPhoto = true
+                    errorMessage = nil
+                    Task {
+                        let processed = await Task.detached(priority: .userInitiated) {
+                            DocumentPhotoProcessor.process(image)
+                        }.value
+                        selectedPhoto = processed
+                        if processed == nil {
+                            errorMessage = "Try a smaller photo or a closer crop of the syllabus page."
+                        }
+                        isProcessingPhoto = false
+                    }
+                }
+                .ignoresSafeArea()
+            }
+            .onChange(of: selectedPhotoItem) { _, newItem in
+                loadSyllabusPhoto(newItem)
+            }
+            .onChange(of: inputMode) { _, _ in
+                errorMessage = nil
+                MeekerHaptics.lightTap()
+            }
+        }
+        .macSpaciousSheetSizing()
+    }
+
+    // MARK: - Step 1: Pick Syllabus
+
+    @ViewBuilder
+    private var pickStepContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Week-1 Course Auto-Setup")
+                .font(.title2.bold())
+            Text("Drop a syllabus PDF, Word doc (.docx), PowerPoint (.pptx), scan, or pasted text. Meeker extracts exam dates, grading rules, and weekly topics for your review first.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Picker("Syllabus Input", selection: $inputMode) {
+                ForEach(SyllabusInputMode.allCases) { item in
+                    Text(item.label).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.top, 2)
+        }
+
+        switch inputMode {
+        case .file:
+            syllabusFileCard
+        case .photo:
+            syllabusPhotoCard
+        case .text:
+            syllabusTextCard
+        }
+
+        syllabusOptionsCard
+
+        if isAnalyzing {
+            SyllabusProgressBanner(
+                title: "Analyzing syllabus…",
+                subtitle: "Extracting course metadata, exam dates, % weights, grade rules, and weekly topics."
+            )
+        }
+
+        ImportSubmitButton(
+            title: isAnalyzing ? "Analyzing Syllabus…" : "Analyze Syllabus",
+            accent: TutorialStudioPalette.teal,
+            isSubmitting: isAnalyzing,
+            isEnabled: canAnalyze,
+            action: {
+                Task { await runAnalyzeSyllabus() }
+            }
+        )
+    }
+
+    private var syllabusFileCard: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 6) {
+                Image(systemName: "doc.text.magnifyingglass")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(TutorialStudioPalette.teal)
+                Text("PDF, Word (.docx), PowerPoint (.pptx) or Notes")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text("Up to 18 MB")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+
+            if let file = selectedFile {
+                HStack(spacing: 10) {
+                    Image(systemName: file.kind.iconName)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(ImportSourceFormatting.accentColor(for: file.kind))
+                        .frame(width: 38, height: 38)
+                        .background(
+                            ImportSourceFormatting.accentColor(for: file.kind).opacity(0.14),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(file.fileName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Text("\(file.kind.displayName) · \(ImportSourceFormatting.byteCountLabel(file.byteSize))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        MeekerHaptics.lightTap()
+                        selectedFile = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Remove syllabus file")
+                }
+                .padding(10)
+                .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                Button {
+                    MeekerHaptics.lightTap()
+                    errorMessage = nil
+                    showFileImporter = true
+                } label: {
+                    Label("Choose different file", systemImage: "folder")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8.5)
+                        .background(TutorialStudioPalette.teal.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .foregroundStyle(TutorialStudioPalette.teal)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button {
+                    MeekerHaptics.lightTap()
+                    errorMessage = nil
+                    showFileImporter = true
+                } label: {
+                    VStack(spacing: 7) {
+                        Image(systemName: "doc.badge.plus")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(TutorialStudioPalette.teal)
+                        Text("Choose Syllabus File")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text("Canvas PDF, Word (.docx), PowerPoint (.pptx), .txt, or .md")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 22)
+                    .padding(.horizontal, 12)
+                    .background(TutorialStudioPalette.teal.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(
+                                TutorialStudioPalette.teal.opacity(0.42),
+                                style: StrokeStyle(lineWidth: 1.3, dash: [6, 4])
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                guard !isBusy else { return }
+                MeekerHaptics.lightTap()
+                showPageComposer = true
+            } label: {
+                Label("Scan multi-page paper syllabus into PDF", systemImage: "doc.viewfinder")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(13)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private var syllabusPhotoCard: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 6) {
+                Image(systemName: "camera.viewfinder")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(MeekerTheme.sage)
+                Text("Syllabus Photo or Screenshot")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text("Auto-optimized")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+
+            if isProcessingPhoto {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(MeekerTheme.sage)
+                    Text("Preparing photo…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 18)
+                .padding(.horizontal, 12)
+                .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if let photo = selectedPhoto {
+                VStack(alignment: .leading, spacing: 9) {
+                    if let uiImage = UIImage(data: photo.data) {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: 200)
+                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .stroke(Color.primary.opacity(0.1), lineWidth: 1)
+                            )
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("\(photo.pixelWidth)×\(photo.pixelHeight) · \(ImportSourceFormatting.byteCountLabel(photo.byteSize))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                            Text("Replace")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4.5)
+                                .background(MeekerTheme.sage.opacity(0.14), in: Capsule())
+                                .foregroundStyle(MeekerTheme.sage)
+                        }
+                        Button {
+                            MeekerHaptics.lightTap()
+                            selectedPhotoItem = nil
+                            selectedPhoto = nil
+                        } label: {
+                            Text("Remove")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4.5)
+                                .background(MeekerTheme.coral.opacity(0.12), in: Capsule())
+                                .foregroundStyle(MeekerTheme.coral)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } else {
+                PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                    VStack(spacing: 7) {
+                        Image(systemName: "photo.badge.plus")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(MeekerTheme.sage)
+                        Text("Pick Syllabus Photo or Screenshot")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text("Great for Canvas schedule screenshots or printed exam calendars")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 22)
+                    .padding(.horizontal, 12)
+                    .background(MeekerTheme.sage.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(
+                                MeekerTheme.sage.opacity(0.45),
+                                style: StrokeStyle(lineWidth: 1.3, dash: [6, 4])
+                            )
+                    )
+                }
+            }
+
+            if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                Button {
+                    showCamera = true
+                } label: {
+                    Label("Take a photo of syllabus", systemImage: "camera")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isProcessingPhoto || isBusy)
+            }
+        }
+        .padding(13)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private var syllabusTextCard: some View {
+        let wordCount = ImportSourceFormatting.wordCount(pastedText)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "doc.plaintext.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(TutorialStudioPalette.teal)
+                Text("Pasted Syllabus Text")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                if wordCount > 0 {
+                    Text(ImportSourceFormatting.formattedWords(wordCount))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                PasteButton(payloadType: String.self) { values in
+                    let clip = values.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !clip.isEmpty else { return }
+                    MeekerHaptics.lightTap()
+                    if pastedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        pastedText = clip
+                    } else {
+                        pastedText += "\n\n\(clip)"
+                    }
+                }
+                .controlSize(.small)
+            }
+
+            ZStack(alignment: .topLeading) {
+                if pastedText.isEmpty {
+                    Text("Paste course description, exam dates, grading policy, and weekly schedule from Canvas or Blackboard…")
+                        .font(.subheadline)
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 12)
+                }
+                TextEditor(text: $pastedText)
+                    .font(.subheadline)
+                    .meekerPaste()
+                    .frame(minHeight: 155)
+                    .padding(6)
+                    .scrollContentBackground(.hidden)
+            }
+            .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(TutorialStudioPalette.teal.opacity(0.25), lineWidth: 1)
+            )
+        }
+        .padding(13)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private var syllabusOptionsCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Course Name Override (optional)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                TextField("e.g., CHEM 110 — Chemical Principles I", text: $courseNameOverride)
+                    .font(.subheadline)
+                    .meekerPaste()
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 9)
+                    .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            Divider()
+
+            Toggle(isOn: $createStudyDeck) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Also generate starter Study Deck")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text("Creates spaced-repetition flashcards from core syllabus terms & Week-1 concepts")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .tint(TutorialStudioPalette.teal)
+        }
+        .padding(13)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Step 2: Review Syllabus Preview Card
+
+    @ViewBuilder
+    private func reviewStepContent(_ preview: SyllabusImportResult) -> some View {
+        SyllabusPreviewSummaryCard(
+            result: preview,
+            courseNameOverride: $courseNameOverride
+        )
+
+        SyllabusMilestoneTimelineCard(milestones: preview.examMilestones)
+
+        if !preview.topics.isEmpty {
+            SyllabusTopicChipsCard(
+                topics: preview.topics,
+                showAllTopics: $showAllTopics
+            )
+        }
+
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle(isOn: $createStudyDeck) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Also generate starter Study Deck")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Kick off spaced-repetition cards alongside your exam countdowns")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .tint(TutorialStudioPalette.teal)
+            .disabled(isCreating)
+        }
+        .padding(13)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+
+        if isCreating {
+            SyllabusProgressBanner(
+                title: "Setting up your course workspace…",
+                subtitle: createStudyDeck
+                    ? "Creating course workspace, exam countdowns, study sprints, and starter Study Deck."
+                    : "Creating course workspace, exam countdowns, and study sprints."
+            )
+        }
+
+        ImportSubmitButton(
+            title: isCreating ? "Creating Course…" : "Create Course, Countdowns & Study Sprints",
+            accent: TutorialStudioPalette.teal,
+            isSubmitting: isCreating,
+            isEnabled: canCommit,
+            action: {
+                Task { await runCommitSyllabus() }
+            }
+        )
+    }
+
+    // MARK: - Payload & Networking
+
+    private func handleSyllabusFileImport(_ result: Result<[URL], Error>) {
+        errorMessage = nil
+        switch result {
+        case .failure(let error):
+            errorMessage = "Could not open file: \(error.localizedDescription)"
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            do {
+                selectedFile = try ImportSourceFormatting.loadSelectedFile(from: url, allowAudio: false)
+                MeekerHaptics.actionApproved()
+            } catch let validationError as ImportValidationError {
+                MeekerHaptics.warning()
+                errorMessage = validationError.localizedDescription
+            } catch {
+                MeekerHaptics.warning()
+                errorMessage = "Could not read file: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func loadSyllabusPhoto(_ item: PhotosPickerItem?) {
+        guard let item else { return }
+        errorMessage = nil
+        isProcessingPhoto = true
+        Task {
+            defer { isProcessingPhoto = false }
+            do {
+                guard let rawData = try await item.loadTransferable(type: Data.self), !rawData.isEmpty else {
+                    errorMessage = "Could not load photo data."
+                    return
+                }
+                let processed = await Task.detached(priority: .userInitiated) {
+                    DocumentPhotoProcessor.process(rawData)
+                }.value
+                guard let processed else {
+                    MeekerHaptics.warning()
+                    errorMessage = "Photo could not be compressed under 4 MB. Try a closer crop."
+                    return
+                }
+                selectedPhoto = processed
+                MeekerHaptics.lightTap()
+            } catch {
+                MeekerHaptics.warning()
+                errorMessage = "Could not load photo: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func buildSyllabusPayload() -> Result<PreparedSourcePayload, Error> {
+        let trimmedOverride = courseNameOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        let optTitle = trimmedOverride.isEmpty ? nil : trimmedOverride
+
+        switch inputMode {
+        case .file:
+            guard let file = selectedFile else {
+                return .failure(ImportValidationError.missingFile)
+            }
+            if file.kind == .pdf || file.kind == .pptx || file.kind == .docx {
+                return .success(
+                    PreparedSourcePayload(
+                        kind: file.kind,
+                        url: nil,
+                        fileName: file.fileName,
+                        mimeType: file.mimeType,
+                        dataBase64: file.data.base64EncodedString(),
+                        text: nil,
+                        title: optTitle
+                    )
+                )
+            }
+            if let decodedText = file.utf8Text, !decodedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .success(
+                    PreparedSourcePayload(
+                        kind: file.kind,
+                        url: nil,
+                        fileName: file.fileName,
+                        mimeType: file.mimeType,
+                        dataBase64: nil,
+                        text: decodedText,
+                        title: optTitle
+                    )
+                )
+            }
+            return .success(
+                PreparedSourcePayload(
+                    kind: file.kind,
+                    url: nil,
+                    fileName: file.fileName,
+                    mimeType: file.mimeType,
+                    dataBase64: file.data.base64EncodedString(),
+                    text: nil,
+                    title: optTitle
+                )
+            )
+
+        case .photo:
+            guard let photo = selectedPhoto else {
+                return .failure(ImportValidationError.missingPhoto)
+            }
+            return .success(
+                PreparedSourcePayload(
+                    kind: .image,
+                    url: nil,
+                    fileName: photo.fileName,
+                    mimeType: "image/jpeg",
+                    dataBase64: photo.data.base64EncodedString(),
+                    text: nil,
+                    title: optTitle
+                )
+            )
+
+        case .text:
+            let trimmed = pastedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 24 else {
+                return .failure(ImportValidationError.textTooShort)
+            }
+            return .success(
+                PreparedSourcePayload(
+                    kind: .text,
+                    url: nil,
+                    fileName: "syllabus.txt",
+                    mimeType: "text/plain",
+                    dataBase64: nil,
+                    text: trimmed,
+                    title: optTitle
+                )
+            )
+        }
+    }
+
+    @inline(never)
+    private func runAnalyzeSyllabus() async {
+        guard let model = resolvedModel, !isBusy else { return }
+        errorMessage = nil
+        let payload: PreparedSourcePayload
+        switch buildSyllabusPayload() {
+        case .success(let built):
+            payload = built
+        case .failure(let error):
+            MeekerHaptics.warning()
+            errorMessage = error.localizedDescription
+            return
+        }
+
+        let trimmedOverride = courseNameOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        isAnalyzing = true
+        MeekerHaptics.lightTap()
+        defer { isAnalyzing = false }
+
+        do {
+            let preview = try await model.importCourseSyllabus(
+                kind: payload.kind,
+                url: payload.url,
+                fileName: payload.fileName,
+                mimeType: payload.mimeType,
+                dataBase64: payload.dataBase64,
+                text: payload.text,
+                title: payload.title,
+                courseNameOverride: trimmedOverride.isEmpty ? nil : trimmedOverride,
+                createStudyDeck: createStudyDeck,
+                previewOnly: true
+            )
+            previewResult = preview
+            showAllTopics = false
+            MeekerHaptics.actionApproved()
+        } catch {
+            MeekerHaptics.warning()
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @inline(never)
+    private func runCommitSyllabus() async {
+        guard let model = resolvedModel, !isBusy else { return }
+        errorMessage = nil
+        let payload: PreparedSourcePayload
+        switch buildSyllabusPayload() {
+        case .success(let built):
+            payload = built
+        case .failure(let error):
+            MeekerHaptics.warning()
+            errorMessage = error.localizedDescription
+            return
+        }
+
+        let trimmedOverride = courseNameOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        isCreating = true
+        MeekerHaptics.lightTap()
+        defer { isCreating = false }
+
+        do {
+            let created = try await model.importCourseSyllabus(
+                kind: payload.kind,
+                url: payload.url,
+                fileName: payload.fileName,
+                mimeType: payload.mimeType,
+                dataBase64: payload.dataBase64,
+                text: payload.text,
+                title: payload.title,
+                courseNameOverride: trimmedOverride.isEmpty ? nil : trimmedOverride,
+                createStudyDeck: createStudyDeck,
+                previewOnly: false
+            )
+            MeekerHaptics.actionApproved()
+            let milestoneCount = created.examMilestones.count
+            let sprintCount = created.createdActionItemIds.count
+            let summaryBit: String
+            if sprintCount > 0 {
+                summaryBit = "with \(sprintCount) countdowns & study sprints"
+            } else if milestoneCount > 0 {
+                summaryBit = "with \(milestoneCount) exam \(milestoneCount == 1 ? "milestone" : "milestones")"
+            } else {
+                summaryBit = "course workspace ready"
+            }
+            model.showToast("Created \(created.courseName) — \(summaryBit)")
+            onImported?(created)
+            dismiss()
+        } catch {
+            MeekerHaptics.warning()
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Private Subviews for CourseSyllabusImporterSheet
+
+private struct SyllabusStepIndicatorBar: View {
+    let isReviewStep: Bool
+    let canReturnToStep1: Bool
+    let onTapStep1: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button {
+                if isReviewStep && canReturnToStep1 {
+                    onTapStep1()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isReviewStep ? "checkmark.circle.fill" : "1.circle.fill")
+                        .font(.caption.weight(.bold))
+                    Text("Pick Syllabus")
+                        .font(.caption.weight(.bold))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    (isReviewStep ? MeekerTheme.sage : TutorialStudioPalette.teal).opacity(0.14),
+                    in: Capsule()
+                )
+                .foregroundStyle(isReviewStep ? MeekerTheme.sage : TutorialStudioPalette.teal)
+            }
+            .buttonStyle(.plain)
+            .disabled(!isReviewStep || !canReturnToStep1)
+
+            Image(systemName: "chevron.right")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(.tertiary)
+
+            HStack(spacing: 6) {
+                Image(systemName: "2.circle.fill")
+                    .font(.caption.weight(.bold))
+                Text("Review & Create")
+                    .font(.caption.weight(.bold))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                isReviewStep ? TutorialStudioPalette.teal.opacity(0.14) : Color.primary.opacity(0.06),
+                in: Capsule()
+            )
+            .foregroundStyle(isReviewStep ? TutorialStudioPalette.teal : .secondary)
+
+            Spacer()
+        }
+    }
+}
+
+private struct SyllabusProgressBanner: View {
+    let title: String
+    let subtitle: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(TutorialStudioPalette.teal)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(TutorialStudioPalette.teal.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(TutorialStudioPalette.teal.opacity(0.28), lineWidth: 1)
+        )
+    }
+}
+
+private struct SyllabusPreviewSummaryCard: View {
+    let result: SyllabusImportResult
+    @Binding var courseNameOverride: String
+
+    private var subject: TutorialSubject {
+        result.parsedSubject
+    }
+
+    private var subjectColor: Color {
+        SyllabusFormatting.subjectAccent(subject)
+    }
+
+    private var headlineTitle: String {
+        SyllabusFormatting.displayCourseTitle(for: result, overrideName: courseNameOverride)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: subject.iconName)
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(subjectColor)
+                    .frame(width: 40, height: 40)
+                    .background(subjectColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(headlineTitle)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    MeekerFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                        Label(subject.displayName, systemImage: subject.iconName)
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(subjectColor.opacity(0.14), in: Capsule())
+                            .foregroundStyle(subjectColor)
+
+                        if let standard = result.protocolStandard?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !standard.isEmpty {
+                            Label(standard, systemImage: "checkmark.shield.fill")
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(MeekerTheme.coral.opacity(0.12), in: Capsule())
+                                .foregroundStyle(MeekerTheme.coral)
+                        }
+
+                        if let nextDate = result.nextExamDate?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !nextDate.isEmpty {
+                            let badge = SyllabusFormatting.formattedDateBadge(nextDate)
+                            let labelPrefix = result.nextExamLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let text = [labelPrefix, badge.fullLabel].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                            Label("Next: \(text)", systemImage: "timer")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(MeekerTheme.amber.opacity(0.14), in: Capsule())
+                                .foregroundStyle(MeekerTheme.amber)
+                        }
+                    }
+                }
+            }
+
+            if let instructor = result.instructor?.trimmingCharacters(in: .whitespacesAndNewlines), !instructor.isEmpty {
+                Label(instructor, systemImage: "person.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let schedule = result.meetingSchedule?.trimmingCharacters(in: .whitespacesAndNewlines), !schedule.isEmpty {
+                Label(schedule, systemImage: "clock.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let gradeRule = result.gradeRule?.trimmingCharacters(in: .whitespacesAndNewlines), !gradeRule.isEmpty {
+                HStack(alignment: .top, spacing: 9) {
+                    Image(systemName: "graduationcap.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(MeekerTheme.amber)
+                        .padding(.top, 1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Grade & Standing Rule")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(MeekerTheme.amber)
+                        Text(gradeRule)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(MeekerTheme.amber.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .stroke(MeekerTheme.amber.opacity(0.32), lineWidth: 1)
+                )
+            }
+
+            TextField("Rename course before creating (optional)", text: $courseNameOverride)
+                .font(.caption)
+                .meekerPaste()
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
+        .padding(14)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(subjectColor.opacity(0.28), lineWidth: 1.1)
+        )
+    }
+}
+
+private struct SyllabusMilestoneTimelineCard: View {
+    let milestones: [SyllabusExamMilestone]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "calendar.badge.clock")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(TutorialStudioPalette.teal)
+                Text("Exam & Milestone Timeline")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text("\(milestones.count) \(milestones.count == 1 ? "date" : "dates")")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+
+            if milestones.isEmpty {
+                Text("No dated exams were detected in this syllabus. You can still create the course workspace and add exam countdowns later.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.vertical, 4)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(Array(milestones.enumerated()), id: \.offset) { _, milestone in
+                        SyllabusMilestoneRow(milestone: milestone)
+                    }
+                }
+            }
+        }
+        .padding(13)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+}
+
+private struct SyllabusMilestoneRow: View {
+    let milestone: SyllabusExamMilestone
+
+    var body: some View {
+        let dateInfo = SyllabusFormatting.formattedDateBadge(milestone.date)
+        let kindInfo = SyllabusFormatting.milestoneKindDisplay(milestone.kind)
+        let weightText = SyllabusFormatting.weightBadge(milestone.weightPercent)
+
+        HStack(alignment: .top, spacing: 10) {
+            VStack(spacing: 1) {
+                Text(dateInfo.month)
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(kindInfo.color)
+                Text(dateInfo.day)
+                    .font(.subheadline.monospacedDigit().weight(.bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+            .frame(width: 46, height: 42)
+            .background(kindInfo.color.opacity(0.11), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(milestone.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                MeekerFlowLayout(horizontalSpacing: 5, verticalSpacing: 4) {
+                    Label(kindInfo.label, systemImage: kindInfo.icon)
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(kindInfo.color.opacity(0.13), in: Capsule())
+                        .foregroundStyle(kindInfo.color)
+
+                    if let weightText {
+                        Text(weightText)
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.primary.opacity(0.07), in: Capsule())
+                            .foregroundStyle(.primary)
+                    }
+
+                    if let rel = dateInfo.relativeLabel {
+                        Text(rel)
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(TutorialStudioPalette.teal.opacity(0.12), in: Capsule())
+                            .foregroundStyle(TutorialStudioPalette.teal)
+                    }
+                }
+
+                if let notes = milestone.notes?.trimmingCharacters(in: .whitespacesAndNewlines), !notes.isEmpty {
+                    Text(notes)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(9)
+        .background(MeekerTheme.groupedBackground.opacity(0.85), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+        )
+    }
+}
+
+private struct SyllabusTopicChipsCard: View {
+    let topics: [String]
+    @Binding var showAllTopics: Bool
+
+    private static let initialLimit = 14
+
+    private var visibleTopics: [String] {
+        if showAllTopics || topics.count <= Self.initialLimit {
+            return topics
+        }
+        return Array(topics.prefix(Self.initialLimit))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Image(systemName: "list.bullet.indent")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(TutorialStudioPalette.teal)
+                Text("Weekly Topics Preview")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text("\(topics.count) topics")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+
+            MeekerFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                ForEach(Array(visibleTopics.enumerated()), id: \.offset) { idx, topic in
+                    HStack(spacing: 4) {
+                        Text("\(idx + 1)")
+                            .font(.system(size: 10, weight: .bold).monospacedDigit())
+                            .foregroundStyle(TutorialStudioPalette.teal)
+                        Text(topic)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(MeekerTheme.groupedBackground, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                    )
+                }
+            }
+
+            if topics.count > Self.initialLimit {
+                Button {
+                    MeekerHaptics.lightTap()
+                    showAllTopics.toggle()
+                } label: {
+                    Text(showAllTopics ? "Show fewer topics" : "Show all \(topics.count) topics")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(TutorialStudioPalette.teal)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(13)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
         )
     }
 }

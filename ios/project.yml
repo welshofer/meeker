@@ -27,8 +27,8 @@ settings:
     CODE_SIGN_IDENTITY: "Apple Development"
     MEEKER_APP_GROUP_ID: "group.com.meeker.shared"
     "MEEKER_APP_GROUP_ID[sdk=macosx*]": "$(DEVELOPMENT_TEAM).group.com.meeker.shared"
-    MARKETING_VERSION: "2.9.1"
-    CURRENT_PROJECT_VERSION: "64"
+    MARKETING_VERSION: "2.9.2"
+    CURRENT_PROJECT_VERSION: "65"
 
 targets:
   Meeker:
@@ -100,13 +100,32 @@ targets:
         LSSupportsOpeningDocumentsInPlace: true
         CFBundleDocumentTypes:
           - CFBundleTypeName: PDF Document
+            CFBundleTypeRole: Viewer
             LSHandlerRank: Alternate
             LSItemContentTypes:
               - com.adobe.pdf
           - CFBundleTypeName: Image Source
+            CFBundleTypeRole: Viewer
             LSHandlerRank: Alternate
             LSItemContentTypes:
               - public.image
+          - CFBundleTypeName: PowerPoint Presentation
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - org.openxmlformats.presentationml.presentation
+          - CFBundleTypeName: Word Document
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - org.openxmlformats.wordprocessingml.document
+          - CFBundleTypeName: Lecture Audio
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.audio
+              - public.mpeg-4-audio
+              - public.mp3
         CFBundleURLTypes:
           - CFBundleTypeRole: Editor
             CFBundleURLName: com.meeker.deeplink

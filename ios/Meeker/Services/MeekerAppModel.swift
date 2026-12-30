@@ -192,6 +192,7 @@ enum ResearchJobBannerKind: Sendable, Equatable {
     case video
     case parallaxStory
     case tutorial
+    case studyDeck
     case audio
 }
 
@@ -310,6 +311,12 @@ final class MeekerAppModel {
     @ObservationIgnored private var pendingActionWrites: [String: (id: String, task: Task<Void, Never>)] = [:]
     /// Most recently opened peer-artifact IDs (newest first, capped at 16, persisted to UserDefaults).
     private(set) var recentOpenedArtifactIds: [String] = []
+    /// Active Spaced-Repetition Study Deck player sheet presentation (opened from Today nudges or Workspace).
+    var activeStudyDeckPresentation: StudyDeckPresentation?
+    /// Summary of spaced-repetition Study Deck flashcards currently due across all projects/courses.
+    var dueStudyDecksSummary: DueStudyDecksSummary = DueStudyDecksSummary()
+    /// Active Live Practical Skills Checkoff session pushed over `/ws/live` (`checkoff_progress` events).
+    var liveCheckoffSession: LiveCheckoffSession?
 
     // Native Apple Reminders (EventKit-authoritative live state)
     var appleReminders: [AppleReminderItem] = []
@@ -386,6 +393,7 @@ final class MeekerAppModel {
     @ObservationIgnored private var videoPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var parallaxStoryPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var tutorialPollTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var studyDeckPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var whitePaperVariantPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var enrichResearchPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var pollTokens: [String: UUID] = [:]
@@ -415,6 +423,11 @@ final class MeekerAppModel {
         totalCostLimit: 12 * 1024 * 1024,
         countLimit: 32,
         name: "com.meeker.tutorial.thumbnails"
+    )
+    @ObservationIgnored private let studyDeckThumbnailCache = BoundedDataCache(
+        totalCostLimit: 12 * 1024 * 1024,
+        countLimit: 32,
+        name: "com.meeker.studydeck.thumbnails"
     )
     @ObservationIgnored private var didScheduleLaunchMediaPrune = false
     @ObservationIgnored nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
@@ -815,6 +828,7 @@ final class MeekerAppModel {
         protected.formUnion(videoPollTasks.keys)
         protected.formUnion(parallaxStoryPollTasks.keys)
         protected.formUnion(tutorialPollTasks.keys)
+        protected.formUnion(studyDeckPollTasks.keys)
         if let visibleItemId = MeekerNotificationManager.shared.activeVisibleResearchItemId {
             protected.insert(Self.briefSlidesReportId(for: visibleItemId))
             protected.insert(Self.briefSheetReportId(for: visibleItemId))
@@ -836,6 +850,7 @@ final class MeekerAppModel {
             || report.isGeneratingVideo
             || report.isParallaxStoryRunning
             || report.isTutorialRunning
+            || report.isStudyDeckRunning
             || report.isWhitePaperVariantRunning
             || report.isEnrichingResearch {
             protected.insert(reportId)
@@ -850,6 +865,7 @@ final class MeekerAppModel {
         videoThumbnailCacheOrder.removeAll()
         parallaxStoryThumbnailCache.removeAll()
         tutorialThumbnailCache.removeAll()
+        studyDeckThumbnailCache.removeAll()
         whitePaperAssetPayloads.removeAll()
         whitePaperAssetPayloadOrder.removeAll()
         projectChats.trimInactiveThreads()
@@ -1356,6 +1372,13 @@ final class MeekerAppModel {
                     startPollingTutorial(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
             }
+            if merged.isGeneratingStudyDeck {
+                let targetId = merged.whitePaperId ?? Self.briefStudyDeckReportId(for: merged.id)
+                if studyDeckPollTasks[targetId] == nil {
+                    let isStandalone = Self.isStandaloneArtifactReportId(targetId, itemId: merged.id)
+                    startPollingStudyDeck(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
+                }
+            }
 
         case .actionDelete(let itemId):
             lastActionsETag = nil
@@ -1510,6 +1533,26 @@ final class MeekerAppModel {
                 } else if report.tutorialStatus == WhitePaperTutorialStatus.failed.rawValue {
                     tutorialPollTasks[report.id]?.cancel()
                     tutorialPollTasks.removeValue(forKey: report.id)
+                }
+                let studyDeckJustCompleted = !report.isStudyDeckRunning
+                    && report.studyDeckStatus == WhitePaperStudyDeckStatus.completed.rawValue
+                    && (
+                        !prevMeta.wasCompletedStudyDeck
+                            || (report.studyDeckActiveVariantId != nil
+                                && report.studyDeckActiveVariantId != prevMeta.studyDeckActiveVariantId)
+                            || (report.studyDeckVariants?.count ?? 0) > prevMeta.studyDeckVariantCount
+                    )
+                if studyDeckJustCompleted {
+                    studyDeckPollTasks[report.id]?.cancel()
+                    studyDeckPollTasks.removeValue(forKey: report.id)
+                    MeekerHaptics.actionApproved()
+                    showToast("Study Deck ready!")
+                    Task { [weak self] in
+                        await self?.refreshDueStudyDecksSummary()
+                    }
+                } else if report.studyDeckStatus == WhitePaperStudyDeckStatus.failed.rawValue {
+                    studyDeckPollTasks[report.id]?.cancel()
+                    studyDeckPollTasks.removeValue(forKey: report.id)
                 }
                 let wpVariantCount = report.whitePaperVariants?.count ?? 0
                 let wpVariantJustCompleted = !report.isWhitePaperVariantRunning
@@ -2211,6 +2254,10 @@ final class MeekerAppModel {
             }
             Task { [weak self] in
                 guard let self, self.accountSession.accepts(syncRequest, in: self.cloudSettings) else { return }
+                await self.refreshDueStudyDecksSummary()
+            }
+            Task { [weak self] in
+                guard let self, self.accountSession.accepts(syncRequest, in: self.cloudSettings) else { return }
                 await self.refreshAppleReminders(promptIfNeeded: false)
                 guard self.accountSession.accepts(syncRequest, in: self.cloudSettings) else { return }
                 await self.healLegacyOfflineResearchStubs()
@@ -2688,6 +2735,9 @@ final class MeekerAppModel {
 
     private static func inferredDeliverableArtifact(from text: String) -> RequestedArtifactKind? {
         let lower = text.lowercased()
+        if lower.range(of: #"\b(?:study\s+deck|flash\s*cards?|spaced\s+repetition|quiz\s+deck|cloze\s+cards?|drill\s+deck)\b"#, options: .regularExpression) != nil {
+            return .studyDeck
+        }
         if lower.range(of: #"\b(?:tutor\s+these|create\s+(?:a\s+)?tutorial|make\s+(?:a\s+)?tutorial|study\s+guide|tutorial)\b"#, options: .regularExpression) != nil {
             return .tutorial
         }
@@ -3768,6 +3818,17 @@ final class MeekerAppModel {
                     } catch {
                         showToast("Video Overview: \(error.localizedDescription)")
                     }
+                    return
+                }
+                if effectiveArtifact == .studyDeck,
+                   let wpId = item.whitePaperId, !wpId.isEmpty,
+                   (!item.hasCompletedStudyDeck || item.status == .failed),
+                   !item.isGeneratingStudyDeck {
+                    _ = await generateStudyDeck(
+                        for: wpId,
+                        instructions: item.deliverableInstructions,
+                        force: item.status == .failed || item.hasCompletedStudyDeck
+                    )
                     return
                 }
                 if effectiveArtifact == .whitepaper && (!item.hasCompletedWhitePaper || item.status == .failed) && !item.isWhitePaperGenerating {
@@ -5219,6 +5280,9 @@ final class MeekerAppModel {
                 }
                 if report.isTutorialRunning && tutorialPollTasks[report.id] == nil {
                     startPollingTutorial(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+                }
+                if report.isStudyDeckRunning && studyDeckPollTasks[report.id] == nil {
+                    startPollingStudyDeck(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
                 }
                 if report.isWhitePaperVariantRunning && whitePaperVariantPollTasks[report.id] == nil {
                     startPollingWhitePaperVariant(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
@@ -7733,8 +7797,12 @@ final class MeekerAppModel {
             || reportId == briefInfographicReportId(for: itemId)
             || reportId == briefSlidesReportId(for: itemId)
             || reportId == briefSheetReportId(for: itemId)
+            || reportId == briefTutorialReportId(for: itemId)
+            || reportId == briefStudyDeckReportId(for: itemId)
             || reportId.hasPrefix("wp_vid_")
             || reportId.hasPrefix("wp_info_")
+            || reportId.hasPrefix("wp_tut_")
+            || reportId.hasPrefix("wp_deck_")
             || reportId.hasPrefix("info_")
             || reportId.hasPrefix("slides_")
             || reportId.hasPrefix("sheet_")
@@ -8050,6 +8118,8 @@ final class MeekerAppModel {
             || report.isGeneratingInfographic
             || report.isGeneratingVideo
             || report.isParallaxStoryRunning
+            || report.isTutorialRunning
+            || report.isStudyDeckRunning
             || report.isGeneratingFullAudio
     }
 
@@ -8076,6 +8146,7 @@ final class MeekerAppModel {
             || !videoPollTasks.isEmpty
             || !parallaxStoryPollTasks.isEmpty
             || !tutorialPollTasks.isEmpty
+            || !studyDeckPollTasks.isEmpty
     }
 
     @inline(never)
@@ -8890,11 +8961,17 @@ final class MeekerAppModel {
         }
     }
 
-    /// Imports external files (PDFs, images, Markdown/text) or web URLs from macOS/iPadOS Drag-and-Drop
-    /// or system-wide "Open In Meeker" directly into a new or existing Project.
+    /// Convenience Open-In handler for a single external file URL (PDF, PPTX, DOCX, Audio, Image, Markdown/Text).
+    func handleIncomingFileURL(_ url: URL, into targetItem: ActionItem? = nil) async {
+        await importExternalFileURLs([url], into: targetItem)
+    }
+
+    /// Imports external files (PDFs, PowerPoint, Word, Lecture Audio, images, Markdown/text) or web URLs
+    /// from macOS/iPadOS Drag-and-Drop or system-wide "Open In Meeker" directly into a new or existing Project.
     func importExternalFileURLs(_ urls: [URL], into targetItem: ActionItem? = nil) async {
         guard !urls.isEmpty else { return }
         var importedProjectItem: ActionItem?
+        let audioExtensions: Set<String> = ["m4a", "mp3", "wav", "aac", "ogg", "flac", "webm"]
         for url in urls.prefix(4) {
             if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
                 do {
@@ -8912,13 +8989,20 @@ final class MeekerAppModel {
             }
 
             guard url.isFileURL else { continue }
+            let isTempDropCopy = url.lastPathComponent.hasPrefix("meeker-drop-")
+                && url.deletingLastPathComponent().standardizedFileURL == FileManager.default.temporaryDirectory.standardizedFileURL
             let accessed = url.startAccessingSecurityScopedResource()
-            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= 18 * 1024 * 1024 else {
-                showToast("Could not read file (max 18 MB): \(url.lastPathComponent)")
-                continue
+            defer {
+                if accessed { url.stopAccessingSecurityScopedResource() }
+                if isTempDropCopy { try? FileManager.default.removeItem(at: url) }
             }
             let ext = url.pathExtension.lowercased()
+            let maxBytes = audioExtensions.contains(ext) ? (24 * 1024 * 1024) : (18 * 1024 * 1024)
+            let maxLabel = audioExtensions.contains(ext) ? "24 MB" : "18 MB"
+            guard let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= maxBytes else {
+                showToast("Could not read file (max \(maxLabel)): \(url.lastPathComponent)")
+                continue
+            }
             let fileName = url.lastPathComponent
             let title = url.deletingPathExtension().lastPathComponent
             let kind: UserSourceKind
@@ -8931,6 +9015,42 @@ final class MeekerAppModel {
                 kind = .pdf
                 mimeType = "application/pdf"
                 base64Payload = data.base64EncodedString()
+            case "pptx":
+                kind = .pptx
+                mimeType = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                base64Payload = data.base64EncodedString()
+            case "docx":
+                kind = .docx
+                mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                base64Payload = data.base64EncodedString()
+            case "m4a":
+                kind = .audio
+                mimeType = "audio/mp4"
+                base64Payload = data.base64EncodedString()
+            case "mp3":
+                kind = .audio
+                mimeType = "audio/mpeg"
+                base64Payload = data.base64EncodedString()
+            case "wav":
+                kind = .audio
+                mimeType = "audio/wav"
+                base64Payload = data.base64EncodedString()
+            case "aac":
+                kind = .audio
+                mimeType = "audio/aac"
+                base64Payload = data.base64EncodedString()
+            case "ogg":
+                kind = .audio
+                mimeType = "audio/ogg"
+                base64Payload = data.base64EncodedString()
+            case "flac":
+                kind = .audio
+                mimeType = "audio/flac"
+                base64Payload = data.base64EncodedString()
+            case "webm":
+                kind = .audio
+                mimeType = "audio/webm"
+                base64Payload = data.base64EncodedString()
             case "png":
                 kind = .image
                 mimeType = "image/png"
@@ -8938,6 +9058,10 @@ final class MeekerAppModel {
             case "jpg", "jpeg":
                 kind = .image
                 mimeType = "image/jpeg"
+                base64Payload = data.base64EncodedString()
+            case "webp":
+                kind = .image
+                mimeType = "image/webp"
                 base64Payload = data.base64EncodedString()
             case "heic", "heif":
                 kind = .image
@@ -9232,6 +9356,331 @@ final class MeekerAppModel {
         return response.variant
     }
 
+    // MARK: - Study Deck Studio & Course Syllabus Import (v2.9.2)
+
+    nonisolated static func briefStudyDeckReportId(for actionItemId: String) -> String {
+        let safe = actionItemId.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "", options: .regularExpression)
+        let seg = safe.isEmpty ? "item" : String(safe.prefix(48))
+        return String("wp_deck_\(seg)".prefix(64))
+    }
+
+    @inline(never)
+    private func reportIsStudyDeckRunning(id: String) -> Bool {
+        guard let report = whitePaperReports[id] else { return false }
+        return report.isStudyDeckRunning
+    }
+
+    @inline(never)
+    private func applyStudyDeckReport(_ report: WhitePaperReport, itemId: String?, isStandaloneBrief: Bool) {
+        whitePaperReports[report.id] = report
+        wpCache.saveReport(report)
+        let targetItemId = itemId ?? actionItem(forReportId: report.id, fallbackActionItemId: report.actionItemId)?.id
+        guard let targetItemId,
+              let idx = actionItems.firstIndex(where: { $0.id == targetItemId }) else {
+            return
+        }
+        var updated = actionItems[idx]
+        updated.applyArtifactMetadata(from: report, isStandaloneBrief: isStandaloneBrief)
+        replaceItem(updated)
+    }
+
+    @discardableResult
+    func generateStudyDeck(
+        for reportId: String,
+        subject: TutorialSubject = .auto,
+        cardCount: Int = 18,
+        visualThemeId: String? = nil,
+        instructions: String? = nil,
+        protocolStandard: String? = nil,
+        force: Bool = false
+    ) async -> WhitePaperReport? {
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+
+        let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
+        let isStandaloneBrief = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+
+        if var existing = whitePaperReports[reportId] {
+            existing.studyDeckStatus = WhitePaperStudyDeckStatus.queued.rawValue
+            existing.studyDeckProgress = 5
+            existing.studyDeckStage = "Authoring spaced-repetition Study Deck..."
+            existing.studyDeckError = nil
+            whitePaperReports[reportId] = existing
+        }
+        if let matchedItemId, let idx = actionItems.firstIndex(where: { $0.id == matchedItemId }) {
+            var optItem = actionItems[idx]
+            optItem.studyDeckStatus = WhitePaperStudyDeckStatus.queued.rawValue
+            optItem.studyDeckProgress = 5
+            replaceItem(optItem)
+        }
+
+        do {
+            let report = try await performAuthedCloudCall {
+                try await self.api.generateStudyDeck(
+                    reportId: reportId,
+                    subject: subject,
+                    cardCount: cardCount,
+                    visualThemeId: visualThemeId,
+                    instructions: instructions,
+                    protocolStandard: protocolStandard,
+                    force: force
+                )
+            }
+            applyStudyDeckReport(report, itemId: matchedItemId, isStandaloneBrief: isStandaloneBrief)
+            if report.isStudyDeckRunning {
+                startPollingStudyDeck(reportId: report.id, itemId: matchedItemId, isStandaloneBrief: isStandaloneBrief)
+                showToast("Building spaced-repetition Study Deck...")
+            } else if report.hasStudyDeck {
+                MeekerHaptics.actionApproved()
+                showToast("Study Deck ready!")
+                Task { [weak self] in
+                    await self?.refreshDueStudyDecksSummary()
+                }
+            } else if report.studyDeckStatus == WhitePaperStudyDeckStatus.failed.rawValue {
+                MeekerHaptics.warning()
+                showToast("Study Deck failed: \(report.studyDeckError ?? "Unknown error")")
+            }
+            return report
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Could not start Study Deck: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private func startPollingStudyDeck(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
+        let bgKey = "meeker-studydeck-\(reportId)"
+        let token = UUID()
+        studyDeckPollTasks[reportId]?.cancel()
+        pollTokens[bgKey] = token
+        beginManagedBackgroundTask(key: bgKey)
+        studyDeckPollTasks[reportId] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.pollTokens[bgKey] == token {
+                    self.pollTokens.removeValue(forKey: bgKey)
+                    self.studyDeckPollTasks.removeValue(forKey: reportId)
+                    self.endManagedBackgroundTask(key: bgKey)
+                }
+            }
+            let deadline = Date().addingTimeInterval(900)
+            while Date() < deadline {
+                if Task.isCancelled || self.pollTokens[bgKey] != token { return }
+                if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
+                if Task.isCancelled || self.pollTokens[bgKey] != token { return }
+                if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                do {
+                    let remote = try await self.performAuthedCloudCall {
+                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    }
+                    if Task.isCancelled || self.pollTokens[bgKey] != token { return }
+                    if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    self.applyStudyDeckReport(remote, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+
+                    if remote.studyDeckStatus == WhitePaperStudyDeckStatus.completed.rawValue && !remote.isStudyDeckRunning {
+                        MeekerHaptics.actionApproved()
+                        self.showToast("Study Deck ready!")
+                        Task { [weak self] in
+                            await self?.refreshDueStudyDecksSummary()
+                        }
+                        return
+                    }
+                    if remote.studyDeckStatus == WhitePaperStudyDeckStatus.failed.rawValue {
+                        MeekerHaptics.warning()
+                        if let itemId {
+                            MeekerNotificationManager.shared.notifyJobFailed(
+                                title: "Study Deck Failed",
+                                detail: "\(remote.title): \(remote.studyDeckError ?? "Could not generate study deck.")",
+                                itemId: itemId,
+                                enabled: self.preferences.enableCompletionNotifications
+                            )
+                        }
+                        self.showToast("Study Deck failed: \(remote.studyDeckError ?? "Unknown error")")
+                        return
+                    }
+                    if !remote.isStudyDeckRunning && remote.hasStudyDeck {
+                        return
+                    }
+                } catch {
+                    // Keep polling through transient network hiccups
+                }
+            }
+        }
+    }
+
+    func fetchStudyDeckCards(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> StudyDeckCardsResponse {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.fetchStudyDeckCards(reportId: reportId, variantId: variantId)
+        }
+    }
+
+    @discardableResult
+    func submitStudyCardReview(
+        reportId: String,
+        variantId: String? = nil,
+        cardId: String,
+        rating: StudyCardRating
+    ) async throws -> StudyCardReviewResponse {
+        await ensureFirebaseAuthSession()
+        let response = try await performAuthedCloudCall {
+            try await self.api.recordStudyCardReview(
+                reportId: reportId,
+                variantId: variantId,
+                cardId: cardId,
+                rating: rating
+            )
+        }
+        if var report = whitePaperReports[reportId] {
+            var variants = report.studyDeckVariants ?? []
+            if let idx = variants.firstIndex(where: { $0.id == response.variant.id }) {
+                variants[idx] = response.variant
+            } else {
+                variants.append(response.variant)
+            }
+            report.studyDeckVariants = variants
+            report.studyDeckActiveVariantId = response.variant.id
+            report.studyDeckCardCount = response.variant.cardCount
+            report.studyDeckDueCount = variants.reduce(0) { $0 + $1.dueCount }
+            let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: report.actionItemId)?.id
+            let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+            applyStudyDeckReport(report, itemId: matchedItemId, isStandaloneBrief: isStandalone)
+        }
+        // Optimistically sync Today's due summary immediately, then confirm from cloud.
+        if let deckIdx = dueStudyDecksSummary.topDecks.firstIndex(where: {
+            $0.reportId == reportId && $0.variantId == response.variant.id
+        }) {
+            let previousDue = dueStudyDecksSummary.topDecks[deckIdx].dueCount
+            let nextDue = response.variant.dueCount
+            dueStudyDecksSummary.totalDueCards = max(0, dueStudyDecksSummary.totalDueCards + (nextDue - previousDue))
+            if nextDue > 0 {
+                dueStudyDecksSummary.topDecks[deckIdx].dueCount = nextDue
+                dueStudyDecksSummary.topDecks[deckIdx].cardCount = response.variant.cardCount
+            } else {
+                dueStudyDecksSummary.topDecks.remove(at: deckIdx)
+                dueStudyDecksSummary.totalDecks = max(0, dueStudyDecksSummary.totalDecks - 1)
+            }
+        }
+        Task { [weak self] in
+            await self?.refreshDueStudyDecksSummary()
+        }
+        return response
+    }
+
+    func refreshDueStudyDecksSummary() async {
+        guard !isUITest, hasCloudURL() else { return }
+        let sessionGen = accountSession.generation
+        await ensureFirebaseAuthSession()
+        guard accountSession.generation == sessionGen else { return }
+        do {
+            let summary = try await performAuthedCloudCall {
+                try await self.api.fetchDueStudyDecksSummary()
+            }
+            guard accountSession.generation == sessionGen else { return }
+            dueStudyDecksSummary = summary
+        } catch {
+            // Non-fatal background refresh; keep existing summary.
+        }
+    }
+
+    func loadStudyDeckThumbnail(
+        reportId: String,
+        variantId: String? = nil,
+        assetId: String? = nil
+    ) async -> UIImage? {
+        let sessionGen = accountSession.generation
+        let resolvedVariantId: String? = {
+            if let vid = variantId?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+                return vid
+            }
+            if let aid = assetId?.trimmingCharacters(in: .whitespacesAndNewlines), !aid.isEmpty,
+               let report = whitePaperReports[reportId] {
+                if let matched = report.studyDeckVariants?.first(where: { $0.thumbnailAssetId == aid || $0.id == aid }) {
+                    return matched.id
+                }
+            }
+            return whitePaperReports[reportId]?.studyDeckActiveVariantId
+                ?? whitePaperReports[reportId]?.studyDeckVariants?.last?.id
+        }()
+        let cacheKey = "\(reportId)::\(resolvedVariantId ?? assetId ?? "active")"
+        let maxPx = ThumbnailDecodePolicy.shelfCardMaxPixelDimension
+        if let cached = studyDeckThumbnailCache.data(forKey: cacheKey), !cached.isEmpty {
+            return await DecodedImageCache.shared.image(
+                namespace: "studydeck-thumb",
+                id: cacheKey,
+                data: cached,
+                maxPixelDimension: maxPx
+            )
+        }
+        await ensureFirebaseAuthSession()
+        do {
+            let data = try await performAuthedCloudCall {
+                try await self.api.downloadStudyDeckThumbnail(reportId: reportId, variantId: resolvedVariantId)
+            }
+            guard !data.isEmpty, accountSession.generation == sessionGen else { return nil }
+            guard let image = await DecodedImageCache.shared.image(
+                namespace: "studydeck-thumb",
+                id: cacheKey,
+                data: data,
+                maxPixelDimension: maxPx
+            ) else {
+                return nil
+            }
+            guard accountSession.generation == sessionGen else { return nil }
+            studyDeckThumbnailCache.setData(data, forKey: cacheKey)
+            return image
+        } catch {
+            return nil
+        }
+    }
+
+    @discardableResult
+    func importCourseSyllabus(
+        kind: UserSourceKind,
+        url: String? = nil,
+        fileName: String? = nil,
+        mimeType: String? = nil,
+        dataBase64: String? = nil,
+        text: String? = nil,
+        title: String? = nil,
+        courseNameOverride: String? = nil,
+        createStudyDeck: Bool = false,
+        previewOnly: Bool = false
+    ) async throws -> SyllabusImportResult {
+        await ensureFirebaseAuthSession()
+        let result = try await performAuthedCloudCall {
+            try await self.api.importCourseSyllabus(
+                kind: kind,
+                url: url,
+                fileName: fileName,
+                mimeType: mimeType,
+                dataBase64: dataBase64,
+                text: text,
+                title: title,
+                courseNameOverride: courseNameOverride,
+                timeZone: TimeZone.current.identifier,
+                createStudyDeck: createStudyDeck,
+                previewOnly: previewOnly
+            )
+        }
+        if !previewOnly {
+            lastActionsETag = nil
+            await checkCloudHealthAndSync(forceIfInFlight: true)
+            await refreshDueStudyDecksSummary()
+            MeekerHaptics.actionApproved()
+            let examCount = result.examMilestones.count
+            let suffix = examCount > 0 ? " (\(examCount) \(examCount == 1 ? "milestone" : "milestones"))" : ""
+            showToast("Imported \(result.courseName)\(suffix)")
+        }
+        return result
+    }
+
     // MARK: - Unified Project Knowledge, White Paper Variants & Peer-Artifact Hub (v2.8.0)
 
     private struct ReportUpdateSnapshotMeta {
@@ -9247,6 +9696,9 @@ final class MeekerAppModel {
         let wasCompletedTutorial: Bool
         let tutorialActiveVariantId: String?
         let tutorialVariantCount: Int
+        let wasCompletedStudyDeck: Bool
+        let studyDeckActiveVariantId: String?
+        let studyDeckVariantCount: Int
         let wasWhitePaperVariantRunning: Bool
         let wpActiveVariantId: String?
         let wpVariantCount: Int
@@ -9269,6 +9721,9 @@ final class MeekerAppModel {
                 wasCompletedTutorial: false,
                 tutorialActiveVariantId: nil,
                 tutorialVariantCount: 0,
+                wasCompletedStudyDeck: false,
+                studyDeckActiveVariantId: nil,
+                studyDeckVariantCount: 0,
                 wasWhitePaperVariantRunning: false,
                 wpActiveVariantId: nil,
                 wpVariantCount: 0,
@@ -9288,6 +9743,9 @@ final class MeekerAppModel {
             wasCompletedTutorial: existing.hasTutorial,
             tutorialActiveVariantId: existing.tutorialActiveVariantId,
             tutorialVariantCount: existing.tutorialVariants?.count ?? 0,
+            wasCompletedStudyDeck: existing.hasStudyDeck,
+            studyDeckActiveVariantId: existing.studyDeckActiveVariantId,
+            studyDeckVariantCount: existing.studyDeckVariants?.count ?? 0,
             wasWhitePaperVariantRunning: existing.isWhitePaperVariantRunning,
             wpActiveVariantId: existing.whitePaperActiveVariantId,
             wpVariantCount: existing.whitePaperVariants?.count ?? 0,
@@ -9769,6 +10227,8 @@ final class MeekerAppModel {
         rawIds.append(Self.briefInfographicReportId(for: item.id))
         rawIds.append(Self.briefSlidesReportId(for: item.id))
         rawIds.append(Self.briefSheetReportId(for: item.id))
+        rawIds.append(Self.briefTutorialReportId(for: item.id))
+        rawIds.append(Self.briefStudyDeckReportId(for: item.id))
 
         var seen = Set<String>()
         var unique: [String] = []
@@ -9886,6 +10346,34 @@ final class MeekerAppModel {
                     subtitle: PeerArtifactKind.tutorial.displayName,
                     badge: badge,
                     externalURL: item.tutorialDriveUrl,
+                    createdAt: item.createdAt
+                )
+                if seenIds.insert(descriptor.id).inserted {
+                    collected.append(descriptor)
+                }
+            }
+        }
+        if !presentKinds.contains(.studyDeck) && item.hasCompletedStudyDeck {
+            let deckReportId = item.whitePaperId ?? Self.briefStudyDeckReportId(for: item.id)
+            if whitePaperReports.index(forKey: deckReportId) == nil {
+                let badge: String
+                if let due = item.studyDeckDueCount, due > 0 {
+                    badge = "\(due) due"
+                } else if let cards = item.studyDeckCardCount, cards > 0 {
+                    badge = "\(cards) cards"
+                } else {
+                    badge = PeerArtifactKind.studyDeck.shortLabel
+                }
+                let descriptor = UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: deckReportId, kind: .studyDeck, variantId: "deck-main"),
+                    reportId: deckReportId,
+                    actionItemId: item.id,
+                    projectTitle: item.title,
+                    kind: .studyDeck,
+                    variantId: "deck-main",
+                    title: "\(item.title) Flashcards",
+                    subtitle: PeerArtifactKind.studyDeck.displayName,
+                    badge: badge,
                     createdAt: item.createdAt
                 )
                 if seenIds.insert(descriptor.id).inserted {
@@ -10104,6 +10592,8 @@ final class MeekerAppModel {
                 || Self.briefInfographicReportId(for: item.id) == reportId
                 || Self.briefSlidesReportId(for: item.id) == reportId
                 || Self.briefSheetReportId(for: item.id) == reportId
+                || Self.briefTutorialReportId(for: item.id) == reportId
+                || Self.briefStudyDeckReportId(for: item.id) == reportId
         }
     }
 
@@ -10174,6 +10664,14 @@ final class MeekerAppModel {
                 stage: report.tutorialStage ?? "Building Tutorial Guide...",
                 subtitle: "Verifying steps & compiling PDF — tap to view progress.",
                 progress: report.tutorialProgress
+            )
+        }
+        if report.isStudyDeckRunning {
+            return ResearchJobBannerInfo(
+                kind: .studyDeck,
+                stage: report.studyDeckStage ?? "Building Study Deck...",
+                subtitle: "Crafting spaced-repetition flashcards & quizzes — tap to view progress.",
+                progress: report.studyDeckProgress
             )
         }
         if report.isGeneratingVideo {
@@ -10261,6 +10759,14 @@ final class MeekerAppModel {
                 progress: item.tutorialProgress
             )
         }
+        if item.isGeneratingStudyDeck {
+            return ResearchJobBannerInfo(
+                kind: .studyDeck,
+                stage: "Building Study Deck...",
+                subtitle: "Crafting spaced-repetition flashcards & quizzes — tap to view progress.",
+                progress: item.studyDeckProgress
+            )
+        }
         if item.isGeneratingVideo {
             return ResearchJobBannerInfo(
                 kind: .video,
@@ -10332,6 +10838,10 @@ final class MeekerAppModel {
         if report.tutorialThumbnailAssetId == trimmed || tutorials.contains(where: { $0.thumbnailAssetId == trimmed }) {
             return .tutorial
         }
+        let studyDecks = report.studyDeckVariants ?? []
+        if studyDecks.contains(where: { $0.thumbnailAssetId == trimmed || $0.id == trimmed }) {
+            return .studyDeck
+        }
         let infographics = report.infographicVariants ?? []
         if report.infographicAssetId == trimmed || infographics.contains(where: { $0.assetId == trimmed }) {
             return .infographic
@@ -10375,6 +10885,9 @@ final class MeekerAppModel {
         case .tutorial:
             guard !trimmedAssetId.isEmpty else { return nil }
             return await loadTutorialThumbnail(reportId: reportId, assetId: trimmedAssetId)
+
+        case .studyDeck:
+            return await loadStudyDeckThumbnail(reportId: reportId, assetId: trimmedAssetId.isEmpty ? nil : trimmedAssetId)
 
         case .video:
             guard let data = try? await loadVideoThumbnailData(
@@ -11475,6 +11988,7 @@ final class MeekerAppModel {
             ("meeker-video-\(reportId)", { self.videoPollTasks.removeValue(forKey: reportId)?.cancel() }),
             ("meeker-pstory-\(reportId)", { self.parallaxStoryPollTasks.removeValue(forKey: reportId)?.cancel() }),
             ("meeker-tutorial-\(reportId)", { self.tutorialPollTasks.removeValue(forKey: reportId)?.cancel() }),
+            ("meeker-studydeck-\(reportId)", { self.studyDeckPollTasks.removeValue(forKey: reportId)?.cancel() }),
             ("meeker-wp-variant-\(reportId)", { self.whitePaperVariantPollTasks.removeValue(forKey: reportId)?.cancel() }),
             ("meeker-enrich-\(reportId)", { self.enrichResearchPollTasks.removeValue(forKey: reportId)?.cancel() }),
         ]
@@ -12520,6 +13034,8 @@ final class MeekerAppModel {
         parallaxStoryPollTasks.removeAll()
         tutorialPollTasks.values.forEach { $0.cancel() }
         tutorialPollTasks.removeAll()
+        studyDeckPollTasks.values.forEach { $0.cancel() }
+        studyDeckPollTasks.removeAll()
         whitePaperVariantPollTasks.values.forEach { $0.cancel() }
         whitePaperVariantPollTasks.removeAll()
         enrichResearchPollTasks.values.forEach { $0.cancel() }
@@ -12558,6 +13074,9 @@ final class MeekerAppModel {
         memoryQuery = ""
         deepLinkedResearchItem = nil
         requestedProjectID = nil
+        activeStudyDeckPresentation = nil
+        dueStudyDecksSummary = DueStudyDecksSummary()
+        liveCheckoffSession = nil
         dailyBriefing = nil
         inFlightActionIds.removeAll()
         whitePaperReports = [:]
@@ -12571,6 +13090,7 @@ final class MeekerAppModel {
         videoThumbnailCacheOrder.removeAll()
         parallaxStoryThumbnailCache.removeAll()
         tutorialThumbnailCache.removeAll()
+        studyDeckThumbnailCache.removeAll()
         recentOpenedArtifactIds = []
         UserDefaults.standard.removeObject(forKey: Self.recentOpenedArtifactIdsKey)
         discardPendingRetryAudio()
@@ -13005,6 +13525,60 @@ final class MeekerAppModel {
 
     // MARK: - Gemini 4 Live Companion Integration
 
+    func applyLiveCheckoffSession(_ session: LiveCheckoffSession?) {
+        liveCheckoffSession = session
+        if session != nil {
+            MeekerHaptics.actionApproved()
+        }
+    }
+
+    func resetLiveCheckoffSession() {
+        liveCheckoffSession = nil
+    }
+
+    /// Decodes a `/ws/live` `checkoff_progress` event payload (`{ type: "checkoff_progress", session: ... }`)
+    /// into `liveCheckoffSession` for live rubric rendering in `LiveCompanionSheet`.
+    func handleLiveCheckoffProgressMessage(_ obj: [String: Any]) {
+        guard let sessionObj = obj["session"],
+              let sessionData = try? JSONSerialization.data(withJSONObject: sessionObj),
+              let decoded = try? JSONDecoder().decode(LiveCheckoffSession.self, from: sessionData) else {
+            return
+        }
+        applyLiveCheckoffSession(decoded)
+    }
+
+    /// Builds the `tutorialContext` JSON payload sent inside `/ws/live` `start` messages,
+    /// including optional `drillMode` (`socratic` | `scenario_checkoff`) and `protocolStandard`.
+    func buildLiveTutorialContextPayload(
+        _ tutorialContext: LiveTutorialContext?,
+        drillMode: TutorialDrillMode = .socratic,
+        protocolStandard: String? = nil
+    ) -> [String: Any]? {
+        let cleanProtocol = protocolStandard?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasProtocol = (cleanProtocol?.isEmpty == false)
+        if tutorialContext == nil && drillMode == .socratic && !hasProtocol {
+            return nil
+        }
+        var payload: [String: Any] = [
+            "drillMode": drillMode.rawValue,
+        ]
+        if let tutorialContext {
+            if !tutorialContext.reportId.isEmpty {
+                payload["reportId"] = tutorialContext.reportId
+            }
+            if let vid = tutorialContext.variantId, !vid.isEmpty {
+                payload["variantId"] = vid
+            }
+            if let pid = tutorialContext.problemId, !pid.isEmpty {
+                payload["problemId"] = pid
+            }
+        }
+        if let cleanProtocol, !cleanProtocol.isEmpty {
+            payload["protocolStandard"] = cleanProtocol
+        }
+        return payload
+    }
+
     func prepareLiveWebSocketRequest(forceRefresh: Bool = false) async throws -> URLRequest {
         await ensureFirebaseAuthSession(forceRefresh: forceRefresh)
         if !forceRefresh && cloudSettings.needsFirebaseTokenRefresh() {
@@ -13099,6 +13673,7 @@ final class MeekerAppModel {
     /// slides, task, or event is guaranteed visible in Projects immediately — plus performs a
     /// fast background follow-up sync in case the user tapped End right as a tool finished server-side.
     func handleLiveSessionClosed(liveActions: [ActionItem], hadConversation: Bool) {
+        liveCheckoffSession = nil
         var queuedBackgroundTitles: [String] = []
         for item in liveActions {
             if !actionItems.contains(where: { $0.id == item.id }) {
@@ -13113,7 +13688,9 @@ final class MeekerAppModel {
                 || item.isGeneratingGoogleSlides
                 || item.isGeneratingInfographic
                 || item.isGeneratingVideo
-                || item.isGeneratingParallaxStory {
+                || item.isGeneratingParallaxStory
+                || item.isGeneratingTutorial
+                || item.isGeneratingStudyDeck {
                 queuedBackgroundTitles.append(item.title)
             }
         }
@@ -13189,6 +13766,13 @@ final class MeekerAppModel {
                     startPollingTutorial(reportId: targetId, itemId: item.id, isStandaloneBrief: isStandalone)
                 }
             }
+            if item.isGeneratingStudyDeck {
+                let targetId = item.whitePaperId ?? Self.briefStudyDeckReportId(for: item.id)
+                if studyDeckPollTasks[targetId] == nil {
+                    let isStandalone = Self.isStandaloneArtifactReportId(targetId, itemId: item.id)
+                    startPollingStudyDeck(reportId: targetId, itemId: item.id, isStandaloneBrief: isStandalone)
+                }
+            }
         }
         for reportId in Array(whitePaperReports.keys) {
             if parallaxStoryPollTasks[reportId] == nil && reportIsParallaxStoryRunning(id: reportId) {
@@ -13200,6 +13784,11 @@ final class MeekerAppModel {
                 let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
                 let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
                 startPollingTutorial(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
+            }
+            if studyDeckPollTasks[reportId] == nil && reportIsStudyDeckRunning(id: reportId) {
+                let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
+                let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+                startPollingStudyDeck(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
             }
             if whitePaperVariantPollTasks[reportId] == nil && reportIsWhitePaperVariantRunning(id: reportId) {
                 let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id

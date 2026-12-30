@@ -5,9 +5,10 @@ export type LiveThinkingLevel = "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
 export type ReportStyle = "editorial" | "consulting" | "academic" | "technical" | "minimalist" | "tufte";
 export type EditorialVoice = "briefer" | "operator" | "analyst" | "scholar" | "narrator";
 export type SlideDeckMode = "executive" | "strategy" | "keynote" | "technical";
-export type RequestedArtifactKind = "research" | "whitepaper" | "slides" | "sheet" | "infographic" | "video" | "parallax_story" | "tutorial";
-export type TutorialSubject = "auto" | "math" | "stem" | "coding" | "humanities";
+export type RequestedArtifactKind = "research" | "whitepaper" | "slides" | "sheet" | "infographic" | "video" | "parallax_story" | "tutorial" | "study_deck";
+export type TutorialSubject = "auto" | "math" | "chemistry" | "stem" | "coding" | "emergency_care" | "film_media" | "humanities";
 export type TutorialCoachingMode = "tutor" | "self_study";
+export type TutorialDrillMode = "socratic" | "scenario_checkoff";
 export type TutorialPdfEngine = "xelatex" | "html";
 export type InfographicOrientation = "portrait" | "landscape";
 export type VideoProductionMode = "explainer" | "parallax" | "cinematic";
@@ -55,11 +56,12 @@ export interface ReportShareLink {
   includeVideo?: boolean;
   includeParallaxStory?: boolean;
   includeTutorial?: boolean;
+  includeStudyDeck?: boolean;
   allowStudentSync?: boolean;
   shareUrl?: string;
 }
 
-export type UserSourceKind = "url" | "youtube" | "pdf" | "image" | "text" | "markdown";
+export type UserSourceKind = "url" | "youtube" | "pdf" | "image" | "text" | "markdown" | "pptx" | "docx" | "audio";
 
 export interface UserSourceAttachment {
   id: string;
@@ -216,6 +218,105 @@ export type WhitePaperTutorialStatus =
   | "rendering"
   | "completed"
   | "failed";
+
+export type WhitePaperStudyDeckStatus =
+  | "queued"
+  | "analyzing"
+  | "generating"
+  | "completed"
+  | "failed";
+
+export type StudyCardKind = "qa" | "cloze" | "formula" | "scenario" | "multiple_choice";
+export type StudyCardRating = "again" | "hard" | "good" | "easy";
+
+export interface StudyCardProgress {
+  easeFactor: number;
+  intervalDays: number;
+  repetitions: number;
+  lapses: number;
+  dueAt: string;
+  lastReviewedAt?: string;
+  lastRating?: StudyCardRating;
+}
+
+export interface StudyCardItem {
+  id: string;
+  kind: StudyCardKind;
+  front: string;
+  frontLatex?: string;
+  back: string;
+  backLatex?: string;
+  hint?: string;
+  choices?: string[];
+  correctChoiceIndex?: number;
+  explanation?: string;
+  tag?: string;
+  protocolStandard?: string;
+  progress: StudyCardProgress;
+}
+
+export interface StudyDeckVariant {
+  id: string;
+  title: string;
+  subtitle?: string;
+  subject: Exclude<TutorialSubject, "auto">;
+  visualThemeId: string;
+  visualThemeName: string;
+  cardCount: number;
+  dueCount: number;
+  masteredCount: number;
+  cardsAssetId: string;
+  htmlAssetId?: string;
+  thumbnailAssetId?: string;
+  protocolStandard?: string;
+  sourceSummary?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SyllabusExamMilestone {
+  title: string;
+  date: string;
+  kind: "exam" | "midterm" | "final" | "practical" | "quiz" | "project" | "deadline";
+  weightPercent?: number;
+  notes?: string;
+}
+
+export interface SyllabusImportResult {
+  reportId: string;
+  actionItemId?: string;
+  courseName: string;
+  courseCode?: string;
+  instructor?: string;
+  meetingSchedule?: string;
+  gradeRule?: string;
+  protocolStandard?: string;
+  detectedSubject: Exclude<TutorialSubject, "auto">;
+  examMilestones: SyllabusExamMilestone[];
+  topics: string[];
+  createdActionItemIds: string[];
+  nextExamDate?: string;
+  nextExamLabel?: string;
+}
+
+export interface CheckoffStepState {
+  id: string;
+  label: string;
+  critical?: boolean;
+  status: "pending" | "passed" | "missed" | "out_of_order";
+  note?: string;
+}
+
+export interface LiveCheckoffSession {
+  scenarioTitle: string;
+  protocolStandard?: string;
+  patientProfile?: string;
+  timeLimitSeconds?: number;
+  startedAt: string;
+  steps: CheckoffStepState[];
+  completed?: boolean;
+  scorePercent?: number;
+}
 
 export type TutorialProblemMasteryStatus = "unreviewed" | "mastered" | "revisit" | "stuck";
 
@@ -576,6 +677,15 @@ export interface WhitePaperReport {
   tutorialError?: string;
   tutorialVariants?: TutorialVariant[];
   exportedTutorialAt?: string;
+  studyDeckStatus?: WhitePaperStudyDeckStatus;
+  studyDeckProgress?: number;
+  studyDeckStage?: string;
+  studyDeckTitle?: string;
+  studyDeckCardCount?: number;
+  studyDeckDueCount?: number;
+  studyDeckActiveVariantId?: string;
+  studyDeckError?: string;
+  studyDeckVariants?: StudyDeckVariant[];
   shareToken?: string;
   shareUrl?: string;
   shareExpiresAt?: string;
@@ -767,6 +877,11 @@ export interface ActionItemRecord {
   tutorialCount?: number;
   tutorialProblemCount?: number;
   tutorialDriveUrl?: string;
+  studyDeckStatus?: WhitePaperStudyDeckStatus;
+  studyDeckProgress?: number;
+  studyDeckCount?: number;
+  studyDeckCardCount?: number;
+  studyDeckDueCount?: number;
   userSourceCount?: number;
   requestedArtifact?: RequestedArtifactKind;
   requestedSlideCount?: number;

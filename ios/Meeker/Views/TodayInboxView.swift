@@ -279,6 +279,15 @@ struct TodayInboxView: View {
         }
         .sheet(item: $selectedEvent) { CalendarEventDetails(event: $0) }
         .sheet(item: $sharedFile) { PDFActivityShareSheet(url: $0.url) }
+        .sheet(item: $model.activeStudyDeckPresentation) { presentation in
+            StudyDeckPlayerSheet(
+                reportId: presentation.reportId,
+                variantId: presentation.variantId,
+                initialTitle: presentation.title
+            )
+            .environment(model)
+            .macSpaciousSheetSizing()
+        }
         .confirmationDialog("Delete \(deleting?.title ?? "item")?", isPresented: isShowing($deleting), titleVisibility: .visible, presenting: deleting) { item in
             Button("Delete", role: .destructive) { model.dismissAction(item) }
             Button("Cancel", role: .cancel) {}
@@ -321,7 +330,10 @@ struct TodayInboxView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refreshDate() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in refreshDate() }
-        .task { await model.refreshAppleReminders(promptIfNeeded: false) }
+        .task {
+            await model.refreshAppleReminders(promptIfNeeded: false)
+            await model.refreshDueStudyDecksSummary()
+        }
     }
 
     // A second conflict check runs at approval, after the server create request.
@@ -494,6 +506,18 @@ struct TodayInboxView: View {
             if let topNudge = model.studyReviewNudges.first {
                 TodayStudySprintCard(model: model, nudge: topNudge)
                     .padding(.bottom, 6)
+            }
+            if model.dueStudyDecksSummary.totalDueCards > 0,
+               !model.dueStudyDecksSummary.topDecks.isEmpty {
+                TodayDueStudyDeckCard(summary: model.dueStudyDecksSummary) { deck in
+                    MeekerHaptics.lightTap()
+                    model.activeStudyDeckPresentation = StudyDeckPresentation(
+                        reportId: deck.reportId,
+                        variantId: deck.variantId,
+                        title: deck.title
+                    )
+                }
+                .padding(.bottom, 6)
             }
             sectionLink("Reminders", .reminders)
             dueRows(due, key: key)
@@ -2014,6 +2038,7 @@ private struct ProjectsModalSheet: Identifiable {
     enum Kind {
         case composer
         case importSource
+        case importSyllabus
         case quickScanTutorial
         case workspace(ProjectRequest)
         case edit(ActionItem)
@@ -2026,6 +2051,7 @@ private struct ProjectsModalSheet: Identifiable {
 
 private enum ProjectsModalFollowUp {
     case importSource
+    case importSyllabus
     case quickScanTutorial
     case openProject(ActionItem)
     case deleteProject(ActionItem)
@@ -2061,7 +2087,8 @@ struct ProjectsView: View {
         return model.actionItems.filter { item in
             guard item.kind == .searchQuery && item.status != .dismissed && item.status != .undone else { return false }
             return item.status != .pending || item.isAnyBackgroundJobActive || item.hasCompletedWhitePaper ||
-                item.hasCompletedTutorial || item.hasCompletedInfographic || item.hasCompletedGoogleSheet ||
+                item.hasCompletedTutorial || item.hasCompletedStudyDeck || item.isGeneratingStudyDeck ||
+                item.hasCompletedInfographic || item.hasCompletedGoogleSheet ||
                 item.hasCompletedGoogleSlides || item.hasCompletedVideo || item.condensedAnswer?.isEmpty == false ||
                 item.detailedAnswer?.isEmpty == false
         }.sorted { lhs, rhs in
@@ -2093,6 +2120,10 @@ struct ProjectsView: View {
         activeSheet = ProjectsModalSheet(kind: .importSource)
     }
 
+    private func presentImportSyllabus() {
+        activeSheet = ProjectsModalSheet(kind: .importSyllabus)
+    }
+
     private func presentQuickScanTutorial() {
         activeSheet = ProjectsModalSheet(kind: .quickScanTutorial)
     }
@@ -2118,6 +2149,8 @@ struct ProjectsView: View {
         switch next {
         case .importSource:
             presentImportSource()
+        case .importSyllabus:
+            presentImportSyllabus()
         case .quickScanTutorial:
             presentQuickScanTutorial()
         case .openProject(let item):
@@ -2150,8 +2183,8 @@ struct ProjectsView: View {
                 .scrollDismissesKeyboard(.interactively)
                 .background(MeekerTheme.groupedBackground)
                 .refreshable { await model.checkCloudHealthAndSync(forceIfInFlight: true) }
-                .onDrop(of: [.fileURL, .url], isTargeted: $isDropTargeted) { providers in
-                    MeekerDropReceiver.handleDrop(providers: providers) { urls in
+                .onDrop(of: WorkspaceExternalDropSupport.acceptedUTTypes, isTargeted: $isDropTargeted) { providers in
+                    WorkspaceExternalDropSupport.handleDrop(providers: providers) { urls in
                         Task { await model.importExternalFileURLs(urls, into: nil) }
                     }
                 }
@@ -2185,6 +2218,7 @@ struct ProjectsView: View {
                 ProjectComposer(
                     model: model,
                     onImport: { pendingModalFollowUp.schedule(.importSource) },
+                    onImportSyllabus: { pendingModalFollowUp.schedule(.importSyllabus) },
                     onQuickScanTutorial: { pendingModalFollowUp.schedule(.quickScanTutorial) },
                     onCreate: { pendingModalFollowUp.schedule(.openProject($0)) }
                 )
@@ -2193,6 +2227,15 @@ struct ProjectsView: View {
                     model: model,
                     onImportedNewItem: { pendingModalFollowUp.schedule(.openProject($0)) }
                 )
+            case .importSyllabus:
+                CourseSyllabusImporterSheet(onImported: { result in
+                    if let itemId = result.actionItemId,
+                       let created = model.actionItems.first(where: { $0.id == itemId }) {
+                        pendingModalFollowUp.schedule(.openProject(created))
+                    }
+                })
+                .environment(model)
+                .macSpaciousSheetSizing()
             case .quickScanTutorial:
                 TutorialQuickScanSheet(
                     model: model,
@@ -2299,6 +2342,7 @@ struct ProjectsView: View {
     @ViewBuilder
     private func libraryActionsMenu(visible: [ActionItem], wide: Bool) -> some View {
         Menu {
+            Button("Import Course Syllabus", systemImage: "calendar.badge.plus") { presentImportSyllabus() }
             Button("Scan assignment → Tutorial", systemImage: "doc.viewfinder.fill") { presentQuickScanTutorial() }
             Button("Import a source", systemImage: "square.and.arrow.down") { presentImportSource() }
             Button("Export projects as Markdown", systemImage: "square.and.arrow.up") { exportLibrary(visible) }
@@ -2388,9 +2432,31 @@ struct ProjectsView: View {
             .zIndex(10)
         }
 
-        if !collections.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button {
+                    MeekerHaptics.lightTap()
+                    presentImportSyllabus()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "calendar.badge.plus")
+                            .font(.caption2.weight(.bold))
+                        Text("Import Syllabus")
+                            .font(.caption.weight(.bold))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(PeerArtifactPalette.studyDeckAccent.opacity(0.14), in: Capsule())
+                    .foregroundStyle(PeerArtifactPalette.studyDeckAccent)
+                    .overlay(
+                        Capsule()
+                            .stroke(PeerArtifactPalette.studyDeckAccent.opacity(0.32), lineWidth: 0.8)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Import course syllabus")
+
+                if !collections.isEmpty {
                     Button {
                         MeekerHaptics.lightTap()
                         selectedCollectionId = nil
@@ -2431,6 +2497,7 @@ struct ProjectsView: View {
                 }
             }
         }
+        .zIndex(10)
 
         if let activeCollection {
             VStack(alignment: .leading, spacing: 10) {
@@ -2511,6 +2578,7 @@ struct ProjectsView: View {
                     Text("Research a question or bring in a source to get started.")
                 } actions: {
                     Button("New project") { presentComposer() }.buttonStyle(.borderedProminent)
+                    Button("Import Course Syllabus") { presentImportSyllabus() }
                     Button("Scan assignment → Tutorial") { presentQuickScanTutorial() }
                     Button("Import a source") { presentImportSource() }
                 }
@@ -2576,6 +2644,8 @@ struct ProjectsView: View {
                 return [Color(red: 0.20, green: 0.14, blue: 0.09), Color(red: 0.58, green: 0.32, blue: 0.10)]
             case .tutorial:
                 return [Color(red: 0.13, green: 0.22, blue: 0.26), Color(red: 0.09, green: 0.43, blue: 0.45)]
+            case .studyDeck:
+                return [Color(red: 0.14, green: 0.13, blue: 0.34), Color(red: 0.39, green: 0.40, blue: 0.95)]
             case .video:
                 return [Color(red: 0.24, green: 0.08, blue: 0.14), Color(red: 0.60, green: 0.16, blue: 0.27)]
             case .parallaxStory:
@@ -3190,6 +3260,7 @@ private struct ProjectComposer: View {
 
     let model: MeekerAppModel
     let onImport: () -> Void
+    let onImportSyllabus: () -> Void
     let onQuickScanTutorial: () -> Void
     let onCreate: (ActionItem) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -3237,6 +3308,13 @@ private struct ProjectComposer: View {
                 }
                 if let failure { Text(failure).foregroundStyle(.red) }
                 Section("Quick Shortcuts") {
+                    Button {
+                        onImportSyllabus()
+                        dismiss()
+                    } label: {
+                        Label("Import Course Syllabus", systemImage: "calendar.badge.plus")
+                            .foregroundStyle(PeerArtifactPalette.studyDeckAccent)
+                    }
                     Button {
                         onQuickScanTutorial()
                         dismiss()
@@ -3300,6 +3378,107 @@ private struct ProjectComposer: View {
                 if let item { onCreate(item) }
                 dismiss()
             } catch { failure = error.localizedDescription }
+        }
+    }
+}
+
+/// Today Study Sprint card surfacing due spaced-repetition Study Deck flashcards with 1-tap drill launch.
+private struct TodayDueStudyDeckCard: View {
+    let summary: DueStudyDecksSummary
+    let onOpenDeck: (DueStudyDeckSummaryItem) -> Void
+
+    private static let accent = PeerArtifactPalette.studyDeckAccent
+
+    private func estimatedMinutes(for dueCount: Int) -> Int {
+        max(1, Int((Double(max(1, dueCount)) * 0.35).rounded(.up)))
+    }
+
+    private func deckLabel(for deck: DueStudyDeckSummaryItem) -> String {
+        if let col = deck.collectionName?.trimmingCharacters(in: .whitespacesAndNewlines), !col.isEmpty {
+            return col
+        }
+        return deck.title
+    }
+
+    var body: some View {
+        if let primary = summary.topDecks.first {
+            let mins = estimatedMinutes(for: primary.dueCount)
+            let courseOrTitle = deckLabel(for: primary)
+            let cardNoun = primary.dueCount == 1 ? "flashcard" : "flashcards"
+            VStack(alignment: .leading, spacing: 10) {
+                Button {
+                    onOpenDeck(primary)
+                } label: {
+                    HStack(spacing: 10) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Self.accent.opacity(0.15))
+                                .frame(width: 36, height: 36)
+                            Image(systemName: "rectangle.on.rectangle.angled")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(Self.accent)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(primary.dueCount) \(courseOrTitle) \(cardNoun) due")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text("\(mins)-min drill · \(primary.title)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        HStack(spacing: 3) {
+                            Text("Drill")
+                                .font(.caption.weight(.bold))
+                            Image(systemName: "arrow.right")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Self.accent, in: Capsule())
+                        .foregroundStyle(.white)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(primary.dueCount) \(courseOrTitle) \(cardNoun) due, \(mins)-minute drill")
+
+                if summary.topDecks.count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Array(summary.topDecks.dropFirst().prefix(3))) { deck in
+                                Button {
+                                    onOpenDeck(deck)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(deckLabel(for: deck))
+                                            .lineLimit(1)
+                                        Text("· \(deck.dueCount) due")
+                                            .opacity(0.85)
+                                    }
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(Self.accent.opacity(0.11), in: Capsule())
+                                    .foregroundStyle(Self.accent)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(13)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .stroke(Self.accent.opacity(0.28), lineWidth: 1)
+            )
         }
     }
 }
