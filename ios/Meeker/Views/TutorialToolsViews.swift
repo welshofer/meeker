@@ -996,23 +996,71 @@ struct TutorialCoachSheet: View {
     }
 }
 
+@MainActor
+private enum TutorialCoachWebKitPool {
+    static let nonPersistentStore: WKWebsiteDataStore = .nonPersistent()
+    static let localBaseURL = URL(string: "https://tutorial-coach.meeker.invalid/")!
+}
+
 private struct TutorialInlineMathHTMLView: UIViewRepresentable {
     let html: String
 
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var lastLoadedHTML: String?
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction
+        ) async -> WKNavigationActionPolicy {
+            guard navigationAction.navigationType == .other,
+                  navigationAction.targetFrame?.isMainFrame ?? true else {
+                return .cancel
+            }
+            guard let url = navigationAction.request.url else {
+                return .allow
+            }
+            let allowed = url.absoluteString.lowercased() == "about:blank" || url == TutorialCoachWebKitPool.localBaseURL
+            return allowed ? .allow : .cancel
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            if let html = lastLoadedHTML {
+                webView.loadHTMLString(html, baseURL: TutorialCoachWebKitPool.localBaseURL)
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .nonPersistent()
+        cfg.websiteDataStore = TutorialCoachWebKitPool.nonPersistentStore
         cfg.defaultWebpagePreferences.allowsContentJavaScript = false
         let view = WKWebView(frame: .zero, configuration: cfg)
+        view.navigationDelegate = context.coordinator
         view.isOpaque = false
         view.backgroundColor = .clear
         view.scrollView.backgroundColor = .clear
-        view.loadHTMLString(html, baseURL: nil)
+        loadIfNeeded(into: view, coordinator: context.coordinator)
         return view
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
-        uiView.loadHTMLString(html, baseURL: nil)
+        loadIfNeeded(into: uiView, coordinator: context.coordinator)
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.navigationDelegate = nil
+        uiView.stopLoading()
+    }
+
+    private func loadIfNeeded(into webView: WKWebView, coordinator: Coordinator) {
+        guard coordinator.lastLoadedHTML != html else { return }
+        coordinator.lastLoadedHTML = html
+        webView.loadHTMLString(html, baseURL: TutorialCoachWebKitPool.localBaseURL)
     }
 }
 

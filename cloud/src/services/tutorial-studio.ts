@@ -569,6 +569,406 @@ function formatCodeSnippetToTex(raw: string): string {
 const DISALLOWED_TEX_MATH_CMD_RE =
   /\\(?:input|include|openin|openout|read|write|immediate|special|catcode|def|edef|gdef|xdef|let|csname|endcsname|usepackage|documentclass|directlua|ShellEscape|loop|repeat|everypar|output|shipout|newwrite|newread)\b/gi;
 
+const SI_TEX_PREFIX_MAP: Record<string, string> = {
+  yocto: "y", zepto: "z", atto: "a", femto: "f", pico: "p", nano: "n",
+  micro: "\\mu ", milli: "m", centi: "c", deci: "d", deca: "da", hecto: "h",
+  kilo: "k", mega: "M", giga: "G", tera: "T", peta: "P", exa: "E",
+};
+
+const SI_TEX_UNIT_MAP: Record<string, string> = {
+  meter: "m", metre: "m", gram: "g", kilogram: "kg", second: "s",
+  minute: "min", hour: "h", day: "d", ampere: "A", kelvin: "K",
+  mole: "mol", mol: "mol", candela: "cd", liter: "L", litre: "L",
+  hertz: "Hz", newton: "N", pascal: "Pa", joule: "J", kilojoule: "kJ",
+  watt: "W", coulomb: "C", volt: "V", farad: "F", ohm: "\\Omega ",
+  siemens: "S", weber: "Wb", tesla: "T", henry: "H", lumen: "lm",
+  lux: "lx", becquerel: "Bq", gray: "Gy", sievert: "Sv", katal: "kat",
+  angstrom: "\\text{\\AA}", bar: "bar", atm: "atm", torr: "torr",
+  mmHg: "mmHg", calorie: "cal", molar: "M", dalton: "Da",
+  electronvolt: "eV", degree: "^{\\circ}",
+  celsius: "{}^{\\circ}\\mathrm{C}", degreeCelsius: "{}^{\\circ}\\mathrm{C}",
+  fahrenheit: "{}^{\\circ}\\mathrm{F}", percent: "\\%",
+};
+
+function readBalancedBraceGroup(input: string, openIdx: number): { content: string; endIdx: number } | null {
+  let idx = openIdx;
+  while (idx < input.length && /\s/.test(input[idx])) idx++;
+  if (input[idx] !== "{") return null;
+  let depth = 1;
+  let i = idx + 1;
+  while (i < input.length && depth > 0) {
+    if (input[i] === "\\" && i + 1 < input.length) {
+      i += 2;
+      continue;
+    }
+    if (input[i] === "{") depth++;
+    else if (input[i] === "}") depth--;
+    i++;
+  }
+  if (depth !== 0) return null;
+  return { content: input.slice(idx + 1, i - 1), endIdx: i };
+}
+
+function readBalancedMathAtom(input: string, startIdx: number): { content: string; endIdx: number } {
+  let i = startIdx;
+  while (i < input.length && /\s/.test(input[i])) i++;
+  if (i >= input.length) return { content: "", endIdx: i };
+  if (input[i] === "{") {
+    const grp = readBalancedBraceGroup(input, i);
+    if (grp) return grp;
+  }
+  if (input[i] === "\\") {
+    let j = i + 1;
+    if (j < input.length && /[a-zA-Z]/.test(input[j])) {
+      while (j < input.length && /[a-zA-Z]/.test(input[j])) j++;
+    } else if (j < input.length) {
+      j++;
+    }
+    return { content: input.slice(i, j), endIdx: j };
+  }
+  if (/[+-]/.test(input[i]) && i + 1 < input.length && /[0-9]/.test(input[i + 1])) {
+    let j = i + 1;
+    while (j < input.length && /[0-9]/.test(input[j])) j++;
+    return { content: input.slice(i, j), endIdx: j };
+  }
+  if (/[0-9]/.test(input[i])) {
+    let j = i + 1;
+    while (j < input.length && /[0-9]/.test(input[j])) j++;
+    return { content: input.slice(i, j), endIdx: j };
+  }
+  return { content: input[i], endIdx: i + 1 };
+}
+
+/**
+ * Converts a `\qty{num}{unit}` numeric argument into crash-proof pure `amsmath` LaTeX.
+ * Never depends on `siunitx`'s fragile token parser — safely handles scientific notation (`7.9e3`),
+ * guard-digit ellipses (`7.865517\ldots`), explicit powers (`10^6`), ranges, and symbolic variables.
+ */
+export function formatSiNumberToTex(raw: string): string {
+  const s = String(raw || "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ")
+    .replace(DISALLOWED_TEX_MATH_CMD_RE, "")
+    .replace(/−/g, "-")
+    .replace(/×/g, "\\times ")
+    .replace(/·/g, "\\cdot ")
+    .replace(/±/g, "\\pm ")
+    .trim();
+  if (!s) return "";
+
+  const sci = s.match(/^([+-]?)(\d+(?:\.\d+)?)[eE]([+-]?\d+)$/);
+  if (sci) {
+    const sign = sci[1] === "-" ? "-" : "";
+    const exp = sci[3].replace(/^\+/, "");
+    return `${sign}${sci[2]} \\times 10^{${exp}}`;
+  }
+  const plain = s.match(/^([+-]?)(\d+(?:\.\d+)?)$/);
+  if (plain) {
+    return `${plain[1] === "-" ? "-" : ""}${plain[2]}`;
+  }
+  const ellipsisNum = s.match(/^([+-]?)(\d+(?:\.\d+)?)\s*(?:\\ldots|\\dots|\.\.\.|…)$/);
+  if (ellipsisNum) {
+    return `${ellipsisNum[1] === "-" ? "-" : ""}${ellipsisNum[2]}\\ldots`;
+  }
+  return s
+    .replace(/(?<!\\)%/g, "\\%")
+    .replace(/\.\.\./g, "\\ldots ")
+    .replace(/…/g, "\\ldots ")
+    .replace(/\^([+-]?\d+)(?![0-9}])/g, "^{$1}");
+}
+
+/**
+ * Converts a `\si{unit}` or `\qty{num}{unit}` unit argument into crash-proof pure `amsmath` +
+ * `\mathrm{...}` LaTeX. Handles both siunitx macros (`\mol\per\liter`, `\kelvin`, `\tothe{-1}`)
+ * and raw chemistry/physics unit strings (`g/cm^3`, `\dfrac{g}{cm^3}`, `J/(g \cdot ^\circ C)`).
+ */
+export function formatSiUnitToTex(raw: string): string {
+  const s = String(raw || "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ")
+    .replace(DISALLOWED_TEX_MATH_CMD_RE, "")
+    .replace(/−/g, "-")
+    .replace(/°/g, "{}^{\\circ}")
+    .replace(/µ|μ/g, "\\mu ")
+    .replace(/Ω/g, "\\Omega ")
+    .replace(/Å/g, "\\text{\\AA}")
+    .trim();
+  if (!s) return "";
+
+  const out: string[] = [];
+  let pendingPrefix = "";
+  let i = 0;
+
+  const flushPendingPrefix = () => {
+    if (!pendingPrefix) return;
+    out.push(pendingPrefix.startsWith("\\") ? pendingPrefix : `\\mathrm{${pendingPrefix}}`);
+    pendingPrefix = "";
+  };
+
+  while (i < s.length) {
+    const ch = s[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === "\\") {
+      let j = i + 1;
+      if (j < s.length && /[a-zA-Z]/.test(s[j])) {
+        while (j < s.length && /[a-zA-Z]/.test(s[j])) j++;
+      } else if (j < s.length) {
+        j++;
+      }
+      const cmd = s.slice(i + 1, j);
+      i = j;
+
+      if (cmd === "frac" || cmd === "dfrac" || cmd === "tfrac") {
+        flushPendingPrefix();
+        const numGrp = readBalancedBraceGroup(s, i);
+        if (numGrp) {
+          const denGrp = readBalancedBraceGroup(s, numGrp.endIdx);
+          if (denGrp) {
+            i = denGrp.endIdx;
+            out.push(`\\${cmd}{${formatSiUnitToTex(numGrp.content)}}{${formatSiUnitToTex(denGrp.content)}}`);
+            continue;
+          }
+        }
+        continue;
+      }
+      if (cmd === "text" || cmd === "textrm" || cmd === "mathrm" || cmd === "unit" || cmd === "si") {
+        flushPendingPrefix();
+        const grp = readBalancedBraceGroup(s, i);
+        if (grp) {
+          i = grp.endIdx;
+          out.push(formatSiUnitToTex(grp.content));
+          continue;
+        }
+        continue;
+      }
+      if (cmd === "ce") {
+        flushPendingPrefix();
+        const grp = readBalancedBraceGroup(s, i);
+        if (grp) {
+          i = grp.endIdx;
+          out.push(`\\ce{${sanitizeChemSiFragment(grp.content)}}`);
+          continue;
+        }
+        continue;
+      }
+      if (cmd in SI_TEX_PREFIX_MAP) {
+        pendingPrefix += SI_TEX_PREFIX_MAP[cmd];
+        continue;
+      }
+      if (cmd in SI_TEX_UNIT_MAP) {
+        const mapped = SI_TEX_UNIT_MAP[cmd];
+        const pref = pendingPrefix;
+        pendingPrefix = "";
+        if (pref && !pref.startsWith("\\") && !mapped.includes("\\") && !mapped.includes("^")) {
+          out.push(`\\mathrm{${pref}${mapped}}`);
+        } else {
+          const prefTex = pref ? (pref.startsWith("\\") ? pref : `\\mathrm{${pref}}`) : "";
+          const unitTex = mapped.includes("\\") || mapped.includes("^") ? mapped : `\\mathrm{${mapped}}`;
+          out.push(`${prefTex}${unitTex}`);
+        }
+        continue;
+      }
+      if (cmd === "per") {
+        flushPendingPrefix();
+        out.push("/");
+        continue;
+      }
+      if (cmd === "squared") {
+        flushPendingPrefix();
+        out.push("^{2}");
+        continue;
+      }
+      if (cmd === "cubed") {
+        flushPendingPrefix();
+        out.push("^{3}");
+        continue;
+      }
+      if (cmd === "tothe") {
+        flushPendingPrefix();
+        const grp = readBalancedBraceGroup(s, i);
+        if (grp) {
+          i = grp.endIdx;
+          out.push(`^{${grp.content.trim()}}`);
+        }
+        continue;
+      }
+      if (cmd === "cdot" || cmd === "times") {
+        flushPendingPrefix();
+        out.push(`\\${cmd} `);
+        continue;
+      }
+      if (cmd === "circ") {
+        flushPendingPrefix();
+        out.push("\\circ ");
+        continue;
+      }
+      if (cmd === "%") {
+        flushPendingPrefix();
+        out.push("\\%");
+        continue;
+      }
+      if (cmd === "," || cmd === ";" || cmd === ":" || cmd === " ") {
+        flushPendingPrefix();
+        out.push("\\,");
+        continue;
+      }
+      // Preserve benign known math symbols, otherwise render unknown macro safely as upright text
+      if (/^(?:mu|Omega|Delta|alpha|beta|gamma|lambda|pi|theta)$/.test(cmd)) {
+        flushPendingPrefix();
+        out.push(`\\${cmd} `);
+      } else {
+        const word = `${pendingPrefix}${cmd}`;
+        pendingPrefix = "";
+        out.push(`\\mathrm{${word.replace(/[^A-Za-z0-9]/g, "")}}`);
+      }
+      continue;
+    }
+
+    if (ch === "^") {
+      flushPendingPrefix();
+      const atom = readBalancedMathAtom(s, i + 1);
+      i = atom.endIdx;
+      const exp = atom.content.trim();
+      if (exp) {
+        const prev = out[out.length - 1] || "";
+        const needsEmptyBase = !prev || prev === "/" || prev === "(" || prev.endsWith("\\cdot ") || prev.endsWith("\\times ");
+        out.push(`${needsEmptyBase ? "{}" : ""}^{${exp}}`);
+      }
+      continue;
+    }
+
+    if (ch === "_") {
+      flushPendingPrefix();
+      const atom = readBalancedMathAtom(s, i + 1);
+      i = atom.endIdx;
+      const sub = atom.content.trim();
+      if (sub) {
+        out.push(`_{\\mathrm{${sub.replace(/[\\#$%&_{}^~]/g, "")}}}`);
+      }
+      continue;
+    }
+
+    if (ch === "{") {
+      const grp = readBalancedBraceGroup(s, i);
+      if (grp) {
+        i = grp.endIdx;
+        if (!grp.content.trim()) {
+          out.push("{}");
+        } else {
+          out.push(`{${formatSiUnitToTex(grp.content)}}`);
+        }
+        continue;
+      }
+    }
+
+    if (ch === "%") {
+      flushPendingPrefix();
+      out.push("\\%");
+      i++;
+      continue;
+    }
+
+    if (ch === "." || ch === "·") {
+      flushPendingPrefix();
+      out.push("\\cdot ");
+      i++;
+      continue;
+    }
+
+    if (ch === "/" || ch === "(" || ch === ")" || ch === "[" || ch === "]" || ch === "-" || ch === "+") {
+      flushPendingPrefix();
+      out.push(ch);
+      i++;
+      continue;
+    }
+
+    if (/[a-zA-Z]/.test(ch)) {
+      let j = i;
+      while (j < s.length && /[a-zA-Z]/.test(s[j])) j++;
+      const word = s.slice(i, j);
+      i = j;
+      if (pendingPrefix) {
+        if (pendingPrefix.startsWith("\\")) {
+          out.push(`${pendingPrefix}\\mathrm{${word}}`);
+        } else {
+          out.push(`\\mathrm{${pendingPrefix}${word}}`);
+        }
+        pendingPrefix = "";
+      } else {
+        out.push(`\\mathrm{${word}}`);
+      }
+      continue;
+    }
+
+    if (/[0-9]/.test(ch)) {
+      flushPendingPrefix();
+      let j = i;
+      while (j < s.length && /[0-9]/.test(s[j])) j++;
+      out.push(s.slice(i, j));
+      i = j;
+      continue;
+    }
+
+    // Skip any stray unsafe TeX specials
+    i++;
+  }
+
+  flushPendingPrefix();
+  return out.join("");
+}
+
+/**
+ * Expands `\qty{num}{unit}`, `\SI{num}{unit}`, `\si{unit}`, and `\unit{unit}` into pure `amsmath`
+ * LaTeX with balanced brace scanning so XeLaTeX never hits `siunitx` parse-number/unit fatal errors.
+ */
+export function expandSiMacrosForTex(raw: string, opts: { insideMath: boolean }): string {
+  const input = String(raw || "");
+  if (!/\\(?:qty|SI|si|unit)\s*\{/.test(input)) return input;
+
+  let out = "";
+  let lastIdx = 0;
+  let i = 0;
+  while (i < input.length) {
+    if (input[i] === "\\" && (i === 0 || input[i - 1] !== "\\")) {
+      const m = input.slice(i).match(/^\\(qty|SI|si|unit)(?=\s*\{)/);
+      if (m) {
+        const cmd = m[1];
+        const arg1 = readBalancedBraceGroup(input, i + 1 + cmd.length);
+        if (arg1) {
+          if (cmd === "qty" || cmd === "SI") {
+            const arg2 = readBalancedBraceGroup(input, arg1.endIdx);
+            if (arg2) {
+              if (i > lastIdx) out += input.slice(lastIdx, i);
+              const numTex = formatSiNumberToTex(arg1.content);
+              const unitTex = formatSiUnitToTex(arg2.content);
+              const combined = numTex && unitTex ? `${numTex}\\,${unitTex}` : (numTex || unitTex);
+              if (combined) {
+                out += opts.insideMath ? combined : `$${combined}$`;
+              }
+              i = arg2.endIdx;
+              lastIdx = i;
+              continue;
+            }
+          } else {
+            if (i > lastIdx) out += input.slice(lastIdx, i);
+            const unitTex = formatSiUnitToTex(arg1.content);
+            if (unitTex) {
+              out += opts.insideMath ? unitTex : `$${unitTex}$`;
+            }
+            i = arg1.endIdx;
+            lastIdx = i;
+            continue;
+          }
+        }
+      }
+    }
+    i++;
+  }
+  if (lastIdx < input.length) out += input.slice(lastIdx);
+  return out;
+}
+
 function sanitizeLatexMathFragment(raw: string): string {
   let s = String(raw || "")
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ")
@@ -603,6 +1003,12 @@ function sanitizeLatexMathFragment(raw: string): string {
     .replace(/ℤ/g, "\\mathbb{Z}")
     .replace(/ℕ/g, "\\mathbb{N}")
     .trim();
+
+  // Escape bare unescaped '%' inside math so it never comments out the rest of the equation / \end{aligned}!
+  s = s.replace(/(?<!\\)%/g, "\\%");
+
+  // Transpile \qty{...}{...}, \SI{...}{...}, \si{...}, \unit{...} into crash-proof amsmath + \mathrm{...}
+  s = expandSiMacrosForTex(s, { insideMath: true });
 
   // Balance curly braces so a single unmatched `{` or `}` never halts XeLaTeX compilation
   let depth = 0;
@@ -747,23 +1153,6 @@ function formatHeroTitleTex(rawTitle: string): { sizeCmd: string; tex: string } 
   return { sizeCmd, tex: escapePlainTexText(title) };
 }
 
-function readBalancedBraceGroup(input: string, openIdx: number): { content: string; endIdx: number } | null {
-  if (input[openIdx] !== "{") return null;
-  let depth = 1;
-  let i = openIdx + 1;
-  while (i < input.length && depth > 0) {
-    if (input[i] === "\\" && i + 1 < input.length) {
-      i += 2;
-      continue;
-    }
-    if (input[i] === "{") depth++;
-    else if (input[i] === "}") depth--;
-    i++;
-  }
-  if (depth !== 0) return null;
-  return { content: input.slice(openIdx + 1, i - 1), endIdx: i };
-}
-
 function sanitizeChemSiFragment(raw: string): string {
   return String(raw || "")
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ")
@@ -772,8 +1161,9 @@ function sanitizeChemSiFragment(raw: string): string {
 }
 
 /**
- * Escapes plain text for XeLaTeX while cleanly preserving `\ce{...}`, `\si{...}`, and
- * `\qty{...}{...}` chemistry/SI macros without double-escaping their backslashes.
+ * Escapes plain text for XeLaTeX while cleanly preserving `\ce{...}` and transpiling
+ * `\qty{...}{...}`, `\SI{...}{...}`, `\si{...}`, and `\unit{...}` into crash-proof amsmath LaTeX
+ * without double-escaping their backslashes.
  */
 function escapePlainTexPreservingChemSi(
   raw: string,
@@ -787,7 +1177,7 @@ function escapePlainTexPreservingChemSi(
       ? escaped.replace(/\n{2,}/g, "\n\n").replace(/\n/g, "\\\\\n")
       : escaped;
   };
-  if (!input.includes("\\ce{") && !input.includes("\\si{") && !input.includes("\\qty{")) {
+  if (!/\\(?:ce|qty|SI|si|unit)\s*\{/.test(input)) {
     return escapeChunk(input);
   }
 
@@ -796,39 +1186,51 @@ function escapePlainTexPreservingChemSi(
   let i = 0;
   while (i < input.length) {
     if (input[i] === "\\" && (i === 0 || input[i - 1] !== "\\")) {
-      if (input.startsWith("\\ce{", i) || input.startsWith("\\si{", i)) {
-        const cmd = input.slice(i + 1, i + 3); // "ce" | "si"
-        const grp = readBalancedBraceGroup(input, i + 3);
-        if (grp) {
-          if (i > lastIdx) out += escapeChunk(input.slice(lastIdx, i));
-          const cleanArg = sanitizeChemSiFragment(grp.content);
-          if (cleanArg) {
-            out += opts?.plainFallbackMath
-              ? `\\texttt{${escapePlainTexText(cleanArg)}}`
-              : `\\${cmd}{${cleanArg}}`;
-          }
-          i = grp.endIdx;
-          lastIdx = i;
-          continue;
-        }
-      } else if (input.startsWith("\\qty{", i)) {
-        const first = readBalancedBraceGroup(input, i + 4);
+      const m = input.slice(i).match(/^\\(ce|qty|SI|si|unit)(?=\s*\{)/);
+      if (m) {
+        const cmd = m[1];
+        const first = readBalancedBraceGroup(input, i + 1 + cmd.length);
         if (first) {
-          let nextIdx = first.endIdx;
-          while (nextIdx < input.length && /\s/.test(input[nextIdx])) nextIdx++;
-          const second = readBalancedBraceGroup(input, nextIdx);
-          if (second) {
+          if (cmd === "ce") {
             if (i > lastIdx) out += escapeChunk(input.slice(lastIdx, i));
-            const cleanVal = sanitizeChemSiFragment(first.content);
-            const cleanUnit = sanitizeChemSiFragment(second.content);
-            if (cleanVal || cleanUnit) {
+            const cleanArg = sanitizeChemSiFragment(first.content);
+            if (cleanArg) {
               out += opts?.plainFallbackMath
-                ? `\\texttt{${escapePlainTexText(`${cleanVal} ${cleanUnit}`.trim())}}`
-                : `\\qty{${cleanVal}}{${cleanUnit}}`;
+                ? `\\texttt{${escapePlainTexText(cleanArg)}}`
+                : `\\ce{${cleanArg}}`;
             }
-            i = second.endIdx;
+            i = first.endIdx;
             lastIdx = i;
             continue;
+          }
+          if (cmd === "si" || cmd === "unit") {
+            if (i > lastIdx) out += escapeChunk(input.slice(lastIdx, i));
+            const unitTex = formatSiUnitToTex(first.content);
+            if (unitTex) {
+              out += opts?.plainFallbackMath
+                ? `\\texttt{${escapePlainTexText(first.content.trim())}}`
+                : `$${unitTex}$`;
+            }
+            i = first.endIdx;
+            lastIdx = i;
+            continue;
+          }
+          if (cmd === "qty" || cmd === "SI") {
+            const second = readBalancedBraceGroup(input, first.endIdx);
+            if (second) {
+              if (i > lastIdx) out += escapeChunk(input.slice(lastIdx, i));
+              const numTex = formatSiNumberToTex(first.content);
+              const unitTex = formatSiUnitToTex(second.content);
+              const combined = numTex && unitTex ? `${numTex}\\,${unitTex}` : (numTex || unitTex);
+              if (combined) {
+                out += opts?.plainFallbackMath
+                  ? `\\texttt{${escapePlainTexText(`${first.content.trim()} ${second.content.trim()}`.trim())}}`
+                  : `$${combined}$`;
+              }
+              i = second.endIdx;
+              lastIdx = i;
+              continue;
+            }
           }
         }
       }
@@ -1068,8 +1470,9 @@ export function renderTutorialGuideToTex(
     "\\usepackage{graphicx}",
     "\\usepackage{amsmath,amssymb,mathtools}",
     "\\IfFileExists{mhchem.sty}{\\usepackage[version=4]{mhchem}}{\\providecommand{\\ce}[1]{\\textrm{#1}}}",
-    "\\IfFileExists{siunitx.sty}{\\usepackage{siunitx}}{\\providecommand{\\qty}[2]{#1\\,#2}\\providecommand{\\si}[1]{\\textrm{#1}}}",
+    "\\IfFileExists{siunitx.sty}{\\usepackage{siunitx}\\sisetup{parse-numbers=false}}{\\providecommand{\\qty}[2]{#1\\,#2}\\providecommand{\\si}[1]{\\textrm{#1}}}",
     "\\usepackage{xcolor}",
+    "\\IfFileExists{cancel.sty}{\\usepackage{cancel}\\renewcommand{\\CancelColor}{\\color{TutSecondary}}\\newcommand{\\TutCancel}[1]{\\ensuremath{\\cancel{\\text{#1}}}}}{\\newcommand{\\TutCancel}[1]{#1}}",
     "\\usepackage{booktabs,tabularx,longtable,array}",
     "\\usepackage{enumitem}",
     "\\usepackage{titlesec}",
@@ -1210,17 +1613,17 @@ export function renderTutorialGuideToTex(
     tex.push("\\multicolumn{1}{@{}l}{\\sffamily\\bfseries\\color{TutInk}Term} & \\textbf{What It Means Here} \\\\");
     tex.push("\\midrule\\endhead");
     for (const v of guide.vocabulary) {
-      tex.push(`${escapePlainTexText(v.term)} & ${renderMixedProseToTex(v.meaning, { plainFallbackMath: plainMath, compactInlineFractions: true })} \\\\`);
+      tex.push(`${renderMixedProseToTex(v.term, { plainFallbackMath: plainMath, compactInlineFractions: true })} & ${renderMixedProseToTex(v.meaning, { plainFallbackMath: plainMath, compactInlineFractions: true })} \\\\`);
     }
     tex.push("\\bottomrule");
     tex.push("\\end{longtable}");
     tex.push("\\vspace{4pt}");
   }
 
-  // Formula / Method Toolkit (ragged-right + compact \tfrac so inline equations never stretch spaces)
+  // Formula / Method Toolkit (ragged-right + compact \tfrac + atomic bullets so items never split awkwardly across pages)
   if (guide.toolkit.length > 0) {
     tex.push("\\begin{ToolkitBox}[The Tools You Will Use]");
-    tex.push("{\\raggedright");
+    tex.push("{\\raggedright\\interlinepenalty=10000");
     tex.push("\\begin{itemize}");
     for (const tool of guide.toolkit) {
       const compactFormula = tool.formulaLatex
@@ -1232,7 +1635,7 @@ export function renderTutorialGuideToTex(
           : ` — $${compactFormula}$`
         : "";
       tex.push(
-        `  \\item \\textbf{${escapePlainTexText(tool.name)}}${formulaPart}: ${renderMixedProseToTex(tool.whenToUse, { plainFallbackMath: plainMath, compactInlineFractions: true })}`,
+        `  \\item \\textbf{${renderMixedProseToTex(tool.name, { plainFallbackMath: plainMath, compactInlineFractions: true })}}${formulaPart}: ${renderMixedProseToTex(tool.whenToUse, { plainFallbackMath: plainMath, compactInlineFractions: true })}`,
       );
     }
     tex.push("\\end{itemize}");
@@ -1651,14 +2054,179 @@ async function runXeLaTeXPasses(
   }
 }
 
+function extractXeLaTeXErrorLine(errMessage: string): number | null {
+  const m = String(errMessage || "").match(/\bl\.(\d+)\b/);
+  if (!m) return null;
+  const lineNum = Number(m[1]);
+  return Number.isFinite(lineNum) && lineNum > 0 ? lineNum : null;
+}
+
+/**
+ * Surgically repairs ONE offending line (or enclosing `\[ ... \]` display-math block) when XeLaTeX
+ * hits an unexpected error on `l.<lineNum>`, preserving real LaTeX typesetting across the rest of
+ * the entire document instead of nuking every equation to monospace.
+ */
+export function repairOffendingTexAtLine(
+  texSource: string,
+  lineNum: number,
+  errMessage: string,
+): { repairedTex: string; changed: boolean; repairedRange: string } {
+  const lines = texSource.split("\n");
+  const idx = lineNum - 1;
+  if (idx < 0 || idx >= lines.length) {
+    return { repairedTex: texSource, changed: false, repairedRange: `line ${lineNum} (out of range)` };
+  }
+  const docStart = lines.findIndex(l => l.includes("\\begin{document}"));
+  const docEnd = lines.findIndex(l => l.includes("\\end{document}"));
+  if (docStart >= 0 && (idx <= docStart || (docEnd >= 0 && idx >= docEnd))) {
+    return { repairedTex: texSource, changed: false, repairedRange: `line ${lineNum} (outside document body)` };
+  }
+
+  // Case 1: Offending line sits inside a \[ ... \] display-math block — isolate and repair ONLY that block
+  let openIdx = -1;
+  for (let k = idx; k >= Math.max(docStart + 1, idx - 30); k--) {
+    const trimmed = lines[k].trim();
+    if (trimmed === "\\[" || trimmed.startsWith("\\[")) {
+      openIdx = k;
+      break;
+    }
+    if (k < idx && (trimmed === "\\]" || trimmed.endsWith("\\]"))) {
+      break;
+    }
+  }
+  if (openIdx >= 0) {
+    let closeIdx = -1;
+    for (let k = Math.max(openIdx, idx); k <= Math.min(lines.length - 1, idx + 30); k++) {
+      const trimmed = lines[k].trim();
+      if (trimmed === "\\]" || trimmed.endsWith("\\]")) {
+        closeIdx = k;
+        break;
+      }
+    }
+    if (closeIdx >= openIdx) {
+      const blockLines = lines.slice(openIdx, closeIdx + 1);
+      const blockText = blockLines.join("\n");
+      // First attempt a targeted in-place macro repair (e.g. stray \qty/\si or unescaped %) before falling back on this ONE block
+      const expandedBlock = expandSiMacrosForTex(blockText, { insideMath: true })
+        .replace(/(?<!\\)%/g, "\\%");
+      if (expandedBlock !== blockText) {
+        lines.splice(openIdx, closeIdx - openIdx + 1, expandedBlock);
+        return {
+          repairedTex: lines.join("\n"),
+          changed: true,
+          repairedRange: `display-math lines ${openIdx + 1}-${closeIdx + 1} (macro repair)`,
+        };
+      }
+      // Second pass on the exact same broken display-math block: escape ONLY this single equation block
+      const innerRaw = blockText
+        .replace(/^[\s]*\\\[/, "")
+        .replace(/\\\][\s]*$/, "")
+        .replace(/\\begin\{(?:aligned|gathered)\}/g, "")
+        .replace(/\\end\{(?:aligned|gathered)\}/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      const safeBlock = `\\begin{center}{\\ttfamily\\footnotesize ${escapePlainTexText(innerRaw)}}\\end{center}`;
+      lines.splice(openIdx, closeIdx - openIdx + 1, safeBlock);
+      return {
+        repairedTex: lines.join("\n"),
+        changed: true,
+        repairedRange: `display-math lines ${openIdx + 1}-${closeIdx + 1} (isolated fallback)`,
+      };
+    }
+  }
+
+  // Case 2: Offending single line (prose or table row)
+  const origLine = lines[idx];
+  // Step 2a: Expand any remaining \qty/\SI/\si/\unit on this line
+  const expandedLine = expandSiMacrosForTex(origLine, { insideMath: false });
+  if (expandedLine !== origLine) {
+    lines[idx] = expandedLine;
+    return { repairedTex: lines.join("\n"), changed: true, repairedRange: `line ${lineNum} (SI expansion)` };
+  }
+  // Step 2b: If mhchem/chem error or unknown command on this line, flatten only \ce{...} on this line
+  if (/\\ce\{/.test(origLine) && /mhchem|ce\b|Undefined control sequence|Missing/i.test(errMessage)) {
+    const fixedCe = origLine.replace(/\\ce\{((?:[^{}]|\{[^{}]*\})*)\}/g, (_m, inner: string) => `\\textrm{${escapePlainTexText(inner)}}`);
+    if (fixedCe !== origLine) {
+      lines[idx] = fixedCe;
+      return { repairedTex: lines.join("\n"), changed: true, repairedRange: `line ${lineNum} (\\ce fallback)` };
+    }
+  }
+  // Step 2c: Replace inline $...$ spans on ONLY this single line with safe monospace, preserving table & and \\
+  if (/\$[^$\n]+\$/.test(origLine)) {
+    const fixedInline = origLine.replace(/(?<!\\)\$([^$\n]+?)(?<!\\)\$/g, (_m, inner: string) => `\\texttt{${escapePlainTexText(inner)}}`);
+    if (fixedInline !== origLine) {
+      lines[idx] = fixedInline;
+      return { repairedTex: lines.join("\n"), changed: true, repairedRange: `line ${lineNum} (inline math fallback)` };
+    }
+  }
+  // Step 2d: If an undefined control sequence is named in the error, neutralize ONLY that control sequence on this line
+  const undefMatch = errMessage.match(/Undefined control sequence\.[\s\S]*?(\\[a-zA-Z@]+)/);
+  if (undefMatch && origLine.includes(undefMatch[1])) {
+    const badCmd = undefMatch[1];
+    lines[idx] = origLine.split(badCmd).join(`\\texttt{${escapePlainTexText(badCmd)}}`);
+    return { repairedTex: lines.join("\n"), changed: true, repairedRange: `line ${lineNum} (stripped ${badCmd})` };
+  }
+
+  return { repairedTex: texSource, changed: false, repairedRange: `line ${lineNum} (unrepairable)` };
+}
+
+async function compileTexWithSurgicalRecovery(
+  label: string,
+  primaryTex: string,
+  buildNuclearFallbackTex: () => string,
+  extraFiles?: Array<{ fileName: string; data: Buffer }>,
+): Promise<XeLaTeXCompileResult | null> {
+  if (!(await isXeLaTeXAvailable())) {
+    return null;
+  }
+  let candidateTex = primaryTex;
+  const repairNotes: string[] = [];
+  const MAX_SURGICAL_REPAIRS = 8;
+
+  for (let attempt = 0; attempt <= MAX_SURGICAL_REPAIRS; attempt++) {
+    try {
+      const res = await runXeLaTeXPasses(candidateTex, extraFiles);
+      return {
+        ...res,
+        warnings: [...res.warnings, ...repairNotes],
+        usedFallbackSanitizer: false,
+      };
+    } catch (err: any) {
+      const msg = String(err?.message || err);
+      const errLine = extractXeLaTeXErrorLine(msg);
+      if (attempt < MAX_SURGICAL_REPAIRS && errLine !== null) {
+        const repair = repairOffendingTexAtLine(candidateTex, errLine, msg);
+        if (repair.changed) {
+          console.warn(`[tutorial-studio] ${label} XeLaTeX surgical repair #${attempt + 1} (${repair.repairedRange}): ${msg}`);
+          candidateTex = repair.repairedTex;
+          repairNotes.push(`Repaired ${repair.repairedRange}`);
+          continue;
+        }
+      }
+      console.warn(`[tutorial-studio] ${label} XeLaTeX compile failed after ${attempt} surgical repair(s); retrying full fallback sanitizer:`, msg);
+      break;
+    }
+  }
+
+  try {
+    const fallbackTex = buildNuclearFallbackTex();
+    const res = await runXeLaTeXPasses(fallbackTex, extraFiles);
+    return {
+      ...res,
+      warnings: [...res.warnings, "Used plain-math fallback sanitizer after XeLaTeX compilation failure"],
+      usedFallbackSanitizer: true,
+    };
+  } catch (fallbackErr: any) {
+    console.warn(`[tutorial-studio] ${label} fallback XeLaTeX compile also failed:`, fallbackErr?.message || fallbackErr);
+    return null;
+  }
+}
+
 export async function compileTutorialGuideToPdf(
   guide: TutorialGuide,
   palette: TutorialPalette,
   opts?: { diagramAssets?: TutorialDiagramAssetMap },
 ): Promise<XeLaTeXCompileResult | null> {
-  if (!(await isXeLaTeXAvailable())) {
-    return null;
-  }
   const extraFiles = opts?.diagramAssets
     ? Array.from(opts.diagramAssets.values()).map(v => ({ fileName: v.fileName, data: v.data }))
     : undefined;
@@ -1666,23 +2234,12 @@ export async function compileTutorialGuideToPdf(
     plainFallbackMath: false,
     diagramAssets: opts?.diagramAssets,
   });
-  try {
-    const res = await runXeLaTeXPasses(primaryTex, extraFiles);
-    return { ...res, usedFallbackSanitizer: false };
-  } catch (err: any) {
-    console.warn(`[tutorial-studio] Primary XeLaTeX compile failed; retrying with fallback math sanitizer:`, err?.message || err);
-    try {
-      const fallbackTex = renderTutorialGuideToTex(guide, palette, {
-        plainFallbackMath: true,
-        diagramAssets: opts?.diagramAssets,
-      });
-      const res = await runXeLaTeXPasses(fallbackTex, extraFiles);
-      return { ...res, usedFallbackSanitizer: true };
-    } catch (fallbackErr: any) {
-      console.warn(`[tutorial-studio] Fallback XeLaTeX compile also failed:`, fallbackErr?.message || fallbackErr);
-      return null;
-    }
-  }
+  return compileTexWithSurgicalRecovery(
+    "Tutor guide",
+    primaryTex,
+    () => renderTutorialGuideToTex(guide, palette, { plainFallbackMath: true, diagramAssets: opts?.diagramAssets }),
+    extraFiles,
+  );
 }
 
 /**
@@ -1708,8 +2265,9 @@ export function renderTutorialWorksheetToTex(
     "\\usepackage{fontspec}",
     "\\usepackage{amsmath,amssymb,mathtools}",
     "\\IfFileExists{mhchem.sty}{\\usepackage[version=4]{mhchem}}{\\providecommand{\\ce}[1]{\\textrm{#1}}}",
-    "\\IfFileExists{siunitx.sty}{\\usepackage{siunitx}}{\\providecommand{\\qty}[2]{#1\\,#2}\\providecommand{\\si}[1]{\\textrm{#1}}}",
+    "\\IfFileExists{siunitx.sty}{\\usepackage{siunitx}\\sisetup{parse-numbers=false}}{\\providecommand{\\qty}[2]{#1\\,#2}\\providecommand{\\si}[1]{\\textrm{#1}}}",
     "\\usepackage{xcolor}",
+    "\\IfFileExists{cancel.sty}{\\usepackage{cancel}\\renewcommand{\\CancelColor}{\\color{TutSecondary}}\\newcommand{\\TutCancel}[1]{\\ensuremath{\\cancel{\\text{#1}}}}}{\\newcommand{\\TutCancel}[1]{#1}}",
     "\\usepackage{booktabs,tabularx,longtable,array}",
     "\\usepackage{enumitem}",
     "\\usepackage{titlesec}",
@@ -1809,7 +2367,7 @@ export function renderTutorialWorksheetToTex(
           ? ` — \\texttt{${escapePlainTexText(compactFormula)}}`
           : ` — $${compactFormula}$`
         : "";
-      tex.push(`  \\item \\textbf{${escapePlainTexText(tool.name)}}${formulaPart}`);
+      tex.push(`  \\item \\textbf{${renderMixedProseToTex(tool.name, { plainFallbackMath: plainMath, compactInlineFractions: true })}}${formulaPart}`);
     }
     tex.push("\\end{itemize}");
     tex.push("}");
@@ -1857,24 +2415,12 @@ export async function compileTutorialWorksheetToPdf(
   guide: TutorialGuide,
   palette: TutorialPalette,
 ): Promise<XeLaTeXCompileResult | null> {
-  if (!(await isXeLaTeXAvailable())) {
-    return null;
-  }
   const primaryTex = renderTutorialWorksheetToTex(guide, palette, { plainFallbackMath: false });
-  try {
-    const res = await runXeLaTeXPasses(primaryTex);
-    return { ...res, usedFallbackSanitizer: false };
-  } catch (err: any) {
-    console.warn(`[tutorial-studio] Primary worksheet XeLaTeX compile failed; retrying fallback:`, err?.message || err);
-    try {
-      const fallbackTex = renderTutorialWorksheetToTex(guide, palette, { plainFallbackMath: true });
-      const res = await runXeLaTeXPasses(fallbackTex);
-      return { ...res, usedFallbackSanitizer: true };
-    } catch (fallbackErr: any) {
-      console.warn(`[tutorial-studio] Fallback worksheet XeLaTeX compile failed:`, fallbackErr?.message || fallbackErr);
-      return null;
-    }
-  }
+  return compileTexWithSurgicalRecovery(
+    "Student worksheet",
+    primaryTex,
+    () => renderTutorialWorksheetToTex(guide, palette, { plainFallbackMath: true }),
+  );
 }
 
 // ---- 4. Interactive Side-by-Side HTML5 + MathML + SVG Renderer -------------
@@ -1962,7 +2508,7 @@ export function renderTutorialGuideToHtml(opts: {
           <table class="tut-table">
             <thead><tr><th>Term</th><th>What It Means Here</th></tr></thead>
             <tbody>
-              ${guide.vocabulary.map(v => `<tr><td class="tut-term">${escapeHtml(v.term)}</td><td>${renderMathProseToHtml(v.meaning)}</td></tr>`).join("")}
+              ${guide.vocabulary.map(v => `<tr><td class="tut-term">${renderMathProseToHtml(v.term)}</td><td>${renderMathProseToHtml(v.meaning)}</td></tr>`).join("")}
             </tbody>
           </table>
         </div>
@@ -1975,7 +2521,7 @@ export function renderTutorialGuideToHtml(opts: {
         <ul class="tut-tool-list">
           ${guide.toolkit.map(t => `
             <li>
-              <strong>${escapeHtml(t.name)}</strong>${t.formulaLatex ? `<span class="tut-tool-formula">${renderLatexToMathML(t.formulaLatex, false)}</span>` : ""}
+              <strong>${renderMathProseToHtml(t.name)}</strong>${t.formulaLatex ? `<span class="tut-tool-formula">${renderLatexToMathML(t.formulaLatex, false)}</span>` : ""}
               <div class="tut-tool-desc">${renderMathProseToHtml(t.whenToUse)}</div>
             </li>`).join("")}
         </ul>
@@ -3428,7 +3974,7 @@ async function authorTutorialGuideStage(params: {
   if (ledger.detectedSubject === "chemistry") {
     subjectAuthoringRules.push(
       "CHEMISTRY-SPECIFIC AUTHORING RULES (CHEM 110 / General & Organic Chemistry):",
-      "- Use `\\ce{...}` for ALL chemical formulas, ions, phases, isotopes, and reactions (e.g., `\\ce{2 H2(g) + O2(g) -> 2 H2O(l)}`, `\\ce{SO4^{2-}(aq)}`, `\\ce{CH3COOH(aq) <=> CH3COO^-(aq) + H^+(aq)}`) and `\\qty{...}{...}` / `\\si{...}` for quantities and SI units cleanly.",
+      "- Use `\\ce{...}` for ALL chemical formulas, ions, phases, isotopes, and reactions (e.g., `\\ce{2 H2(g) + O2(g) -> 2 H2O(l)}`, `\\ce{SO4^{2-}(aq)}`, `\\ce{CH3COOH(aq) <=> CH3COO^-(aq) + H^+(aq)}`) and `\\qty{...}{...}` / `\\si{...}` for quantities and SI units cleanly (keep the numeric argument of `\\qty` a clean number or scientific notation like `7.9e3` and simple units like `g/cm^3` or `\\mol\\per\\liter` — avoid putting `\\ldots` or `\\dfrac` inside `\\qty`).",
       "- ALWAYS state explicit significant figures and unit cancellation on every numerical calculation (keeping guard digits in intermediate steps and rounding at the end).",
       "- Emit deterministic chemistry `plots` wherever they illuminate the problem (instead of raster diagrams):",
       "  * `kind: \"train_track\"` with `trainTrack: { startValue, startUnit, factors: [{ topValue, topUnit, bottomValue, bottomUnit, cancelTop?, cancelBottom? }], resultValue, resultUnit, sigFigs? }` for stoichiometry, dimensional analysis, limiting reactant, and molarity factor-label rails.",
@@ -7020,9 +7566,10 @@ export function renderExamCramSheetToTex(
     "\\usepackage{fontspec}",
     "\\usepackage{amsmath,amssymb}",
     "\\IfFileExists{mhchem.sty}{\\usepackage[version=4]{mhchem}}{\\providecommand{\\ce}[1]{\\textrm{#1}}}",
-    "\\IfFileExists{siunitx.sty}{\\usepackage{siunitx}}{\\providecommand{\\qty}[2]{#1\\,#2}\\providecommand{\\si}[1]{\\textrm{#1}}}",
+    "\\IfFileExists{siunitx.sty}{\\usepackage{siunitx}\\sisetup{parse-numbers=false}}{\\providecommand{\\qty}[2]{#1\\,#2}\\providecommand{\\si}[1]{\\textrm{#1}}}",
     "\\usepackage{booktabs,tabularx,array}",
     "\\usepackage{xcolor}",
+    "\\IfFileExists{cancel.sty}{\\usepackage{cancel}\\renewcommand{\\CancelColor}{\\color{CramSecondary}}\\newcommand{\\TutCancel}[1]{\\ensuremath{\\cancel{\\text{#1}}}}}{\\newcommand{\\TutCancel}[1]{#1}}",
     "\\usepackage{multicol}",
     "\\usepackage[most]{tcolorbox}",
     "\\usepackage{enumitem}",
@@ -7056,7 +7603,7 @@ export function renderExamCramSheetToTex(
   ];
 
   for (const sec of cram.sections) {
-    tex.push(`\\begin{tcolorbox}[cramcard,title={${escapePlainTexText(sec.heading)}}]`);
+    tex.push(`\\begin{tcolorbox}[cramcard,title={${renderMixedProseToTex(sec.heading, { plainFallbackMath: plain, compactInlineFractions: true })}}]`);
     tex.push("\\begin{itemize}");
     for (const item of sec.items) {
       const cleanFormula = item.formulaLatex ? sanitizeLatexMathFragment(item.formulaLatex) : "";
@@ -7064,7 +7611,7 @@ export function renderExamCramSheetToTex(
         ? (plain ? ` — \\texttt{${escapePlainTexText(cleanFormula)}}` : `:\\; $${cleanFormula}$`)
         : "";
       const notePiece = item.note ? `\\\\ {\\color{CramMuted}\\scriptsize ${renderMixedProseToTex(item.note, { plainFallbackMath: plain })}}` : "";
-      tex.push(`\\item \\textbf{\\color{CramInk}${escapePlainTexText(item.name)}}${formulaPiece}${notePiece}`);
+      tex.push(`\\item \\textbf{\\color{CramInk}${renderMixedProseToTex(item.name, { plainFallbackMath: plain, compactInlineFractions: true })}}${formulaPiece}${notePiece}`);
     }
     tex.push("\\end{itemize}");
     tex.push("\\end{tcolorbox}\\vspace{4pt}");
@@ -7076,7 +7623,7 @@ export function renderExamCramSheetToTex(
     for (const trap of cram.highPriorityTraps) {
       const badge = trap.isWeakSpot ? "\\textbf{\\color{CramSecondary}[FOCUS]} " : "";
       tex.push(
-        `\\item ${badge}\\textbf{${escapePlainTexText(trap.topic)}}: ${renderMixedProseToTex(trap.trap, { plainFallbackMath: plain })}${trap.fix ? ` $\\Rightarrow$ \\textbf{Fix:} ${renderMixedProseToTex(trap.fix, { plainFallbackMath: plain })}` : ""}`,
+        `\\item ${badge}\\textbf{${renderMixedProseToTex(trap.topic, { plainFallbackMath: plain, compactInlineFractions: true })}}: ${renderMixedProseToTex(trap.trap, { plainFallbackMath: plain })}${trap.fix ? ` $\\Rightarrow$ \\textbf{Fix:} ${renderMixedProseToTex(trap.fix, { plainFallbackMath: plain })}` : ""}`,
       );
     }
     tex.push("\\end{itemize}");
@@ -7110,11 +7657,11 @@ export function renderExamCramSheetToHtml(
   const sectionsHtml = cram.sections
     .map(sec => `
       <section class="cram-card">
-        <div class="cram-card-head">${escapeHtml(sec.heading)}</div>
+        <div class="cram-card-head">${renderMathProseToHtml(sec.heading)}</div>
         <ul>
           ${sec.items.map(it => `
             <li>
-              <div class="cram-item-head"><strong>${escapeHtml(it.name)}</strong>${it.formulaLatex ? `<span class="cram-formula">${renderLatexToMathML(it.formulaLatex, false)}</span>` : ""}</div>
+              <div class="cram-item-head"><strong>${renderMathProseToHtml(it.name)}</strong>${it.formulaLatex ? `<span class="cram-formula">${renderLatexToMathML(it.formulaLatex, false)}</span>` : ""}</div>
               ${it.note ? `<div class="cram-note">${renderMathProseToHtml(it.note)}</div>` : ""}
             </li>`).join("")}
         </ul>
@@ -7128,7 +7675,7 @@ export function renderExamCramSheetToHtml(
           ${cram.highPriorityTraps.map(t => `
             <li>
               ${t.isWeakSpot ? `<span class="cram-focus-tag">FOCUS</span>` : ""}
-              <strong>${escapeHtml(t.topic)}:</strong> ${renderMathProseToHtml(t.trap)}
+              <strong>${renderMathProseToHtml(t.topic)}:</strong> ${renderMathProseToHtml(t.trap)}
               ${t.fix ? `<div class="cram-fix"><strong>Fix:</strong> ${renderMathProseToHtml(t.fix)}</div>` : ""}
             </li>`).join("")}
         </ul>
@@ -7202,22 +7749,12 @@ export async function compileExamCramSheetToPdf(
   cram: ExamCramSheetData,
   palette: TutorialPalette,
 ): Promise<XeLaTeXCompileResult | null> {
-  if (!(await isXeLaTeXAvailable())) return null;
   const primaryTex = renderExamCramSheetToTex(cram, palette, { plainFallbackMath: false });
-  try {
-    const res = await runXeLaTeXPasses(primaryTex);
-    return { ...res, usedFallbackSanitizer: false };
-  } catch (err: any) {
-    console.warn(`[tutorial-studio] Primary cram sheet XeLaTeX compile failed; retrying fallback:`, err?.message || err);
-    try {
-      const fallbackTex = renderExamCramSheetToTex(cram, palette, { plainFallbackMath: true });
-      const res = await runXeLaTeXPasses(fallbackTex);
-      return { ...res, usedFallbackSanitizer: true };
-    } catch (fallbackErr: any) {
-      console.warn(`[tutorial-studio] Fallback cram sheet XeLaTeX compile failed:`, fallbackErr?.message || fallbackErr);
-      return null;
-    }
-  }
+  return compileTexWithSurgicalRecovery(
+    "Exam cram sheet",
+    primaryTex,
+    () => renderExamCramSheetToTex(cram, palette, { plainFallbackMath: true }),
+  );
 }
 
 export async function generateExamCramSheet(opts: {
@@ -8496,9 +9033,49 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     const chemTex = renderTutorialGuideToTex(chemGuide);
     const chemHtml = renderTutorialGuideToHtml({ guide: chemGuide });
     assert.ok(chemTex.includes("\\IfFileExists{mhchem.sty}{\\usepackage[version=4]{mhchem}}{\\providecommand{\\ce}[1]{\\textrm{#1}}}"), "XeLaTeX preamble must safely load mhchem");
-    assert.ok(chemTex.includes("\\IfFileExists{siunitx.sty}{\\usepackage{siunitx}}{\\providecommand{\\qty}[2]{#1\\,#2}\\providecommand{\\si}[1]{\\textrm{#1}}}"), "XeLaTeX preamble must safely load siunitx");
-    assert.ok(chemTex.includes("\\ce{Fe2O3(s)}") && chemTex.includes("\\qty{25.0}{g}") && chemTex.includes("\\si{K}"), "renderMixedProseToTex must preserve \\ce, \\qty, and \\si without double-escaping");
+    assert.ok(chemTex.includes("\\IfFileExists{siunitx.sty}{\\usepackage{siunitx}\\sisetup{parse-numbers=false}}{\\providecommand{\\qty}[2]{#1\\,#2}\\providecommand{\\si}[1]{\\textrm{#1}}}"), "XeLaTeX preamble must safely load siunitx with parse-numbers=false");
+    assert.ok(chemTex.includes("\\IfFileExists{cancel.sty}") && chemTex.includes("\\TutCancel"), "XeLaTeX preamble must define \\TutCancel for unit-only train-track slashes");
+    assert.ok(chemTex.includes("\\ce{Fe2O3(s)}") && chemTex.includes("$25.0\\,\\mathrm{g}$") && chemTex.includes("$\\mathrm{K}$"), "renderMixedProseToTex must preserve \\ce and transpile \\qty/\\si to crash-proof amsmath");
+    assert.ok(!chemTex.includes("\\qty{") && !chemTex.includes("\\si{"), "Rendered TeX must never pass fragile raw \\qty/\\si macros to siunitx");
     assert.ok(!chemTex.includes("\\textbackslash{}ce\\{"), "\\ce must never be double-escaped in TeX");
+
+    // Regression tests for the exact CHEM 110 expressions that previously broke siunitx & vocabulary rendering
+    const chemEdgeCasesTex = renderMixedProseToTex(
+      "Density is $\\dfrac{\\qty{45.62}{g}}{\\qty{5.8}{cm^3}} = \\qty{7.865517\\ldots}{g/cm^3} \\approx \\qty{7.9e3}{kg/m^3}$ using \\qty{7.865517}{\\dfrac{g}{cm^3}} \\times \\dfrac{\\qty{10^6}{cm^3}}{\\qty{1}{m^3}} and \\si{g/cm^3} (error $0.1%$).",
+    );
+    assert.ok(!chemEdgeCasesTex.includes("\\qty{") && !chemEdgeCasesTex.includes("\\si{"), "All \\qty and \\si variants (\\ldots, 10^6, 7.9e3, nested \\dfrac) must transpile cleanly");
+    assert.ok(chemEdgeCasesTex.includes("7.865517\\ldots\\,\\mathrm{g}/\\mathrm{cm}^{3}"), "\\qty{7.865517\\ldots}{g/cm^3} must transpile cleanly without siunitx fatal error");
+    assert.ok(chemEdgeCasesTex.includes("7.9 \\times 10^{3}\\,\\mathrm{kg}/\\mathrm{m}^{3}"), "\\qty{7.9e3}{kg/m^3} must expand scientific notation cleanly");
+    assert.ok(chemEdgeCasesTex.includes("7.865517\\,\\dfrac{\\mathrm{g}}{\\mathrm{cm}^{3}}"), "\\qty with nested \\dfrac unit must expand cleanly");
+    assert.ok(chemEdgeCasesTex.includes("10^{6}\\,\\mathrm{cm}^{3}"), "\\qty{10^6}{cm^3} must expand cleanly");
+    assert.ok(chemEdgeCasesTex.includes("0.1\\%"), "Bare % inside math must be escaped to \\% so it never comments out \\end{aligned}");
+
+    const vocabMathGuide: TutorialGuide = {
+      ...chemGuide,
+      vocabulary: [{ term: "Enthalpy of Reaction ($\\Delta H_{\\text{rxn}}$)", meaning: "$\\Delta H_{\\text{rxn}} < 0$ is exothermic." }],
+    };
+    const vocabMathTex = renderTutorialGuideToTex(vocabMathGuide);
+    const vocabMathHtml = renderTutorialGuideToHtml({ guide: vocabMathGuide });
+    assert.ok(vocabMathTex.includes("Enthalpy of Reaction ($\\Delta H_{\\text{rxn}}$)") && !vocabMathTex.includes("\\$\\textbackslash{}Delta"), "Key Terms term column must render inline LaTeX instead of escaping $");
+    assert.ok(vocabMathHtml.includes("<math") && !vocabMathHtml.includes("$\\Delta"), "Key Terms HTML term column must render inline MathML");
+
+    // Verify surgical line-level repair isolates ONLY the broken display-math block
+    const brokenSampleTex = [
+      "\\begin{document}",
+      "Good equation:",
+      "\\[",
+      "E = mc^2",
+      "\\]",
+      "Broken equation:",
+      "\\[",
+      "\\unknownmacro{bad}",
+      "\\]",
+      "\\end{document}",
+    ].join("\n");
+    const repaired = repairOffendingTexAtLine(brokenSampleTex, 8, "! Undefined control sequence. l.8 \\unknownmacro");
+    assert.ok(repaired.changed, "Surgical repair must modify the offending block");
+    assert.ok(repaired.repairedTex.includes("E = mc^2") && repaired.repairedTex.includes("\\["), "Surgical repair must preserve all healthy equations in the document");
+    assert.ok(!repaired.repairedTex.includes("\\unknownmacro{bad}"), "Surgical repair must neutralize the offending display-math block");
     assert.ok(chemTex.includes("Verified Answer, Units \\& Sig Figs") && chemTex.includes("Chemical Principle \\& Strategy"), "Chemistry guide must use chemistry-specific headings");
     assert.ok(chemHtml.includes("tut-chem-ref") && chemHtml.includes("Ammonium") && chemHtml.includes("VSEPR"), "Chemistry HTML guide must embed collapsible Chemistry Reference drawer");
     const chemCram: ExamCramSheetData = { ...sampleCram, title: "CHEM 110 — Exam Cram Sheet", subject: "chemistry" };
