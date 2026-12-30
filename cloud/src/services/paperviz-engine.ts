@@ -398,6 +398,69 @@ export async function planPaperVizBlueprint(opts: {
 
 // ---- 4. Stylist Agent (Decoupled Aesthetic & Decluttering Governor) --------
 
+const TUFTE_BRIEF_PATTERN = /tufte|crispy|minard|archival broadsheet/i;
+
+export function isTufteVisualBrief(opts: {
+  title?: string;
+  communicativeIntent?: string;
+  surfaceRule?: string;
+  draftPrompt?: string;
+  palette?: PaperVizPalette;
+}): boolean {
+  const accentHex = opts.palette?.accentHex?.trim().toUpperCase();
+  const canvasHex = opts.palette?.canvasHex?.trim().toUpperCase();
+  if (accentHex === "#A62C2B" && canvasHex === "#FFFFFF") {
+    return true;
+  }
+  if (opts.palette?.styleName && TUFTE_BRIEF_PATTERN.test(opts.palette.styleName)) {
+    return true;
+  }
+  const combined = [
+    opts.surfaceRule || "",
+    opts.communicativeIntent || "",
+    opts.title || "",
+    opts.draftPrompt ? opts.draftPrompt.slice(0, 1_500) : "",
+  ].join("\n");
+  return TUFTE_BRIEF_PATTERN.test(combined);
+}
+
+export function buildTufteStylistDirectiveBlock(): string {
+  return [
+    "TUFTE DATA-INK & GRAPHICAL INTEGRITY RULES (CRISPY MODE):",
+    "- FINDING-FIRST HEADLINE: Lead with a declarative empirical takeaway title stating the finding, never a generic variable label (e.g. avoid 'Revenue by Year').",
+    "- DIRECT INLINE LABELS: Label every series, endpoint, bar, or callout directly beside the data mark — ZERO standalone legend boxes.",
+    "- GRAY-FIRST WITH SINGLE CRIMSON FOCAL ACCENT: Render supporting context/peers in calm charcoal & neutral stone grays (#555555 / #777777) and reserve vermilion-crimson (#A62C2B) strictly for the single primary focal finding.",
+    "- PURE-WHITE FLAT PAPER & SHARED SCALES: Keep a seamless pure #FFFFFF background with generous whitespace (>= 25%); use shared-scale small multiples (identical units/scales, NEVER dual y-axes) and hairline booktabs rules only.",
+    "- ZERO CHARTJUNK: Strictly forbid standalone legend boxes, heavy gridlines, outer card frames/borders, 3D effects, drop shadows, pie/donut charts, rainbow (>4 color) palettes, decorative clipart icons, and dark boxed header banners.",
+  ].join("\n");
+}
+
+export function buildTufteIntegrityCriticBlock(mode: "infographic" | "diagram" | "tutorial_diagram" | "cover"): string {
+  if (mode === "cover") {
+    return [
+      "TUFTE VISUAL RESTRAINT AUDIT (CRISPY COVER MODE):",
+      "- Penalize (deduct aesthetics/layout points): 3D gloss, heavy drop shadows, cluttered decorative icons, rainbow (>4 color) palettes, or any baked-in text/titles/banners.",
+      "- Reward: archival fine-print restraint, calm neutral ink hierarchy with at most one restrained crimson (#A62C2B) focal accent, and generous open breathing room.",
+    ].join("\n");
+  }
+  return [
+    "TUFTE DATA-INK & GRAPHICAL INTEGRITY AUDIT (CRISPY MODE — STRICT ENFORCEMENT):",
+    "- DEDUCT readability and aesthetics points (3-6 pts per violation) and flag concrete defects if ANY of the following anti-patterns appear:",
+    "  * Standalone legend boxes instead of direct inline labels beside plotted marks",
+    "  * Heavy gridlines, enclosing chart frames/card borders, or warm beige/cream background washes",
+    "  * 3D effects, drop shadows, bevels, glossy gradients, or decorative clipart icons",
+    "  * Pie or donut charts (prefer slopegraphs, dot plots, sorted horizontal bars, or small multiples)",
+    "  * Rainbow palettes or more than 4 distinct color hues",
+    "  * Generic non-finding titles (e.g. 'Capex by Year') instead of declarative empirical finding headlines",
+    "  * Dark boxed header banners or heavy inverted title bars",
+    "- REWARD (higher readability, layout, and aesthetics scores) when the visual cleanly executes:",
+    "  * Direct inline labels placed beside endpoints, bars, and curves",
+    "  * Gray-first neutral peer hierarchy with a single disciplined crimson (#A62C2B) focal accent",
+    "  * Clean pure-white (#FFFFFF) flat paper background with >= 25% open whitespace",
+    "  * Shared-scale small multiples (identical units/scales across panels; never dual y-axes) and minimal hairline rules",
+  ].join("\n");
+}
+
 export function buildDeterministicStyledPrompt(opts: {
   title: string;
   communicativeIntent: string;
@@ -443,6 +506,10 @@ export function buildDeterministicStyledPrompt(opts: {
     ].join("\n"),
   );
 
+  if (isTufteVisualBrief({ title, communicativeIntent, surfaceRule, draftPrompt, palette })) {
+    parts.push(buildTufteStylistDirectiveBlock());
+  }
+
   return parts.join("\n\n");
 }
 
@@ -460,6 +527,13 @@ export async function stylePaperVizPrompt(opts: {
 }): Promise<string> {
   const deterministicBase = buildDeterministicStyledPrompt(opts);
   const { ai, title, archetype, palette, surfaceRule, aspectRatio, blueprint, draftPrompt, model } = opts;
+  const tufteMode = isTufteVisualBrief({
+    title,
+    communicativeIntent: opts.communicativeIntent,
+    surfaceRule,
+    draftPrompt,
+    palette,
+  });
 
   const stylistPrompt = [
     "You are the Stylist Agent in a publication illustration pipeline (PaperVizAgent).",
@@ -470,6 +544,7 @@ export async function stylePaperVizPrompt(opts: {
     `ARCHETYPE RULES:\n${archetype.stylistRules.map(r => `- ${r}`).join("\n")}`,
     `COLOR SYSTEM: canvas ${palette.canvasHex} (${palette.isDark ? "dark mode" : "light editorial"}), primary ink ${palette.inkHex}, primary accent ${palette.accentHex}, secondary accent ${palette.secondaryHex}${palette.surfaceHex ? `, surface ${palette.surfaceHex}` : ""}.`,
     `SURFACE REQUIREMENT: ${surfaceRule}`,
+    tufteMode ? `\n${buildTufteStylistDirectiveBlock()}` : "",
     "",
     blueprint ? `STRUCTURED BLUEPRINT:\n${JSON.stringify(blueprint)}` : "",
     draftPrompt ? `DRAFT RENDER BRIEF:\n${draftPrompt.slice(0, 6_000)}` : `TITLE & INTENT: ${title} — ${opts.communicativeIntent}`,
@@ -479,7 +554,10 @@ export async function stylePaperVizPrompt(opts: {
     "1. Preserve ALL verified numbers, percentages, exact terms, and source citations—NEVER alter or fabricate any number.",
     "2. Prune visual clutter: limit boxes/zones, mandate generous margins and >= 25% whitespace, crisp typography hierarchy, and non-crossing connectors.",
     "3. Explicitly forbid overlapping text, clipped edges, gibberish words, watermarks, or extra decorative junk.",
-    "4. Return ONLY valid JSON: { \"styledPrompt\": \"...\" }",
+    tufteMode
+      ? "4. Strictly enforce Crispy / Tufte visual discipline: direct inline labels (no standalone legend boxes), gray-first neutral peers + single crimson (#A62C2B) focal accent, pure #FFFFFF seamless background, shared-scale small multiples, finding-first title, and zero 3D/pie/rainbow/dark-header clutter."
+      : "",
+    `${tufteMode ? "5" : "4"}. Return ONLY valid JSON: { "styledPrompt": "..." }`,
   ].filter(Boolean).join("\n");
 
   try {
@@ -510,29 +588,25 @@ export async function stylePaperVizPrompt(opts: {
 
 // ---- 5. Critic Agent (Multi-Round Vision QA Rubric) ------------------------
 
-export async function critiquePaperVizImage(opts: {
-  ai: GoogleGenAI;
-  imageData: Buffer;
-  imageMimeType: string;
+export function buildPaperVizCriticPrompt(opts: {
   title: string;
   communicativeIntent: string;
   verifiedLabels?: string[];
   verifiedFacts?: string[];
   surfaceRule: string;
   mode: "infographic" | "diagram" | "tutorial_diagram" | "cover";
-  model: string;
-}): Promise<PaperVizCriticResult> {
+  palette?: PaperVizPalette;
+  draftPrompt?: string;
+}): string {
   const {
-    ai,
-    imageData,
-    imageMimeType,
     title,
     communicativeIntent,
     verifiedLabels,
     verifiedFacts,
     surfaceRule,
     mode,
-    model,
+    palette,
+    draftPrompt,
   } = opts;
 
   const modeChecklist =
@@ -554,7 +628,9 @@ export async function critiquePaperVizImage(opts: {
             `- Verify surface compliance: ${surfaceRule}`,
           ];
 
-  const criticPrompt = [
+  const tufteMode = isTufteVisualBrief({ title, communicativeIntent, surfaceRule, draftPrompt, palette });
+
+  return [
     "You are the Vision Critic Agent in a PaperVizAgent closed-loop publication QA pipeline.",
     `Inspect the rendered ${mode.replace("_", " ")} image rigorously against the specification below.`,
     "",
@@ -565,6 +641,7 @@ export async function critiquePaperVizImage(opts: {
     "",
     "INSPECTION CHECKLIST:",
     ...modeChecklist,
+    tufteMode ? `\n${buildTufteIntegrityCriticBlock(mode)}` : "",
     "",
     "Score each dimension strictly from 0 to 25 (total 0-100):",
     "- faithfulness (0-25): factual/scientific accuracy, exact numbers, correct arrow/flow logic",
@@ -580,6 +657,47 @@ export async function critiquePaperVizImage(opts: {
   "refinementInstructions": "If pass is false or score < 88, write ONE surgical image-editing instruction targeting ONLY the exact defects to fix while explicitly preserving everything that already looks sharp and accurate."
 }`,
   ].filter(Boolean).join("\n");
+}
+
+export async function critiquePaperVizImage(opts: {
+  ai: GoogleGenAI;
+  imageData: Buffer;
+  imageMimeType: string;
+  title: string;
+  communicativeIntent: string;
+  verifiedLabels?: string[];
+  verifiedFacts?: string[];
+  surfaceRule: string;
+  mode: "infographic" | "diagram" | "tutorial_diagram" | "cover";
+  palette?: PaperVizPalette;
+  draftPrompt?: string;
+  model: string;
+}): Promise<PaperVizCriticResult> {
+  const {
+    ai,
+    imageData,
+    imageMimeType,
+    title,
+    communicativeIntent,
+    verifiedLabels,
+    verifiedFacts,
+    surfaceRule,
+    mode,
+    palette,
+    draftPrompt,
+    model,
+  } = opts;
+
+  const criticPrompt = buildPaperVizCriticPrompt({
+    title,
+    communicativeIntent,
+    verifiedLabels,
+    verifiedFacts,
+    surfaceRule,
+    mode,
+    palette,
+    draftPrompt,
+  });
 
   try {
     const res = await withRetry(
@@ -610,20 +728,29 @@ export async function critiquePaperVizImage(opts: {
       const n = Number(v);
       return Number.isFinite(n) ? Math.max(0, Math.min(25, Math.round(n))) : fallback;
     };
+    const explicitDrop = parsed.severity === "drop";
+    const explicitFail = parsed.pass === false || explicitDrop;
+    const defaultDim = explicitDrop ? 10 : explicitFail ? 15 : 21;
     const rubric: PaperVizCriticRubric = {
-      faithfulness: clamp25(r.faithfulness, 21),
-      readability: clamp25(r.readability, 21),
-      layout: clamp25(r.layout, 21),
-      aesthetics: clamp25(r.aesthetics, 21),
+      faithfulness: clamp25(r.faithfulness, defaultDim),
+      readability: clamp25(r.readability, defaultDim),
+      layout: clamp25(r.layout, defaultDim),
+      aesthetics: clamp25(r.aesthetics, defaultDim),
     };
     const score = rubric.faithfulness + rubric.readability + rubric.layout + rubric.aesthetics;
-    const defects = Array.isArray(parsed.defects)
-      ? parsed.defects.map((d: any) => String(d || "").trim()).filter(Boolean).slice(0, 8)
-      : [];
+    const rawDefects = Array.isArray(parsed.defects)
+      ? parsed.defects
+      : Array.isArray(parsed.issues)
+        ? parsed.issues
+        : [];
+    const defects = rawDefects
+      .map((d: any) => String(d || "").trim())
+      .filter(Boolean)
+      .slice(0, 8);
     const refinementInstructions = typeof parsed.refinementInstructions === "string" && parsed.refinementInstructions.trim()
       ? parsed.refinementInstructions.trim().slice(0, 1_400)
       : undefined;
-    const pass = Boolean(parsed.pass !== false && score >= 82 && rubric.readability >= 18 && rubric.faithfulness >= 18);
+    const pass = Boolean(!explicitFail && score >= 82 && rubric.readability >= 18 && rubric.faithfulness >= 18);
 
     return {
       pass,
@@ -800,6 +927,8 @@ export async function runPaperVizPipeline(opts: {
         verifiedFacts,
         surfaceRule,
         mode,
+        palette,
+        draftPrompt,
         model: fastModel,
       });
     } else {
@@ -1228,6 +1357,79 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.ok(recoveredSvg.includes("data-pvqa-pad=\"1\""), "Recovery must pad viewBox when clipping is reported");
     assert.ok(recoveredSvg.includes("data-pvqa-halo=\"1\""), "Recovery must inject text halo when overlap is reported");
     assert.ok(!recoveredSvg.includes('viewBox="0 0 640 360"'), "viewBox must expand symmetrically on recovery");
+
+    // 6. Crispy / Tufte Visual Integrity Critic & Stylist detection
+    const tuftePalette: PaperVizPalette = {
+      canvasHex: "#FFFFFF",
+      inkHex: "#111111",
+      accentHex: "#A62C2B",
+      secondaryHex: "#355C7D",
+      styleName: "Crispy",
+    };
+    const consultingPalette: PaperVizPalette = {
+      canvasHex: "#FFFFFF",
+      inkHex: "#0F2942",
+      accentHex: "#0F2942",
+      secondaryHex: "#0284C7",
+      styleName: "Executive Summary",
+    };
+    assert.equal(isTufteVisualBrief({ palette: tuftePalette }), true, "Crispy palette (#A62C2B on #FFFFFF) must trigger Tufte mode");
+    assert.equal(
+      isTufteVisualBrief({
+        palette: { canvasHex: "#FFFFFF", inkHex: "#111111", accentHex: "#A62C2B", secondaryHex: "#355C7D" },
+      }),
+      true,
+      "Exact crimson-on-white Tufte palette without styleName must trigger Tufte mode",
+    );
+    assert.equal(
+      isTufteVisualBrief({ surfaceRule: "Charles Minard archival broadsheet on pure white", palette: consultingPalette }),
+      true,
+      "Minard / archival broadsheet surfaceRule must trigger Tufte mode",
+    );
+    assert.equal(
+      isTufteVisualBrief({ communicativeIntent: "Standard consulting KPI brief", surfaceRule: "Clean #FFFFFF background", palette: consultingPalette }),
+      false,
+      "Non-Tufte consulting brief must not trigger Tufte mode",
+    );
+
+    const tufteStyled = buildDeterministicStyledPrompt({
+      title: "AI Infrastructure Capex Tripled to $300B",
+      communicativeIntent: "Compare hyperscaler capex growth vs hiring velocity",
+      archetype: retrieveVisualArchetype("Executive KPI overview"),
+      palette: tuftePalette,
+      surfaceRule: "Pure #FFFFFF flat seamless background.",
+    });
+    assert.ok(tufteStyled.includes("TUFTE DATA-INK & GRAPHICAL INTEGRITY RULES"), "Crispy styled prompt must include Tufte rules");
+    assert.ok(tufteStyled.includes("ZERO standalone legend boxes"), "Crispy styled prompt must forbid standalone legend boxes");
+
+    const stdStyled = buildDeterministicStyledPrompt({
+      title: "Cloud Spend Comparison",
+      communicativeIntent: "Executive dashboard overview",
+      archetype: retrieveVisualArchetype("Executive KPI overview"),
+      palette: consultingPalette,
+      surfaceRule: "Pure #FFFFFF flat seamless background.",
+    });
+    assert.ok(!stdStyled.includes("TUFTE DATA-INK & GRAPHICAL INTEGRITY RULES"), "Non-Tufte styled prompt must omit Tufte rules");
+
+    const tufteCritic = buildPaperVizCriticPrompt({
+      title: "AI Infrastructure Capex Tripled to $300B",
+      communicativeIntent: "Archival broadsheet infographic comparing capex and hiring",
+      surfaceRule: "Pure #FFFFFF seamless paper.",
+      mode: "infographic",
+      palette: tuftePalette,
+    });
+    assert.ok(tufteCritic.includes("TUFTE DATA-INK & GRAPHICAL INTEGRITY AUDIT"), "Crispy critic prompt must append Tufte integrity audit");
+    assert.ok(tufteCritic.includes("Standalone legend boxes") && tufteCritic.includes("Dark boxed header banners"), "Critic must penalize legend boxes and dark header banners");
+    assert.ok(tufteCritic.includes("Direct inline labels") && tufteCritic.includes("Shared-scale small multiples"), "Critic must reward direct labels and shared-scale small multiples");
+
+    const stdCritic = buildPaperVizCriticPrompt({
+      title: "Cloud Spend Comparison",
+      communicativeIntent: "Executive dashboard overview",
+      surfaceRule: "Pure #FFFFFF seamless paper.",
+      mode: "infographic",
+      palette: consultingPalette,
+    });
+    assert.ok(!stdCritic.includes("TUFTE DATA-INK & GRAPHICAL INTEGRITY AUDIT"), "Non-Tufte critic prompt must omit Tufte audit block");
 
     console.log("paperviz-engine self-check ✓");
   })().catch(err => {

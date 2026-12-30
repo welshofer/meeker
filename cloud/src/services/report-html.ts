@@ -13,6 +13,7 @@ import {
   pickContrastingInkHex,
   sanitizeBrandKit,
 } from "./brand-kit";
+import { renderInlineSparklineSVG } from "./chart-svg";
 import {
   getVisualThemeById,
   resolveVisualTheme,
@@ -49,16 +50,154 @@ function sanitizeHref(raw: string): string | null {
   return null;
 }
 
+const INLINE_SPARKLINE_TOKEN_RE = /\bspark\s*(?:\(\s*([^)]+)\s*\)|:\s*\[\s*([^\]]+)\s*\])/gi;
+const SPARK_NUM_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
+
+function parseSparklineSeries(rawList: string): number[] | null {
+  const parts = rawList.split(",").map(p => p.trim());
+  if (parts.length < 3 || parts.length > 40) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!SPARK_NUM_RE.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isFinite(n)) return null;
+    nums.push(n);
+  }
+  return nums;
+}
+
+function parseNumericArray(raw: unknown): number[] | null {
+  if (!Array.isArray(raw) || raw.length < 3 || raw.length > 40) return null;
+  const nums: number[] = [];
+  for (const item of raw) {
+    const n = typeof item === "number" ? item : Number.NaN;
+    if (!Number.isFinite(n)) return null;
+    nums.push(n);
+  }
+  return nums;
+}
+
+function formatSparkNumber(n: number): string {
+  if (Number.isInteger(n)) return String(n);
+  return String(Number(n.toFixed(2)));
+}
+
+function formatSparklineTrendText(values: number[]): string {
+  if (values.length < 2) return "";
+  return `${formatSparkNumber(values[0])} → ${formatSparkNumber(values[values.length - 1])}`;
+}
+
+export function extractInlineSparkline(raw: string): { cleaned: string; values: number[] | null } {
+  const input = String(raw ?? "");
+  let found: number[] | null = null;
+  const replaced = input.replace(INLINE_SPARKLINE_TOKEN_RE, (fullMatch, parenBody?: string, bracketBody?: string) => {
+    const parsed = parseSparklineSeries(parenBody ?? bracketBody ?? "");
+    if (!parsed) return fullMatch;
+    if (!found) found = parsed;
+    return "";
+  });
+  if (!found) return { cleaned: input.trim(), values: null };
+  const cleaned = replaced
+    .replace(/\(\s*\)/g, "")
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .replace(/\s{2,}/g, " ")
+    .replace(/^\s*[·•—–]\s*|\s*[·•—–]\s*$/g, "")
+    .trim();
+  return { cleaned, values: found };
+}
+
+const NEUTRAL_TABLE_CELL_RE = /^(?:—|–|-+|n\/a|na|tbd|none|\.{3}|…)$/i;
+const NUMERIC_UNIT_PATTERN =
+  String.raw`(?:%|bps|pp|pts?|x|×|[kKmMbBtT]\+?|bn|mn|mm|kW|MW|GW|TW|Wh\/kg|kWh|MWh|GWh|ms|µs|us|ns|s|Hz|kHz|MHz|GHz|KB|MB|GB|TB|PB|Mbps|Gbps|Tbps|nm|cm|m|km|kg|g|lb|oz|°C|°F|K|yr|yrs|mo|mos|d|h|hr|hrs|\+)(?:\/(?:yr|mo|wk|day|hr|kg|kWh|MWh|GWh|unit|user|seat|token|M|B))?`;
+const UNSIGNED_NUMERIC_CORE =
+  String.raw`[+-]?\s*(?:[$€£¥₹₩]|(?:USD|EUR|GBP|JPY|CHF|CAD|AUD)\s+)?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:\s*${NUMERIC_UNIT_PATTERN})?`;
+const SINGLE_NUMERIC_DATUM_PATTERN =
+  String.raw`(?:[~≈<>≤≥±]|>=|<=)?\s*(?:${UNSIGNED_NUMERIC_CORE}|\(\s*${UNSIGNED_NUMERIC_CORE}\s*\))`;
+const NUMERIC_TABLE_CELL_RE = new RegExp(
+  `^${SINGLE_NUMERIC_DATUM_PATTERN}(?:\\s*(?:→|->|–|—|-|/|to)\\s*${SINGLE_NUMERIC_DATUM_PATTERN})?(?:\\s*\\(\\s*${SINGLE_NUMERIC_DATUM_PATTERN}\\s*\\))?$`,
+);
+
+function stripMarkdownForNumericCheck(raw: string): string {
+  let s = String(raw ?? "").trim();
+  s = s.replace(/\[([^\]]+)\]\([^)\s]+\)/g, "$1");
+  s = s.replace(/[`*_~]+/g, "");
+  s = s.replace(/(?:\s*\[\d{1,2}\])+\s*$/g, "");
+  return s.trim();
+}
+
+function isNumericTableCell(raw: string): boolean {
+  const stripped = stripMarkdownForNumericCheck(raw);
+  if (!stripped || stripped.length > 96) return false;
+  const spark = extractInlineSparkline(stripped);
+  if (spark.values) {
+    if (!spark.cleaned) return true;
+    return spark.cleaned.length <= 96 && NUMERIC_TABLE_CELL_RE.test(spark.cleaned);
+  }
+  return NUMERIC_TABLE_CELL_RE.test(stripped);
+}
+
+function detectNumericTableColumns(
+  headers: string[],
+  rows: string[][],
+  separatorLine: string,
+): boolean[] {
+  const sepCells = separatorLine.trim().replace(/^\||\|$/g, "").split("|").map(c => c.trim());
+  return headers.map((_, colIdx) => {
+    const sep = sepCells[colIdx] || "";
+    if (/^-{3,}:$/.test(sep)) return true;
+    if (/^:-{3,}:$/.test(sep)) return false;
+
+    let substantive = 0;
+    let numeric = 0;
+    for (const row of rows) {
+      const rawCell = row[colIdx] ?? "";
+      const stripped = stripMarkdownForNumericCheck(rawCell);
+      if (!stripped || NEUTRAL_TABLE_CELL_RE.test(stripped)) continue;
+      substantive++;
+      if (isNumericTableCell(rawCell)) numeric++;
+    }
+    return substantive > 0 && numeric * 10 >= substantive * 7;
+  });
+}
+
+interface InlineSparklineRenderOpts {
+  mode: "svg" | "text";
+  width?: number;
+  height?: number;
+  accentHex?: string;
+  inkHex?: string;
+}
+
 function renderInline(
   raw: string,
   sidenoteCtx?: { sources: WhitePaperReport["sources"]; emitted: Set<number> },
+  sparkOpts?: InlineSparklineRenderOpts,
 ): string {
-  const codes: string[] = [];
+  const placeholders: string[] = [];
   let s = raw.replace(/`([^`]+)`/g, (_m, inner) => {
-    const tok = `@@CODE${codes.length}@@`;
-    codes.push(`<code>${escapeHtml(inner)}</code>`);
+    const tok = `@@INLINE${placeholders.length}@@`;
+    placeholders.push(`<code>${escapeHtml(inner)}</code>`);
     return tok;
   });
+  if (sparkOpts) {
+    s = s.replace(INLINE_SPARKLINE_TOKEN_RE, (fullMatch, parenBody?: string, bracketBody?: string) => {
+      const values = parseSparklineSeries(parenBody ?? bracketBody ?? "");
+      if (!values) return fullMatch;
+      if (sparkOpts.mode === "svg") {
+        const svg = renderInlineSparklineSVG(values, {
+          width: sparkOpts.width ?? 68,
+          height: sparkOpts.height ?? 16,
+          accentHex: sparkOpts.accentHex ?? "#A62C2B",
+          inkHex: sparkOpts.inkHex ?? "#444444",
+        });
+        if (!svg) return "";
+        const tok = `@@INLINE${placeholders.length}@@`;
+        placeholders.push(`<span class="tufte-spark-wrap">${svg}</span>`);
+        return tok;
+      }
+      return formatSparklineTrendText(values);
+    });
+  }
   s = escapeHtml(s);
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label, url) => {
     const unesc = String(url).replace(/&amp;/g, "&");
@@ -89,9 +228,7 @@ function renderInline(
     }
     return `<sup class="cite">[${numStr}]</sup>`;
   });
-  codes.forEach((c, idx) => {
-    s = s.replace(`@@CODE${idx}@@`, c);
-  });
+  s = s.replace(/@@INLINE(\d+)@@/g, (_m, idxStr) => placeholders[Number(idxStr)] ?? "");
   return s;
 }
 
@@ -129,10 +266,27 @@ function renderMarkdownWithAssets(
   markdown: string,
   report: WhitePaperReport,
   assetDataUris: Map<string, { uri: string; svgMarkup?: string }>,
-  opts: { googleDocsMode?: boolean; omitFigureNumbers?: boolean; tufteSidenotes?: boolean } = {},
+  opts: {
+    googleDocsMode?: boolean;
+    omitFigureNumbers?: boolean;
+    tufteSidenotes?: boolean;
+    enableSparklines?: boolean;
+    sparklineAccentHex?: string;
+    sparklineInkHex?: string;
+  } = {},
 ): string {
   const googleDocsMode = Boolean(opts.googleDocsMode);
   const omitFigureNumbers = Boolean(opts.omitFigureNumbers);
+  const enableSparklines = opts.enableSparklines ?? !googleDocsMode;
+  const tableSparkOpts: InlineSparklineRenderOpts = enableSparklines
+    ? {
+        mode: "svg",
+        width: 68,
+        height: 16,
+        accentHex: opts.sparklineAccentHex || "#A62C2B",
+        inkHex: opts.sparklineInkHex || "#444444",
+      }
+    : { mode: "text" };
   const sidenoteCtx = opts.tufteSidenotes && report.sources.length > 0
     ? { sources: report.sources, emitted: new Set<number>() }
     : undefined;
@@ -242,14 +396,35 @@ function renderMarkdownWithAssets(
     // Pipe table
     if (i + 1 < lines.length && trimmed.includes("|") && isTableSep(lines[i + 1])) {
       const headers = splitRow(trimmed);
+      const separatorLine = lines[i + 1];
       i += 2;
       const rows: string[][] = [];
       while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
         rows.push(splitRow(lines[i]));
         i++;
       }
-      const ths = headers.map(h => `<th>${renderInline(h)}</th>`).join("");
-      const trs = rows.map(r => `<tr>${headers.map((_, idx) => `<td>${renderInline(r[idx] || "")}</td>`).join("")}</tr>`).join("\n");
+      const numericCols = detectNumericTableColumns(headers, rows, separatorLine);
+      const ths = headers
+        .map((h, idx) => {
+          const attrs = numericCols[idx]
+            ? ` class="num"${googleDocsMode ? ` style="text-align:right;"` : ""}`
+            : "";
+          return `<th${attrs}>${renderInline(h, undefined, tableSparkOpts)}</th>`;
+        })
+        .join("");
+      const trs = rows
+        .map(
+          r =>
+            `<tr>${headers
+              .map((_, idx) => {
+                const attrs = numericCols[idx]
+                  ? ` class="num"${googleDocsMode ? ` style="text-align:right;"` : ""}`
+                  : "";
+                return `<td${attrs}>${renderInline(r[idx] || "", undefined, tableSparkOpts)}</td>`;
+              })
+              .join("")}</tr>`,
+        )
+        .join("\n");
       const tableClass = rows.length <= 8 ? ` class="compact-table"` : "";
       out.push(`<table${tableClass}><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`);
       continue;
@@ -262,7 +437,7 @@ function renderMarkdownWithAssets(
         q.push(lines[i].trim().replace(/^>\s?/, ""));
         i++;
       }
-      out.push(`<blockquote>${q.filter(Boolean).map(l => `<p>${renderInline(l)}</p>`).join("")}</blockquote>`);
+      out.push(`<blockquote>${q.filter(Boolean).map(l => `<p>${renderInline(l, undefined, tableSparkOpts)}</p>`).join("")}</blockquote>`);
       continue;
     }
 
@@ -270,7 +445,7 @@ function renderMarkdownWithAssets(
     if (/^[-*•]\s+/.test(trimmed)) {
       const items: string[] = [];
       while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
-        items.push(`<li>${renderInline(lines[i].trim().replace(/^[-*•]\s+/, ""))}</li>`);
+        items.push(`<li>${renderInline(lines[i].trim().replace(/^[-*•]\s+/, ""), undefined, tableSparkOpts)}</li>`);
         i++;
       }
       out.push(`<ul>${items.join("")}</ul>`);
@@ -285,7 +460,7 @@ function renderMarkdownWithAssets(
       while (i < lines.length) {
         const curTrim = lines[i].trim();
         if (/^\d+\.\s+/.test(curTrim)) {
-          let itemHtml = renderInline(curTrim.replace(/^\d+\.\s+/, ""));
+          let itemHtml = renderInline(curTrim.replace(/^\d+\.\s+/, ""), undefined, tableSparkOpts);
           i++;
           const subBullets: string[] = [];
           while (i < lines.length) {
@@ -300,7 +475,7 @@ function renderMarkdownWithAssets(
               break;
             }
             if (/^[-*•]\s+/.test(subTrim) && (/^\s{2,}/.test(subRaw) || /^\t/.test(subRaw))) {
-              subBullets.push(`<li>${renderInline(subTrim.replace(/^[-*•]\s+/, ""))}</li>`);
+              subBullets.push(`<li>${renderInline(subTrim.replace(/^[-*•]\s+/, ""), undefined, tableSparkOpts)}</li>`);
               i++;
               continue;
             }
@@ -336,7 +511,7 @@ function renderMarkdownWithAssets(
       para.push(lines[i].trim());
       i++;
     }
-    if (para.length) out.push(`<p>${renderInline(para.join(" "), sidenoteCtx)}</p>`);
+    if (para.length) out.push(`<p>${renderInline(para.join(" "), sidenoteCtx, tableSparkOpts)}</p>`);
     else i++;
   }
 
@@ -674,6 +849,21 @@ function cssForStyle(
       vertical-align: top;
     }
     tbody tr:nth-child(even) { background: ${p.tableRowAltBg}; }
+    th.num, td.num {
+      text-align: right;
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+    .tufte-spark-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      vertical-align: middle;
+    }
+    .tufte-sparkline,
+    .tufte-spark-wrap svg {
+      display: inline-block;
+      vertical-align: middle;
+    }
     .wp-figure {
       margin: 24px 0 26px 0;
       padding: ${isSeamlessLightFigure ? "0" : "12px"};
@@ -770,6 +960,7 @@ function cssForStyle(
       padding: 12px 0;
       gap: 18px;
       margin: 0 0 24px 0;
+      font-variant-numeric: tabular-nums lining-nums;
     }
     body.tufte-mode .metric-card {
       background: transparent;
@@ -781,6 +972,7 @@ function cssForStyle(
       font-size: 16pt;
       font-weight: 400;
       color: #A62C2B;
+      font-variant-numeric: tabular-nums lining-nums;
     }
     body.tufte-mode .metric-label {
       font-size: 9pt;
@@ -835,6 +1027,7 @@ function cssForStyle(
       border-bottom: 1.25px solid #111111;
       margin: 18px 0 22px 0;
       font-size: 9.8pt;
+      font-variant-numeric: tabular-nums lining-nums;
     }
     body.tufte-mode th {
       background: transparent;
@@ -848,6 +1041,27 @@ function cssForStyle(
       border: none;
       border-bottom: 0.4px solid #E5E1D4;
       padding: 6px 10px 6px 2px;
+    }
+    body.tufte-mode td.num,
+    body.tufte-mode th.num {
+      text-align: right;
+      font-variant-numeric: tabular-nums lining-nums;
+      padding-left: 10px;
+      padding-right: 4px;
+    }
+    body.tufte-mode td.num:last-child,
+    body.tufte-mode th.num:last-child {
+      padding-right: 0;
+    }
+    body.tufte-mode .tufte-spark-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      vertical-align: middle;
+    }
+    body.tufte-mode .tufte-sparkline {
+      display: inline-block;
+      vertical-align: middle;
     }
     body.tufte-mode tbody tr:last-child td { border-bottom: none; }
     body.tufte-mode tbody tr:nth-child(even) { background: transparent; }
@@ -925,6 +1139,29 @@ function cssForStyle(
   `;
 }
 
+const STYLE_SPARKLINE_COLORS: Record<ReportStyle, { accentHex: string; inkHex: string }> = {
+  editorial: { accentHex: "#B45309", inkHex: "#57534E" },
+  consulting: { accentHex: "#0F2942", inkHex: "#475569" },
+  academic: { accentHex: "#1E3A5F", inkHex: "#525252" },
+  technical: { accentHex: "#1D4ED8", inkHex: "#475569" },
+  minimalist: { accentHex: "#111111", inkHex: "#555555" },
+  tufte: { accentHex: "#A62C2B", inkHex: "#444444" },
+};
+
+function resolveMetricWithSparkline(
+  m: NonNullable<WhitePaperReport["keyMetrics"]>[number],
+): { label: string; value: string; note: string; sparklineValues: number[] | null } {
+  const explicitSpark = parseNumericArray((m as { sparkline?: unknown }).sparkline);
+  const valExt = extractInlineSparkline(m.value || "");
+  const noteExt = extractInlineSparkline(m.note || "");
+  return {
+    label: String(m.label || ""),
+    value: valExt.cleaned,
+    note: noteExt.cleaned,
+    sparklineValues: explicitSpark || valExt.values || noteExt.values,
+  };
+}
+
 export function renderWhitePaperStandaloneHTML(
   report: WhitePaperReport,
   blobs: WhitePaperAssetBlob[],
@@ -936,6 +1173,16 @@ export function renderWhitePaperStandaloneHTML(
   const bk = brandKit?.enabled ? sanitizeBrandKit(brandKit) : undefined;
   const explicitTheme = visualThemeId ? getVisualThemeById(visualThemeId) : undefined;
   const isTufte = style === "tufte" || explicitTheme?.id === "tufte_evidence";
+  const sparkColors = isTufte
+    ? { accentHex: "#A62C2B", inkHex: "#444444" }
+    : explicitTheme
+      ? {
+          accentHex: ensureAccessibleColorOnBg(explicitTheme.accentHex, explicitTheme.canvasBgHex, 4.5),
+          inkHex: explicitTheme.mutedInkHex,
+        }
+      : bk && isValidHexColor(bk.primaryHex)
+        ? { accentHex: bk.primaryHex, inkHex: "#475569" }
+        : STYLE_SPARKLINE_COLORS[style];
   const blobMap = new Map<string, { uri: string; svgMarkup?: string }>();
 
   for (const b of blobs) {
@@ -958,18 +1205,36 @@ export function renderWhitePaperStandaloneHTML(
     : "";
 
   const metricsHtml = report.keyMetrics && report.keyMetrics.length > 0
-    ? `<section class="metrics-grid">${report.keyMetrics.slice(0, 4).map(m => `
+    ? `<section class="metrics-grid">${report.keyMetrics.slice(0, 4).map(m => {
+        const resolved = resolveMetricWithSparkline(m);
+        const sparkSvg = resolved.sparklineValues
+          ? renderInlineSparklineSVG(resolved.sparklineValues, {
+              width: 76,
+              height: 18,
+              accentHex: sparkColors.accentHex,
+              inkHex: sparkColors.inkHex,
+              label: resolved.label,
+            })
+          : "";
+        const valHtml = sparkSvg
+          ? `<span class="tufte-spark-wrap">${resolved.value ? `<span>${escapeHtml(resolved.value)}</span>` : ""}${sparkSvg}</span>`
+          : escapeHtml(resolved.value);
+        return `
         <div class="metric-card">
-          <div class="metric-val">${escapeHtml(m.value)}</div>
-          <div class="metric-label">${escapeHtml(m.label)}</div>
-          ${m.note ? `<div class="metric-note">${escapeHtml(m.note)}</div>` : ""}
-        </div>`).join("")}</section>`
+          <div class="metric-val">${valHtml}</div>
+          <div class="metric-label">${escapeHtml(resolved.label)}</div>
+          ${resolved.note ? `<div class="metric-note">${escapeHtml(resolved.note)}</div>` : ""}
+        </div>`;
+      }).join("")}</section>`
     : "";
 
   const bodyHtml = renderMarkdownWithAssets(report.markdown, report, blobMap, {
     googleDocsMode: false,
     omitFigureNumbers: isTufte,
     tufteSidenotes: isTufte,
+    enableSparklines: true,
+    sparklineAccentHex: sparkColors.accentHex,
+    sparklineInkHex: sparkColors.inkHex,
   });
   const dateLabel = (report.updatedAt || report.createdAt).slice(0, 10);
   const figCount = report.assets.filter(a => a.kind !== "cover").length;
@@ -1004,7 +1269,7 @@ export function renderWhitePaperStandaloneHTML(
   </header>
   ${coverHtml}
   ${metricsHtml}
-  ${report.abstract ? `<section class="abstract-box"><div class="abstract-label">Executive Abstract</div><p>${renderInline(report.abstract)}</p></section>` : ""}
+  ${report.abstract ? `<section class="abstract-box"><div class="abstract-label">Executive Abstract</div><p>${renderInline(report.abstract, undefined, { mode: "svg", width: 68, height: 16, accentHex: sparkColors.accentHex, inkHex: sparkColors.inkHex })}</p></section>` : ""}
   <main>${bodyHtml}</main>
   ${sourcesHtml}
 </body>
@@ -1060,24 +1325,31 @@ export function renderWhitePaperGoogleDocsHTML(
     : "";
 
   const metricsHtml = report.keyMetrics && report.keyMetrics.length > 0
-    ? `<table style="width:100%;border-collapse:collapse;margin:14px 0 18px 0;"><tr>${report.keyMetrics.slice(0, 4).map(m =>
-        `<td style="border:1px solid ${softBorder};border-top:3px solid ${accessibleAccent};background:${softSurface};padding:10px;vertical-align:top;width:${Math.floor(100 / Math.min(4, report.keyMetrics!.length))}%;">` +
-        `<div style="font-size:15pt;font-weight:bold;color:${accessibleAccent};">${escapeHtml(m.value)}</div>` +
-        `<div style="font-size:9.5pt;font-weight:bold;color:#0F172A;margin-top:3px;">${escapeHtml(m.label)}</div>` +
-        (m.note ? `<div style="font-size:8.5pt;color:#475569;margin-top:2px;">${escapeHtml(m.note)}</div>` : "") +
-        `</td>`,
-      ).join("")}</tr></table>`
+    ? `<table style="width:100%;border-collapse:collapse;margin:14px 0 18px 0;"><tr>${report.keyMetrics.slice(0, 4).map(m => {
+        const resolved = resolveMetricWithSparkline(m);
+        const trend = resolved.sparklineValues ? formatSparklineTrendText(resolved.sparklineValues) : "";
+        const displayVal = resolved.value || trend;
+        const displayNote = resolved.value && trend
+          ? (resolved.note ? `${resolved.note} · ${trend}` : trend)
+          : resolved.note;
+        return `<td style="border:1px solid ${softBorder};border-top:3px solid ${accessibleAccent};background:${softSurface};padding:10px;vertical-align:top;width:${Math.floor(100 / Math.min(4, report.keyMetrics!.length))}%;">` +
+        `<div style="font-size:15pt;font-weight:bold;color:${accessibleAccent};">${escapeHtml(displayVal)}</div>` +
+        `<div style="font-size:9.5pt;font-weight:bold;color:#0F172A;margin-top:3px;">${escapeHtml(resolved.label)}</div>` +
+        (displayNote ? `<div style="font-size:8.5pt;color:#475569;margin-top:2px;">${escapeHtml(displayNote)}</div>` : "") +
+        `</td>`;
+      }).join("")}</tr></table>`
     : "";
 
   const abstractHtml = report.abstract
     ? `<table style="width:100%;border-collapse:collapse;margin:12px 0 20px 0;"><tr><td style="border:1px solid ${softBorder};border-left:4px solid ${accessibleAccent};background:${softSurface};padding:12px 14px;">` +
       `<p style="margin:0 0 4px 0;font-size:8.5pt;font-weight:bold;color:${accessibleAccent};text-transform:uppercase;letter-spacing:1px;">EXECUTIVE ABSTRACT</p>` +
-      `<p style="margin:0;font-size:10.5pt;color:#1E293B;">${renderInline(report.abstract)}</p></td></tr></table>`
+      `<p style="margin:0;font-size:10.5pt;color:#1E293B;">${renderInline(report.abstract, undefined, { mode: "text" })}</p></td></tr></table>`
     : "";
 
   const bodyHtml = renderMarkdownWithAssets(report.markdown, report, blobMap, {
     googleDocsMode: true,
     omitFigureNumbers: isTufte,
+    enableSparklines: false,
   });
   const dateLabel = (report.updatedAt || report.createdAt).slice(0, 10);
   const figCount = report.assets.filter(a => a.kind !== "cover").length;
@@ -1119,6 +1391,7 @@ export function renderWhitePaperGoogleDocsHTML(
     table { width: 100%; border-collapse: collapse; margin: 12px 0 16px 0; font-size: 9.5pt; }
     th { background: ${tableHeaderBg}; color: ${tableHeaderInk}; font-weight: bold; text-align: left; padding: 7px 9px; border: 1px solid ${softBorder}; }
     td { padding: 6px 9px; border: 1px solid #E2E8F0; vertical-align: top; }
+    th.num, td.num { text-align: right; }
     a { color: ${accessibleAccent}; }
     sup.cite { color: ${accessibleAccent}; font-weight: bold; font-size: 7.5pt; }
   </style>
@@ -1303,5 +1576,73 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(markedDocs.includes("Preserved inline prose"));
   assert.ok(markedDocs.includes("preserved-fenced-comment"));
 
-  console.log("report-html self-check ✓ (6 base styles + curated Google Docs/HTML themes verified)");
+  // Crispy (Tufte) Sparklines, Tabular Numerals & Booktabs Right-Aligned Numeric Columns
+  const crispySparkSample: WhitePaperReport = {
+    ...sample,
+    style: "tufte",
+    keyMetrics: [
+      { label: "Cell Density", value: "450 Wh/kg", note: "4-yr trajectory spark:[12, 18, 25, 31]" },
+      {
+        label: "Pack Cost",
+        value: "$72/kWh",
+        note: "Industry average",
+        ...({ sparkline: [132, 115, 94, 72] } as Record<string, unknown>),
+      } as WhitePaperReport["keyMetrics"] extends Array<infer T> | undefined ? T : never,
+    ],
+    markdown: [
+      "## 1. Benchmark Comparison",
+      "",
+      "Energy density improved steadily across tiers [1].",
+      "",
+      "| Manufacturer | Revenue | YoY Growth | Multiple | 5-Yr Trend |",
+      "| --- | --- | --- | --- | --- |",
+      "| QuantumCell | $300B | +23.4% | 4.2x | spark(10, 14, 19, 27, 35) |",
+      "| SolidCore | $142B | +18.1% | -1.4x | $35B spark:[12, 18, 24, 35] |",
+      "| VoltGrid | $89B | +9.5% | 2.8x | 12 → 42 |",
+      "| NovaPack | 1,420 | — | 3.1x | spark(5, 8, 12, 20) |",
+      "",
+      "Literal code token `spark(1, 2, 3, 4)` stays verbatim.",
+    ].join("\n"),
+  };
+
+  const crispyHtml = renderWhitePaperStandaloneHTML(crispySparkSample, [], "tufte");
+  assert.ok(crispyHtml.includes("font-variant-numeric: tabular-nums lining-nums;"), "tufte-mode must include tabular-nums lining-nums");
+  assert.ok(!crispyHtml.includes("<script"), "standalone Crispy HTML must contain zero <script> tags");
+  assert.ok(crispyHtml.includes(`class="tufte-spark-wrap"`), "Crispy HTML must wrap inline sparklines in tufte-spark-wrap");
+  assert.ok(crispyHtml.includes("<svg"), "Crispy HTML must render inline <svg> sparklines for table cells and KPI metrics");
+  assert.ok(!crispyHtml.includes("spark:["), "KPI metric and table cells must not leak raw spark:[ tokens");
+  assert.ok(!crispyHtml.includes("spark(10, 14, 19, 27, 35)"), "table cell must not leak raw spark(...) token");
+  assert.ok(crispyHtml.includes("<code>spark(1, 2, 3, 4)</code>"), "inline code spans containing spark(...) must remain untouched");
+  assert.ok(crispyHtml.includes("<th>Manufacturer</th>"), "text label column must stay left-aligned without class=\"num\"");
+  assert.ok(crispyHtml.includes(`<th class="num">Revenue</th>`), "currency column header must receive class=\"num\"");
+  assert.ok(crispyHtml.includes(`<td class="num">$300B</td>`), "currency column cells must receive class=\"num\"");
+  assert.ok(crispyHtml.includes(`<th class="num">YoY Growth</th>`), "percentage column header must receive class=\"num\"");
+  assert.ok(crispyHtml.includes(`<td class="num">+23.4%</td>`), "percentage column cells must receive class=\"num\"");
+  assert.ok(crispyHtml.includes(`<th class="num">Multiple</th>`), "multiplier column header must receive class=\"num\"");
+  assert.ok(crispyHtml.includes(`<th class="num">5-Yr Trend</th>`), "sparkline/trend column header must receive class=\"num\"");
+
+  // Non-Tufte standalone HTML must also cleanly handle sparkline tokens without leaking raw syntax
+  const consultingSparkHtml = renderWhitePaperStandaloneHTML(crispySparkSample, [], "consulting");
+  assert.ok(!consultingSparkHtml.includes("spark:["), "non-Tufte standalone HTML must not leak raw spark:[ tokens");
+  assert.ok(!consultingSparkHtml.includes("spark(10, 14, 19, 27, 35)"), "non-Tufte standalone HTML must not leak raw spark(...) tokens");
+  assert.ok(consultingSparkHtml.includes("<svg"), "non-Tufte standalone HTML renders clean inline <svg> sparklines");
+
+  // Google Docs HTML must replace spark(...) with clean Unicode arrow trend summary and zero inline <svg>
+  const crispyDocsHtml = renderWhitePaperGoogleDocsHTML(crispySparkSample, [], "tufte", "tufte_evidence");
+  assert.ok(!crispyDocsHtml.includes("<svg"), "Google Docs HTML must not emit inline <svg>");
+  assert.ok(!crispyDocsHtml.includes("spark(10, 14, 19, 27, 35)") && !crispyDocsHtml.includes("spark:["), "Google Docs HTML must not leak raw spark tokens outside inline code");
+  assert.ok(crispyDocsHtml.includes("<code>spark(1, 2, 3, 4)</code>"), "Google Docs HTML must preserve literal spark(...) inside inline code spans");
+  assert.ok(crispyDocsHtml.includes("10 → 35"), "Google Docs HTML must replace spark(10, 14, 19, 27, 35) with clean 10 → 35 text");
+  assert.ok(crispyDocsHtml.includes("12 → 31"), "Google Docs HTML must convert KPI metric spark:[12, 18, 25, 31] to 12 → 31");
+  assert.ok(crispyDocsHtml.includes(`<th class="num" style="text-align:right;">Revenue</th>`), "Google Docs numeric columns receive class=\"num\" right alignment");
+
+  // Unit check extractInlineSparkline edge cases (negative numbers, decimals, invalid <3 items)
+  const negSpark = extractInlineSparkline("-4.2% spark(-1.2, -2.5, -4.2)");
+  assert.equal(negSpark.cleaned, "-4.2%", "extractInlineSparkline must preserve leading negative signs");
+  assert.deepEqual(negSpark.values, [-1.2, -2.5, -4.2]);
+  const invalidSpark = extractInlineSparkline("only two spark(1, 2) values");
+  assert.equal(invalidSpark.values, null, "sparklines require at least 3 finite values");
+  assert.equal(invalidSpark.cleaned, "only two spark(1, 2) values");
+
+  console.log("report-html self-check ✓ (6 base styles + curated Google Docs/HTML themes + Crispy sparklines & booktabs verified)");
 }
