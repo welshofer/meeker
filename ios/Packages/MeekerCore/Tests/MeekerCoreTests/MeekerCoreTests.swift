@@ -5667,15 +5667,16 @@ struct MeekerCoreTests {
         #expect(WhitePaperLengthPreset.comprehensive.displayName == "Comprehensive")
         #expect(WhitePaperLengthPreset.comprehensive.detailLabel == "~3.5K–4.5K words")
 
-        // PeerArtifactKind (all 12 equal peer studio artifact types)
+        // PeerArtifactKind (all 13 equal peer studio artifact types)
         #expect(PeerArtifactKind.allCases == [
-            .whitePaper, .tutorial, .studyDeck, .interactiveExplainer, .knowledgeMap, .video, .parallaxStory, .audio, .infographic, .slides, .googleDoc, .googleSheet,
+            .whitePaper, .tutorial, .studyDeck, .interactiveExplainer, .knowledgeMap, .practiceExam, .video, .parallaxStory, .audio, .infographic, .slides, .googleDoc, .googleSheet,
         ])
         #expect(PeerArtifactKind.whitePaper.displayName == "White Paper")
         #expect(PeerArtifactKind.tutorial.displayName == "Tutorial")
         #expect(PeerArtifactKind.studyDeck.displayName == "Study Deck")
         #expect(PeerArtifactKind.interactiveExplainer.displayName == "Interactive Explainer")
         #expect(PeerArtifactKind.knowledgeMap.displayName == "Knowledge Map")
+        #expect(PeerArtifactKind.practiceExam.displayName == "Practice Exam")
         #expect(PeerArtifactKind.video.displayName == "Video")
         #expect(PeerArtifactKind.parallaxStory.displayName == "2.5D Story")
         #expect(PeerArtifactKind.audio.displayName == "Audio")
@@ -6170,6 +6171,28 @@ struct MeekerCoreTests {
                     updatedAt: "2026-12-15T07:05:00Z"
                 )
             ],
+            practiceExamStatus: "completed",
+            practiceExamVariants: [
+                PracticeExamVariant(
+                    id: "ex_v1",
+                    title: "Quantum Midterm Practice",
+                    mode: "midterm",
+                    subject: "stem",
+                    questionCount: 12,
+                    timeLimitMinutes: 45,
+                    totalPoints: 120,
+                    passingPercent: 75,
+                    attemptCount: 1,
+                    lastScorePercent: 88,
+                    bestScorePercent: 88,
+                    specAssetId: "exam-spec-ex_v1",
+                    packetAssetId: "exam-packet-ex_v1",
+                    answerKeyAssetId: "exam-key-ex_v1",
+                    htmlAssetId: "exam-html-ex_v1",
+                    createdAt: "2026-12-15T07:02:00Z",
+                    updatedAt: "2026-12-15T07:02:00Z"
+                )
+            ],
             fullAudioStatus: .completed,
             fullAudioAssetId: "aud_1",
             fullAudioDurationSeconds: 425,
@@ -6181,7 +6204,7 @@ struct MeekerCoreTests {
         )
 
         let artifacts = richReport.unifiedArtifacts()
-        #expect(artifacts.count == 13) // 2 whitepapers + 11 other peer kinds
+        #expect(artifacts.count == 14) // 2 whitepapers + 12 other peer kinds
         #expect(Set(artifacts.map(\.kind)) == Set(PeerArtifactKind.allCases))
 
         // Verify strict newest-first order including fractional second ordering (12:00:00.500Z > 12:00:00Z)
@@ -6199,6 +6222,7 @@ struct MeekerCoreTests {
             "deck_v1",    // 07:15:00Z
             "exp_v1",     // 07:10:00Z
             "km_v1",      // 07:05:00Z
+            "ex_v1",      // 07:02:00Z
         ])
 
         // Check deterministic IDs and key fields

@@ -262,7 +262,7 @@ function sanitizeDeliverableAudience(raw: unknown): string | undefined {
 export function isActionBackgroundJobActive(item: ActionItemRecord): boolean {
   return [
     item.whitePaperStatus, item.googleSlidesStatus, item.googleSheetStatus, item.infographicStatus,
-    item.videoStatus, item.parallaxStoryStatus, item.tutorialStatus, item.studyDeckStatus, item.explainerStatus, item.knowledgeMapStatus, item.fullAudioStatus,
+    item.videoStatus, item.parallaxStoryStatus, item.tutorialStatus, item.studyDeckStatus, item.explainerStatus, item.knowledgeMapStatus, item.practiceExamStatus, item.fullAudioStatus,
   ].some(status => status && status !== "completed" && status !== "failed");
 }
 
@@ -422,6 +422,8 @@ function mergePlanIntoActionItems(
         briefParts.push("Interactive HTML Explainer & Live Model");
       } else if (q.requestedArtifact === "knowledge_map") {
         briefParts.push("Interactive Knowledge Map & Prerequisite Graph");
+      } else if (q.requestedArtifact === "practice_exam") {
+        briefParts.push("Timed Practice Exam & Auto-Graded Diagnostics");
       } else if (q.requestedArtifact === "whitepaper" || q.whitePaper) {
         briefParts.push("Full illustrated White Paper");
       }
@@ -701,6 +703,18 @@ const ARTIFACT_SUMMARY_FIELDS = [
   "knowledgeMapActiveVariantId",
   "knowledgeMapError",
   "knowledgeMapVariants",
+  "practiceExamStatus",
+  "practiceExamProgress",
+  "practiceExamStage",
+  "practiceExamTitle",
+  "practiceExamMode",
+  "practiceExamThemeId",
+  "practiceExamQuestionCount",
+  "practiceExamLastScorePercent",
+  "practiceExamThumbnailAssetId",
+  "practiceExamActiveVariantId",
+  "practiceExamError",
+  "practiceExamVariants",
   "userSourceCount",
   "fullAudioStatus",
   "fullAudioProgress",
@@ -1575,6 +1589,14 @@ export function hydrateResearchArtifacts(
       const kmCount = primary.knowledgeMapVariants?.length || (primary.knowledgeMapActiveVariantId ? 1 : 0);
       if (kmCount > 0) patch.knowledgeMapCount = kmCount;
       if (primary.knowledgeMapNodeCount !== undefined) patch.knowledgeMapNodeCount = primary.knowledgeMapNodeCount;
+    }
+
+    if (primary && (primary.practiceExamStatus || (primary.practiceExamVariants && primary.practiceExamVariants.length > 0))) {
+      patch.practiceExamStatus = primary.practiceExamStatus || "completed";
+      if (primary.practiceExamProgress !== undefined) patch.practiceExamProgress = primary.practiceExamProgress;
+      const exCount = primary.practiceExamVariants?.length || (primary.practiceExamActiveVariantId ? 1 : 0);
+      if (exCount > 0) patch.practiceExamCount = exCount;
+      if (primary.practiceExamQuestionCount !== undefined) patch.practiceExamQuestionCount = primary.practiceExamQuestionCount;
     }
 
     const primaryUserSourceCount = primary?.userSources?.length ?? primary?.userSourceCount ?? 0;

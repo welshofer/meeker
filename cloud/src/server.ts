@@ -232,6 +232,15 @@ import {
   renderStoredKnowledgeMapSvg,
   startKnowledgeMapJob,
 } from "./services/knowledge-map-studio";
+import {
+  getPracticeExamVariant,
+  isPracticeExamJobInFlight,
+  loadPracticeExamPayload,
+  remediatePracticeExamWeakSpots,
+  renderStoredPracticeExamHtml,
+  startPracticeExamJob,
+  submitPracticeExamAttempt,
+} from "./services/practice-exam-studio";
 import { importCourseSyllabus } from "./services/syllabus-importer";
 import { listVisualThemeSummaries, normalizeVisualThemeId } from "./services/visual-themes";
 import {
@@ -641,6 +650,7 @@ app.get("/r/:token", shareReaderRateLimit, asyncHandler(async (req, res) => {
       includeExplainer: shareLink.includeExplainer,
       includeInfographic: shareLink.includeInfographic,
       includeKnowledgeMap: shareLink.includeKnowledgeMap,
+      includePracticeExam: shareLink.includePracticeExam,
       allowStudentSync: shareLink.allowStudentSync,
       brandKit: prefs?.brandKit,
       assetVersions: report.assets.map(a => `${a.id}:${a.createdAt || ""}`),
@@ -1124,6 +1134,55 @@ app.get("/r/:token/map", shareReaderRateLimit, asyncHandler(async (req, res) => 
   } catch (err: any) {
     console.warn("[share-reader] Knowledge map render failed:", err?.message || err);
     res.status(500).send("Could not render shared knowledge map.");
+  }
+}));
+
+app.get("/r/:token/exam", shareReaderRateLimit, asyncHandler(async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).send("Shared practice exam not found or link expired.");
+    return;
+  }
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || shareLink.includePracticeExam === false) {
+      res.status(404).send("This shared practice exam link has expired or been revoked.");
+      return;
+    }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    if (!report || report.status !== "completed") {
+      res.status(404).send("Shared practice exam is no longer available.");
+      return;
+    }
+    const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+      ? req.query.variantId.trim()
+      : undefined;
+    const nonce = crypto.randomBytes(16).toString("base64");
+    const rendered = await renderStoredPracticeExamHtml({
+      store,
+      userId: shareLink.userId,
+      report,
+      variantId,
+      kind: "interactive",
+      cspNonce: nonce,
+    });
+    if (!rendered) {
+      res.status(404).send("Practice exam is not available for this report.");
+      return;
+    }
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader(
+      "Content-Security-Policy",
+      `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+    );
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    res.status(200).send(rendered.html);
+  } catch (err: any) {
+    console.warn("[share-reader] Practice exam render failed:", err?.message || err);
+    res.status(500).send("Could not render shared practice exam.");
   }
 }));
 
@@ -2175,6 +2234,7 @@ const CreateShareLinkSchema = z.object({
   includeExplainer: z.boolean().optional(),
   includeInfographic: z.boolean().optional(),
   includeKnowledgeMap: z.boolean().optional(),
+  includePracticeExam: z.boolean().optional(),
   allowStudentSync: z.boolean().optional(),
   regenerate: z.boolean().optional(),
 });
@@ -2201,6 +2261,7 @@ api.post("/research/reports/:reportId/share", aiRateLimit, asyncHandler(async (r
       includeExplainer: data.includeExplainer,
       includeInfographic: data.includeInfographic,
       includeKnowledgeMap: data.includeKnowledgeMap,
+      includePracticeExam: data.includePracticeExam,
       allowStudentSync: data.allowStudentSync,
       regenerate: data.regenerate,
     });
@@ -4715,6 +4776,181 @@ api.get("/research/reports/:reportId/knowledge-map/thumbnail", asyncHandler(asyn
   });
 }));
 
+// ---- Timed Practice Exam & Auto-Graded Diagnostics Studio -----------------
+
+const PracticeExamJobSchema = z.object({
+  mode: z.enum(["quiz", "midterm", "final", "clinical_practical"]).optional(),
+  subject: z.enum(["auto", "math", "chemistry", "stem", "coding", "emergency_care", "film_media", "humanities"]).optional(),
+  questionCount: z.number().int().min(4).max(25).optional(),
+  timeLimitMinutes: z.number().int().min(5).max(180).optional(),
+  visualThemeId: z.string().max(64).optional(),
+  visualTheme: z.string().max(64).optional(),
+  style: z.string().max(40).optional(),
+  instructions: z.string().max(1_500).optional(),
+  force: z.boolean().optional(),
+  forceRegenerate: z.boolean().optional(),
+});
+
+const PracticeExamSubmitSchema = z.object({
+  elapsedSeconds: z.number().min(0).max(86_400),
+  answers: z.array(
+    z.object({
+      questionId: z.string().min(1).max(40),
+      selectedChoiceIndex: z.number().int().min(0).max(10).optional(),
+      textAnswer: z.string().max(8_000).optional(),
+      inkImageBase64: z.string().max(4_000_000).optional(),
+      flagged: z.boolean().optional(),
+      secondsSpent: z.number().min(0).max(86_400).optional(),
+    }),
+  ).max(50),
+});
+
+const PracticeExamRemediateSchema = z.object({
+  target: z.enum(["study_deck", "tutorial"]).default("study_deck"),
+});
+
+api.post("/research/reports/:reportId/practice-exam", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(PracticeExamJobSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const existing = await store.getWhitePaperReport(userId, reportId);
+    if (!existing) {
+      res.status(404).json({ error: "Research report not found" });
+      return;
+    }
+    const force = Boolean(data.force ?? data.forceRegenerate);
+    if (isPracticeExamJobInFlight(userId, reportId) && !force) {
+      res.status(202).json({ ok: true, report: existing, status: existing.practiceExamStatus || "queued" });
+      return;
+    }
+    const queuedReport = await startPracticeExamJob({
+      store,
+      userId,
+      reportId,
+      mode: data.mode,
+      subject: data.subject,
+      questionCount: data.questionCount,
+      timeLimitMinutes: data.timeLimitMinutes,
+      style: data.style ? normalizeReportStyle(data.style) : undefined,
+      visualTheme: data.visualThemeId || data.visualTheme,
+      instructions: data.instructions,
+    });
+    res.status(202).json({ ok: true, report: queuedReport, status: "queued" });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not start Practice Exam");
+    res.status(/not found/i.test(msg) ? 404 : 500).json({ error: msg });
+  }
+}));
+
+api.get("/research/reports/:reportId/practice-exam/spec", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const payload = await loadPracticeExamPayload({ store, userId, reportId, variantId });
+  if (!payload) {
+    res.status(404).json({ error: "Practice exam not found for this report" });
+    return;
+  }
+  res.setHeader("Cache-Control", "private, no-store");
+  res.status(200).json(payload);
+}));
+
+api.post("/research/reports/:reportId/practice-exam/:variantId/submit", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(PracticeExamSubmitSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = safeSeg(req.params.variantId, "ex");
+  try {
+    const graded = await submitPracticeExamAttempt({
+      store,
+      userId,
+      reportId,
+      variantId,
+      answers: data.answers,
+      elapsedSeconds: data.elapsedSeconds,
+    });
+    res.status(200).json({ ok: true, ...graded });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not grade Practice Exam");
+    res.status(/not found/i.test(msg) ? 404 : 500).json({ error: msg });
+  }
+}));
+
+api.post("/research/reports/:reportId/practice-exam/:variantId/remediate", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(PracticeExamRemediateSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = safeSeg(req.params.variantId, "ex");
+  try {
+    const outcome = await remediatePracticeExamWeakSpots({
+      store,
+      userId,
+      reportId,
+      variantId,
+      target: data.target,
+    });
+    res.status(202).json(outcome);
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not start remediation");
+    res.status(/not found/i.test(msg) ? 404 : 500).json({ error: msg });
+  }
+}));
+
+api.get("/research/reports/:reportId/practice-exam/packet", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) { res.status(404).json({ error: "Research report not found" }); return; }
+  const rendered = await renderStoredPracticeExamHtml({ store, userId, report, variantId, kind: "packet" });
+  if (!rendered) { res.status(404).json({ error: "Exam packet not available" }); return; }
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", "private, no-store");
+  res.status(200).send(rendered.html);
+}));
+
+api.get("/research/reports/:reportId/practice-exam/answer-key", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) { res.status(404).json({ error: "Research report not found" }); return; }
+  const rendered = await renderStoredPracticeExamHtml({ store, userId, report, variantId, kind: "answer_key" });
+  if (!rendered) { res.status(404).json({ error: "Exam answer key not available" }); return; }
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", "private, no-store");
+  res.status(200).send(rendered.html);
+}));
+
+api.get("/research/reports/:reportId/practice-exam/thumbnail", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) { res.status(404).json({ error: "Research report not found" }); return; }
+  const variant = getPracticeExamVariant(report, variantId);
+  if (!variant?.thumbnailAssetId) { res.status(404).json({ error: "Practice exam thumbnail not available" }); return; }
+  const descriptor = await store.openWhitePaperAssetStream(userId, reportId, variant.thumbnailAssetId);
+  if (!descriptor || !descriptor.byteSize) { res.status(404).json({ error: "Practice exam thumbnail not ready" }); return; }
+  await streamAssetDescriptor(req, res, descriptor, {
+    defaultMimeType: "image/svg+xml",
+    cacheControl: "private, max-age=604800, immutable",
+    disposition: "inline",
+  });
+}));
+
 api.get("/study-decks/due-summary", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   try {
@@ -4784,7 +5020,7 @@ const IngestSourceSchema = z.object({
   text: z.string().max(120_000).optional(),
   title: z.string().max(300).optional(),
   instructions: z.string().max(1_500).optional(),
-  autoLaunchArtifact: z.enum(["research", "whitepaper", "slides", "sheet", "infographic", "video", "parallax_story", "tutorial", "study_deck", "interactive_explainer", "knowledge_map", "audio"]).optional(),
+  autoLaunchArtifact: z.enum(["research", "whitepaper", "slides", "sheet", "infographic", "video", "parallax_story", "tutorial", "study_deck", "interactive_explainer", "knowledge_map", "practice_exam", "audio"]).optional(),
   visualThemeId: z.string().max(64).optional(),
   tutorialLearnerName: z.string().max(64).optional(),
   tutorialSubject: z.enum(["auto", "math", "chemistry", "stem", "coding", "emergency_care", "film_media", "humanities"]).optional(),

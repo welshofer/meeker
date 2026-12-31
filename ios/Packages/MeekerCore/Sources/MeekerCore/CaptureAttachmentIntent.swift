@@ -44,6 +44,7 @@ public struct CaptureAttachmentPlan: Equatable, Sendable {
         case .studyDeck: return .studyDeck
         case .interactiveExplainer: return .interactiveExplainer
         case .knowledgeMap: return .knowledgeMap
+        case .practiceExam: return .practiceExam
         case .audio, .googleDoc, .none: return nil
         }
     }
@@ -287,6 +288,10 @@ public enum CaptureAttachmentIntent {
             (
                 .knowledgeMap,
                 #"\b(?:knowledge\s+map|concept\s+map|prerequisite\s+(?:graph|map|tree)|dependency\s+graph|causal\s+(?:map|graph)|argument\s+map|mind\s*map)\b"#
+            ),
+            (
+                .practiceExam,
+                #"\b(?:practice\s+(?:exam|test)|mock\s+(?:exam|test)|timed\s+(?:exam|quiz|test)|midterm\s+(?:exam|practice)|final\s+exam\s+practice|diagnostic\s+(?:exam|test))\b"#
             ),
             (
                 .studyDeck,

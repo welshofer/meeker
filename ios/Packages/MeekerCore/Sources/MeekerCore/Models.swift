@@ -3093,6 +3093,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
     case studyDeck = "study_deck"
     case interactiveExplainer = "interactive_explainer"
     case knowledgeMap = "knowledge_map"
+    case practiceExam = "practice_exam"
     case video = "video"
     case parallaxStory = "parallax_story"
     case audio = "audio"
@@ -3110,6 +3111,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         case .studyDeck: return "Study Deck"
         case .interactiveExplainer: return "Interactive Explainer"
         case .knowledgeMap: return "Knowledge Map"
+        case .practiceExam: return "Practice Exam"
         case .video: return "Video"
         case .parallaxStory: return "2.5D Story"
         case .audio: return "Audio"
@@ -3127,6 +3129,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         case .studyDeck: return "Cards"
         case .interactiveExplainer: return "Explainer"
         case .knowledgeMap: return "Map"
+        case .practiceExam: return "Exam"
         case .video: return "Video"
         case .parallaxStory: return "2.5D Story"
         case .audio: return "Audio"
@@ -3144,6 +3147,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         case .studyDeck: return "rectangle.on.rectangle.angled"
         case .interactiveExplainer: return "slider.horizontal.below.square.and.square.filled"
         case .knowledgeMap: return "point.3.connected.trianglepath.dotted"
+        case .practiceExam: return "timer.square"
         case .video: return "play.rectangle.fill"
         case .parallaxStory: return "square.3.layers.3d.top.filled"
         case .audio: return "headphones"
@@ -3161,6 +3165,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         case .studyDeck: return "Spaced-repetition flashcards, cloze & active-recall quiz deck"
         case .interactiveExplainer: return "Live HTML model with sliders, switches & reactive SVG charts"
         case .knowledgeMap: return "Interactive concept graph, prerequisites & live mastery heatmap"
+        case .practiceExam: return "Timed mock exam with auto-graded diagnostics & printable packet"
         case .video: return "Narrated explainer, 2.5D parallax, or Veo cinematic MP4"
         case .parallaxStory: return "Interactive multi-plane 2.5D scroll story"
         case .audio: return "Audiobook, two-host podcast or immersive show"
@@ -3285,6 +3290,271 @@ public struct KnowledgeMapNodeMastery: Codable, Hashable, Sendable {
 public struct KnowledgeMapMasteryResponse: Codable, Hashable, Sendable {
     public var variantId: String
     public var mastery: [KnowledgeMapNodeMastery]
+}
+
+public enum PracticeExamMode: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case quiz
+    case midterm
+    case final
+    case clinicalPractical = "clinical_practical"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .quiz: return "Timed Quiz"
+        case .midterm: return "Midterm Exam"
+        case .final: return "Final Exam"
+        case .clinicalPractical: return "Clinical Practical"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .quiz: return "Quiz"
+        case .midterm: return "Midterm"
+        case .final: return "Final"
+        case .clinicalPractical: return "Practical"
+        }
+    }
+
+    public var defaultMinutes: Int {
+        switch self {
+        case .quiz: return 15
+        case .midterm: return 45
+        case .final: return 90
+        case .clinicalPractical: return 30
+        }
+    }
+
+    public var defaultQuestionCount: Int {
+        switch self {
+        case .quiz: return 8
+        case .midterm: return 12
+        case .final: return 18
+        case .clinicalPractical: return 10
+        }
+    }
+}
+
+public enum PracticeExamQuestionKind: String, Codable, Hashable, Sendable {
+    case mcq
+    case numericSymbolic = "numeric_symbolic"
+    case shortAnswer = "short_answer"
+    case freeResponseInk = "free_response_ink"
+    case clinicalVignette = "clinical_vignette"
+}
+
+public enum WhitePaperPracticeExamStatus: String, Codable, Sendable {
+    case queued
+    case authoring
+    case rendering
+    case completed
+    case failed
+
+    public var isActive: Bool {
+        switch self {
+        case .queued, .authoring, .rendering: return true
+        case .completed, .failed: return false
+        }
+    }
+}
+
+public struct PracticeExamVariant: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var title: String
+    public var subtitle: String?
+    public var mode: String
+    public var subject: String
+    public var style: String
+    public var visualThemeId: String
+    public var visualThemeName: String
+    public var questionCount: Int
+    public var timeLimitMinutes: Int
+    public var totalPoints: Int
+    public var passingPercent: Int
+    public var attemptCount: Int
+    public var lastScorePercent: Int?
+    public var bestScorePercent: Int?
+    public var specAssetId: String
+    public var packetAssetId: String
+    public var answerKeyAssetId: String
+    public var htmlAssetId: String
+    public var thumbnailAssetId: String?
+    public var attemptsAssetId: String?
+    public var createdAt: String
+    public var updatedAt: String
+
+    public var parsedMode: PracticeExamMode {
+        PracticeExamMode(rawValue: mode) ?? .midterm
+    }
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String? = nil,
+        mode: String = "midterm",
+        subject: String = "stem",
+        style: String = "academic",
+        visualThemeId: String = "editorial_magazine",
+        visualThemeName: String = "Editorial Magazine",
+        questionCount: Int = 12,
+        timeLimitMinutes: Int = 45,
+        totalPoints: Int = 120,
+        passingPercent: Int = 75,
+        attemptCount: Int = 0,
+        lastScorePercent: Int? = nil,
+        bestScorePercent: Int? = nil,
+        specAssetId: String = "",
+        packetAssetId: String = "",
+        answerKeyAssetId: String = "",
+        htmlAssetId: String = "",
+        thumbnailAssetId: String? = nil,
+        attemptsAssetId: String? = nil,
+        createdAt: String = DateFormatting.isoString(),
+        updatedAt: String = DateFormatting.isoString()
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.mode = mode
+        self.subject = subject
+        self.style = style
+        self.visualThemeId = visualThemeId
+        self.visualThemeName = visualThemeName
+        self.questionCount = questionCount
+        self.timeLimitMinutes = timeLimitMinutes
+        self.totalPoints = totalPoints
+        self.passingPercent = passingPercent
+        self.attemptCount = attemptCount
+        self.lastScorePercent = lastScorePercent
+        self.bestScorePercent = bestScorePercent
+        self.specAssetId = specAssetId
+        self.packetAssetId = packetAssetId
+        self.answerKeyAssetId = answerKeyAssetId
+        self.htmlAssetId = htmlAssetId
+        self.thumbnailAssetId = thumbnailAssetId
+        self.attemptsAssetId = attemptsAssetId
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct PracticeExamQuestion: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var number: Int
+    public var kind: PracticeExamQuestionKind
+    public var topic: String
+    public var points: Int
+    public var prompt: String
+    public var promptLatex: String?
+    public var choices: [String]?
+    public var correctChoiceIndex: Int?
+    public var expectedNumeric: Double?
+    public var tolerance: Double?
+    public var requiredSigFigs: Int?
+    public var unit: String?
+    public var rubricKeywords: [String]?
+    public var modelAnswer: String
+    public var explanation: String
+    public var commonTrap: String?
+    public var sourceRef: String?
+}
+
+public struct PracticeExamSpec: Codable, Hashable, Sendable {
+    public var title: String
+    public var subtitle: String
+    public var mode: String
+    public var subject: String
+    public var timeLimitMinutes: Int
+    public var totalPoints: Int
+    public var passingPercent: Int
+    public var instructions: String
+    public var questions: [PracticeExamQuestion]
+}
+
+public struct PracticeExamAttemptAnswer: Codable, Hashable, Sendable {
+    public var questionId: String
+    public var selectedChoiceIndex: Int?
+    public var textAnswer: String?
+    public var inkImageBase64: String?
+    public var flagged: Bool?
+    public var secondsSpent: Int?
+
+    public init(
+        questionId: String,
+        selectedChoiceIndex: Int? = nil,
+        textAnswer: String? = nil,
+        inkImageBase64: String? = nil,
+        flagged: Bool? = nil,
+        secondsSpent: Int? = nil
+    ) {
+        self.questionId = questionId
+        self.selectedChoiceIndex = selectedChoiceIndex
+        self.textAnswer = textAnswer
+        self.inkImageBase64 = inkImageBase64
+        self.flagged = flagged
+        self.secondsSpent = secondsSpent
+    }
+}
+
+public struct PracticeExamQuestionGrade: Codable, Hashable, Sendable, Identifiable {
+    public var id: String { questionId }
+    public var questionId: String
+    public var number: Int
+    public var topic: String
+    public var kind: String
+    public var pointsEarned: Int
+    public var pointsPossible: Int
+    public var correct: Bool
+    public var errorCategory: String?
+    public var feedback: String
+    public var modelAnswer: String
+    public var explanation: String
+}
+
+public struct PracticeExamTopicBreakdown: Codable, Hashable, Sendable, Identifiable {
+    public var id: String { topic }
+    public var topic: String
+    public var earned: Int
+    public var possible: Int
+    public var percent: Int
+}
+
+public struct PracticeExamAttemptResult: Codable, Hashable, Sendable, Identifiable {
+    public var id: String { attemptId }
+    public var attemptId: String
+    public var variantId: String
+    public var submittedAt: String
+    public var elapsedSeconds: Int
+    public var scorePoints: Int
+    public var totalPoints: Int
+    public var scorePercent: Int
+    public var passed: Bool
+    public var questionGrades: [PracticeExamQuestionGrade]
+    public var topicBreakdown: [PracticeExamTopicBreakdown]
+    public var errorBreakdown: [String: Int]
+    public var weakTopics: [String]
+    public var summaryFeedback: String
+}
+
+public struct PracticeExamPayloadResponse: Codable, Hashable, Sendable {
+    public var variant: PracticeExamVariant
+    public var spec: PracticeExamSpec
+    public var attempts: [PracticeExamAttemptResult]
+}
+
+public struct PracticeExamSubmitResponse: Codable, Hashable, Sendable {
+    public var ok: Bool
+    public var result: PracticeExamAttemptResult
+    public var variant: PracticeExamVariant
+    public var report: WhitePaperReport?
+}
+
+public struct PracticeExamRemediateResponse: Codable, Hashable, Sendable {
+    public var ok: Bool
+    public var target: String
+    public var weakTopics: [String]
 }
 
 public struct UnifiedArtifactDescriptor: Codable, Identifiable, Sendable, Hashable {
@@ -3653,6 +3923,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
     case studyDeck = "study_deck"
     case interactiveExplainer = "interactive_explainer"
     case knowledgeMap = "knowledge_map"
+    case practiceExam = "practice_exam"
 
     public var id: String { rawValue }
 
@@ -3669,6 +3940,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .studyDeck: return "Study Deck"
         case .interactiveExplainer: return "Interactive Explainer"
         case .knowledgeMap: return "Knowledge Map"
+        case .practiceExam: return "Practice Exam"
         }
     }
 
@@ -3685,6 +3957,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .studyDeck: return "Cards"
         case .interactiveExplainer: return "Explainer"
         case .knowledgeMap: return "Map"
+        case .practiceExam: return "Exam"
         }
     }
 
@@ -3701,6 +3974,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .studyDeck: return "rectangle.on.rectangle.angled"
         case .interactiveExplainer: return "slider.horizontal.below.square.and.square.filled"
         case .knowledgeMap: return "point.3.connected.trianglepath.dotted"
+        case .practiceExam: return "timer.square"
         }
     }
 }
@@ -4570,197 +4844,1057 @@ public struct VideoVariant: Codable, Hashable, Sendable, Identifiable {
 }
 
 public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
-    public var id: String
-    public var userId: String
-    public var actionItemId: String
-    public var query: String
-    public var title: String
-    public var subtitle: String?
-    public var abstract: String
-    public var keyMetrics: [WhitePaperMetric]?
-    public var markdown: String
-    public var sources: [GroundingSource]
-    public var userSources: [UserSourceAttachment]?
-    public var assets: [WhitePaperAsset]
-    public var style: ReportStyle
-    public var editorialVoice: EditorialVoice?
-    public var citationCoverage: Double?
-    public var qualityScore: Int?
-    public var engine: String
-    public var status: WhitePaperJobStatus
-    public var stageLabel: String
-    public var progressPercent: Int
-    public var wordCount: Int
-    public var estimatedReadMinutes: Int
-    public var googleDocId: String?
-    public var googleDocUrl: String?
-    public var googleDocThemeId: String?
-    public var googleDocVariants: [GoogleDocVariant]?
-    public var googleDriveFolderUrl: String?
-    public var exportedToDriveAt: String?
-    public var googleSlidesId: String?
-    public var googleSlidesUrl: String?
-    public var googleSlidesFolderUrl: String?
-    public var googleSlidesTitle: String?
-    public var googleSlidesStyle: ReportStyle?
-    public var googleSlidesThemeId: String?
-    public var googleSlidesMode: SlideDeckMode?
-    public var googleSlidesCount: Int?
-    public var googleSlidesVisualCount: Int?
-    public var googleSlidesQaFixes: Int?
-    public var googleSlidesStatus: WhitePaperSlidesStatus?
-    public var googleSlidesProgress: Int?
-    public var googleSlidesStage: String?
-    public var googleSlidesError: String?
-    public var slidesVariants: [SlidesVariant]?
-    public var narrativeArcName: String?
-    public var narrativeArcReasoning: String?
-    public var editorialScoreSummary: String?
-    public var exportedToSlidesAt: String?
-    public var googleSheetId: String?
-    public var googleSheetUrl: String?
-    public var googleSheetFolderUrl: String?
-    public var googleSheetTitle: String?
-    public var googleSheetTabCount: Int?
-    public var googleSheetRowCount: Int?
-    public var googleSheetStatus: WhitePaperSheetStatus?
-    public var googleSheetProgress: Int?
-    public var googleSheetStage: String?
-    public var googleSheetError: String?
-    public var exportedToSheetAt: String?
-    public var infographicStatus: WhitePaperInfographicStatus?
-    public var infographicProgress: Int?
-    public var infographicStage: String?
-    public var infographicOrientation: InfographicOrientation?
-    public var infographicStyle: ReportStyle?
-    public var infographicThemeId: String?
-    public var infographicAssetId: String?
-    public var infographicTitle: String?
-    public var infographicCaption: String?
-    public var infographicDriveUrl: String?
-    public var infographicError: String?
-    public var infographicVariants: [InfographicVariant]?
-    public var exportedInfographicAt: String?
-    public var videoStatus: WhitePaperVideoStatus?
-    public var videoProgress: Int?
-    public var videoStage: String?
-    public var videoMode: VideoProductionMode?
-    public var videoAspectRatio: VideoAspectRatio?
-    public var videoNarrationFormat: VideoNarrationFormat?
-    public var videoBurnCaptions: Bool?
-    public var videoStyle: ReportStyle?
-    public var videoThemeId: String?
-    public var videoAssetId: String?
-    public var videoThumbnailAssetId: String?
-    public var videoVttAssetId: String?
-    public var videoTitle: String?
-    public var videoDurationSeconds: Int?
-    public var videoByteSize: Int?
-    public var videoChapters: [VideoChapter]?
-    public var videoDriveUrl: String?
-    public var videoError: String?
-    public var videoVariants: [VideoVariant]?
-    public var exportedVideoAt: String?
-    public var parallaxStoryStatus: String?
-    public var parallaxStoryProgress: Int?
-    public var parallaxStoryStage: String?
-    public var parallaxStoryStyle: String?
-    public var parallaxStoryThemeId: String?
-    public var parallaxStoryTitle: String?
-    public var parallaxStorySceneCount: Int?
-    public var parallaxStoryLayerCount: Int?
-    public var parallaxStoryThumbnailAssetId: String?
-    public var parallaxStoryActiveVariantId: String?
-    public var parallaxStoryError: String?
-    public var parallaxStoryVariants: [ParallaxStoryVariant]?
-    public var exportedParallaxStoryAt: String?
-    public var tutorialStatus: String?
-    public var tutorialProgress: Int?
-    public var tutorialStage: String?
-    public var tutorialStyle: String?
-    public var tutorialThemeId: String?
-    public var tutorialTitle: String?
-    public var tutorialLearnerName: String?
-    public var tutorialSubject: String?
-    public var tutorialCoachingMode: String?
-    public var tutorialProblemCount: Int?
-    public var tutorialPageCount: Int?
-    public var tutorialPdfAssetId: String?
-    public var tutorialHtmlAssetId: String?
-    public var tutorialTexAssetId: String?
-    public var tutorialThumbnailAssetId: String?
-    public var tutorialDriveUrl: String?
-    public var tutorialActiveVariantId: String?
-    public var tutorialError: String?
-    public var tutorialVariants: [TutorialVariant]?
-    public var exportedTutorialAt: String?
-    public var studyDeckStatus: String?
-    public var studyDeckProgress: Int?
-    public var studyDeckStage: String?
-    public var studyDeckTitle: String?
-    public var studyDeckCardCount: Int?
-    public var studyDeckDueCount: Int?
-    public var studyDeckActiveVariantId: String?
-    public var studyDeckError: String?
-    public var studyDeckVariants: [StudyDeckVariant]?
-    public var explainerStatus: String?
-    public var explainerProgress: Int?
-    public var explainerStage: String?
-    public var explainerTitle: String?
-    public var explainerDomain: String?
-    public var explainerThemeId: String?
-    public var explainerControlCount: Int?
-    public var explainerVisualCount: Int?
-    public var explainerThumbnailAssetId: String?
-    public var explainerActiveVariantId: String?
-    public var explainerError: String?
-    public var explainerVariants: [InteractiveExplainerVariant]?
-    public var exportedExplainerAt: String?
-    public var knowledgeMapStatus: String?
-    public var knowledgeMapProgress: Int?
-    public var knowledgeMapStage: String?
-    public var knowledgeMapTitle: String?
-    public var knowledgeMapMode: String?
-    public var knowledgeMapThemeId: String?
-    public var knowledgeMapNodeCount: Int?
-    public var knowledgeMapEdgeCount: Int?
-    public var knowledgeMapThumbnailAssetId: String?
-    public var knowledgeMapActiveVariantId: String?
-    public var knowledgeMapError: String?
-    public var knowledgeMapVariants: [KnowledgeMapVariant]?
-    public var shareToken: String?
-    public var shareUrl: String?
-    public var shareExpiresAt: String?
-    public var shareAllowStudentSync: Bool?
-    public var fullAudioStatus: WhitePaperAudioStatus?
-    public var fullAudioProgress: Int?
-    public var fullAudioStage: String?
-    public var fullAudioAssetId: String?
-    public var fullAudioFileName: String?
-    public var fullAudioMimeType: String?
-    public var fullAudioDurationSeconds: Int?
-    public var fullAudioByteSize: Int?
-    public var fullAudioVoiceName: String?
-    public var fullAudioFormat: AudioProductionFormat?
-    public var fullAudioPodcastStyle: PodcastStyle?
-    public var fullAudioCohostVoiceName: String?
-    public var fullAudioImmersive: ImmersivePodcastSettings?
-    public var fullAudioError: String?
-    public var audioVariants: [AudioVariant]?
-    public var audioActiveVariantId: String?
-    public var originKind: String?
-    public var whitePaperVariants: [WhitePaperVariant]?
-    public var whitePaperActiveVariantId: String?
-    public var whitePaperVariantStatus: String?
-    public var whitePaperVariantProgress: Int?
-    public var whitePaperVariantStage: String?
-    public var whitePaperVariantError: String?
-    public var enrichStatus: String?
-    public var enrichStage: String?
-    public var enrichError: String?
-    public var error: String?
-    public var createdAt: String
-    public var updatedAt: String
+    private struct Fields: Codable, Hashable, Sendable {
+        var id: String
+        var userId: String
+        var actionItemId: String
+        var query: String
+        var title: String
+        var subtitle: String?
+        var abstract: String
+        var keyMetrics: [WhitePaperMetric]?
+        var markdown: String
+        var sources: [GroundingSource]
+        var userSources: [UserSourceAttachment]?
+        var assets: [WhitePaperAsset]
+        var style: ReportStyle
+        var editorialVoice: EditorialVoice?
+        var citationCoverage: Double?
+        var qualityScore: Int?
+        var engine: String
+        var status: WhitePaperJobStatus
+        var stageLabel: String
+        var progressPercent: Int
+        var wordCount: Int
+        var estimatedReadMinutes: Int
+        var googleDocId: String?
+        var googleDocUrl: String?
+        var googleDocThemeId: String?
+        var googleDocVariants: [GoogleDocVariant]?
+        var googleDriveFolderUrl: String?
+        var exportedToDriveAt: String?
+        var googleSlidesId: String?
+        var googleSlidesUrl: String?
+        var googleSlidesFolderUrl: String?
+        var googleSlidesTitle: String?
+        var googleSlidesStyle: ReportStyle?
+        var googleSlidesThemeId: String?
+        var googleSlidesMode: SlideDeckMode?
+        var googleSlidesCount: Int?
+        var googleSlidesVisualCount: Int?
+        var googleSlidesQaFixes: Int?
+        var googleSlidesStatus: WhitePaperSlidesStatus?
+        var googleSlidesProgress: Int?
+        var googleSlidesStage: String?
+        var googleSlidesError: String?
+        var slidesVariants: [SlidesVariant]?
+        var narrativeArcName: String?
+        var narrativeArcReasoning: String?
+        var editorialScoreSummary: String?
+        var exportedToSlidesAt: String?
+        var googleSheetId: String?
+        var googleSheetUrl: String?
+        var googleSheetFolderUrl: String?
+        var googleSheetTitle: String?
+        var googleSheetTabCount: Int?
+        var googleSheetRowCount: Int?
+        var googleSheetStatus: WhitePaperSheetStatus?
+        var googleSheetProgress: Int?
+        var googleSheetStage: String?
+        var googleSheetError: String?
+        var exportedToSheetAt: String?
+        var infographicStatus: WhitePaperInfographicStatus?
+        var infographicProgress: Int?
+        var infographicStage: String?
+        var infographicOrientation: InfographicOrientation?
+        var infographicStyle: ReportStyle?
+        var infographicThemeId: String?
+        var infographicAssetId: String?
+        var infographicTitle: String?
+        var infographicCaption: String?
+        var infographicDriveUrl: String?
+        var infographicError: String?
+        var infographicVariants: [InfographicVariant]?
+        var exportedInfographicAt: String?
+        var videoStatus: WhitePaperVideoStatus?
+        var videoProgress: Int?
+        var videoStage: String?
+        var videoMode: VideoProductionMode?
+        var videoAspectRatio: VideoAspectRatio?
+        var videoNarrationFormat: VideoNarrationFormat?
+        var videoBurnCaptions: Bool?
+        var videoStyle: ReportStyle?
+        var videoThemeId: String?
+        var videoAssetId: String?
+        var videoThumbnailAssetId: String?
+        var videoVttAssetId: String?
+        var videoTitle: String?
+        var videoDurationSeconds: Int?
+        var videoByteSize: Int?
+        var videoChapters: [VideoChapter]?
+        var videoDriveUrl: String?
+        var videoError: String?
+        var videoVariants: [VideoVariant]?
+        var exportedVideoAt: String?
+        var parallaxStoryStatus: String?
+        var parallaxStoryProgress: Int?
+        var parallaxStoryStage: String?
+        var parallaxStoryStyle: String?
+        var parallaxStoryThemeId: String?
+        var parallaxStoryTitle: String?
+        var parallaxStorySceneCount: Int?
+        var parallaxStoryLayerCount: Int?
+        var parallaxStoryThumbnailAssetId: String?
+        var parallaxStoryActiveVariantId: String?
+        var parallaxStoryError: String?
+        var parallaxStoryVariants: [ParallaxStoryVariant]?
+        var exportedParallaxStoryAt: String?
+        var tutorialStatus: String?
+        var tutorialProgress: Int?
+        var tutorialStage: String?
+        var tutorialStyle: String?
+        var tutorialThemeId: String?
+        var tutorialTitle: String?
+        var tutorialLearnerName: String?
+        var tutorialSubject: String?
+        var tutorialCoachingMode: String?
+        var tutorialProblemCount: Int?
+        var tutorialPageCount: Int?
+        var tutorialPdfAssetId: String?
+        var tutorialHtmlAssetId: String?
+        var tutorialTexAssetId: String?
+        var tutorialThumbnailAssetId: String?
+        var tutorialDriveUrl: String?
+        var tutorialActiveVariantId: String?
+        var tutorialError: String?
+        var tutorialVariants: [TutorialVariant]?
+        var exportedTutorialAt: String?
+        var studyDeckStatus: String?
+        var studyDeckProgress: Int?
+        var studyDeckStage: String?
+        var studyDeckTitle: String?
+        var studyDeckCardCount: Int?
+        var studyDeckDueCount: Int?
+        var studyDeckActiveVariantId: String?
+        var studyDeckError: String?
+        var studyDeckVariants: [StudyDeckVariant]?
+        var explainerStatus: String?
+        var explainerProgress: Int?
+        var explainerStage: String?
+        var explainerTitle: String?
+        var explainerDomain: String?
+        var explainerThemeId: String?
+        var explainerControlCount: Int?
+        var explainerVisualCount: Int?
+        var explainerThumbnailAssetId: String?
+        var explainerActiveVariantId: String?
+        var explainerError: String?
+        var explainerVariants: [InteractiveExplainerVariant]?
+        var exportedExplainerAt: String?
+        var knowledgeMapStatus: String?
+        var knowledgeMapProgress: Int?
+        var knowledgeMapStage: String?
+        var knowledgeMapTitle: String?
+        var knowledgeMapMode: String?
+        var knowledgeMapThemeId: String?
+        var knowledgeMapNodeCount: Int?
+        var knowledgeMapEdgeCount: Int?
+        var knowledgeMapThumbnailAssetId: String?
+        var knowledgeMapActiveVariantId: String?
+        var knowledgeMapError: String?
+        var knowledgeMapVariants: [KnowledgeMapVariant]?
+        var practiceExamStatus: String?
+        var practiceExamProgress: Int?
+        var practiceExamStage: String?
+        var practiceExamTitle: String?
+        var practiceExamMode: String?
+        var practiceExamThemeId: String?
+        var practiceExamQuestionCount: Int?
+        var practiceExamLastScorePercent: Int?
+        var practiceExamThumbnailAssetId: String?
+        var practiceExamActiveVariantId: String?
+        var practiceExamError: String?
+        var practiceExamVariants: [PracticeExamVariant]?
+        var shareToken: String?
+        var shareUrl: String?
+        var shareExpiresAt: String?
+        var shareAllowStudentSync: Bool?
+        var fullAudioStatus: WhitePaperAudioStatus?
+        var fullAudioProgress: Int?
+        var fullAudioStage: String?
+        var fullAudioAssetId: String?
+        var fullAudioFileName: String?
+        var fullAudioMimeType: String?
+        var fullAudioDurationSeconds: Int?
+        var fullAudioByteSize: Int?
+        var fullAudioVoiceName: String?
+        var fullAudioFormat: AudioProductionFormat?
+        var fullAudioPodcastStyle: PodcastStyle?
+        var fullAudioCohostVoiceName: String?
+        var fullAudioImmersive: ImmersivePodcastSettings?
+        var fullAudioError: String?
+        var audioVariants: [AudioVariant]?
+        var audioActiveVariantId: String?
+        var originKind: String?
+        var whitePaperVariants: [WhitePaperVariant]?
+        var whitePaperActiveVariantId: String?
+        var whitePaperVariantStatus: String?
+        var whitePaperVariantProgress: Int?
+        var whitePaperVariantStage: String?
+        var whitePaperVariantError: String?
+        var enrichStatus: String?
+        var enrichStage: String?
+        var enrichError: String?
+        var error: String?
+        var createdAt: String
+        var updatedAt: String
+    }
+
+    private final class Box: @unchecked Sendable {
+        var value: Fields
+        init(_ value: Fields) { self.value = value }
+    }
+
+    private var _box: Box
+
+    private var _fields: Fields {
+        _read { yield _box.value }
+        _modify {
+            if !isKnownUniquelyReferenced(&_box) {
+                _box = Box(_box.value)
+            }
+            yield &_box.value
+        }
+    }
+
+    public static func == (lhs: WhitePaperReport, rhs: WhitePaperReport) -> Bool {
+        lhs._box === rhs._box || lhs._box.value == rhs._box.value
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        _box.value.hash(into: &hasher)
+    }
+
+    public init(from decoder: Decoder) throws {
+        self._box = Box(try Fields(from: decoder))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        try _box.value.encode(to: encoder)
+    }
+
+    public var id: String {
+        get { _box.value.id }
+        set { _fields.id = newValue }
+    }
+    public var userId: String {
+        get { _box.value.userId }
+        set { _fields.userId = newValue }
+    }
+    public var actionItemId: String {
+        get { _box.value.actionItemId }
+        set { _fields.actionItemId = newValue }
+    }
+    public var query: String {
+        get { _box.value.query }
+        set { _fields.query = newValue }
+    }
+    public var title: String {
+        get { _box.value.title }
+        set { _fields.title = newValue }
+    }
+    public var subtitle: String? {
+        get { _box.value.subtitle }
+        set { _fields.subtitle = newValue }
+    }
+    public var abstract: String {
+        get { _box.value.abstract }
+        set { _fields.abstract = newValue }
+    }
+    public var keyMetrics: [WhitePaperMetric]? {
+        get { _box.value.keyMetrics }
+        set { _fields.keyMetrics = newValue }
+    }
+    public var markdown: String {
+        get { _box.value.markdown }
+        set { _fields.markdown = newValue }
+    }
+    public var sources: [GroundingSource] {
+        get { _box.value.sources }
+        set { _fields.sources = newValue }
+    }
+    public var userSources: [UserSourceAttachment]? {
+        get { _box.value.userSources }
+        set { _fields.userSources = newValue }
+    }
+    public var assets: [WhitePaperAsset] {
+        get { _box.value.assets }
+        set { _fields.assets = newValue }
+    }
+    public var style: ReportStyle {
+        get { _box.value.style }
+        set { _fields.style = newValue }
+    }
+    public var editorialVoice: EditorialVoice? {
+        get { _box.value.editorialVoice }
+        set { _fields.editorialVoice = newValue }
+    }
+    public var citationCoverage: Double? {
+        get { _box.value.citationCoverage }
+        set { _fields.citationCoverage = newValue }
+    }
+    public var qualityScore: Int? {
+        get { _box.value.qualityScore }
+        set { _fields.qualityScore = newValue }
+    }
+    public var engine: String {
+        get { _box.value.engine }
+        set { _fields.engine = newValue }
+    }
+    public var status: WhitePaperJobStatus {
+        get { _box.value.status }
+        set { _fields.status = newValue }
+    }
+    public var stageLabel: String {
+        get { _box.value.stageLabel }
+        set { _fields.stageLabel = newValue }
+    }
+    public var progressPercent: Int {
+        get { _box.value.progressPercent }
+        set { _fields.progressPercent = newValue }
+    }
+    public var wordCount: Int {
+        get { _box.value.wordCount }
+        set { _fields.wordCount = newValue }
+    }
+    public var estimatedReadMinutes: Int {
+        get { _box.value.estimatedReadMinutes }
+        set { _fields.estimatedReadMinutes = newValue }
+    }
+    public var googleDocId: String? {
+        get { _box.value.googleDocId }
+        set { _fields.googleDocId = newValue }
+    }
+    public var googleDocUrl: String? {
+        get { _box.value.googleDocUrl }
+        set { _fields.googleDocUrl = newValue }
+    }
+    public var googleDocThemeId: String? {
+        get { _box.value.googleDocThemeId }
+        set { _fields.googleDocThemeId = newValue }
+    }
+    public var googleDocVariants: [GoogleDocVariant]? {
+        get { _box.value.googleDocVariants }
+        set { _fields.googleDocVariants = newValue }
+    }
+    public var googleDriveFolderUrl: String? {
+        get { _box.value.googleDriveFolderUrl }
+        set { _fields.googleDriveFolderUrl = newValue }
+    }
+    public var exportedToDriveAt: String? {
+        get { _box.value.exportedToDriveAt }
+        set { _fields.exportedToDriveAt = newValue }
+    }
+    public var googleSlidesId: String? {
+        get { _box.value.googleSlidesId }
+        set { _fields.googleSlidesId = newValue }
+    }
+    public var googleSlidesUrl: String? {
+        get { _box.value.googleSlidesUrl }
+        set { _fields.googleSlidesUrl = newValue }
+    }
+    public var googleSlidesFolderUrl: String? {
+        get { _box.value.googleSlidesFolderUrl }
+        set { _fields.googleSlidesFolderUrl = newValue }
+    }
+    public var googleSlidesTitle: String? {
+        get { _box.value.googleSlidesTitle }
+        set { _fields.googleSlidesTitle = newValue }
+    }
+    public var googleSlidesStyle: ReportStyle? {
+        get { _box.value.googleSlidesStyle }
+        set { _fields.googleSlidesStyle = newValue }
+    }
+    public var googleSlidesThemeId: String? {
+        get { _box.value.googleSlidesThemeId }
+        set { _fields.googleSlidesThemeId = newValue }
+    }
+    public var googleSlidesMode: SlideDeckMode? {
+        get { _box.value.googleSlidesMode }
+        set { _fields.googleSlidesMode = newValue }
+    }
+    public var googleSlidesCount: Int? {
+        get { _box.value.googleSlidesCount }
+        set { _fields.googleSlidesCount = newValue }
+    }
+    public var googleSlidesVisualCount: Int? {
+        get { _box.value.googleSlidesVisualCount }
+        set { _fields.googleSlidesVisualCount = newValue }
+    }
+    public var googleSlidesQaFixes: Int? {
+        get { _box.value.googleSlidesQaFixes }
+        set { _fields.googleSlidesQaFixes = newValue }
+    }
+    public var googleSlidesStatus: WhitePaperSlidesStatus? {
+        get { _box.value.googleSlidesStatus }
+        set { _fields.googleSlidesStatus = newValue }
+    }
+    public var googleSlidesProgress: Int? {
+        get { _box.value.googleSlidesProgress }
+        set { _fields.googleSlidesProgress = newValue }
+    }
+    public var googleSlidesStage: String? {
+        get { _box.value.googleSlidesStage }
+        set { _fields.googleSlidesStage = newValue }
+    }
+    public var googleSlidesError: String? {
+        get { _box.value.googleSlidesError }
+        set { _fields.googleSlidesError = newValue }
+    }
+    public var slidesVariants: [SlidesVariant]? {
+        get { _box.value.slidesVariants }
+        set { _fields.slidesVariants = newValue }
+    }
+    public var narrativeArcName: String? {
+        get { _box.value.narrativeArcName }
+        set { _fields.narrativeArcName = newValue }
+    }
+    public var narrativeArcReasoning: String? {
+        get { _box.value.narrativeArcReasoning }
+        set { _fields.narrativeArcReasoning = newValue }
+    }
+    public var editorialScoreSummary: String? {
+        get { _box.value.editorialScoreSummary }
+        set { _fields.editorialScoreSummary = newValue }
+    }
+    public var exportedToSlidesAt: String? {
+        get { _box.value.exportedToSlidesAt }
+        set { _fields.exportedToSlidesAt = newValue }
+    }
+    public var googleSheetId: String? {
+        get { _box.value.googleSheetId }
+        set { _fields.googleSheetId = newValue }
+    }
+    public var googleSheetUrl: String? {
+        get { _box.value.googleSheetUrl }
+        set { _fields.googleSheetUrl = newValue }
+    }
+    public var googleSheetFolderUrl: String? {
+        get { _box.value.googleSheetFolderUrl }
+        set { _fields.googleSheetFolderUrl = newValue }
+    }
+    public var googleSheetTitle: String? {
+        get { _box.value.googleSheetTitle }
+        set { _fields.googleSheetTitle = newValue }
+    }
+    public var googleSheetTabCount: Int? {
+        get { _box.value.googleSheetTabCount }
+        set { _fields.googleSheetTabCount = newValue }
+    }
+    public var googleSheetRowCount: Int? {
+        get { _box.value.googleSheetRowCount }
+        set { _fields.googleSheetRowCount = newValue }
+    }
+    public var googleSheetStatus: WhitePaperSheetStatus? {
+        get { _box.value.googleSheetStatus }
+        set { _fields.googleSheetStatus = newValue }
+    }
+    public var googleSheetProgress: Int? {
+        get { _box.value.googleSheetProgress }
+        set { _fields.googleSheetProgress = newValue }
+    }
+    public var googleSheetStage: String? {
+        get { _box.value.googleSheetStage }
+        set { _fields.googleSheetStage = newValue }
+    }
+    public var googleSheetError: String? {
+        get { _box.value.googleSheetError }
+        set { _fields.googleSheetError = newValue }
+    }
+    public var exportedToSheetAt: String? {
+        get { _box.value.exportedToSheetAt }
+        set { _fields.exportedToSheetAt = newValue }
+    }
+    public var infographicStatus: WhitePaperInfographicStatus? {
+        get { _box.value.infographicStatus }
+        set { _fields.infographicStatus = newValue }
+    }
+    public var infographicProgress: Int? {
+        get { _box.value.infographicProgress }
+        set { _fields.infographicProgress = newValue }
+    }
+    public var infographicStage: String? {
+        get { _box.value.infographicStage }
+        set { _fields.infographicStage = newValue }
+    }
+    public var infographicOrientation: InfographicOrientation? {
+        get { _box.value.infographicOrientation }
+        set { _fields.infographicOrientation = newValue }
+    }
+    public var infographicStyle: ReportStyle? {
+        get { _box.value.infographicStyle }
+        set { _fields.infographicStyle = newValue }
+    }
+    public var infographicThemeId: String? {
+        get { _box.value.infographicThemeId }
+        set { _fields.infographicThemeId = newValue }
+    }
+    public var infographicAssetId: String? {
+        get { _box.value.infographicAssetId }
+        set { _fields.infographicAssetId = newValue }
+    }
+    public var infographicTitle: String? {
+        get { _box.value.infographicTitle }
+        set { _fields.infographicTitle = newValue }
+    }
+    public var infographicCaption: String? {
+        get { _box.value.infographicCaption }
+        set { _fields.infographicCaption = newValue }
+    }
+    public var infographicDriveUrl: String? {
+        get { _box.value.infographicDriveUrl }
+        set { _fields.infographicDriveUrl = newValue }
+    }
+    public var infographicError: String? {
+        get { _box.value.infographicError }
+        set { _fields.infographicError = newValue }
+    }
+    public var infographicVariants: [InfographicVariant]? {
+        get { _box.value.infographicVariants }
+        set { _fields.infographicVariants = newValue }
+    }
+    public var exportedInfographicAt: String? {
+        get { _box.value.exportedInfographicAt }
+        set { _fields.exportedInfographicAt = newValue }
+    }
+    public var videoStatus: WhitePaperVideoStatus? {
+        get { _box.value.videoStatus }
+        set { _fields.videoStatus = newValue }
+    }
+    public var videoProgress: Int? {
+        get { _box.value.videoProgress }
+        set { _fields.videoProgress = newValue }
+    }
+    public var videoStage: String? {
+        get { _box.value.videoStage }
+        set { _fields.videoStage = newValue }
+    }
+    public var videoMode: VideoProductionMode? {
+        get { _box.value.videoMode }
+        set { _fields.videoMode = newValue }
+    }
+    public var videoAspectRatio: VideoAspectRatio? {
+        get { _box.value.videoAspectRatio }
+        set { _fields.videoAspectRatio = newValue }
+    }
+    public var videoNarrationFormat: VideoNarrationFormat? {
+        get { _box.value.videoNarrationFormat }
+        set { _fields.videoNarrationFormat = newValue }
+    }
+    public var videoBurnCaptions: Bool? {
+        get { _box.value.videoBurnCaptions }
+        set { _fields.videoBurnCaptions = newValue }
+    }
+    public var videoStyle: ReportStyle? {
+        get { _box.value.videoStyle }
+        set { _fields.videoStyle = newValue }
+    }
+    public var videoThemeId: String? {
+        get { _box.value.videoThemeId }
+        set { _fields.videoThemeId = newValue }
+    }
+    public var videoAssetId: String? {
+        get { _box.value.videoAssetId }
+        set { _fields.videoAssetId = newValue }
+    }
+    public var videoThumbnailAssetId: String? {
+        get { _box.value.videoThumbnailAssetId }
+        set { _fields.videoThumbnailAssetId = newValue }
+    }
+    public var videoVttAssetId: String? {
+        get { _box.value.videoVttAssetId }
+        set { _fields.videoVttAssetId = newValue }
+    }
+    public var videoTitle: String? {
+        get { _box.value.videoTitle }
+        set { _fields.videoTitle = newValue }
+    }
+    public var videoDurationSeconds: Int? {
+        get { _box.value.videoDurationSeconds }
+        set { _fields.videoDurationSeconds = newValue }
+    }
+    public var videoByteSize: Int? {
+        get { _box.value.videoByteSize }
+        set { _fields.videoByteSize = newValue }
+    }
+    public var videoChapters: [VideoChapter]? {
+        get { _box.value.videoChapters }
+        set { _fields.videoChapters = newValue }
+    }
+    public var videoDriveUrl: String? {
+        get { _box.value.videoDriveUrl }
+        set { _fields.videoDriveUrl = newValue }
+    }
+    public var videoError: String? {
+        get { _box.value.videoError }
+        set { _fields.videoError = newValue }
+    }
+    public var videoVariants: [VideoVariant]? {
+        get { _box.value.videoVariants }
+        set { _fields.videoVariants = newValue }
+    }
+    public var exportedVideoAt: String? {
+        get { _box.value.exportedVideoAt }
+        set { _fields.exportedVideoAt = newValue }
+    }
+    public var parallaxStoryStatus: String? {
+        get { _box.value.parallaxStoryStatus }
+        set { _fields.parallaxStoryStatus = newValue }
+    }
+    public var parallaxStoryProgress: Int? {
+        get { _box.value.parallaxStoryProgress }
+        set { _fields.parallaxStoryProgress = newValue }
+    }
+    public var parallaxStoryStage: String? {
+        get { _box.value.parallaxStoryStage }
+        set { _fields.parallaxStoryStage = newValue }
+    }
+    public var parallaxStoryStyle: String? {
+        get { _box.value.parallaxStoryStyle }
+        set { _fields.parallaxStoryStyle = newValue }
+    }
+    public var parallaxStoryThemeId: String? {
+        get { _box.value.parallaxStoryThemeId }
+        set { _fields.parallaxStoryThemeId = newValue }
+    }
+    public var parallaxStoryTitle: String? {
+        get { _box.value.parallaxStoryTitle }
+        set { _fields.parallaxStoryTitle = newValue }
+    }
+    public var parallaxStorySceneCount: Int? {
+        get { _box.value.parallaxStorySceneCount }
+        set { _fields.parallaxStorySceneCount = newValue }
+    }
+    public var parallaxStoryLayerCount: Int? {
+        get { _box.value.parallaxStoryLayerCount }
+        set { _fields.parallaxStoryLayerCount = newValue }
+    }
+    public var parallaxStoryThumbnailAssetId: String? {
+        get { _box.value.parallaxStoryThumbnailAssetId }
+        set { _fields.parallaxStoryThumbnailAssetId = newValue }
+    }
+    public var parallaxStoryActiveVariantId: String? {
+        get { _box.value.parallaxStoryActiveVariantId }
+        set { _fields.parallaxStoryActiveVariantId = newValue }
+    }
+    public var parallaxStoryError: String? {
+        get { _box.value.parallaxStoryError }
+        set { _fields.parallaxStoryError = newValue }
+    }
+    public var parallaxStoryVariants: [ParallaxStoryVariant]? {
+        get { _box.value.parallaxStoryVariants }
+        set { _fields.parallaxStoryVariants = newValue }
+    }
+    public var exportedParallaxStoryAt: String? {
+        get { _box.value.exportedParallaxStoryAt }
+        set { _fields.exportedParallaxStoryAt = newValue }
+    }
+    public var tutorialStatus: String? {
+        get { _box.value.tutorialStatus }
+        set { _fields.tutorialStatus = newValue }
+    }
+    public var tutorialProgress: Int? {
+        get { _box.value.tutorialProgress }
+        set { _fields.tutorialProgress = newValue }
+    }
+    public var tutorialStage: String? {
+        get { _box.value.tutorialStage }
+        set { _fields.tutorialStage = newValue }
+    }
+    public var tutorialStyle: String? {
+        get { _box.value.tutorialStyle }
+        set { _fields.tutorialStyle = newValue }
+    }
+    public var tutorialThemeId: String? {
+        get { _box.value.tutorialThemeId }
+        set { _fields.tutorialThemeId = newValue }
+    }
+    public var tutorialTitle: String? {
+        get { _box.value.tutorialTitle }
+        set { _fields.tutorialTitle = newValue }
+    }
+    public var tutorialLearnerName: String? {
+        get { _box.value.tutorialLearnerName }
+        set { _fields.tutorialLearnerName = newValue }
+    }
+    public var tutorialSubject: String? {
+        get { _box.value.tutorialSubject }
+        set { _fields.tutorialSubject = newValue }
+    }
+    public var tutorialCoachingMode: String? {
+        get { _box.value.tutorialCoachingMode }
+        set { _fields.tutorialCoachingMode = newValue }
+    }
+    public var tutorialProblemCount: Int? {
+        get { _box.value.tutorialProblemCount }
+        set { _fields.tutorialProblemCount = newValue }
+    }
+    public var tutorialPageCount: Int? {
+        get { _box.value.tutorialPageCount }
+        set { _fields.tutorialPageCount = newValue }
+    }
+    public var tutorialPdfAssetId: String? {
+        get { _box.value.tutorialPdfAssetId }
+        set { _fields.tutorialPdfAssetId = newValue }
+    }
+    public var tutorialHtmlAssetId: String? {
+        get { _box.value.tutorialHtmlAssetId }
+        set { _fields.tutorialHtmlAssetId = newValue }
+    }
+    public var tutorialTexAssetId: String? {
+        get { _box.value.tutorialTexAssetId }
+        set { _fields.tutorialTexAssetId = newValue }
+    }
+    public var tutorialThumbnailAssetId: String? {
+        get { _box.value.tutorialThumbnailAssetId }
+        set { _fields.tutorialThumbnailAssetId = newValue }
+    }
+    public var tutorialDriveUrl: String? {
+        get { _box.value.tutorialDriveUrl }
+        set { _fields.tutorialDriveUrl = newValue }
+    }
+    public var tutorialActiveVariantId: String? {
+        get { _box.value.tutorialActiveVariantId }
+        set { _fields.tutorialActiveVariantId = newValue }
+    }
+    public var tutorialError: String? {
+        get { _box.value.tutorialError }
+        set { _fields.tutorialError = newValue }
+    }
+    public var tutorialVariants: [TutorialVariant]? {
+        get { _box.value.tutorialVariants }
+        set { _fields.tutorialVariants = newValue }
+    }
+    public var exportedTutorialAt: String? {
+        get { _box.value.exportedTutorialAt }
+        set { _fields.exportedTutorialAt = newValue }
+    }
+    public var studyDeckStatus: String? {
+        get { _box.value.studyDeckStatus }
+        set { _fields.studyDeckStatus = newValue }
+    }
+    public var studyDeckProgress: Int? {
+        get { _box.value.studyDeckProgress }
+        set { _fields.studyDeckProgress = newValue }
+    }
+    public var studyDeckStage: String? {
+        get { _box.value.studyDeckStage }
+        set { _fields.studyDeckStage = newValue }
+    }
+    public var studyDeckTitle: String? {
+        get { _box.value.studyDeckTitle }
+        set { _fields.studyDeckTitle = newValue }
+    }
+    public var studyDeckCardCount: Int? {
+        get { _box.value.studyDeckCardCount }
+        set { _fields.studyDeckCardCount = newValue }
+    }
+    public var studyDeckDueCount: Int? {
+        get { _box.value.studyDeckDueCount }
+        set { _fields.studyDeckDueCount = newValue }
+    }
+    public var studyDeckActiveVariantId: String? {
+        get { _box.value.studyDeckActiveVariantId }
+        set { _fields.studyDeckActiveVariantId = newValue }
+    }
+    public var studyDeckError: String? {
+        get { _box.value.studyDeckError }
+        set { _fields.studyDeckError = newValue }
+    }
+    public var studyDeckVariants: [StudyDeckVariant]? {
+        get { _box.value.studyDeckVariants }
+        set { _fields.studyDeckVariants = newValue }
+    }
+    public var explainerStatus: String? {
+        get { _box.value.explainerStatus }
+        set { _fields.explainerStatus = newValue }
+    }
+    public var explainerProgress: Int? {
+        get { _box.value.explainerProgress }
+        set { _fields.explainerProgress = newValue }
+    }
+    public var explainerStage: String? {
+        get { _box.value.explainerStage }
+        set { _fields.explainerStage = newValue }
+    }
+    public var explainerTitle: String? {
+        get { _box.value.explainerTitle }
+        set { _fields.explainerTitle = newValue }
+    }
+    public var explainerDomain: String? {
+        get { _box.value.explainerDomain }
+        set { _fields.explainerDomain = newValue }
+    }
+    public var explainerThemeId: String? {
+        get { _box.value.explainerThemeId }
+        set { _fields.explainerThemeId = newValue }
+    }
+    public var explainerControlCount: Int? {
+        get { _box.value.explainerControlCount }
+        set { _fields.explainerControlCount = newValue }
+    }
+    public var explainerVisualCount: Int? {
+        get { _box.value.explainerVisualCount }
+        set { _fields.explainerVisualCount = newValue }
+    }
+    public var explainerThumbnailAssetId: String? {
+        get { _box.value.explainerThumbnailAssetId }
+        set { _fields.explainerThumbnailAssetId = newValue }
+    }
+    public var explainerActiveVariantId: String? {
+        get { _box.value.explainerActiveVariantId }
+        set { _fields.explainerActiveVariantId = newValue }
+    }
+    public var explainerError: String? {
+        get { _box.value.explainerError }
+        set { _fields.explainerError = newValue }
+    }
+    public var explainerVariants: [InteractiveExplainerVariant]? {
+        get { _box.value.explainerVariants }
+        set { _fields.explainerVariants = newValue }
+    }
+    public var exportedExplainerAt: String? {
+        get { _box.value.exportedExplainerAt }
+        set { _fields.exportedExplainerAt = newValue }
+    }
+    public var knowledgeMapStatus: String? {
+        get { _box.value.knowledgeMapStatus }
+        set { _fields.knowledgeMapStatus = newValue }
+    }
+    public var knowledgeMapProgress: Int? {
+        get { _box.value.knowledgeMapProgress }
+        set { _fields.knowledgeMapProgress = newValue }
+    }
+    public var knowledgeMapStage: String? {
+        get { _box.value.knowledgeMapStage }
+        set { _fields.knowledgeMapStage = newValue }
+    }
+    public var knowledgeMapTitle: String? {
+        get { _box.value.knowledgeMapTitle }
+        set { _fields.knowledgeMapTitle = newValue }
+    }
+    public var knowledgeMapMode: String? {
+        get { _box.value.knowledgeMapMode }
+        set { _fields.knowledgeMapMode = newValue }
+    }
+    public var knowledgeMapThemeId: String? {
+        get { _box.value.knowledgeMapThemeId }
+        set { _fields.knowledgeMapThemeId = newValue }
+    }
+    public var knowledgeMapNodeCount: Int? {
+        get { _box.value.knowledgeMapNodeCount }
+        set { _fields.knowledgeMapNodeCount = newValue }
+    }
+    public var knowledgeMapEdgeCount: Int? {
+        get { _box.value.knowledgeMapEdgeCount }
+        set { _fields.knowledgeMapEdgeCount = newValue }
+    }
+    public var knowledgeMapThumbnailAssetId: String? {
+        get { _box.value.knowledgeMapThumbnailAssetId }
+        set { _fields.knowledgeMapThumbnailAssetId = newValue }
+    }
+    public var knowledgeMapActiveVariantId: String? {
+        get { _box.value.knowledgeMapActiveVariantId }
+        set { _fields.knowledgeMapActiveVariantId = newValue }
+    }
+    public var knowledgeMapError: String? {
+        get { _box.value.knowledgeMapError }
+        set { _fields.knowledgeMapError = newValue }
+    }
+    public var knowledgeMapVariants: [KnowledgeMapVariant]? {
+        get { _box.value.knowledgeMapVariants }
+        set { _fields.knowledgeMapVariants = newValue }
+    }
+    public var practiceExamStatus: String? {
+        get { _box.value.practiceExamStatus }
+        set { _fields.practiceExamStatus = newValue }
+    }
+    public var practiceExamProgress: Int? {
+        get { _box.value.practiceExamProgress }
+        set { _fields.practiceExamProgress = newValue }
+    }
+    public var practiceExamStage: String? {
+        get { _box.value.practiceExamStage }
+        set { _fields.practiceExamStage = newValue }
+    }
+    public var practiceExamTitle: String? {
+        get { _box.value.practiceExamTitle }
+        set { _fields.practiceExamTitle = newValue }
+    }
+    public var practiceExamMode: String? {
+        get { _box.value.practiceExamMode }
+        set { _fields.practiceExamMode = newValue }
+    }
+    public var practiceExamThemeId: String? {
+        get { _box.value.practiceExamThemeId }
+        set { _fields.practiceExamThemeId = newValue }
+    }
+    public var practiceExamQuestionCount: Int? {
+        get { _box.value.practiceExamQuestionCount }
+        set { _fields.practiceExamQuestionCount = newValue }
+    }
+    public var practiceExamLastScorePercent: Int? {
+        get { _box.value.practiceExamLastScorePercent }
+        set { _fields.practiceExamLastScorePercent = newValue }
+    }
+    public var practiceExamThumbnailAssetId: String? {
+        get { _box.value.practiceExamThumbnailAssetId }
+        set { _fields.practiceExamThumbnailAssetId = newValue }
+    }
+    public var practiceExamActiveVariantId: String? {
+        get { _box.value.practiceExamActiveVariantId }
+        set { _fields.practiceExamActiveVariantId = newValue }
+    }
+    public var practiceExamError: String? {
+        get { _box.value.practiceExamError }
+        set { _fields.practiceExamError = newValue }
+    }
+    public var practiceExamVariants: [PracticeExamVariant]? {
+        get { _box.value.practiceExamVariants }
+        set { _fields.practiceExamVariants = newValue }
+    }
+    public var shareToken: String? {
+        get { _box.value.shareToken }
+        set { _fields.shareToken = newValue }
+    }
+    public var shareUrl: String? {
+        get { _box.value.shareUrl }
+        set { _fields.shareUrl = newValue }
+    }
+    public var shareExpiresAt: String? {
+        get { _box.value.shareExpiresAt }
+        set { _fields.shareExpiresAt = newValue }
+    }
+    public var shareAllowStudentSync: Bool? {
+        get { _box.value.shareAllowStudentSync }
+        set { _fields.shareAllowStudentSync = newValue }
+    }
+    public var fullAudioStatus: WhitePaperAudioStatus? {
+        get { _box.value.fullAudioStatus }
+        set { _fields.fullAudioStatus = newValue }
+    }
+    public var fullAudioProgress: Int? {
+        get { _box.value.fullAudioProgress }
+        set { _fields.fullAudioProgress = newValue }
+    }
+    public var fullAudioStage: String? {
+        get { _box.value.fullAudioStage }
+        set { _fields.fullAudioStage = newValue }
+    }
+    public var fullAudioAssetId: String? {
+        get { _box.value.fullAudioAssetId }
+        set { _fields.fullAudioAssetId = newValue }
+    }
+    public var fullAudioFileName: String? {
+        get { _box.value.fullAudioFileName }
+        set { _fields.fullAudioFileName = newValue }
+    }
+    public var fullAudioMimeType: String? {
+        get { _box.value.fullAudioMimeType }
+        set { _fields.fullAudioMimeType = newValue }
+    }
+    public var fullAudioDurationSeconds: Int? {
+        get { _box.value.fullAudioDurationSeconds }
+        set { _fields.fullAudioDurationSeconds = newValue }
+    }
+    public var fullAudioByteSize: Int? {
+        get { _box.value.fullAudioByteSize }
+        set { _fields.fullAudioByteSize = newValue }
+    }
+    public var fullAudioVoiceName: String? {
+        get { _box.value.fullAudioVoiceName }
+        set { _fields.fullAudioVoiceName = newValue }
+    }
+    public var fullAudioFormat: AudioProductionFormat? {
+        get { _box.value.fullAudioFormat }
+        set { _fields.fullAudioFormat = newValue }
+    }
+    public var fullAudioPodcastStyle: PodcastStyle? {
+        get { _box.value.fullAudioPodcastStyle }
+        set { _fields.fullAudioPodcastStyle = newValue }
+    }
+    public var fullAudioCohostVoiceName: String? {
+        get { _box.value.fullAudioCohostVoiceName }
+        set { _fields.fullAudioCohostVoiceName = newValue }
+    }
+    public var fullAudioImmersive: ImmersivePodcastSettings? {
+        get { _box.value.fullAudioImmersive }
+        set { _fields.fullAudioImmersive = newValue }
+    }
+    public var fullAudioError: String? {
+        get { _box.value.fullAudioError }
+        set { _fields.fullAudioError = newValue }
+    }
+    public var audioVariants: [AudioVariant]? {
+        get { _box.value.audioVariants }
+        set { _fields.audioVariants = newValue }
+    }
+    public var audioActiveVariantId: String? {
+        get { _box.value.audioActiveVariantId }
+        set { _fields.audioActiveVariantId = newValue }
+    }
+    public var originKind: String? {
+        get { _box.value.originKind }
+        set { _fields.originKind = newValue }
+    }
+    public var whitePaperVariants: [WhitePaperVariant]? {
+        get { _box.value.whitePaperVariants }
+        set { _fields.whitePaperVariants = newValue }
+    }
+    public var whitePaperActiveVariantId: String? {
+        get { _box.value.whitePaperActiveVariantId }
+        set { _fields.whitePaperActiveVariantId = newValue }
+    }
+    public var whitePaperVariantStatus: String? {
+        get { _box.value.whitePaperVariantStatus }
+        set { _fields.whitePaperVariantStatus = newValue }
+    }
+    public var whitePaperVariantProgress: Int? {
+        get { _box.value.whitePaperVariantProgress }
+        set { _fields.whitePaperVariantProgress = newValue }
+    }
+    public var whitePaperVariantStage: String? {
+        get { _box.value.whitePaperVariantStage }
+        set { _fields.whitePaperVariantStage = newValue }
+    }
+    public var whitePaperVariantError: String? {
+        get { _box.value.whitePaperVariantError }
+        set { _fields.whitePaperVariantError = newValue }
+    }
+    public var enrichStatus: String? {
+        get { _box.value.enrichStatus }
+        set { _fields.enrichStatus = newValue }
+    }
+    public var enrichStage: String? {
+        get { _box.value.enrichStage }
+        set { _fields.enrichStage = newValue }
+    }
+    public var enrichError: String? {
+        get { _box.value.enrichError }
+        set { _fields.enrichError = newValue }
+    }
+    public var error: String? {
+        get { _box.value.error }
+        set { _fields.error = newValue }
+    }
+    public var createdAt: String {
+        get { _box.value.createdAt }
+        set { _fields.createdAt = newValue }
+    }
+    public var updatedAt: String {
+        get { _box.value.updatedAt }
+        set { _fields.updatedAt = newValue }
+    }
 
     public init(
         id: String,
@@ -4921,6 +6055,18 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         knowledgeMapActiveVariantId: String? = nil,
         knowledgeMapError: String? = nil,
         knowledgeMapVariants: [KnowledgeMapVariant]? = nil,
+        practiceExamStatus: String? = nil,
+        practiceExamProgress: Int? = nil,
+        practiceExamStage: String? = nil,
+        practiceExamTitle: String? = nil,
+        practiceExamMode: String? = nil,
+        practiceExamThemeId: String? = nil,
+        practiceExamQuestionCount: Int? = nil,
+        practiceExamLastScorePercent: Int? = nil,
+        practiceExamThumbnailAssetId: String? = nil,
+        practiceExamActiveVariantId: String? = nil,
+        practiceExamError: String? = nil,
+        practiceExamVariants: [PracticeExamVariant]? = nil,
         shareToken: String? = nil,
         shareUrl: String? = nil,
         shareExpiresAt: String? = nil,
@@ -4955,197 +6101,211 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         createdAt: String = DateFormatting.isoString(),
         updatedAt: String = DateFormatting.isoString()
     ) {
-        self.id = id
-        self.userId = userId
-        self.actionItemId = actionItemId
-        self.query = query
-        self.title = title
-        self.subtitle = subtitle
-        self.abstract = abstract
-        self.keyMetrics = keyMetrics
-        self.markdown = markdown
-        self.sources = sources
-        self.userSources = userSources
-        self.assets = assets
-        self.style = style
-        self.editorialVoice = editorialVoice
-        self.citationCoverage = citationCoverage
-        self.qualityScore = qualityScore
-        self.engine = engine
-        self.status = status
-        self.stageLabel = stageLabel
-        self.progressPercent = progressPercent
-        self.wordCount = wordCount
-        self.estimatedReadMinutes = estimatedReadMinutes
-        self.googleDocId = googleDocId
-        self.googleDocUrl = googleDocUrl
-        self.googleDocThemeId = googleDocThemeId
-        self.googleDocVariants = googleDocVariants
-        self.googleDriveFolderUrl = googleDriveFolderUrl
-        self.exportedToDriveAt = exportedToDriveAt
-        self.googleSlidesId = googleSlidesId
-        self.googleSlidesUrl = googleSlidesUrl
-        self.googleSlidesFolderUrl = googleSlidesFolderUrl
-        self.googleSlidesTitle = googleSlidesTitle
-        self.googleSlidesStyle = googleSlidesStyle
-        self.googleSlidesThemeId = googleSlidesThemeId
-        self.googleSlidesMode = googleSlidesMode
-        self.googleSlidesCount = googleSlidesCount
-        self.googleSlidesVisualCount = googleSlidesVisualCount
-        self.googleSlidesQaFixes = googleSlidesQaFixes
-        self.googleSlidesStatus = googleSlidesStatus
-        self.googleSlidesProgress = googleSlidesProgress
-        self.googleSlidesStage = googleSlidesStage
-        self.googleSlidesError = googleSlidesError
-        self.slidesVariants = slidesVariants
-        self.narrativeArcName = narrativeArcName
-        self.narrativeArcReasoning = narrativeArcReasoning
-        self.editorialScoreSummary = editorialScoreSummary
-        self.exportedToSlidesAt = exportedToSlidesAt
-        self.googleSheetId = googleSheetId
-        self.googleSheetUrl = googleSheetUrl
-        self.googleSheetFolderUrl = googleSheetFolderUrl
-        self.googleSheetTitle = googleSheetTitle
-        self.googleSheetTabCount = googleSheetTabCount
-        self.googleSheetRowCount = googleSheetRowCount
-        self.googleSheetStatus = googleSheetStatus
-        self.googleSheetProgress = googleSheetProgress
-        self.googleSheetStage = googleSheetStage
-        self.googleSheetError = googleSheetError
-        self.exportedToSheetAt = exportedToSheetAt
-        self.infographicStatus = infographicStatus
-        self.infographicProgress = infographicProgress
-        self.infographicStage = infographicStage
-        self.infographicOrientation = infographicOrientation
-        self.infographicStyle = infographicStyle
-        self.infographicThemeId = infographicThemeId
-        self.infographicAssetId = infographicAssetId
-        self.infographicTitle = infographicTitle
-        self.infographicCaption = infographicCaption
-        self.infographicDriveUrl = infographicDriveUrl
-        self.infographicError = infographicError
-        self.infographicVariants = infographicVariants
-        self.exportedInfographicAt = exportedInfographicAt
-        self.videoStatus = videoStatus
-        self.videoProgress = videoProgress
-        self.videoStage = videoStage
-        self.videoMode = videoMode
-        self.videoAspectRatio = videoAspectRatio
-        self.videoNarrationFormat = videoNarrationFormat
-        self.videoBurnCaptions = videoBurnCaptions
-        self.videoStyle = videoStyle
-        self.videoThemeId = videoThemeId
-        self.videoAssetId = videoAssetId
-        self.videoThumbnailAssetId = videoThumbnailAssetId
-        self.videoVttAssetId = videoVttAssetId
-        self.videoTitle = videoTitle
-        self.videoDurationSeconds = videoDurationSeconds
-        self.videoByteSize = videoByteSize
-        self.videoChapters = videoChapters
-        self.videoDriveUrl = videoDriveUrl
-        self.videoError = videoError
-        self.videoVariants = videoVariants
-        self.exportedVideoAt = exportedVideoAt
-        self.parallaxStoryStatus = parallaxStoryStatus
-        self.parallaxStoryProgress = parallaxStoryProgress
-        self.parallaxStoryStage = parallaxStoryStage
-        self.parallaxStoryStyle = parallaxStoryStyle
-        self.parallaxStoryThemeId = parallaxStoryThemeId
-        self.parallaxStoryTitle = parallaxStoryTitle
-        self.parallaxStorySceneCount = parallaxStorySceneCount
-        self.parallaxStoryLayerCount = parallaxStoryLayerCount
-        self.parallaxStoryThumbnailAssetId = parallaxStoryThumbnailAssetId
-        self.parallaxStoryActiveVariantId = parallaxStoryActiveVariantId
-        self.parallaxStoryError = parallaxStoryError
-        self.parallaxStoryVariants = parallaxStoryVariants
-        self.exportedParallaxStoryAt = exportedParallaxStoryAt
-        self.tutorialStatus = tutorialStatus
-        self.tutorialProgress = tutorialProgress
-        self.tutorialStage = tutorialStage
-        self.tutorialStyle = tutorialStyle
-        self.tutorialThemeId = tutorialThemeId
-        self.tutorialTitle = tutorialTitle
-        self.tutorialLearnerName = tutorialLearnerName
-        self.tutorialSubject = tutorialSubject
-        self.tutorialCoachingMode = tutorialCoachingMode
-        self.tutorialProblemCount = tutorialProblemCount
-        self.tutorialPageCount = tutorialPageCount
-        self.tutorialPdfAssetId = tutorialPdfAssetId
-        self.tutorialHtmlAssetId = tutorialHtmlAssetId
-        self.tutorialTexAssetId = tutorialTexAssetId
-        self.tutorialThumbnailAssetId = tutorialThumbnailAssetId
-        self.tutorialDriveUrl = tutorialDriveUrl
-        self.tutorialActiveVariantId = tutorialActiveVariantId
-        self.tutorialError = tutorialError
-        self.tutorialVariants = tutorialVariants
-        self.exportedTutorialAt = exportedTutorialAt
-        self.studyDeckStatus = studyDeckStatus
-        self.studyDeckProgress = studyDeckProgress
-        self.studyDeckStage = studyDeckStage
-        self.studyDeckTitle = studyDeckTitle
-        self.studyDeckCardCount = studyDeckCardCount
-        self.studyDeckDueCount = studyDeckDueCount
-        self.studyDeckActiveVariantId = studyDeckActiveVariantId
-        self.studyDeckError = studyDeckError
-        self.studyDeckVariants = studyDeckVariants
-        self.explainerStatus = explainerStatus
-        self.explainerProgress = explainerProgress
-        self.explainerStage = explainerStage
-        self.explainerTitle = explainerTitle
-        self.explainerDomain = explainerDomain
-        self.explainerThemeId = explainerThemeId
-        self.explainerControlCount = explainerControlCount
-        self.explainerVisualCount = explainerVisualCount
-        self.explainerThumbnailAssetId = explainerThumbnailAssetId
-        self.explainerActiveVariantId = explainerActiveVariantId
-        self.explainerError = explainerError
-        self.explainerVariants = explainerVariants
-        self.exportedExplainerAt = exportedExplainerAt
-        self.knowledgeMapStatus = knowledgeMapStatus
-        self.knowledgeMapProgress = knowledgeMapProgress
-        self.knowledgeMapStage = knowledgeMapStage
-        self.knowledgeMapTitle = knowledgeMapTitle
-        self.knowledgeMapMode = knowledgeMapMode
-        self.knowledgeMapThemeId = knowledgeMapThemeId
-        self.knowledgeMapNodeCount = knowledgeMapNodeCount
-        self.knowledgeMapEdgeCount = knowledgeMapEdgeCount
-        self.knowledgeMapThumbnailAssetId = knowledgeMapThumbnailAssetId
-        self.knowledgeMapActiveVariantId = knowledgeMapActiveVariantId
-        self.knowledgeMapError = knowledgeMapError
-        self.knowledgeMapVariants = knowledgeMapVariants
-        self.shareToken = shareToken
-        self.shareUrl = shareUrl
-        self.shareExpiresAt = shareExpiresAt
-        self.shareAllowStudentSync = shareAllowStudentSync
-        self.fullAudioStatus = fullAudioStatus
-        self.fullAudioProgress = fullAudioProgress
-        self.fullAudioStage = fullAudioStage
-        self.fullAudioAssetId = fullAudioAssetId
-        self.fullAudioFileName = fullAudioFileName
-        self.fullAudioMimeType = fullAudioMimeType
-        self.fullAudioDurationSeconds = fullAudioDurationSeconds
-        self.fullAudioByteSize = fullAudioByteSize
-        self.fullAudioVoiceName = fullAudioVoiceName
-        self.fullAudioFormat = fullAudioFormat
-        self.fullAudioPodcastStyle = fullAudioPodcastStyle
-        self.fullAudioCohostVoiceName = fullAudioCohostVoiceName
-        self.fullAudioImmersive = fullAudioImmersive
-        self.fullAudioError = fullAudioError
-        self.audioVariants = audioVariants
-        self.audioActiveVariantId = audioActiveVariantId
-        self.originKind = originKind
-        self.whitePaperVariants = whitePaperVariants
-        self.whitePaperActiveVariantId = whitePaperActiveVariantId
-        self.whitePaperVariantStatus = whitePaperVariantStatus
-        self.whitePaperVariantProgress = whitePaperVariantProgress
-        self.whitePaperVariantStage = whitePaperVariantStage
-        self.whitePaperVariantError = whitePaperVariantError
-        self.enrichStatus = enrichStatus
-        self.enrichStage = enrichStage
-        self.enrichError = enrichError
-        self.error = error
-        self.createdAt = createdAt
-        self.updatedAt = updatedAt
+        self._box = Box(Fields(
+            id: id,
+            userId: userId,
+            actionItemId: actionItemId,
+            query: query,
+            title: title,
+            subtitle: subtitle,
+            abstract: abstract,
+            keyMetrics: keyMetrics,
+            markdown: markdown,
+            sources: sources,
+            userSources: userSources,
+            assets: assets,
+            style: style,
+            editorialVoice: editorialVoice,
+            citationCoverage: citationCoverage,
+            qualityScore: qualityScore,
+            engine: engine,
+            status: status,
+            stageLabel: stageLabel,
+            progressPercent: progressPercent,
+            wordCount: wordCount,
+            estimatedReadMinutes: estimatedReadMinutes,
+            googleDocId: googleDocId,
+            googleDocUrl: googleDocUrl,
+            googleDocThemeId: googleDocThemeId,
+            googleDocVariants: googleDocVariants,
+            googleDriveFolderUrl: googleDriveFolderUrl,
+            exportedToDriveAt: exportedToDriveAt,
+            googleSlidesId: googleSlidesId,
+            googleSlidesUrl: googleSlidesUrl,
+            googleSlidesFolderUrl: googleSlidesFolderUrl,
+            googleSlidesTitle: googleSlidesTitle,
+            googleSlidesStyle: googleSlidesStyle,
+            googleSlidesThemeId: googleSlidesThemeId,
+            googleSlidesMode: googleSlidesMode,
+            googleSlidesCount: googleSlidesCount,
+            googleSlidesVisualCount: googleSlidesVisualCount,
+            googleSlidesQaFixes: googleSlidesQaFixes,
+            googleSlidesStatus: googleSlidesStatus,
+            googleSlidesProgress: googleSlidesProgress,
+            googleSlidesStage: googleSlidesStage,
+            googleSlidesError: googleSlidesError,
+            slidesVariants: slidesVariants,
+            narrativeArcName: narrativeArcName,
+            narrativeArcReasoning: narrativeArcReasoning,
+            editorialScoreSummary: editorialScoreSummary,
+            exportedToSlidesAt: exportedToSlidesAt,
+            googleSheetId: googleSheetId,
+            googleSheetUrl: googleSheetUrl,
+            googleSheetFolderUrl: googleSheetFolderUrl,
+            googleSheetTitle: googleSheetTitle,
+            googleSheetTabCount: googleSheetTabCount,
+            googleSheetRowCount: googleSheetRowCount,
+            googleSheetStatus: googleSheetStatus,
+            googleSheetProgress: googleSheetProgress,
+            googleSheetStage: googleSheetStage,
+            googleSheetError: googleSheetError,
+            exportedToSheetAt: exportedToSheetAt,
+            infographicStatus: infographicStatus,
+            infographicProgress: infographicProgress,
+            infographicStage: infographicStage,
+            infographicOrientation: infographicOrientation,
+            infographicStyle: infographicStyle,
+            infographicThemeId: infographicThemeId,
+            infographicAssetId: infographicAssetId,
+            infographicTitle: infographicTitle,
+            infographicCaption: infographicCaption,
+            infographicDriveUrl: infographicDriveUrl,
+            infographicError: infographicError,
+            infographicVariants: infographicVariants,
+            exportedInfographicAt: exportedInfographicAt,
+            videoStatus: videoStatus,
+            videoProgress: videoProgress,
+            videoStage: videoStage,
+            videoMode: videoMode,
+            videoAspectRatio: videoAspectRatio,
+            videoNarrationFormat: videoNarrationFormat,
+            videoBurnCaptions: videoBurnCaptions,
+            videoStyle: videoStyle,
+            videoThemeId: videoThemeId,
+            videoAssetId: videoAssetId,
+            videoThumbnailAssetId: videoThumbnailAssetId,
+            videoVttAssetId: videoVttAssetId,
+            videoTitle: videoTitle,
+            videoDurationSeconds: videoDurationSeconds,
+            videoByteSize: videoByteSize,
+            videoChapters: videoChapters,
+            videoDriveUrl: videoDriveUrl,
+            videoError: videoError,
+            videoVariants: videoVariants,
+            exportedVideoAt: exportedVideoAt,
+            parallaxStoryStatus: parallaxStoryStatus,
+            parallaxStoryProgress: parallaxStoryProgress,
+            parallaxStoryStage: parallaxStoryStage,
+            parallaxStoryStyle: parallaxStoryStyle,
+            parallaxStoryThemeId: parallaxStoryThemeId,
+            parallaxStoryTitle: parallaxStoryTitle,
+            parallaxStorySceneCount: parallaxStorySceneCount,
+            parallaxStoryLayerCount: parallaxStoryLayerCount,
+            parallaxStoryThumbnailAssetId: parallaxStoryThumbnailAssetId,
+            parallaxStoryActiveVariantId: parallaxStoryActiveVariantId,
+            parallaxStoryError: parallaxStoryError,
+            parallaxStoryVariants: parallaxStoryVariants,
+            exportedParallaxStoryAt: exportedParallaxStoryAt,
+            tutorialStatus: tutorialStatus,
+            tutorialProgress: tutorialProgress,
+            tutorialStage: tutorialStage,
+            tutorialStyle: tutorialStyle,
+            tutorialThemeId: tutorialThemeId,
+            tutorialTitle: tutorialTitle,
+            tutorialLearnerName: tutorialLearnerName,
+            tutorialSubject: tutorialSubject,
+            tutorialCoachingMode: tutorialCoachingMode,
+            tutorialProblemCount: tutorialProblemCount,
+            tutorialPageCount: tutorialPageCount,
+            tutorialPdfAssetId: tutorialPdfAssetId,
+            tutorialHtmlAssetId: tutorialHtmlAssetId,
+            tutorialTexAssetId: tutorialTexAssetId,
+            tutorialThumbnailAssetId: tutorialThumbnailAssetId,
+            tutorialDriveUrl: tutorialDriveUrl,
+            tutorialActiveVariantId: tutorialActiveVariantId,
+            tutorialError: tutorialError,
+            tutorialVariants: tutorialVariants,
+            exportedTutorialAt: exportedTutorialAt,
+            studyDeckStatus: studyDeckStatus,
+            studyDeckProgress: studyDeckProgress,
+            studyDeckStage: studyDeckStage,
+            studyDeckTitle: studyDeckTitle,
+            studyDeckCardCount: studyDeckCardCount,
+            studyDeckDueCount: studyDeckDueCount,
+            studyDeckActiveVariantId: studyDeckActiveVariantId,
+            studyDeckError: studyDeckError,
+            studyDeckVariants: studyDeckVariants,
+            explainerStatus: explainerStatus,
+            explainerProgress: explainerProgress,
+            explainerStage: explainerStage,
+            explainerTitle: explainerTitle,
+            explainerDomain: explainerDomain,
+            explainerThemeId: explainerThemeId,
+            explainerControlCount: explainerControlCount,
+            explainerVisualCount: explainerVisualCount,
+            explainerThumbnailAssetId: explainerThumbnailAssetId,
+            explainerActiveVariantId: explainerActiveVariantId,
+            explainerError: explainerError,
+            explainerVariants: explainerVariants,
+            exportedExplainerAt: exportedExplainerAt,
+            knowledgeMapStatus: knowledgeMapStatus,
+            knowledgeMapProgress: knowledgeMapProgress,
+            knowledgeMapStage: knowledgeMapStage,
+            knowledgeMapTitle: knowledgeMapTitle,
+            knowledgeMapMode: knowledgeMapMode,
+            knowledgeMapThemeId: knowledgeMapThemeId,
+            knowledgeMapNodeCount: knowledgeMapNodeCount,
+            knowledgeMapEdgeCount: knowledgeMapEdgeCount,
+            knowledgeMapThumbnailAssetId: knowledgeMapThumbnailAssetId,
+            knowledgeMapActiveVariantId: knowledgeMapActiveVariantId,
+            knowledgeMapError: knowledgeMapError,
+            knowledgeMapVariants: knowledgeMapVariants,
+            practiceExamStatus: practiceExamStatus,
+            practiceExamProgress: practiceExamProgress,
+            practiceExamStage: practiceExamStage,
+            practiceExamTitle: practiceExamTitle,
+            practiceExamMode: practiceExamMode,
+            practiceExamThemeId: practiceExamThemeId,
+            practiceExamQuestionCount: practiceExamQuestionCount,
+            practiceExamLastScorePercent: practiceExamLastScorePercent,
+            practiceExamThumbnailAssetId: practiceExamThumbnailAssetId,
+            practiceExamActiveVariantId: practiceExamActiveVariantId,
+            practiceExamError: practiceExamError,
+            practiceExamVariants: practiceExamVariants,
+            shareToken: shareToken,
+            shareUrl: shareUrl,
+            shareExpiresAt: shareExpiresAt,
+            shareAllowStudentSync: shareAllowStudentSync,
+            fullAudioStatus: fullAudioStatus,
+            fullAudioProgress: fullAudioProgress,
+            fullAudioStage: fullAudioStage,
+            fullAudioAssetId: fullAudioAssetId,
+            fullAudioFileName: fullAudioFileName,
+            fullAudioMimeType: fullAudioMimeType,
+            fullAudioDurationSeconds: fullAudioDurationSeconds,
+            fullAudioByteSize: fullAudioByteSize,
+            fullAudioVoiceName: fullAudioVoiceName,
+            fullAudioFormat: fullAudioFormat,
+            fullAudioPodcastStyle: fullAudioPodcastStyle,
+            fullAudioCohostVoiceName: fullAudioCohostVoiceName,
+            fullAudioImmersive: fullAudioImmersive,
+            fullAudioError: fullAudioError,
+            audioVariants: audioVariants,
+            audioActiveVariantId: audioActiveVariantId,
+            originKind: originKind,
+            whitePaperVariants: whitePaperVariants,
+            whitePaperActiveVariantId: whitePaperActiveVariantId,
+            whitePaperVariantStatus: whitePaperVariantStatus,
+            whitePaperVariantProgress: whitePaperVariantProgress,
+            whitePaperVariantStage: whitePaperVariantStage,
+            whitePaperVariantError: whitePaperVariantError,
+            enrichStatus: enrichStatus,
+            enrichStage: enrichStage,
+            enrichError: enrichError,
+            error: error,
+            createdAt: createdAt,
+            updatedAt: updatedAt
+        ))
     }
 
     public var coverAsset: WhitePaperAsset? {
@@ -5369,6 +6529,31 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         return parsed.isActive
     }
 
+    public var activePracticeExamVariant: PracticeExamVariant? {
+        let variants = practiceExamVariants ?? []
+        guard !variants.isEmpty else { return nil }
+        if let activeId = practiceExamActiveVariantId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !activeId.isEmpty,
+           let matched = variants.first(where: { $0.id == activeId }) {
+            return matched
+        }
+        return variants.last
+    }
+
+    public var hasPracticeExam: Bool {
+        let variants = practiceExamVariants ?? []
+        if !variants.isEmpty { return true }
+        return practiceExamStatus == WhitePaperPracticeExamStatus.completed.rawValue
+    }
+
+    public var isPracticeExamRunning: Bool {
+        guard let raw = practiceExamStatus,
+              let parsed = WhitePaperPracticeExamStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
     public var resolvedVideoVariants: [VideoVariant] {
         if let variants = videoVariants, !variants.isEmpty {
             return variants
@@ -5586,13 +6771,14 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         case .studyDeck: return 2
         case .interactiveExplainer: return 3
         case .knowledgeMap: return 4
-        case .video: return 5
-        case .parallaxStory: return 6
-        case .audio: return 7
-        case .infographic: return 8
-        case .slides: return 9
-        case .googleDoc: return 10
-        case .googleSheet: return 11
+        case .practiceExam: return 5
+        case .video: return 6
+        case .parallaxStory: return 7
+        case .audio: return 8
+        case .infographic: return 9
+        case .slides: return 10
+        case .googleDoc: return 11
+        case .googleSheet: return 12
         }
     }
 
@@ -5813,6 +6999,37 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
                     actionItemId: actionItemId,
                     projectTitle: title,
                     kind: .knowledgeMap,
+                    variantId: v.id,
+                    title: resolvedTitle,
+                    subtitle: subtitle,
+                    badge: badge,
+                    visualThemeId: v.visualThemeId,
+                    thumbnailAssetId: v.thumbnailAssetId,
+                    externalURL: nil,
+                    createdAt: v.createdAt
+                )
+            )
+        }
+
+        // 1f. Practice Exam variants
+        let exams = practiceExamVariants ?? []
+        for v in exams {
+            let trimmedTitle = v.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = trimmedTitle.isEmpty ? "\(title) Exam" : trimmedTitle
+            let badge: String
+            if let best = v.bestScorePercent, v.attemptCount > 0 {
+                badge = "Best \(best)%"
+            } else {
+                badge = "\(v.timeLimitMinutes)m · \(v.questionCount)Q"
+            }
+            let subtitle = "\(v.parsedMode.shortName) · \(v.questionCount) questions · \(v.timeLimitMinutes) min"
+            items.append(
+                UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .practiceExam, variantId: v.id),
+                    reportId: id,
+                    actionItemId: actionItemId,
+                    projectTitle: title,
+                    kind: .practiceExam,
                     variantId: v.id,
                     title: resolvedTitle,
                     subtitle: subtitle,
@@ -6474,6 +7691,10 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var knowledgeMapProgress: Int?
     public var knowledgeMapCount: Int?
     public var knowledgeMapNodeCount: Int?
+    public var practiceExamStatus: String?
+    public var practiceExamProgress: Int?
+    public var practiceExamCount: Int?
+    public var practiceExamQuestionCount: Int?
     public var userSourceCount: Int?
     public var requestedArtifact: RequestedArtifactKind?
     public var requestedSlideCount: Int?
@@ -6573,6 +7794,10 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         knowledgeMapProgress: Int? = nil,
         knowledgeMapCount: Int? = nil,
         knowledgeMapNodeCount: Int? = nil,
+        practiceExamStatus: String? = nil,
+        practiceExamProgress: Int? = nil,
+        practiceExamCount: Int? = nil,
+        practiceExamQuestionCount: Int? = nil,
         userSourceCount: Int? = nil,
         requestedArtifact: RequestedArtifactKind? = nil,
         requestedSlideCount: Int? = nil,
@@ -6671,6 +7896,10 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         self.knowledgeMapProgress = knowledgeMapProgress
         self.knowledgeMapCount = knowledgeMapCount
         self.knowledgeMapNodeCount = knowledgeMapNodeCount
+        self.practiceExamStatus = practiceExamStatus
+        self.practiceExamProgress = practiceExamProgress
+        self.practiceExamCount = practiceExamCount
+        self.practiceExamQuestionCount = practiceExamQuestionCount
         self.userSourceCount = userSourceCount
         self.requestedArtifact = requestedArtifact
         self.requestedSlideCount = requestedSlideCount
@@ -6761,6 +7990,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
             || isGeneratingStudyDeck
             || isGeneratingInteractiveExplainer
             || isGeneratingKnowledgeMap
+            || isGeneratingPracticeExam
             || isGeneratingFullAudio
     }
 
@@ -6850,6 +8080,21 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var isGeneratingKnowledgeMap: Bool {
         guard let raw = knowledgeMapStatus,
               let parsed = WhitePaperKnowledgeMapStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
+    public var hasCompletedPracticeExam: Bool {
+        if practiceExamStatus == WhitePaperPracticeExamStatus.completed.rawValue {
+            return true
+        }
+        return (practiceExamCount ?? 0) > 0
+    }
+
+    public var isGeneratingPracticeExam: Bool {
+        guard let raw = practiceExamStatus,
+              let parsed = WhitePaperPracticeExamStatus(rawValue: raw) else {
             return false
         }
         return parsed.isActive
@@ -7051,6 +8296,17 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         } else if report.hasKnowledgeMap && (self.knowledgeMapCount ?? 0) == 0 {
             self.knowledgeMapCount = 1
         }
+        if let exStatus = report.practiceExamStatus {
+            self.practiceExamStatus = exStatus
+            self.practiceExamProgress = report.practiceExamProgress
+        }
+        let exVariants = report.practiceExamVariants ?? []
+        if !exVariants.isEmpty {
+            self.practiceExamCount = exVariants.count
+            self.practiceExamQuestionCount = report.practiceExamQuestionCount ?? exVariants.last?.questionCount
+        } else if report.hasPracticeExam && (self.practiceExamCount ?? 0) == 0 {
+            self.practiceExamCount = 1
+        }
         if let srcCount = report.userSources?.count, srcCount > 0 {
             self.userSourceCount = srcCount
         }
@@ -7188,6 +8444,10 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     public var knowledgeMapProgress: Int?
     public var knowledgeMapCount: Int?
     public var knowledgeMapNodeCount: Int?
+    public var practiceExamStatus: String?
+    public var practiceExamProgress: Int?
+    public var practiceExamCount: Int?
+    public var practiceExamQuestionCount: Int?
     public var studyDeckReportId: String?
     public var googleDocUrl: String?
     public var googleDocVariantCount: Int?
@@ -7243,6 +8503,10 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         knowledgeMapProgress: Int? = nil,
         knowledgeMapCount: Int? = nil,
         knowledgeMapNodeCount: Int? = nil,
+        practiceExamStatus: String? = nil,
+        practiceExamProgress: Int? = nil,
+        practiceExamCount: Int? = nil,
+        practiceExamQuestionCount: Int? = nil,
         studyDeckReportId: String? = nil,
         googleDocUrl: String? = nil,
         googleDocVariantCount: Int? = nil,
@@ -7297,6 +8561,10 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         self.knowledgeMapProgress = knowledgeMapProgress
         self.knowledgeMapCount = knowledgeMapCount
         self.knowledgeMapNodeCount = knowledgeMapNodeCount
+        self.practiceExamStatus = practiceExamStatus
+        self.practiceExamProgress = practiceExamProgress
+        self.practiceExamCount = practiceExamCount
+        self.practiceExamQuestionCount = practiceExamQuestionCount
         self.studyDeckReportId = studyDeckReportId
         self.googleDocUrl = googleDocUrl
         self.googleDocVariantCount = googleDocVariantCount
@@ -7439,6 +8707,21 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     public var isGeneratingKnowledgeMap: Bool {
         guard let raw = knowledgeMapStatus,
               let parsed = WhitePaperKnowledgeMapStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
+    public var hasCompletedPracticeExam: Bool {
+        if practiceExamStatus == WhitePaperPracticeExamStatus.completed.rawValue {
+            return true
+        }
+        return (practiceExamCount ?? 0) > 0
+    }
+
+    public var isGeneratingPracticeExam: Bool {
+        guard let raw = practiceExamStatus,
+              let parsed = WhitePaperPracticeExamStatus(rawValue: raw) else {
             return false
         }
         return parsed.isActive
@@ -8123,6 +9406,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
     public var includeExplainer: Bool?
     public var includeInfographic: Bool?
     public var includeKnowledgeMap: Bool?
+    public var includePracticeExam: Bool?
     public var allowStudentSync: Bool?
     public var shareUrl: String?
 
@@ -8140,6 +9424,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         includeExplainer: Bool? = nil,
         includeInfographic: Bool? = nil,
         includeKnowledgeMap: Bool? = nil,
+        includePracticeExam: Bool? = nil,
         allowStudentSync: Bool? = nil,
         shareUrl: String? = nil
     ) {
@@ -8156,6 +9441,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         self.includeExplainer = includeExplainer
         self.includeInfographic = includeInfographic
         self.includeKnowledgeMap = includeKnowledgeMap
+        self.includePracticeExam = includePracticeExam
         self.allowStudentSync = allowStudentSync
         self.shareUrl = shareUrl
     }

@@ -15,6 +15,7 @@ export type DeletableArtifactKind =
   | "study_deck"
   | "interactive_explainer"
   | "knowledge_map"
+  | "practice_exam"
   | "parallax_story"
   | "whitepaper"
   | "slides"
@@ -29,6 +30,7 @@ const DELETABLE_KINDS = new Set<string>([
   "study_deck",
   "interactive_explainer",
   "knowledge_map",
+  "practice_exam",
   "parallax_story",
   "whitepaper",
   "slides",
@@ -46,6 +48,7 @@ export function normalizeDeletableArtifactKind(raw: string): DeletableArtifactKi
   if (clean === "studydeck") return "study_deck";
   if (clean === "explainer" || clean === "interactiveexplainer") return "interactive_explainer";
   if (clean === "knowledgemap" || clean === "conceptmap" || clean === "map") return "knowledge_map";
+  if (clean === "practiceexam" || clean === "exam" || clean === "test") return "practice_exam";
   if (clean === "parallaxstory") return "parallax_story";
   if (clean === "googledoc") return "google_doc";
   if (clean === "googlesheet") return "google_sheet";
@@ -395,6 +398,67 @@ export async function deleteReportArtifact(opts: {
         actionPatch = {
           knowledgeMapCount: remaining.length,
           knowledgeMapNodeCount: nextActive.nodeCount,
+        };
+      }
+      break;
+    }
+
+    case "practice_exam": {
+      const variants = Array.isArray(report.practiceExamVariants) ? report.practiceExamVariants : [];
+      const targetIdx = cleanVariantId
+        ? variants.findIndex(v => v.id === cleanVariantId)
+        : variants.length - 1;
+      if (targetIdx === -1) {
+        throw new Error("Practice exam variant not found");
+      }
+      const target = variants[targetIdx];
+      await deleteBlobsBestEffort(store, userId, reportId, [
+        target.specAssetId,
+        target.packetAssetId,
+        target.answerKeyAssetId,
+        target.htmlAssetId,
+        target.thumbnailAssetId,
+        target.attemptsAssetId,
+      ]);
+      const remaining = variants.filter((_, idx) => idx !== targetIdx);
+      if (remaining.length === 0) {
+        updatedReport = {
+          ...updatedReport,
+          practiceExamVariants: [],
+          practiceExamStatus: undefined,
+          practiceExamProgress: undefined,
+          practiceExamStage: undefined,
+          practiceExamTitle: undefined,
+          practiceExamMode: undefined,
+          practiceExamThemeId: undefined,
+          practiceExamQuestionCount: undefined,
+          practiceExamLastScorePercent: undefined,
+          practiceExamThumbnailAssetId: undefined,
+          practiceExamActiveVariantId: undefined,
+          practiceExamError: undefined,
+        };
+        actionPatch = {
+          practiceExamStatus: undefined,
+          practiceExamProgress: undefined,
+          practiceExamCount: 0,
+          practiceExamQuestionCount: undefined,
+        };
+      } else {
+        const nextActive = remaining.find(v => v.id === report.practiceExamActiveVariantId) || remaining[remaining.length - 1];
+        updatedReport = {
+          ...updatedReport,
+          practiceExamVariants: remaining,
+          practiceExamActiveVariantId: nextActive.id,
+          practiceExamTitle: nextActive.title,
+          practiceExamMode: nextActive.mode,
+          practiceExamThemeId: nextActive.visualThemeId,
+          practiceExamQuestionCount: nextActive.questionCount,
+          practiceExamLastScorePercent: nextActive.lastScorePercent,
+          practiceExamThumbnailAssetId: nextActive.thumbnailAssetId,
+        };
+        actionPatch = {
+          practiceExamCount: remaining.length,
+          practiceExamQuestionCount: nextActive.questionCount,
         };
       }
       break;

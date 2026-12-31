@@ -2412,6 +2412,151 @@ public struct MeekerAPIClient: Sendable {
         return try await performDataGet(req, defaultErrorMessage: "Could not download knowledge map thumbnail")
     }
 
+    // MARK: - Timed Practice Exam & Auto-Graded Diagnostics Studio
+
+    public func generatePracticeExam(
+        reportId: String,
+        mode: PracticeExamMode = .midterm,
+        subject: TutorialSubject = .auto,
+        questionCount: Int? = nil,
+        timeLimitMinutes: Int? = nil,
+        visualThemeId: String? = nil,
+        style: String? = nil,
+        instructions: String? = nil,
+        force: Bool = false
+    ) async throws -> WhitePaperReport {
+        struct Req: Encodable {
+            let mode: String
+            let subject: String
+            let questionCount: Int?
+            let timeLimitMinutes: Int?
+            let visualThemeId: String?
+            let style: String?
+            let instructions: String?
+            let force: Bool
+        }
+        struct ReportEnvelope: Decodable {
+            let report: WhitePaperReport
+
+            private enum CodingKeys: String, CodingKey { case report }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                if container.contains(.report) {
+                    self.report = try container.decode(WhitePaperReport.self, forKey: .report)
+                } else {
+                    self.report = try WhitePaperReport(from: decoder)
+                }
+            }
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                mode: mode.rawValue,
+                subject: subject.rawValue,
+                questionCount: questionCount,
+                timeLimitMinutes: timeLimitMinutes,
+                visualThemeId: cleanOptionalString(visualThemeId),
+                style: cleanOptionalString(style),
+                instructions: cleanOptionalString(instructions),
+                force: force
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/practice-exam",
+            method: "POST",
+            body: body,
+            timeout: 60
+        )
+        return try await perform(req, as: ReportEnvelope.self).report
+    }
+
+    public func fetchPracticeExamPayload(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> PracticeExamPayloadResponse {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/practice-exam/spec"
+        if let cleanVariant = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(cleanVariant))"
+        }
+        let req = try makeRequest(path: path, timeout: 45)
+        return try await perform(req, as: PracticeExamPayloadResponse.self)
+    }
+
+    public func submitPracticeExamAttempt(
+        reportId: String,
+        variantId: String,
+        answers: [PracticeExamAttemptAnswer],
+        elapsedSeconds: Int
+    ) async throws -> PracticeExamSubmitResponse {
+        struct Req: Encodable {
+            let elapsedSeconds: Int
+            let answers: [PracticeExamAttemptAnswer]
+        }
+        let body = try JSONEncoder().encode(Req(elapsedSeconds: elapsedSeconds, answers: answers))
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/practice-exam/\(encodePathSegment(variantId))/submit",
+            method: "POST",
+            body: body,
+            timeout: 90
+        )
+        return try await perform(req, as: PracticeExamSubmitResponse.self)
+    }
+
+    public func remediatePracticeExam(
+        reportId: String,
+        variantId: String,
+        target: String
+    ) async throws -> PracticeExamRemediateResponse {
+        struct Req: Encodable { let target: String }
+        let body = try JSONEncoder().encode(Req(target: target))
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/practice-exam/\(encodePathSegment(variantId))/remediate",
+            method: "POST",
+            body: body,
+            timeout: 45
+        )
+        return try await perform(req, as: PracticeExamRemediateResponse.self)
+    }
+
+    public func downloadPracticeExamPacketHTML(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> Data {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/practice-exam/packet"
+        if let cleanVariant = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(cleanVariant))"
+        }
+        var req = try makeRequest(path: path, timeout: 45)
+        req.setValue("text/html, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not download practice exam packet")
+    }
+
+    public func downloadPracticeExamAnswerKeyHTML(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> Data {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/practice-exam/answer-key"
+        if let cleanVariant = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(cleanVariant))"
+        }
+        var req = try makeRequest(path: path, timeout: 45)
+        req.setValue("text/html, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not download practice exam answer key")
+    }
+
+    public func downloadPracticeExamThumbnail(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> Data {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/practice-exam/thumbnail"
+        if let cleanVariant = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(cleanVariant))"
+        }
+        var req = try makeRequest(path: path, timeout: 30)
+        req.setValue("image/svg+xml, image/*, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not download practice exam thumbnail")
+    }
+
     /// Records an SM-2 flashcard review (`again` / `hard` / `good` / `easy`) and returns the updated card and deck variant stats.
     public func recordStudyCardReview(
         reportId: String,
@@ -3556,6 +3701,7 @@ public struct MeekerAPIClient: Sendable {
         includeStudyDeck: Bool = true,
         includeExplainer: Bool = true,
         includeKnowledgeMap: Bool = true,
+        includePracticeExam: Bool = true,
         allowStudentSync: Bool? = nil,
         regenerate: Bool = false
     ) async throws -> ReportShareLinkInfo {
@@ -3568,6 +3714,7 @@ public struct MeekerAPIClient: Sendable {
             let includeStudyDeck: Bool
             let includeExplainer: Bool
             let includeKnowledgeMap: Bool
+            let includePracticeExam: Bool
             let allowStudentSync: Bool?
             let regenerate: Bool
         }
@@ -3582,6 +3729,7 @@ public struct MeekerAPIClient: Sendable {
                 includeStudyDeck: includeStudyDeck,
                 includeExplainer: includeExplainer,
                 includeKnowledgeMap: includeKnowledgeMap,
+                includePracticeExam: includePracticeExam,
                 allowStudentSync: allowStudentSync,
                 regenerate: regenerate
             )

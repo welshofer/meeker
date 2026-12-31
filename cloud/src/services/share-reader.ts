@@ -25,6 +25,7 @@ import { getTutorialVariant } from "./tutorial-studio";
 import { getStudyDeckVariant, studySubjectDisplayLabel } from "./study-deck-studio";
 import { explainerDomainLabel, getExplainerVariant } from "./explainer-studio";
 import { getKnowledgeMapVariant } from "./knowledge-map-studio";
+import { getPracticeExamVariant, practiceExamModeLabel } from "./practice-exam-studio";
 
 const DEFAULT_SHARE_TTL_DAYS = 14;
 const MAX_SHARE_TTL_DAYS = 90;
@@ -107,6 +108,7 @@ export async function createOrRefreshShareLink(opts: {
   includeExplainer?: boolean;
   includeInfographic?: boolean;
   includeKnowledgeMap?: boolean;
+  includePracticeExam?: boolean;
   allowStudentSync?: boolean;
   regenerate?: boolean;
 }): Promise<ReportShareLink> {
@@ -130,6 +132,7 @@ export async function createOrRefreshShareLink(opts: {
       const wantExplainer = opts.includeExplainer !== undefined ? Boolean(opts.includeExplainer) : existing.includeExplainer !== false;
       const wantInfographic = opts.includeInfographic !== undefined ? Boolean(opts.includeInfographic) : existing.includeInfographic !== false;
       const wantKnowledgeMap = opts.includeKnowledgeMap !== undefined ? Boolean(opts.includeKnowledgeMap) : existing.includeKnowledgeMap !== false;
+      const wantPracticeExam = opts.includePracticeExam !== undefined ? Boolean(opts.includePracticeExam) : existing.includePracticeExam !== false;
       const wantSync = opts.allowStudentSync !== undefined ? Boolean(opts.allowStudentSync) : Boolean(existing.allowStudentSync);
       const needsUpdate =
         wantSlidesLink !== Boolean(existing.includeSlidesLink) ||
@@ -141,6 +144,7 @@ export async function createOrRefreshShareLink(opts: {
         wantExplainer !== (existing.includeExplainer !== false) ||
         wantInfographic !== (existing.includeInfographic !== false) ||
         wantKnowledgeMap !== (existing.includeKnowledgeMap !== false) ||
+        wantPracticeExam !== (existing.includePracticeExam !== false) ||
         wantSync !== Boolean(existing.allowStudentSync);
       if (needsUpdate) {
         const updatedLink = await store.saveReportShareLink({
@@ -154,6 +158,7 @@ export async function createOrRefreshShareLink(opts: {
           includeExplainer: wantExplainer,
           includeInfographic: wantInfographic,
           includeKnowledgeMap: wantKnowledgeMap,
+          includePracticeExam: wantPracticeExam,
           allowStudentSync: wantSync,
           shareUrl: `${cleanBase}/r/${existing.token}`,
         });
@@ -196,6 +201,7 @@ export async function createOrRefreshShareLink(opts: {
     includeExplainer: opts.includeExplainer !== false,
     includeInfographic: opts.includeInfographic !== false,
     includeKnowledgeMap: opts.includeKnowledgeMap !== false,
+    includePracticeExam: opts.includePracticeExam !== false,
     allowStudentSync,
     shareUrl,
   });
@@ -324,8 +330,28 @@ export function renderShareableReaderHTML(opts: {
   const activeKnowledgeMap = shareLink.includeKnowledgeMap !== false
     ? getKnowledgeMapVariant(report)
     : undefined;
+  const activePracticeExam = shareLink.includePracticeExam !== false
+    ? getPracticeExamVariant(report)
+    : undefined;
 
   const mediaBarParts: string[] = [];
+  if (activePracticeExam) {
+    const examHref = `/r/${encodeURIComponent(shareLink.token)}/exam`;
+    const examMeta = [
+      practiceExamModeLabel(activePracticeExam.mode),
+      `${activePracticeExam.questionCount} questions`,
+      `${activePracticeExam.timeLimitMinutes} min`,
+    ].join(" · ");
+    mediaBarParts.push(`
+      <div class="share-media-card share-story-row">
+        <div>
+          <div class="share-pill share-pill-story" style="background:#FEF2F2;color:#991B1B;border-color:#FECACA;">TIMED PRACTICE EXAM</div>
+          <div class="share-slides-title">${escapeHtml(activePracticeExam.title || report.practiceExamTitle || report.title)}</div>
+          <div class="share-slides-sub">${escapeHtml(examMeta)}</div>
+        </div>
+        <a class="share-cta share-cta-story" style="background:#991B1B;" href="${escapeHtml(examHref)}">Take Timed Exam →</a>
+      </div>`);
+  }
   if (activeKnowledgeMap) {
     const kmHref = `/r/${encodeURIComponent(shareLink.token)}/map`;
     const kmMeta = [
