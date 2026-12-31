@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type {
+  AudioTranscriptPayload,
   BrandKit,
   ReportShareLink,
   ReportStyle,
@@ -233,6 +234,7 @@ export function renderShareableReaderHTML(opts: {
   videoUrl?: string;
   videoThumbUrl?: string;
   videoVttUrl?: string;
+  audioTranscript?: AudioTranscriptPayload | null;
 }): string {
   const { report, blobs, shareLink } = opts;
   const style: ReportStyle = normalizeReportStyle(report.style);
@@ -450,15 +452,34 @@ export function renderShareableReaderHTML(opts: {
     const cast = report.fullAudioFormat === "immersive" && report.fullAudioImmersive
       ? report.fullAudioImmersive.cast.map(member => member.voiceName)
       : [report.fullAudioVoiceName, report.fullAudioCohostVoiceName].filter(Boolean);
+    const activeAudioId = report.audioActiveVariantId;
+    const audioQuery = activeAudioId ? `?variantId=${encodeURIComponent(activeAudioId)}` : "";
+    const transcript = opts.audioTranscript;
+    const audioChapters = transcript?.chapters && transcript.chapters.length > 0
+      ? transcript.chapters
+      : ((report.audioVariants || []).find(v => v.id === activeAudioId)?.chapters || []);
+    const chapterPillsHtml = audioChapters.length > 0
+      ? `<div class="share-audio-chapters">${audioChapters
+          .map(ch => `<span class="share-chapter-chip"><strong>${escapeHtml(formatTimestampMinSec(Math.floor(ch.startMs / 1000)))}</strong> ${escapeHtml(ch.title)}</span>`)
+          .join("")}</div>`
+      : "";
+    const turnsHtml = transcript && transcript.turns.length > 0
+      ? `<details class="share-audio-transcript">
+          <summary>Interactive Transcript (${transcript.turns.length} segments${audioChapters.length > 0 ? ` · ${audioChapters.length} chapters` : ""})</summary>
+          <ol class="share-transcript-list">${transcript.turns
+            .map(turn => `<li><div class="share-turn-head"><span class="share-turn-speaker">${escapeHtml(turn.speaker)}${turn.voiceName ? ` (${escapeHtml(turn.voiceName)})` : ""}</span><span class="share-turn-time">${escapeHtml(formatTimestampMinSec(Math.floor(turn.startMs / 1000)))}</span></div><p>${escapeHtml(turn.text)}</p></li>`)
+            .join("")}</ol>
+        </details>`
+      : "";
     mediaBarParts.push(`
       <div class="share-media-card">
         <div class="share-media-meta">
           <span class="share-pill">${audioTitle}</span>
           <span>${escapeHtml([audioDur, cast.join(", ")].filter(Boolean).join(" · "))}</span>
         </div>
-        <audio controls preload="metadata" src="/r/${escapeHtml(shareLink.token)}/audio">
+        <audio controls preload="metadata" src="/r/${escapeHtml(shareLink.token)}/audio${audioQuery}">
           Your browser does not support embedded audio playback.
-        </audio>
+        </audio>${chapterPillsHtml}${turnsHtml}
       </div>`);
   }
   if (safeSlidesUrl) {
@@ -515,6 +536,75 @@ export function renderShareableReaderHTML(opts: {
       width: 100%;
       margin-top: 8px;
       height: 36px;
+    }
+    .share-audio-chapters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 10px;
+    }
+    .share-chapter-chip {
+      font-size: 8pt;
+      color: #334155;
+      background: #FFFFFF;
+      border: 1px solid #E2E8F0;
+      border-radius: 999px;
+      padding: 3px 9px;
+    }
+    .share-chapter-chip strong {
+      color: #0F766E;
+      margin-right: 4px;
+      font-variant-numeric: tabular-nums;
+    }
+    .share-audio-transcript {
+      margin-top: 10px;
+      border-top: 1px solid #E2E8F0;
+      padding-top: 8px;
+    }
+    .share-audio-transcript summary {
+      cursor: pointer;
+      font-size: 8.6pt;
+      font-weight: 700;
+      color: #0F766E;
+      list-style: none;
+    }
+    .share-transcript-list {
+      margin: 10px 0 0 0;
+      padding: 0;
+      list-style: none;
+      display: grid;
+      gap: 8px;
+      max-height: 320px;
+      overflow-y: auto;
+    }
+    .share-transcript-list li {
+      background: #FFFFFF;
+      border: 1px solid #E2E8F0;
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .share-turn-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 7.8pt;
+      margin-bottom: 4px;
+    }
+    .share-turn-speaker {
+      font-weight: 700;
+      color: #0F766E;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .share-turn-time {
+      color: #64748B;
+      font-variant-numeric: tabular-nums;
+    }
+    .share-transcript-list p {
+      margin: 0;
+      font-size: 8.8pt;
+      line-height: 1.45;
+      color: #1E293B;
     }
     .share-media-meta {
       display: flex;

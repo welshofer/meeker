@@ -619,32 +619,106 @@ export async function deleteReportArtifact(opts: {
     }
 
     case "audio": {
-      await deleteBlobsBestEffort(store, userId, reportId, [report.fullAudioAssetId]);
-      updatedReport = {
-        ...updatedReport,
-        fullAudioStatus: undefined,
-        fullAudioProgress: undefined,
-        fullAudioStage: undefined,
-        fullAudioAssetId: undefined,
-        fullAudioFileName: undefined,
-        fullAudioMimeType: undefined,
-        fullAudioDurationSeconds: undefined,
-        fullAudioByteSize: undefined,
-        fullAudioVoiceName: undefined,
-        fullAudioFormat: undefined,
-        fullAudioPodcastStyle: undefined,
-        fullAudioImmersive: undefined,
-        fullAudioSourceHash: undefined,
-        fullAudioRunId: undefined,
-        fullAudioCohostVoiceName: undefined,
-        fullAudioError: undefined,
-      };
-      actionPatch = {
-        fullAudioStatus: undefined,
-        fullAudioProgress: undefined,
-        fullAudioDurationSeconds: undefined,
-        fullAudioFormat: undefined,
-      };
+      const variants = Array.isArray(report.audioVariants) ? report.audioVariants : [];
+      if (variants.length > 0) {
+        const targetIdx = cleanVariantId
+          ? variants.findIndex(v => v.id === cleanVariantId || v.assetId === cleanVariantId)
+          : variants.length - 1;
+        if (targetIdx === -1) {
+          throw new Error("Audio edition not found");
+        }
+        const target = variants[targetIdx];
+        await deleteBlobsBestEffort(store, userId, reportId, [target.assetId, target.transcriptAssetId]);
+        const remaining = variants.filter((_, idx) => idx !== targetIdx);
+        if (remaining.length === 0) {
+          await deleteBlobsBestEffort(store, userId, reportId, [report.fullAudioAssetId]);
+          updatedReport = {
+            ...updatedReport,
+            audioVariants: [],
+            audioActiveVariantId: undefined,
+            fullAudioStatus: undefined,
+            fullAudioProgress: undefined,
+            fullAudioStage: undefined,
+            fullAudioAssetId: undefined,
+            fullAudioFileName: undefined,
+            fullAudioMimeType: undefined,
+            fullAudioDurationSeconds: undefined,
+            fullAudioByteSize: undefined,
+            fullAudioVoiceName: undefined,
+            fullAudioFormat: undefined,
+            fullAudioPodcastStyle: undefined,
+            fullAudioImmersive: undefined,
+            fullAudioSourceHash: undefined,
+            fullAudioRunId: undefined,
+            fullAudioCohostVoiceName: undefined,
+            fullAudioError: undefined,
+          };
+          actionPatch = {
+            fullAudioStatus: undefined,
+            fullAudioProgress: undefined,
+            fullAudioDurationSeconds: undefined,
+            fullAudioFormat: undefined,
+            audioVariantCount: 0,
+          };
+        } else {
+          const nextActive = remaining.find(v => v.id === report.audioActiveVariantId) || remaining[remaining.length - 1];
+          updatedReport = {
+            ...updatedReport,
+            audioVariants: remaining,
+            audioActiveVariantId: nextActive.id,
+            fullAudioStatus: "completed",
+            fullAudioProgress: 100,
+            fullAudioAssetId: nextActive.assetId,
+            fullAudioFileName: nextActive.fileName,
+            fullAudioMimeType: nextActive.mimeType,
+            fullAudioDurationSeconds: nextActive.durationSeconds,
+            fullAudioByteSize: nextActive.byteSize,
+            fullAudioVoiceName: nextActive.voiceName,
+            fullAudioFormat: nextActive.format,
+            fullAudioPodcastStyle: nextActive.podcastStyle,
+            fullAudioCohostVoiceName: nextActive.cohostVoiceName,
+            fullAudioImmersive: nextActive.immersive,
+            fullAudioError: undefined,
+          };
+          actionPatch = {
+            fullAudioStatus: "completed",
+            fullAudioProgress: 100,
+            fullAudioDurationSeconds: nextActive.durationSeconds,
+            fullAudioFormat: nextActive.format,
+            audioVariantCount: remaining.length,
+          };
+        }
+      } else {
+        await deleteBlobsBestEffort(store, userId, reportId, [report.fullAudioAssetId]);
+        updatedReport = {
+          ...updatedReport,
+          audioVariants: [],
+          audioActiveVariantId: undefined,
+          fullAudioStatus: undefined,
+          fullAudioProgress: undefined,
+          fullAudioStage: undefined,
+          fullAudioAssetId: undefined,
+          fullAudioFileName: undefined,
+          fullAudioMimeType: undefined,
+          fullAudioDurationSeconds: undefined,
+          fullAudioByteSize: undefined,
+          fullAudioVoiceName: undefined,
+          fullAudioFormat: undefined,
+          fullAudioPodcastStyle: undefined,
+          fullAudioImmersive: undefined,
+          fullAudioSourceHash: undefined,
+          fullAudioRunId: undefined,
+          fullAudioCohostVoiceName: undefined,
+          fullAudioError: undefined,
+        };
+        actionPatch = {
+          fullAudioStatus: undefined,
+          fullAudioProgress: undefined,
+          fullAudioDurationSeconds: undefined,
+          fullAudioFormat: undefined,
+          audioVariantCount: 0,
+        };
+      }
       break;
     }
   }

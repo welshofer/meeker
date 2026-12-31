@@ -300,7 +300,6 @@ struct ArtifactCreatorSheet: View {
     let initialKind: PeerArtifactKind
     let onDismiss: () -> Void
     let onSubmitted: () -> Void
-    @State private var confirmReplace = false
 
     @State private var selectedKind: PeerArtifactKind
     @State private var didBootstrapDefaults = false
@@ -535,23 +534,13 @@ struct ArtifactCreatorSheet: View {
                         existingCount: existingCount,
                         isImmersive: isImmersive,
                         onSubmit: {
-                            if selectedKind == .audio && existingCount > 0 {
-                                confirmReplace = true
-                            } else {
-                                submitSelectedArtifact(snapshot: snapshot)
-                            }
+                            submitSelectedArtifact(snapshot: snapshot)
                         }
                     )
                     .disabled(model == nil || waitingForSources || directionsTooLong ||
                         (selectedKind == .googleSheet && existingCount > 0 &&
                          customInstructions.trimmingCharacters(in: .whitespacesAndNewlines).count < 3))
                 }
-            }
-            .alert("Replace the current audio?", isPresented: $confirmReplace) {
-                Button("Cancel", role: .cancel) {}
-                Button("Replace audio", role: .destructive) { submitSelectedArtifact(snapshot: snapshot) }
-            } message: {
-                Text("This project keeps one recording. Share or save a copy first if you want to keep the current audio.")
             }
             .sheet(isPresented: $showThemePicker) {
                 VisualThemePickerSheet(

@@ -714,6 +714,7 @@ public enum ActionSyncMerger {
         if target.fullAudioProgress == nil { target.fullAudioProgress = fallback.fullAudioProgress }
         if target.fullAudioDurationSeconds == nil { target.fullAudioDurationSeconds = fallback.fullAudioDurationSeconds }
         if target.fullAudioFormat == nil { target.fullAudioFormat = fallback.fullAudioFormat }
+        if target.audioVariantCount == nil { target.audioVariantCount = fallback.audioVariantCount }
         if target.suggestedReminderListId == nil { target.suggestedReminderListId = fallback.suggestedReminderListId }
         if target.suggestedReminderListName == nil { target.suggestedReminderListName = fallback.suggestedReminderListName }
         if target.requestedArtifact == nil { target.requestedArtifact = fallback.requestedArtifact }

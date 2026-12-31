@@ -12548,15 +12548,12 @@ final class MeekerAppModel {
                 )
             }
             applyFetchedWhitePaper(updated, itemId: report.actionItemId)
-            if force || formatChanged || podcastOptionsChanged || host != report.fullAudioVoiceName {
-                invalidateCachedFullAudio(for: updated)
-            }
             if updated.isGeneratingFullAudio {
                 MeekerHaptics.lightTap()
                 showToast(stage)
                 startPollingFullAudio(reportId: updated.id, itemId: report.actionItemId)
             } else if updated.hasCompletedFullAudio {
-                _ = try? await downloadFullWhitePaperAudioFile(report: updated)
+                _ = try? await downloadFullWhitePaperAudioFile(report: updated, variantId: updated.audioActiveVariantId)
                 MeekerHaptics.actionApproved()
             }
         } catch {
@@ -12567,14 +12564,18 @@ final class MeekerAppModel {
         }
     }
 
-    /// Downloads (or returns cached) full white paper M4A/WAV file ready for offline playback or saving to Files.
-    func downloadFullWhitePaperAudioFile(report: WhitePaperReport) async throws -> URL {
+    /// Downloads (or returns cached) full white paper M4A/WAV file for a specific audio edition.
+    func downloadFullWhitePaperAudioFile(report: WhitePaperReport, variantId: String? = nil) async throws -> URL {
         let accountGen = accountSession.generation
         let diskGen = mediaDiskGeneration.current()
         let genBox = mediaDiskGeneration
-        let localURL = fullAudioDiskURL(for: report)
-        if report.fullAudioFileName != nil {
-            let expectedByteSize = report.fullAudioByteSize
+        let matchedVariant = variantId.flatMap { vid in
+            report.resolvedAudioVariants.first(where: { $0.id == vid || $0.assetId == vid })
+        } ?? report.resolvedAudioVariants.last
+        let resolvedVariantId = matchedVariant?.id ?? variantId
+        let localURL = fullAudioDiskURL(for: report, variant: matchedVariant)
+        if (matchedVariant?.fileName ?? report.fullAudioFileName) != nil {
+            let expectedByteSize = matchedVariant?.byteSize ?? report.fullAudioByteSize
             let cachedHit: Bool = await withCheckedContinuation { continuation in
                 mediaDiskQueue.async {
                     guard genBox.current() == diskGen else {
@@ -12605,14 +12606,14 @@ final class MeekerAppModel {
             throw CancellationError()
         }
         let downloaded = try await performAuthedCloudCall {
-            try await self.api.downloadWhitePaperFullAudio(reportId: report.id)
+            try await self.api.downloadWhitePaperFullAudio(reportId: report.id, variantId: resolvedVariantId)
         }
         try Task.checkCancellation()
         guard accountSession.generation == accountGen, mediaDiskGeneration.current() == diskGen else {
             throw CancellationError()
         }
         // Summary-only reports don't know the rendered filename or the actual codec yet.
-        let finalURL = fullAudioDiskURL(for: report, responseName: downloaded.fileName)
+        let finalURL = fullAudioDiskURL(for: report, variant: matchedVariant, responseName: downloaded.fileName)
         let dir = finalURL.deletingLastPathComponent()
         let audioData = downloaded.data
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -12641,20 +12642,38 @@ final class MeekerAppModel {
         return finalURL
     }
 
+    /// Fetches interactive chapters and millisecond-aligned transcript turns for an audio edition.
+    func fetchFullWhitePaperAudioTranscript(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> AudioTranscriptPayload {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.fetchWhitePaperAudioTranscript(reportId: reportId, variantId: variantId)
+        }
+    }
+
     private func fullAudioRootDirectoryURL() -> URL {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return caches.appendingPathComponent("MeekerFullAudio", isDirectory: true)
     }
 
-    private func fullAudioDiskURL(for report: WhitePaperReport, responseName: String? = nil) -> URL {
+    private func fullAudioDiskURL(
+        for report: WhitePaperReport,
+        variant: AudioVariant? = nil,
+        responseName: String? = nil
+    ) -> URL {
         let safeId = report.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
-        let ext = (report.fullAudioMimeType?.lowercased().contains("wav") == true) ? "wav" : "m4a"
-        let formatTag = (report.fullAudioFormat ?? .audiobook).shortName
+        let safeVariant = (variant?.id ?? "default")
+            .replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
+        let mime = variant?.mimeType ?? report.fullAudioMimeType
+        let ext = (mime?.lowercased().contains("wav") == true) ? "wav" : "m4a"
+        let formatTag = (variant?.format ?? report.fullAudioFormat ?? .audiobook).shortName
         let defaultStem = ResearchMarkdownHTMLConverter.suggestedPDFFilename(for: report.title)
             .replacingOccurrences(of: ".pdf", with: "")
         let fileName: String = {
-            if let raw = report.fullAudioFileName ?? responseName,
+            if let raw = variant?.fileName ?? report.fullAudioFileName ?? responseName,
                !raw.isEmpty, raw != ".", raw != "..", !raw.contains("/") {
                 return raw
             }
@@ -12662,7 +12681,7 @@ final class MeekerAppModel {
         }()
         return fullAudioRootDirectoryURL()
             .appendingPathComponent(safeId, isDirectory: true)
-            .appendingPathComponent(formatTag.lowercased(), isDirectory: true)
+            .appendingPathComponent(safeVariant, isDirectory: true)
             .appendingPathComponent(fileName)
     }
 

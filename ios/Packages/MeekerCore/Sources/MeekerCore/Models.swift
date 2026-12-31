@@ -2531,6 +2531,243 @@ public struct StudyReviewNudge: Codable, Sendable, Hashable, Identifiable {
     }
 }
 
+public struct LiveAudioContext: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { "\(reportId)::\(variantId ?? "default")::\(Int(pausedAtSeconds))" }
+    public let reportId: String
+    public let variantId: String?
+    public let title: String
+    public let format: AudioProductionFormat
+    public let pausedAtSeconds: Double
+    public let currentChapter: String?
+    public let currentSpeaker: String?
+    public let hostVoices: String?
+    public let transcriptExcerpt: String
+
+    public init(
+        reportId: String,
+        variantId: String? = nil,
+        title: String,
+        format: AudioProductionFormat,
+        pausedAtSeconds: Double,
+        currentChapter: String? = nil,
+        currentSpeaker: String? = nil,
+        hostVoices: String? = nil,
+        transcriptExcerpt: String
+    ) {
+        self.reportId = reportId
+        self.variantId = variantId
+        self.title = title
+        self.format = format
+        self.pausedAtSeconds = pausedAtSeconds
+        self.currentChapter = currentChapter
+        self.currentSpeaker = currentSpeaker
+        self.hostVoices = hostVoices
+        self.transcriptExcerpt = transcriptExcerpt
+    }
+
+    public var formattedPausedTime: String {
+        let secs = max(0, Int(pausedAtSeconds.rounded()))
+        return String(format: "%d:%02d", secs / 60, secs % 60)
+    }
+}
+
+public struct AudioTranscriptTurn: Codable, Sendable, Hashable, Identifiable {
+    public var id: Int { index }
+    public let index: Int
+    public let speaker: String
+    public let voiceName: String?
+    public let text: String
+    public let startMs: Int
+    public let endMs: Int
+    public let chapterIndex: Int?
+    public let chapterTitle: String?
+
+    public init(
+        index: Int,
+        speaker: String,
+        voiceName: String? = nil,
+        text: String,
+        startMs: Int,
+        endMs: Int,
+        chapterIndex: Int? = nil,
+        chapterTitle: String? = nil
+    ) {
+        self.index = index
+        self.speaker = speaker
+        self.voiceName = voiceName
+        self.text = text
+        self.startMs = startMs
+        self.endMs = endMs
+        self.chapterIndex = chapterIndex
+        self.chapterTitle = chapterTitle
+    }
+
+    public var startSeconds: TimeInterval { Double(max(0, startMs)) / 1000.0 }
+    public var endSeconds: TimeInterval { Double(max(0, endMs)) / 1000.0 }
+}
+
+public struct AudioChapter: Codable, Sendable, Hashable, Identifiable {
+    public var id: Int { index }
+    public let index: Int
+    public let title: String
+    public let startMs: Int
+    public let endMs: Int
+    public let turnStartIndex: Int
+    public let turnEndIndex: Int
+
+    public init(
+        index: Int,
+        title: String,
+        startMs: Int,
+        endMs: Int,
+        turnStartIndex: Int,
+        turnEndIndex: Int
+    ) {
+        self.index = index
+        self.title = title
+        self.startMs = startMs
+        self.endMs = endMs
+        self.turnStartIndex = turnStartIndex
+        self.turnEndIndex = turnEndIndex
+    }
+
+    public var startSeconds: TimeInterval { Double(max(0, startMs)) / 1000.0 }
+}
+
+public struct AudioTranscriptPayload: Codable, Sendable, Hashable {
+    public let variantId: String
+    public let format: AudioProductionFormat
+    public let title: String
+    public let durationSeconds: Int
+    public let chapters: [AudioChapter]
+    public let turns: [AudioTranscriptTurn]
+    public let createdAt: String
+
+    public init(
+        variantId: String,
+        format: AudioProductionFormat,
+        title: String,
+        durationSeconds: Int,
+        chapters: [AudioChapter],
+        turns: [AudioTranscriptTurn],
+        createdAt: String
+    ) {
+        self.variantId = variantId
+        self.format = format
+        self.title = title
+        self.durationSeconds = durationSeconds
+        self.chapters = chapters
+        self.turns = turns
+        self.createdAt = createdAt
+    }
+
+    /// Returns the turn actively playing at `seconds`, or the most recent preceding turn.
+    public func activeTurn(at seconds: TimeInterval) -> AudioTranscriptTurn? {
+        guard !turns.isEmpty else { return nil }
+        let ms = Int((seconds * 1000.0).rounded())
+        if let exact = turns.first(where: { ms >= $0.startMs && ms < $0.endMs }) {
+            return exact
+        }
+        return turns.last(where: { $0.startMs <= ms }) ?? turns.first
+    }
+
+    /// Returns the chapter actively playing at `seconds`.
+    public func activeChapter(at seconds: TimeInterval) -> AudioChapter? {
+        guard !chapters.isEmpty else { return nil }
+        let ms = Int((seconds * 1000.0).rounded())
+        if let exact = chapters.first(where: { ms >= $0.startMs && ms < $0.endMs }) {
+            return exact
+        }
+        return chapters.last(where: { $0.startMs <= ms }) ?? chapters.first
+    }
+
+    /// Formats the recent spoken turns up to `seconds` for seeding "Ask the Hosts" Live Q&A.
+    public func excerptUpTo(seconds: TimeInterval, maxTurns: Int = 10) -> String {
+        let cutoffMs = Int(((seconds + 1.5) * 1000.0).rounded())
+        let recent = turns.filter { $0.startMs <= cutoffMs }.suffix(max(1, maxTurns))
+        return recent.map { turn in
+            let voice = turn.voiceName.map { " (\($0))" } ?? ""
+            return "\(turn.speaker)\(voice): \(turn.text)"
+        }.joined(separator: "\n")
+    }
+}
+
+public struct AudioVariant: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let title: String
+    public let format: AudioProductionFormat
+    public let podcastStyle: PodcastStyle?
+    public let voiceName: String?
+    public let cohostVoiceName: String?
+    public let immersive: ImmersivePodcastSettings?
+    public let assetId: String
+    public let transcriptAssetId: String?
+    public let fileName: String?
+    public let mimeType: String?
+    public let durationSeconds: Int
+    public let byteSize: Int?
+    public let chapterCount: Int?
+    public let turnCount: Int?
+    public let chapters: [AudioChapter]?
+    public let createdAt: String
+    public let updatedAt: String
+
+    public init(
+        id: String,
+        title: String,
+        format: AudioProductionFormat,
+        podcastStyle: PodcastStyle? = nil,
+        voiceName: String? = nil,
+        cohostVoiceName: String? = nil,
+        immersive: ImmersivePodcastSettings? = nil,
+        assetId: String,
+        transcriptAssetId: String? = nil,
+        fileName: String? = nil,
+        mimeType: String? = nil,
+        durationSeconds: Int,
+        byteSize: Int? = nil,
+        chapterCount: Int? = nil,
+        turnCount: Int? = nil,
+        chapters: [AudioChapter]? = nil,
+        createdAt: String,
+        updatedAt: String
+    ) {
+        self.id = id
+        self.title = title
+        self.format = format
+        self.podcastStyle = podcastStyle
+        self.voiceName = voiceName
+        self.cohostVoiceName = cohostVoiceName
+        self.immersive = immersive
+        self.assetId = assetId
+        self.transcriptAssetId = transcriptAssetId
+        self.fileName = fileName
+        self.mimeType = mimeType
+        self.durationSeconds = durationSeconds
+        self.byteSize = byteSize
+        self.chapterCount = chapterCount
+        self.turnCount = turnCount
+        self.chapters = chapters
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public var formattedDuration: String? {
+        guard durationSeconds > 0 else { return nil }
+        return String(format: "%d:%02d", durationSeconds / 60, durationSeconds % 60)
+    }
+
+    public var castLabel: String? {
+        if format == .immersive, let cast = immersive?.cast, !cast.isEmpty {
+            return cast.map(\.voiceName).joined(separator: ", ")
+        }
+        let voices = [voiceName, format == .podcast ? cohostVoiceName : nil]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return voices.isEmpty ? nil : voices.joined(separator: " & ")
+    }
+}
+
 public struct LiveTutorialContext: Codable, Sendable, Hashable {
     public let reportId: String
     public let variantId: String?
@@ -4190,6 +4427,8 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var fullAudioCohostVoiceName: String?
     public var fullAudioImmersive: ImmersivePodcastSettings?
     public var fullAudioError: String?
+    public var audioVariants: [AudioVariant]?
+    public var audioActiveVariantId: String?
     public var originKind: String?
     public var whitePaperVariants: [WhitePaperVariant]?
     public var whitePaperActiveVariantId: String?
@@ -4369,6 +4608,8 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         fullAudioCohostVoiceName: String? = nil,
         fullAudioImmersive: ImmersivePodcastSettings? = nil,
         fullAudioError: String? = nil,
+        audioVariants: [AudioVariant]? = nil,
+        audioActiveVariantId: String? = nil,
         originKind: String? = nil,
         whitePaperVariants: [WhitePaperVariant]? = nil,
         whitePaperActiveVariantId: String? = nil,
@@ -4547,6 +4788,8 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.fullAudioCohostVoiceName = fullAudioCohostVoiceName
         self.fullAudioImmersive = fullAudioImmersive
         self.fullAudioError = fullAudioError
+        self.audioVariants = audioVariants
+        self.audioActiveVariantId = audioActiveVariantId
         self.originKind = originKind
         self.whitePaperVariants = whitePaperVariants
         self.whitePaperActiveVariantId = whitePaperActiveVariantId
@@ -4571,7 +4814,42 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     }
 
     public var hasCompletedFullAudio: Bool {
-        fullAudioStatus == .completed && (fullAudioAssetId?.isEmpty == false)
+        if let variants = audioVariants, !variants.isEmpty { return true }
+        return fullAudioStatus == .completed && (fullAudioAssetId?.isEmpty == false)
+    }
+
+    public var resolvedAudioVariants: [AudioVariant] {
+        if let variants = audioVariants, !variants.isEmpty {
+            return variants
+        }
+        guard fullAudioStatus == .completed,
+              let audioAssetId = fullAudioAssetId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !audioAssetId.isEmpty else {
+            return []
+        }
+        let format = fullAudioFormat ?? .audiobook
+        return [
+            AudioVariant(
+                id: audioAssetId,
+                title: title,
+                format: format,
+                podcastStyle: fullAudioPodcastStyle,
+                voiceName: fullAudioVoiceName,
+                cohostVoiceName: fullAudioCohostVoiceName,
+                immersive: fullAudioImmersive,
+                assetId: audioAssetId,
+                transcriptAssetId: nil,
+                fileName: fullAudioFileName,
+                mimeType: fullAudioMimeType,
+                durationSeconds: fullAudioDurationSeconds ?? 0,
+                byteSize: fullAudioByteSize,
+                chapterCount: nil,
+                turnCount: nil,
+                chapters: nil,
+                createdAt: updatedAt,
+                updatedAt: updatedAt
+            )
+        ]
     }
 
     public var isGeneratingFullAudio: Bool {
@@ -5246,33 +5524,35 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
             )
         }
 
-        // 4. Full Audio
-        if fullAudioStatus == .completed,
-           let audioAssetId = fullAudioAssetId?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !audioAssetId.isEmpty {
-            let format = fullAudioFormat ?? .audiobook
-            var subtitleParts: [String] = [format.displayName]
-            if let cast = fullAudioCastLabel {
+        // 4. Full Audio variants (or legacy single fullAudioAssetId)
+        for v in resolvedAudioVariants {
+            var subtitleParts: [String] = [v.format.displayName]
+            if let style = v.podcastStyle, v.format != .audiobook {
+                subtitleParts.append(style.displayName)
+            }
+            if let cast = v.castLabel {
                 subtitleParts.append(cast)
             }
-            if let dur = formattedFullAudioDuration {
+            if let dur = v.formattedDuration {
                 subtitleParts.append(dur)
             }
+            let trimmedTitle = v.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = trimmedTitle.isEmpty ? title : trimmedTitle
             items.append(
                 UnifiedArtifactDescriptor(
-                    id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .audio, variantId: audioAssetId),
+                    id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .audio, variantId: v.id),
                     reportId: id,
                     actionItemId: actionItemId,
                     projectTitle: title,
                     kind: .audio,
-                    variantId: audioAssetId,
-                    title: title,
+                    variantId: v.id,
+                    title: resolvedTitle,
                     subtitle: subtitleParts.joined(separator: " · "),
-                    badge: formattedFullAudioDuration ?? format.shortName,
+                    badge: v.formattedDuration ?? v.format.shortName,
                     visualThemeId: nil,
                     thumbnailAssetId: nil,
                     externalURL: nil,
-                    createdAt: updatedAt
+                    createdAt: v.createdAt
                 )
             )
         }
@@ -5805,6 +6085,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var fullAudioProgress: Int?
     public var fullAudioDurationSeconds: Int?
     public var fullAudioFormat: AudioProductionFormat?
+    public var audioVariantCount: Int?
     public var suggestedReminderListId: String?
     public var suggestedReminderListName: String?
     public var conflictWarning: String?
@@ -5899,6 +6180,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         fullAudioProgress: Int? = nil,
         fullAudioDurationSeconds: Int? = nil,
         fullAudioFormat: AudioProductionFormat? = nil,
+        audioVariantCount: Int? = nil,
         suggestedReminderListId: String? = nil,
         suggestedReminderListName: String? = nil,
         conflictWarning: String? = nil,
@@ -5992,6 +6274,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         self.fullAudioProgress = fullAudioProgress
         self.fullAudioDurationSeconds = fullAudioDurationSeconds
         self.fullAudioFormat = fullAudioFormat
+        self.audioVariantCount = audioVariantCount
         self.suggestedReminderListId = suggestedReminderListId
         self.suggestedReminderListName = suggestedReminderListName
         self.conflictWarning = conflictWarning

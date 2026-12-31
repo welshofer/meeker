@@ -1703,6 +1703,16 @@ export function buildLiveSystemInstruction(opts: {
   recentResearchTitles?: string[];
   cameraEnabled: boolean;
   tutorialSession?: LiveTutorialSessionState;
+  audioSession?: {
+    title: string;
+    format: string;
+    pausedAtLabel: string;
+    currentChapter?: string;
+    currentSpeaker?: string;
+    hostVoices?: string;
+    transcriptExcerpt: string;
+    abstract?: string;
+  };
 }): string {
   const tz = opts.timeZone || "UTC";
   const nowDate = new Date(opts.nowISO);
@@ -1913,6 +1923,18 @@ export function buildLiveSystemInstruction(opts: {
             ...(outlineList ? [`ALL PROBLEMS IN THIS TUTORIAL: ${outlineList}`] : []),
           ];
         })()
+      : []),
+    ...(opts.audioSession
+      ? [
+          "",
+          `ACTIVE "ASK THE HOSTS" AUDIO INTERRUPT SESSION ("${opts.audioSession.title}" · ${opts.audioSession.format.toUpperCase()} · Paused at ${opts.audioSession.pausedAtLabel}${opts.audioSession.currentChapter ? ` · Chapter: ${opts.audioSession.currentChapter}` : ""}):`,
+          "- The user just paused listening to this Meeker audiobook/podcast to ask a live follow-up question directly to the hosts.",
+          opts.audioSession.hostVoices ? `- Podcast cast / narrator: ${opts.audioSession.hostVoices}.` : "",
+          "- Respond warmly, conversationally, and directly from the exact point where they paused—acknowledging what was just discussed and grounding every number, claim, and nuance strictly in the project evidence below.",
+          "- Keep answers crisp and radio-ready (2–4 sentences unless they ask to go deeper) and invite whether they want to unpack another angle or resume listening.",
+          opts.audioSession.abstract ? `PROJECT ABSTRACT:\n${opts.audioSession.abstract}` : "",
+          `TRANSCRIPT UP TO PAUSED MOMENT (${opts.audioSession.pausedAtLabel}):\n${opts.audioSession.transcriptExcerpt}`,
+        ].filter(Boolean)
       : []),
     "",
     "LANGUAGE RULE: Stay in English unless the user explicitly asks you to speak a different language. Even if the entire question is in another language, answer it in English. Never infer a language change from the input language, background audio, names, camera text or saved content. For example, answer ‘¿Qué hora es?’ with ‘It is ...’ in English. Translate on request, then resume the conversation language.",
@@ -5602,6 +5624,17 @@ export function attachLiveCompanionWebSocket(
           tutorialDrillMode?: string;
           protocolStandard?: string;
         };
+        audioContext?: {
+          reportId?: string;
+          variantId?: string;
+          title?: string;
+          format?: string;
+          pausedAtSeconds?: number;
+          currentChapter?: string;
+          currentSpeaker?: string;
+          transcriptExcerpt?: string;
+          hostVoices?: string;
+        };
       }) => {
         if (liveSession || startingUpstream || isClosing || stopping) return;
         startingUpstream = true;
@@ -5789,6 +5822,63 @@ export function attachLiveCompanionWebSocket(
             };
           }
 
+          let audioSession: {
+            title: string;
+            format: string;
+            pausedAtLabel: string;
+            currentChapter?: string;
+            currentSpeaker?: string;
+            hostVoices?: string;
+            transcriptExcerpt: string;
+            abstract?: string;
+          } | undefined;
+          const audCtx = startOpts.audioContext;
+          if (audCtx && (audCtx.reportId || audCtx.transcriptExcerpt || audCtx.title)) {
+            const pausedSec = Math.max(0, Math.round(Number(audCtx.pausedAtSeconds || 0)));
+            const pausedAtLabel = `${Math.floor(pausedSec / 60)}:${String(pausedSec % 60).padStart(2, "0")}`;
+            let abstract: string | undefined;
+            let resolvedTitle = String(audCtx.title || "Audio Edition").trim();
+            let transcriptExcerpt = String(audCtx.transcriptExcerpt || "").trim().slice(0, 6_000);
+            if (audCtx.reportId && audCtx.reportId.trim()) {
+              try {
+                const audReport = await store.getWhitePaperReport(auth.userId, audCtx.reportId.trim());
+                if (audReport) {
+                  if (!resolvedTitle || resolvedTitle === "Audio Edition") resolvedTitle = audReport.title;
+                  if (audReport.abstract) abstract = audReport.abstract.slice(0, 1_800);
+                  if (!transcriptExcerpt) {
+                    const variants = audReport.audioVariants || [];
+                    const matched = (audCtx.variantId ? variants.find(v => v.id === audCtx.variantId) : undefined)
+                      || variants.find(v => v.id === audReport.audioActiveVariantId)
+                      || variants[variants.length - 1];
+                    if (matched?.transcriptAssetId) {
+                      const tBlob = await store.getWhitePaperAssetBlob(auth.userId, audReport.id, matched.transcriptAssetId).catch(() => null);
+                      if (tBlob) {
+                        const parsed = JSON.parse(tBlob.data.toString("utf8")) as { turns?: Array<{ speaker?: string; text?: string; startMs?: number }> };
+                        const cutoffMs = (pausedSec + 2) * 1000;
+                        const relevant = (parsed.turns || []).filter(t => (t.startMs ?? 0) <= cutoffMs).slice(-12);
+                        transcriptExcerpt = relevant.map(t => `${t.speaker || "Host"}: ${t.text || ""}`).join("\n").slice(0, 6_000);
+                      }
+                    }
+                  }
+                }
+              } catch (audErr: any) {
+                console.warn("[live-companion] Could not load audioContext:", String(audErr?.message || audErr).slice(0, 140));
+              }
+            }
+            if (transcriptExcerpt || abstract) {
+              audioSession = {
+                title: resolvedTitle,
+                format: String(audCtx.format || "podcast"),
+                pausedAtLabel,
+                ...(audCtx.currentChapter ? { currentChapter: audCtx.currentChapter.slice(0, 120) } : {}),
+                ...(audCtx.currentSpeaker ? { currentSpeaker: audCtx.currentSpeaker.slice(0, 60) } : {}),
+                ...(audCtx.hostVoices ? { hostVoices: audCtx.hostVoices.slice(0, 120) } : {}),
+                transcriptExcerpt: transcriptExcerpt || "(Listener paused early in the episode.)",
+                ...(abstract ? { abstract } : {}),
+              };
+            }
+          }
+
           const systemInstruction = buildLiveSystemInstruction({
             nowISO: new Date().toISOString(),
             timeZone,
@@ -5803,6 +5893,7 @@ export function attachLiveCompanionWebSocket(
             recentResearchTitles,
             cameraEnabled: currentCameraEnabled,
             tutorialSession,
+            audioSession,
           });
 
           const connectLiveUpstream = async (useVertexFallback: boolean): Promise<void> => {
@@ -6500,6 +6591,19 @@ export function attachLiveCompanionWebSocket(
                   drillMode: typeof msg.tutorialContext.drillMode === "string" ? msg.tutorialContext.drillMode : undefined,
                   tutorialDrillMode: typeof msg.tutorialContext.tutorialDrillMode === "string" ? msg.tutorialContext.tutorialDrillMode : undefined,
                   protocolStandard: typeof msg.tutorialContext.protocolStandard === "string" ? msg.tutorialContext.protocolStandard : undefined,
+                }
+              : undefined,
+            audioContext: msg.audioContext && typeof msg.audioContext === "object"
+              ? {
+                  reportId: typeof msg.audioContext.reportId === "string" ? msg.audioContext.reportId : undefined,
+                  variantId: typeof msg.audioContext.variantId === "string" ? msg.audioContext.variantId : undefined,
+                  title: typeof msg.audioContext.title === "string" ? msg.audioContext.title : undefined,
+                  format: typeof msg.audioContext.format === "string" ? msg.audioContext.format : undefined,
+                  pausedAtSeconds: typeof msg.audioContext.pausedAtSeconds === "number" ? msg.audioContext.pausedAtSeconds : undefined,
+                  currentChapter: typeof msg.audioContext.currentChapter === "string" ? msg.audioContext.currentChapter : undefined,
+                  currentSpeaker: typeof msg.audioContext.currentSpeaker === "string" ? msg.audioContext.currentSpeaker : undefined,
+                  transcriptExcerpt: typeof msg.audioContext.transcriptExcerpt === "string" ? msg.audioContext.transcriptExcerpt : undefined,
+                  hostVoices: typeof msg.audioContext.hostVoices === "string" ? msg.audioContext.hostVoices : undefined,
                 }
               : undefined,
           }).catch(failSetup);

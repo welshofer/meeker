@@ -170,6 +170,57 @@ export type WhitePaperAudioStatus =
   | "completed"
   | "failed";
 
+export interface AudioTranscriptTurn {
+  index: number;
+  speaker: string;
+  voiceName?: string;
+  text: string;
+  startMs: number;
+  endMs: number;
+  chapterIndex?: number;
+  chapterTitle?: string;
+}
+
+export interface AudioChapter {
+  index: number;
+  title: string;
+  startMs: number;
+  endMs: number;
+  turnStartIndex: number;
+  turnEndIndex: number;
+}
+
+export interface AudioTranscriptPayload {
+  variantId: string;
+  format: AudioProductionFormat;
+  title: string;
+  durationSeconds: number;
+  chapters: AudioChapter[];
+  turns: AudioTranscriptTurn[];
+  createdAt: string;
+}
+
+export interface AudioVariant {
+  id: string;
+  title: string;
+  format: AudioProductionFormat;
+  podcastStyle?: PodcastStyle;
+  voiceName?: string;
+  cohostVoiceName?: string;
+  immersive?: ImmersivePodcastSettings;
+  assetId: string;
+  transcriptAssetId?: string;
+  fileName?: string;
+  mimeType?: string;
+  durationSeconds: number;
+  byteSize?: number;
+  chapterCount?: number;
+  turnCount?: number;
+  chapters?: AudioChapter[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type WhitePaperSlidesStatus =
   | "queued"
   | "planning"
@@ -766,6 +817,8 @@ export interface WhitePaperReport {
   fullAudioRunId?: string;
   fullAudioCohostVoiceName?: string;
   fullAudioError?: string;
+  audioVariants?: AudioVariant[];
+  audioActiveVariantId?: string;
   error?: string;
   createdAt: string;
   updatedAt: string;
@@ -957,6 +1010,7 @@ export interface ActionItemRecord {
   fullAudioProgress?: number;
   fullAudioDurationSeconds?: number;
   fullAudioFormat?: AudioProductionFormat;
+  audioVariantCount?: number;
   suggestedReminderListId?: string;
   suggestedReminderListName?: string;
   conflictWarning?: string;
