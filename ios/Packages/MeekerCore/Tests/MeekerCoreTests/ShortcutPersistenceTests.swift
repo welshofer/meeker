@@ -68,4 +68,120 @@ struct ShortcutPersistenceTests {
         #expect(accepted != nil)
         #expect(store.load().sessions.map(\.id) == ["fresh"])
     }
+
+    @Test func offlineSiriCaptureSurvivesAuthoritativeWidgetMergeWhileSyncedDeletionsPrune() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = SharedStore(directoryURL: dir, tokenStore: InMemoryTokenBackend())
+
+        let syncedDeletedTask = ActionItem(
+            id: "act_synced_deleted",
+            userId: "user_1",
+            sessionId: "sess_synced",
+            kind: .task,
+            title: "Old cloud task deleted remotely",
+            status: .created
+        )
+        let crossAccountGhost = ActionItem(
+            id: "act_other_uid",
+            userId: "user_other",
+            sessionId: "sess_other_unsynced",
+            kind: .task,
+            title: "Stale other account task",
+            status: .pending
+        )
+        var otherSession = MeekerSession(
+            id: "sess_other_unsynced",
+            userId: "user_other",
+            title: "Other account",
+            rawText: "Other account draft"
+        )
+        otherSession.pendingMemorySync = true
+
+        let baseline = store.mutate { s in
+            s.cloudSettings.userId = "user_1"
+            s.actionItems = [syncedDeletedTask, crossAccountGhost]
+            s.sessions = [
+                MeekerSession(id: "sess_synced", userId: "user_1", title: "Synced", rawText: "Synced session"),
+                otherSession,
+            ]
+        }
+
+        // Simulate CaptureThoughtIntent offline fallback: parse items, enqueue .create mutations,
+        // mark session pendingMemorySync = true, and stamp lastLocalMutationAtISO.
+        let siriSessionId = "siri_offline_1"
+        let parsed = LocalFallbackParser.analyze(
+            text: "Remind me to buy oat milk tomorrow",
+            sessionId: siriSessionId,
+            userId: baseline.cloudSettings.userId
+        )
+        #expect(!parsed.items.isEmpty)
+        let savedAtISO = DateFormatting.isoString()
+        let saved = store.applyShortcut(matching: baseline) { s in
+            s.actionItems.insert(contentsOf: parsed.items, at: 0)
+            for item in parsed.items {
+                s.pendingMutations = OfflineMutationQueue.enqueue(
+                    PendingCloudMutation(itemId: item.id, kind: .create),
+                    into: s.pendingMutations
+                )
+            }
+            var session = MeekerSession(
+                id: siriSessionId,
+                userId: baseline.cloudSettings.userId,
+                title: "Remind me to buy oat milk tomorrow",
+                rawText: "Remind me to buy oat milk tomorrow",
+                liveSummary: parsed.liveSummary,
+                ideasSummary: parsed.ideasSummary,
+                actionItemIds: parsed.items.map(\.id),
+                createdAt: savedAtISO,
+                updatedAt: savedAtISO
+            )
+            session.pendingMemorySync = true
+            s.sessions.insert(session, at: 0)
+            s.lastLocalMutationAtISO = savedAtISO
+        }
+        #expect(saved != nil)
+
+        let persisted = store.load()
+        #expect(persisted.lastLocalMutationAtISO == savedAtISO)
+        for item in parsed.items {
+            #expect(persisted.pendingMutations.contains { $0.itemId == item.id && $0.kind == .create })
+        }
+
+        // Mirror MeekerTimelineProvider.refreshFromCloudIfAvailable authoritative remote merge
+        // returning an empty remote action list before the app foregrounds.
+        let protectedSessionIds = Set(persisted.sessions.filter {
+            $0.userId == persisted.cloudSettings.userId
+                && ($0.composerDraft != nil || $0.captureAnswers != nil || $0.pendingMemorySync == true)
+        }.map(\.id))
+        let merged = ActionSyncMerger.mergeActions(
+            local: persisted.actionItems,
+            remote: [],
+            pendingMutations: persisted.pendingMutations,
+            authoritativeRemote: true,
+            protectedSessionIds: protectedSessionIds
+        )
+        let mergedIds = Set(merged.map(\.id))
+        for item in parsed.items {
+            #expect(mergedIds.contains(item.id))
+        }
+        #expect(!mergedIds.contains(syncedDeletedTask.id))
+        #expect(!mergedIds.contains(crossAccountGhost.id))
+
+        // Even if pendingMutations were drained/absent while pendingMemorySync is still true,
+        // protectedSessionIds preserves the offline Siri items while still pruning synced deletions.
+        let mergedViaSessionProtection = ActionSyncMerger.mergeActions(
+            local: persisted.actionItems,
+            remote: [],
+            pendingMutations: [],
+            authoritativeRemote: true,
+            protectedSessionIds: protectedSessionIds
+        )
+        let sessionProtectedIds = Set(mergedViaSessionProtection.map(\.id))
+        for item in parsed.items {
+            #expect(sessionProtectedIds.contains(item.id))
+        }
+        #expect(!sessionProtectedIds.contains(syncedDeletedTask.id))
+        #expect(!sessionProtectedIds.contains(crossAccountGhost.id))
+    }
 }

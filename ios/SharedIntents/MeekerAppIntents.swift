@@ -823,8 +823,15 @@ struct CaptureThoughtIntent: AppIntent {
         // Offline local fallback so Siri Shortcuts still work without connectivity.
         let sessionId = "siri_\(UUID().uuidString.lowercased())"
         let parsed = LocalFallbackParser.analyze(text: trimmed, sessionId: sessionId, userId: state.cloudSettings.userId)
+        let savedAtISO = DateFormatting.isoString()
         let saved = SharedStore.shared.applyShortcut(matching: state) { s in
             s.actionItems.insert(contentsOf: parsed.items, at: 0)
+            for item in parsed.items {
+                s.pendingMutations = OfflineMutationQueue.enqueue(
+                    PendingCloudMutation(itemId: item.id, kind: .create),
+                    into: s.pendingMutations
+                )
+            }
             var session = MeekerSession(
                 id: sessionId,
                 userId: state.cloudSettings.userId,
@@ -832,10 +839,13 @@ struct CaptureThoughtIntent: AppIntent {
                 rawText: trimmed,
                 liveSummary: parsed.liveSummary,
                 ideasSummary: parsed.ideasSummary,
-                actionItemIds: parsed.items.map(\.id)
+                actionItemIds: parsed.items.map(\.id),
+                createdAt: savedAtISO,
+                updatedAt: savedAtISO
             )
             session.pendingMemorySync = true
             s.sessions.insert(session, at: 0)
+            s.lastLocalMutationAtISO = savedAtISO
         }
         guard saved != nil else {
             return .result(dialog: "I couldn’t save that thought. Open Meeker and try again.")
