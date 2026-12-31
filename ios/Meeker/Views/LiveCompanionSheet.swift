@@ -12,6 +12,7 @@ struct LiveCompanionSheet: View {
     @Bindable var model: MeekerAppModel
     var tutorialContext: LiveTutorialContext? = nil
     var audioContext: LiveAudioContext? = nil
+    var slidesContext: LiveSlidesContext? = nil
     var initialAutoStartCamera: Bool = false
     var drillMode: TutorialDrillMode = .socratic
     var protocolStandard: String? = nil
@@ -63,9 +64,11 @@ struct LiveCompanionSheet: View {
             .navigationTitle(
                 (model.liveCheckoffSession != nil || activeDrillMode == .scenarioCheckoff)
                     ? "Skills Checkoff"
-                    : (audioContext != nil
-                        ? (audioContext?.format == .audiobook ? "Ask About Audio" : "Ask the Hosts")
-                        : (tutorialContext != nil ? "Live Socratic Tutor" : (hasConversation ? "Live conversation" : "Talk live")))
+                    : (slidesContext != nil
+                        ? "Rehearsal Coach"
+                        : (audioContext != nil
+                            ? (audioContext?.format == .audiobook ? "Ask About Audio" : "Ask the Hosts")
+                            : (tutorialContext != nil ? "Live Socratic Tutor" : (hasConversation ? "Live conversation" : "Talk live"))))
             )
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -944,6 +947,7 @@ struct LiveCompanionSheet: View {
                 tutorialDrillMode: activeDrillMode,
                 tutorialProtocolStandard: activeProtocolStandard,
                 audioContext: audioContext,
+                slidesContext: slidesContext,
                 preserveTurns: preserveTurns
             )
         }

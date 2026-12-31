@@ -12038,13 +12038,6 @@ final class MeekerAppModel {
             await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
         }
         await ensureFirebaseAuthSession(forceRefresh: cloudSettings.needsGoogleTokenRefresh())
-        if (cloudSettings.googleAccessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            await signInWithGoogle()
-            await ensureFirebaseAuthSession()
-        }
-        guard let gToken = cloudSettings.googleAccessToken, !gToken.isEmpty else {
-            throw MeekerAPIError.httpError(401, "Connect your Google account in Settings to create and save Google Slides.")
-        }
 
         let chosenStyle = style ?? report?.style ?? preferences.reportStyle
         let trimmedTheme = visualTheme?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -12115,8 +12108,8 @@ final class MeekerAppModel {
         }
         let slidesThemeShortName = chosenTheme.flatMap { VisualThemePreset.find($0)?.shortName }
         optimisticReport.googleSlidesStage = slidesThemeShortName.map {
-            "Starting \(countPrefix)\($0) Google Slides Studio..."
-        } ?? "Starting \(countPrefix)Google Slides Studio..."
+            "Starting \(countPrefix)\($0) Slides Studio..."
+        } ?? "Starting \(countPrefix)Slides Studio..."
         optimisticReport.googleSlidesError = nil
         whitePaperReports[targetReportId] = optimisticReport
         if var optItem = previousItem {
@@ -12153,13 +12146,13 @@ final class MeekerAppModel {
                 let countLabel = effectiveSlideCount.map { "\($0)-slide " } ?? ""
                 showToast(
                     createNewVariant == true
-                        ? "Building new \(countLabel)Google Slides variant..."
-                        : "Building \(countLabel)Google Slides deck with Nano Banana visuals..."
+                        ? "Building new \(countLabel)slide deck variant..."
+                        : "Building \(countLabel)slide deck with Nano Banana visuals..."
                 )
                 startPollingGoogleSlides(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
             } else if updated.hasCompletedGoogleSlides {
                 MeekerHaptics.actionApproved()
-                showToast("Google Slides deck saved!")
+                showToast("Slide deck ready!")
             }
         } catch {
             if let previousReport {
@@ -12210,7 +12203,7 @@ final class MeekerAppModel {
                             enabled: self.preferences.enableCompletionNotifications
                         )
                         let slideCount = remote.googleSlidesCount ?? 10
-                        self.showToast("Google Slides deck ready (\(slideCount) slides saved)!")
+                        self.showToast("Slide deck ready (\(slideCount) slides)!")
                         return
                     }
                     if remote.googleSlidesStatus == .failed {
@@ -12249,13 +12242,6 @@ final class MeekerAppModel {
             await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
         }
         await ensureFirebaseAuthSession(forceRefresh: cloudSettings.needsGoogleTokenRefresh())
-        if (cloudSettings.googleAccessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            await signInWithGoogle()
-            await ensureFirebaseAuthSession()
-        }
-        guard let gToken = cloudSettings.googleAccessToken, !gToken.isEmpty else {
-            throw MeekerAPIError.httpError(401, "Connect your Google account in Settings to refine Google Slides.")
-        }
         let trimmedTheme = visualTheme?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanTheme: String? = (trimmedTheme?.isEmpty == false) ? trimmedTheme : nil
         let isStandaloneBrief = report.id == Self.briefSlidesReportId(for: item.id)
@@ -12342,8 +12328,65 @@ final class MeekerAppModel {
             )
         } catch {
             MeekerHaptics.warning()
-            showToast("Google Slides refinement failed: \(error.localizedDescription)")
+            showToast("Slide deck refinement failed: \(error.localizedDescription)")
         }
+    }
+
+    /// Downloads (or returns cached) standalone offline-capable 16:9 HTML5 native slide deck file URL.
+    func ensureNativeSlidesHTMLCached(reportId: String, variantId: String, forceRefresh: Bool = false) async throws -> (indexURL: URL, bundleDir: URL) {
+        let cache = ParallaxStoryCache.shared
+        if !forceRefresh, let cached = cache.cachedSlidesHTMLURL(reportId: reportId, variantId: variantId) {
+            return (cached, cache.slidesDirectory(reportId: reportId, variantId: variantId))
+        }
+        await ensureFirebaseAuthSession()
+        let htmlData = try await performAuthedCloudCall {
+            try await self.api.downloadNativeSlidesHTML(reportId: reportId, variantId: variantId)
+        }
+        let saved = try cache.writeSlidesHTML(reportId: reportId, variantId: variantId, data: htmlData)
+        return (saved, cache.slidesDirectory(reportId: reportId, variantId: variantId))
+    }
+
+    /// Downloads printable 2-up speaker-notes handout HTML for a slide variant.
+    func fetchNativeSlidesHandoutHTML(reportId: String, variantId: String) async throws -> String {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.downloadNativeSlidesHandoutHTML(reportId: reportId, variantId: variantId)
+        }
+    }
+
+    /// Downloads editable PowerPoint (.pptx) binary to a temporary file URL for sharing / Files export.
+    func exportNativeSlidesPPTXFile(reportId: String, variantId: String, title: String) async throws -> URL {
+        await ensureFirebaseAuthSession()
+        let downloaded = try await performAuthedCloudCall {
+            try await self.api.downloadNativeSlidesPPTX(reportId: reportId, variantId: variantId)
+        }
+        let safeName = downloaded.fileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "\(ResearchMarkdownHTMLConverter.suggestedPDFFilename(for: title).replacingOccurrences(of: ".pdf", with: "")).pptx"
+            : downloaded.fileName
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("MeekerPPTXExports", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = dir.appendingPathComponent(safeName)
+        try downloaded.data.write(to: dest, options: .atomic)
+        return dest
+    }
+
+    /// 1-tap sync of an existing standalone native slide variant to Google Slides in Google Drive.
+    func syncNativeSlidesToGoogleSlides(reportId: String, variantId: String) async throws -> String {
+        await ensureFirebaseAuthSession(forceRefresh: cloudSettings.needsGoogleTokenRefresh())
+        if (cloudSettings.googleAccessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            await signInWithGoogle()
+            await ensureFirebaseAuthSession()
+        }
+        guard let gToken = cloudSettings.googleAccessToken, !gToken.isEmpty else {
+            throw MeekerAPIError.httpError(401, "Connect your Google account in Settings to sync to Google Slides.")
+        }
+        let result = try await performAuthedCloudCall {
+            try await self.api.syncSlidesVariantToGoogleSlides(reportId: reportId, variantId: variantId)
+        }
+        applyFetchedWhitePaper(result.report, itemId: result.report.actionItemId)
+        MeekerHaptics.actionApproved()
+        showToast("Synced to Google Slides!")
+        return result.slidesUrl
     }
 
     /// Runs an on-demand Narrative Critique against a generated Google Slides deck for a targeted coaching preset.

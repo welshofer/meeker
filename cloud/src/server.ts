@@ -137,7 +137,14 @@ import {
   resolveAudioVariant,
   startFullWhitePaperAudioJob,
 } from "./services/whitepaper-extras";
-import { critiqueWhitePaperSlides, refineGoogleSlidesJob, startGoogleSlidesJob } from "./services/slides-studio";
+import {
+  critiqueWhitePaperSlides,
+  injectSlidesCspNonce,
+  refineGoogleSlidesJob,
+  resolveSlidesVariant,
+  startGoogleSlidesJob,
+  syncSlidesVariantToGoogleSlides,
+} from "./services/slides-studio";
 import { refineGoogleSheetJob, startGoogleSheetJob } from "./services/sheets-studio";
 import {
   INFOGRAPHIC_ASSET_ID,
@@ -1055,6 +1062,54 @@ app.get("/r/:token/explainer", shareReaderRateLimit, asyncHandler(async (req, re
   } catch (err: any) {
     console.warn("[share-reader] Interactive explainer render failed:", err?.message || err);
     res.status(500).send("Could not render shared interactive explainer.");
+  }
+}));
+
+app.get("/r/:token/slides", shareReaderRateLimit, asyncHandler(async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).send("Shared slide deck not found or link expired.");
+    return;
+  }
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || !shareLink.includeSlidesLink) {
+      res.status(404).send("This shared slide deck link has expired or been revoked.");
+      return;
+    }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    if (!report || report.status !== "completed") {
+      res.status(404).send("Shared slide deck is no longer available.");
+      return;
+    }
+    const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+      ? req.query.variantId.trim()
+      : undefined;
+    const variant = resolveSlidesVariant(report, variantId);
+    if (!variant?.htmlAssetId) {
+      res.status(404).send("Interactive native slide deck is not available for this report.");
+      return;
+    }
+    const blob = await store.getWhitePaperAssetBlob(shareLink.userId, shareLink.reportId, variant.htmlAssetId);
+    if (!blob || !blob.data.byteLength) {
+      res.status(404).send("Slide deck file not found.");
+      return;
+    }
+    const nonce = crypto.randomBytes(16).toString("base64");
+    const html = injectSlidesCspNonce(blob.data.toString("utf8"), nonce);
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader(
+      "Content-Security-Policy",
+      `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+    );
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    res.status(200).send(html);
+  } catch (err: any) {
+    console.warn("[share-reader] Native slides render failed:", err?.message || err);
+    res.status(500).send("Could not render shared slide deck.");
   }
 }));
 
@@ -2342,14 +2397,8 @@ api.post("/research/reports/:reportId/google-slides", aiRateLimit, asyncHandler(
   const data = parseOr400(GoogleSlidesSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const token = data.accessToken || googleAccessToken;
-  if (!token || token === "sandbox") {
-    res.status(401).json({
-      error: "Connect your Google account in Meeker Settings to create and save Google Slides.",
-      code: "GOOGLE_AUTH_REQUIRED",
-    });
-    return;
-  }
+  const rawToken = data.accessToken || googleAccessToken;
+  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
   const reportId = safeSeg(req.params.reportId, "wp");
   const publicBaseUrl = resolvePublicBaseUrl(req.headers, { protocol: req.protocol });
 
@@ -2373,7 +2422,7 @@ api.post("/research/reports/:reportId/google-slides", aiRateLimit, asyncHandler(
     });
     res.status(202).json({ ok: true, report });
   } catch (error: any) {
-    const msg = String(error?.message || "Could not start Google Slides studio");
+    const msg = String(error?.message || "Could not start Slides Studio");
     console.warn(`[google-slides] Failed for ${reportId} (user=${userId}):`, msg);
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
@@ -2394,14 +2443,8 @@ api.post("/research/reports/:reportId/google-slides/refine", aiRateLimit, asyncH
   const data = parseOr400(RefineSlidesSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const token = data.accessToken || googleAccessToken;
-  if (!token || token === "sandbox") {
-    res.status(401).json({
-      error: "Connect your Google account in Meeker Settings to refine Google Slides.",
-      code: "GOOGLE_AUTH_REQUIRED",
-    });
-    return;
-  }
+  const rawToken = data.accessToken || googleAccessToken;
+  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
   const reportId = safeSeg(req.params.reportId, "wp");
   const publicBaseUrl = resolvePublicBaseUrl(req.headers, { protocol: req.protocol });
   try {
@@ -2420,8 +2463,151 @@ api.post("/research/reports/:reportId/google-slides/refine", aiRateLimit, asyncH
     });
     res.status(202).json({ ok: true, report });
   } catch (error: any) {
-    const msg = String(error?.message || "Could not refine Google Slides");
+    const msg = String(error?.message || "Could not refine slides");
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
+    res.status(status).json({ error: msg });
+  }
+}));
+
+api.get("/research/reports/:reportId/google-slides/html", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Research report not found" });
+    return;
+  }
+  const variantId = typeof req.query.variantId === "string" ? req.query.variantId.trim() : undefined;
+  const variant = resolveSlidesVariant(report, variantId);
+  if (!variant?.htmlAssetId) {
+    res.status(404).json({ error: "Native HTML slide deck has not been generated for this variant." });
+    return;
+  }
+  const blob = await store.getWhitePaperAssetBlob(userId, reportId, variant.htmlAssetId);
+  if (!blob || !blob.data.byteLength) {
+    res.status(404).json({ error: "Native HTML slide deck blob not found." });
+    return;
+  }
+  const nonce = crypto.randomBytes(16).toString("base64");
+  const html = injectSlidesCspNonce(blob.data.toString("utf8"), nonce);
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader(
+    "Content-Security-Policy",
+    `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+  );
+  res.status(200).send(html);
+}));
+
+api.get("/research/reports/:reportId/google-slides/handout", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Research report not found" });
+    return;
+  }
+  const variantId = typeof req.query.variantId === "string" ? req.query.variantId.trim() : undefined;
+  const variant = resolveSlidesVariant(report, variantId);
+  if (!variant?.handoutAssetId) {
+    res.status(404).json({ error: "Speaker-notes handout has not been generated for this variant." });
+    return;
+  }
+  const blob = await store.getWhitePaperAssetBlob(userId, reportId, variant.handoutAssetId);
+  if (!blob || !blob.data.byteLength) {
+    res.status(404).json({ error: "Speaker-notes handout blob not found." });
+    return;
+  }
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'none'; frame-ancestors 'none'");
+  res.status(200).send(blob.data.toString("utf8"));
+}));
+
+api.get("/research/reports/:reportId/google-slides/export.pptx", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Research report not found" });
+    return;
+  }
+  const variantId = typeof req.query.variantId === "string" ? req.query.variantId.trim() : undefined;
+  const variant = resolveSlidesVariant(report, variantId);
+  if (!variant?.pptxAssetId) {
+    res.status(404).json({ error: "PowerPoint (.pptx) export is not available for this slide variant." });
+    return;
+  }
+  const descriptor = await store.openWhitePaperAssetStream(userId, reportId, variant.pptxAssetId);
+  if (!descriptor || !descriptor.byteSize) {
+    res.status(404).json({ error: "PowerPoint file not found." });
+    return;
+  }
+  await streamAssetDescriptor(req, res, descriptor, {
+    defaultMimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    cacheControl: "private, no-store",
+    disposition: "attachment",
+  });
+}));
+
+api.get("/research/reports/:reportId/google-slides/storyboard", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Research report not found" });
+    return;
+  }
+  const variantId = typeof req.query.variantId === "string" ? req.query.variantId.trim() : undefined;
+  const variant = resolveSlidesVariant(report, variantId);
+  if (!variant?.storyboardAssetId) {
+    res.status(404).json({ error: "Slide storyboard is not available for this variant." });
+    return;
+  }
+  const blob = await store.getWhitePaperAssetBlob(userId, reportId, variant.storyboardAssetId);
+  if (!blob || !blob.data.byteLength) {
+    res.status(404).json({ error: "Slide storyboard blob not found." });
+    return;
+  }
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Cache-Control", "private, no-store");
+  res.status(200).send(blob.data.toString("utf8"));
+}));
+
+const SyncSlidesSchema = z.object({
+  variantId: z.string().max(120).optional(),
+  accessToken: z.string().min(10).optional(),
+});
+
+api.post("/research/reports/:reportId/google-slides/sync", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(SyncSlidesSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const token = data.accessToken || googleAccessToken;
+  if (!token || token === "sandbox") {
+    res.status(401).json({
+      error: "Connect your Google account in Meeker Settings to sync this deck to Google Slides.",
+      code: "GOOGLE_AUTH_REQUIRED",
+    });
+    return;
+  }
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const publicBaseUrl = resolvePublicBaseUrl(req.headers, { protocol: req.protocol });
+  try {
+    const synced = await syncSlidesVariantToGoogleSlides({
+      store,
+      userId,
+      reportId,
+      variantId: data.variantId,
+      googleAccessToken: token,
+      publicBaseUrl,
+    });
+    res.status(200).json({ ok: true, report: synced.report, slidesUrl: synced.slidesUrl, slidesId: synced.slidesId });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not sync slide deck to Google Slides");
+    const status = /not found/i.test(msg) ? 404 : /connect your google/i.test(msg) ? 401 : 500;
     res.status(status).json({ error: msg });
   }
 }));
@@ -5062,20 +5248,14 @@ async function executeActionItemRecordImpl(
         || (item.notes?.startsWith("Full illustrated White Paper") ? "whitepaper" : undefined)
         || inferredArtifact;
 
-      if (effectiveArtifact === "slides" && (!item.googleSlidesUrl || isRetry)) {
-        if (isSandbox) {
-          return await store.updateActionItem(item.userId, item.id, {
-            status: "failed",
-            error: "Connect your Google account in Meeker Settings to create and save Google Slides.",
-          });
-        }
+      if (effectiveArtifact === "slides" && ((!item.googleSlidesUrl && !(item.slidesVariantCount && item.slidesVariantCount > 0)) || isRetry)) {
         const prefs = await store.getPreferences(item.userId).catch(() => null);
         const reportId = briefSlidesReportIdForItem(item.id);
         await startGoogleSlidesJob({
           store,
           userId: item.userId,
           reportId,
-          googleAccessToken: googleAccessToken!,
+          googleAccessToken: isSandbox ? undefined : googleAccessToken,
           publicBaseUrl: publicBaseUrl || process.env.PUBLIC_BASE_URL || "http://127.0.0.1:8080",
           style: prefs?.reportStyle,
           targetSlideCount: item.requestedSlideCount,

@@ -838,6 +838,72 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: CritiqueEnvelope.self).value
     }
 
+    /// Downloads the standalone offline-capable 16:9 HTML5 native slide deck.
+    public func downloadNativeSlidesHTML(reportId: String, variantId: String? = nil) async throws -> Data {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/google-slides/html"
+        if let vid = variantId?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+            path += "?variantId=\(encodePathSegment(vid))"
+        }
+        let req = try makeRequest(path: path, timeout: 60)
+        return try await performDataGet(req, defaultErrorMessage: "Could not download native slide deck")
+    }
+
+    /// Downloads the printable 2-up speaker-notes handout HTML for PDF export or printing.
+    public func downloadNativeSlidesHandoutHTML(reportId: String, variantId: String? = nil) async throws -> String {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/google-slides/handout"
+        if let vid = variantId?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+            path += "?variantId=\(encodePathSegment(vid))"
+        }
+        let req = try makeRequest(path: path, timeout: 60)
+        let data = try await performDataGet(req, defaultErrorMessage: "Could not download slide handout")
+        guard let html = String(data: data, encoding: .utf8), !html.isEmpty else {
+            throw MeekerAPIError.decodingError("Handout HTML was empty.")
+        }
+        return html
+    }
+
+    /// Downloads the pure-Node editable PowerPoint (.pptx) archive for a slide variant.
+    public func downloadNativeSlidesPPTX(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> (data: Data, fileName: String) {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/google-slides/export.pptx"
+        if let vid = variantId?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+            path += "?variantId=\(encodePathSegment(vid))"
+        }
+        let req = try makeRequest(path: path, timeout: 90)
+        let (data, http) = try await performDataGetWithResponse(req, defaultErrorMessage: "Could not export PowerPoint deck")
+        let fileName = Self.parseContentDispositionFilename(
+            Self.headerValue("Content-Disposition", in: http),
+            defaultName: "meeker-presentation.pptx"
+        )
+        return (data, fileName)
+    }
+
+    /// 1-tap sync of an existing standalone native slide variant to Google Slides in Google Drive.
+    public func syncSlidesVariantToGoogleSlides(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> (report: WhitePaperReport, slidesUrl: String) {
+        struct Req: Encodable {
+            let variantId: String?
+            let accessToken: String?
+        }
+        struct Res: Decodable {
+            let report: WhitePaperReport
+            let slidesUrl: String
+        }
+        let body = try JSONEncoder().encode(Req(variantId: variantId, accessToken: sanitizedGoogleAccessToken))
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/google-slides/sync",
+            method: "POST",
+            body: body,
+            timeout: 120
+        )
+        let res = try await perform(req, as: Res.self)
+        return (res.report, res.slidesUrl)
+    }
+
     // MARK: - Infographic Studio
 
     /// Starts (or fetches existing) async Infographic Studio job turning a White Paper or Research Brief

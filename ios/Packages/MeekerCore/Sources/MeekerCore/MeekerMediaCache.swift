@@ -70,6 +70,48 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         rootDirectory.appendingPathComponent("explainers", isDirectory: true)
     }
 
+    public var slidesRootDirectory: URL {
+        rootDirectory.appendingPathComponent("slides", isDirectory: true)
+    }
+
+    /// Returns an isolated per-variant directory under `slides/` for offline `WKWebView` sandboxing.
+    public func slidesDirectory(reportId: String, variantId: String) -> URL {
+        let safeReport = Self.sanitizeDirectorySegment(reportId, fallback: "report")
+        let safeVariant = Self.sanitizeDirectorySegment(variantId, fallback: "variant")
+        return slidesRootDirectory
+            .appendingPathComponent("\(safeReport)_\(safeVariant)", isDirectory: true)
+    }
+
+    public func slidesHTMLURL(reportId: String, variantId: String) -> URL {
+        slidesDirectory(reportId: reportId, variantId: variantId)
+            .appendingPathComponent("index.html", isDirectory: false)
+    }
+
+    public func cachedSlidesHTMLURL(reportId: String, variantId: String) -> URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        let url = slidesHTMLURL(reportId: reportId, variantId: variantId)
+        guard Self.isNonEmptyRegularFile(at: url) else { return nil }
+        Self.touchAccessDate(at: url, date: Date())
+        return url
+    }
+
+    @discardableResult
+    public func writeSlidesHTML(reportId: String, variantId: String, data: Data) throws -> URL {
+        guard !data.isEmpty else { throw ParallaxStoryCacheError.emptyHTML }
+        lock.lock()
+        defer { lock.unlock() }
+        let fm = FileManager.default
+        let url = slidesHTMLURL(reportId: reportId, variantId: variantId)
+        let parentDir = url.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        try data.write(to: url, options: AppleDataProtection.cacheWriteOptions)
+        AppleDataProtection.applyProtection(to: url, excludeFromBackup: true)
+        Self.touchAccessDate(at: url, date: Date())
+        Self.touchAccessDate(at: parentDir, date: Date())
+        return url
+    }
+
     /// Returns an isolated per-variant directory under `explainers/` for offline `WKWebView` sandboxing.
     public func explainerDirectory(reportId: String, variantId: String) -> URL {
         let safeReport = Self.sanitizeDirectorySegment(reportId, fallback: "report")

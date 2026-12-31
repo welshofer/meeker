@@ -97,6 +97,14 @@ import { notifyUserJobCompletePush } from "./push-notifications";
 import { emitUserSyncEvent } from "./sync-events";
 import { registerStudioJob } from "../utils/resilience";
 import {
+  buildEditablePptxBuffer,
+  injectSlidesCspNonce,
+  renderNativeSlideDeckHtml,
+  renderSlideDeckCoverSvg,
+  renderSlidesHandoutHtml,
+  type EmbeddedSlideImage,
+} from "./slides-native";
+import {
   AUDIENCE_COPY_STANDARD,
   DEFINITION_FIDELITY_STANDARD,
   EDITORIAL_DIMENSIONS,
@@ -4991,6 +4999,12 @@ export function buildNextSlidesVariants(opts: {
   deckMode: SlideDeckMode;
   slideCount?: number;
   narrativeArcName?: string;
+  storyboardAssetId?: string;
+  htmlAssetId?: string;
+  handoutAssetId?: string;
+  pptxAssetId?: string;
+  thumbnailAssetId?: string;
+  syncedToGoogleSlides?: boolean;
   qa?: VisualQaSummary;
   createdAt: string;
 }): SlidesVariant[] {
@@ -5037,6 +5051,12 @@ export function buildNextSlidesVariants(opts: {
     deckMode: opts.deckMode,
     ...(opts.slideCount !== undefined ? { slideCount: opts.slideCount } : {}),
     ...(opts.narrativeArcName ? { narrativeArcName: opts.narrativeArcName } : {}),
+    ...(opts.storyboardAssetId ? { storyboardAssetId: opts.storyboardAssetId } : {}),
+    ...(opts.htmlAssetId ? { htmlAssetId: opts.htmlAssetId } : {}),
+    ...(opts.handoutAssetId ? { handoutAssetId: opts.handoutAssetId } : {}),
+    ...(opts.pptxAssetId ? { pptxAssetId: opts.pptxAssetId } : {}),
+    ...(opts.thumbnailAssetId ? { thumbnailAssetId: opts.thumbnailAssetId } : {}),
+    ...(opts.syncedToGoogleSlides !== undefined ? { syncedToGoogleSlides: opts.syncedToGoogleSlides } : {}),
     ...(opts.qa ? { qa: opts.qa } : {}),
     createdAt: opts.createdAt,
   };
@@ -5050,11 +5070,46 @@ export function buildNextSlidesVariants(opts: {
   return nextVariants.length > 12 ? nextVariants.slice(-12) : nextVariants;
 }
 
+export function resolveSlidesVariant(
+  report: WhitePaperReport,
+  requestedVariantId?: string,
+): SlidesVariant | null {
+  const variants = Array.isArray(report.slidesVariants) ? report.slidesVariants : [];
+  const cleanId = String(requestedVariantId || "").trim();
+  if (cleanId && variants.length > 0) {
+    const hit = variants.find(v => v.id === cleanId || v.slidesId === cleanId);
+    if (hit) return hit;
+  }
+  if (variants.length > 0) {
+    return variants[variants.length - 1];
+  }
+  if (report.googleSlidesStatus === "completed" && (report.googleSlidesId || report.googleSlidesUrl)) {
+    const resolvedStyle = normalizeReportStyle(report.googleSlidesStyle || report.style);
+    const theme = resolveVisualTheme(report.googleSlidesThemeId, resolvedStyle);
+    return {
+      id: "sl_legacy",
+      slidesId: report.googleSlidesId || "slides-legacy",
+      slidesUrl: report.googleSlidesUrl || "",
+      ...(report.googleSlidesFolderUrl ? { folderUrl: report.googleSlidesFolderUrl } : {}),
+      title: report.googleSlidesTitle || report.title,
+      style: resolvedStyle,
+      visualThemeId: theme.id,
+      visualThemeName: theme.name,
+      deckMode: report.googleSlidesMode || "strategy",
+      ...(report.googleSlidesCount !== undefined ? { slideCount: report.googleSlidesCount } : {}),
+      ...(report.narrativeArcName ? { narrativeArcName: report.narrativeArcName } : {}),
+      syncedToGoogleSlides: Boolean(report.googleSlidesUrl),
+      createdAt: report.exportedToSlidesAt || report.updatedAt,
+    };
+  }
+  return null;
+}
+
 export async function startGoogleSlidesJob(opts: {
   store: DataStore;
   userId: string;
   reportId: string;
-  googleAccessToken: string;
+  googleAccessToken?: string;
   publicBaseUrl: string;
   style?: ReportStyle;
   deckMode?: SlideDeckMode;
@@ -5216,7 +5271,7 @@ export async function refineGoogleSlidesJob(opts: {
   store: DataStore;
   userId: string;
   reportId: string;
-  googleAccessToken: string;
+  googleAccessToken?: string;
   publicBaseUrl: string;
   instructions: string;
   style?: ReportStyle;
@@ -5249,7 +5304,7 @@ async function runGoogleSlidesPipeline(opts: {
   store: DataStore;
   userId: string;
   report: WhitePaperReport;
-  googleAccessToken: string;
+  googleAccessToken?: string;
   publicBaseUrl: string;
   style: ReportStyle;
   deckMode: SlideDeckMode;
@@ -5675,13 +5730,14 @@ async function runGoogleSlidesPipeline(opts: {
     tokensToClean.push(...createdTokens);
     ephemeralAssetIdsToClean.push(...createdAssetIds);
 
-    // Stage 3: Native Google Slides API v1 15-Layout Renderer (In-Place Swap on Refine OR Fresh Themed Variant!)
+    // Stage 3: Build Standalone Native 16:9 HTML5 Deck, 2-Up Handout, Editable .pptx & SVG Cover
+    const hasGoogleOAuth = Boolean(googleAccessToken && googleAccessToken !== "sandbox");
     const shouldCreateFreshDeck =
       !priorSlidesId
       || opts.createNewVariant === true
       || (Boolean(opts.visualTheme) && resolvedVisualTheme.id !== priorThemeId && !refinementInstructions);
-    const isRefiningExisting = Boolean(refinementInstructions && current.googleSlidesId && !shouldCreateFreshDeck);
-    if (!(await checkpoint("building", `${isRefiningExisting ? "Updating" : "Rendering"} ${totalSlides}-slide ${modeMeta.shortName} deck (${theme.name}) in Google Slides...`, 70))) return;
+    const isRefiningExisting = Boolean(hasGoogleOAuth && refinementInstructions && current.googleSlidesId && !shouldCreateFreshDeck);
+    if (!(await checkpoint("building", `${isRefiningExisting ? "Updating" : "Rendering"} ${totalSlides}-slide ${modeMeta.shortName} deck (${theme.name})...`, 70))) return;
     const safeDeckTitle = clampAtWordBoundary(
       (storyboard.deckTitle || current.title || "Meeker Research Presentation")
         .replace(/[\\/:*?"<>|]/g, " ")
@@ -5692,179 +5748,253 @@ async function runGoogleSlidesPipeline(opts: {
     // Never append internal visual style/theme names (e.g. "— Crispy", "— Collage") onto Drive artifact titles.
     const presentationTitle = safeDeckTitle;
 
-    let presentationId = "";
+    // Collect embedded raster/SVG bytes for standalone native HTML5, 2-up handout & .pptx export BEFORE ephemeral cleanup
+    const embeddedImagesBySlideId = new Map<string, EmbeddedSlideImage>();
+    await Promise.all(
+      Array.from(imagesBySlideId.entries()).map(async ([sid, imgMeta]) => {
+        const blob = await store.getWhitePaperAssetBlob(userId, current.id, imgMeta.assetId).catch(() => null);
+        if (blob && blob.data.byteLength > 0) {
+          embeddedImagesBySlideId.set(sid, {
+            mimeType: blob.mimeType || imgMeta.mimeType || "image/png",
+            base64: blob.data.toString("base64"),
+            data: blob.data,
+            width: imgMeta.width,
+            height: imgMeta.height,
+          });
+        }
+      }),
+    );
+
+    const nativeSlug = slugifyTitle(safeDeckTitle);
+    const nativeKey = crypto.randomBytes(5).toString("hex");
+    const storyboardAssetId = `slides-sb-${nativeKey}`;
+    const htmlAssetId = `slides-html-${nativeKey}`;
+    const handoutAssetId = `slides-handout-${nativeKey}`;
+    const pptxAssetId = `slides-pptx-${nativeKey}`;
+    const thumbnailAssetId = `slides-thumb-${nativeKey}`;
+
+    const nativeHandoutHtml = renderSlidesHandoutHtml({
+      storyboard,
+      theme,
+      imagesBySlideId: embeddedImagesBySlideId,
+    });
+    const nativePptxBuf = buildEditablePptxBuffer({
+      storyboard,
+      theme,
+      imagesBySlideId: embeddedImagesBySlideId,
+    });
+    const nativeCoverSvg = renderSlideDeckCoverSvg(storyboard, theme);
+
+    await Promise.all([
+      store.saveWhitePaperAssetBlob(userId, current.id, {
+        assetId: storyboardAssetId,
+        fileName: `${nativeSlug}-storyboard.json`,
+        mimeType: "application/json",
+        data: Buffer.from(JSON.stringify({ storyboard, style, visualThemeId: resolvedVisualTheme.id, deckMode }), "utf8"),
+      }),
+      store.saveWhitePaperAssetBlob(userId, current.id, {
+        assetId: handoutAssetId,
+        fileName: `${nativeSlug}-handout.html`,
+        mimeType: "text/html; charset=utf-8",
+        data: Buffer.from(nativeHandoutHtml, "utf8"),
+      }),
+      store.saveWhitePaperAssetBlob(userId, current.id, {
+        assetId: pptxAssetId,
+        fileName: `${nativeSlug}.pptx`,
+        mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        data: nativePptxBuf,
+      }),
+      store.saveWhitePaperAssetBlob(userId, current.id, {
+        assetId: thumbnailAssetId,
+        fileName: `${nativeSlug}-cover.svg`,
+        mimeType: "image/svg+xml",
+        data: Buffer.from(nativeCoverSvg, "utf8"),
+      }),
+    ]);
+
+    let presentationId = `native_${nativeKey}`;
     let presentationUrl = "";
     let initialSlideIdToDelete: string | undefined;
     let slideIdsToDelete: string[] = [];
     let revIdPrefix: string | undefined;
     let updatedInPlace = false;
+    let embeddedVisualCount = embeddedImagesBySlideId.size;
+    let qaFixes = 0;
+    let folderUrl: string | undefined = current.googleSlidesFolderUrl;
+    let syncedToGoogleSlides = false;
 
-    if (isRefiningExisting && current.googleSlidesId) {
+    if (hasGoogleOAuth && googleAccessToken) {
       try {
-        const existingSlideIds = await gslidesGetSlideObjectIds(googleAccessToken, current.googleSlidesId);
-        if (existingSlideIds.length > 0) {
-          presentationId = current.googleSlidesId;
-          presentationUrl = current.googleSlidesUrl || `https://docs.google.com/presentation/d/${presentationId}/edit`;
-          slideIdsToDelete = existingSlideIds;
-          revIdPrefix = `r${String(Date.now()).slice(-5)}`;
-          // Scope slide objectIds with revision prefix so zero IDs collide with existing pages before deletion!
-          storyboard.slides.forEach((s, idx) => {
-            const oldId = s.id;
-            const nextSlideId = `${revIdPrefix}_s${String(idx + 1).padStart(2, "0")}`;
-            s.id = nextSlideId;
-            const mappedImg = imagesBySlideId.get(oldId);
-            if (mappedImg) {
-              imagesBySlideId.delete(oldId);
-              imagesBySlideId.set(nextSlideId, { ...mappedImg, slideId: nextSlideId });
-            }
-          });
-          updatedInPlace = true;
-        }
-      } catch (inPlaceErr: any) {
-        console.warn("[slides-studio] Could not update existing presentation in-place, creating a fresh deck:", inPlaceErr?.message || inPlaceErr);
-      }
-    }
-
-    if (!presentationId) {
-      const created = await gslidesCreatePresentation(googleAccessToken, presentationTitle);
-      presentationId = created.presentationId;
-      presentationUrl = created.webViewLink;
-      initialSlideIdToDelete = created.initialSlideId;
-    }
-
-    // Stage ephemeral brand logo if configured in user's Brand Kit
-    let brandLogoUrl: string | undefined;
-    if (brandKit?.logoDataUrl) {
-      try {
-        const { decodeBrandLogoDataUrl } = await import("./brand-kit");
-        const decoded = decodeBrandLogoDataUrl(brandKit.logoDataUrl);
-        if (decoded) {
-          const logoAssetId = `brand-logo-cover-${crypto.randomBytes(4).toString("hex")}`;
-          await store.saveWhitePaperAssetBlob(userId, current.id, {
-            assetId: logoAssetId,
-            fileName: decoded.mimeType === "image/png" ? "brand-logo.png" : "brand-logo.jpg",
-            mimeType: decoded.mimeType,
-            data: decoded.data,
-          });
-          ephemeralAssetIdsToClean.push(logoAssetId);
-          const logoTok = crypto.randomBytes(24).toString("hex");
-          await store.saveEphemeralSlideMediaToken({
-            token: logoTok,
-            userId,
-            reportId: current.id,
-            assetId: logoAssetId,
-            expiresAt: Date.now() + 15 * 60 * 1000,
-          });
-          tokensToClean.push(logoTok);
-          brandLogoUrl = `${publicBaseUrl.replace(/\/+$/, "")}/api/slides/media/${logoTok}`;
-        }
-      } catch {
-        // Non-fatal: continue building deck without cover logo
-      }
-    }
-
-    const { structureRequests, imageRequests, slideTextRegistry } = buildSlidesApiRequests({
-      storyboard,
-      theme,
-      imagesBySlideId,
-      sources: current.sources || [],
-      dateLabel: dateCtx.fullDate,
-      initialSlideIdToDelete,
-      slideIdsToDelete,
-      idPrefix: revIdPrefix,
-      brandName: brandKit?.brandName,
-      brandLogoUrl,
-    });
-
-    // Batch 1: All slides, elevated surfaces, typography, tables, chevrons, matrices, clickable links (auto-chunked for 25-30 slide decks!)
-    await sendSlidesBatches(googleAccessToken, presentationId, structureRequests, 90_000);
-
-    // Batch 2: Embed Nano Banana artwork & borderless 2400px charts (resilient per-image fallback)
-    let embeddedVisualCount = 0;
-    if (imageRequests.length > 0) {
-      if (
-        !(await checkpoint(
-          "building",
-          `Embedding ${imageRequests.length} bespoke visuals & charts...`,
-          80,
-        ))
-      ) {
-        return;
-      }
-      try {
-        await gslidesBatchUpdate(
-          googleAccessToken,
-          presentationId,
-          imageRequests.map(i => i.request),
-          90_000,
-        );
-        embeddedVisualCount = imageRequests.length;
-      } catch (batchErr: any) {
-        console.warn("[slides-studio] Batch image insert fell back to individual inserts:", batchErr?.message || batchErr);
-        for (const item of imageRequests) {
+        let gPresentationId = "";
+        let gPresentationUrl = "";
+        if (isRefiningExisting && current.googleSlidesId && !current.googleSlidesId.startsWith("native_")) {
           try {
-            await gslidesBatchUpdate(googleAccessToken, presentationId, [item.request], 45_000);
-            embeddedVisualCount++;
-          } catch (singleErr: any) {
-            console.warn(`[slides-studio] Single image insert skipped (${item.slideId}):`, singleErr?.message || singleErr);
+            const existingSlideIds = await gslidesGetSlideObjectIds(googleAccessToken, current.googleSlidesId);
+            if (existingSlideIds.length > 0) {
+              gPresentationId = current.googleSlidesId;
+              gPresentationUrl = current.googleSlidesUrl || `https://docs.google.com/presentation/d/${gPresentationId}/edit`;
+              slideIdsToDelete = existingSlideIds;
+              revIdPrefix = `r${String(Date.now()).slice(-5)}`;
+              storyboard.slides.forEach((s, idx) => {
+                const oldId = s.id;
+                const nextSlideId = `${revIdPrefix}_s${String(idx + 1).padStart(2, "0")}`;
+                s.id = nextSlideId;
+                const mappedImg = imagesBySlideId.get(oldId);
+                if (mappedImg) {
+                  imagesBySlideId.delete(oldId);
+                  imagesBySlideId.set(nextSlideId, { ...mappedImg, slideId: nextSlideId });
+                }
+                const mappedEmb = embeddedImagesBySlideId.get(oldId);
+                if (mappedEmb) {
+                  embeddedImagesBySlideId.delete(oldId);
+                  embeddedImagesBySlideId.set(nextSlideId, mappedEmb);
+                }
+              });
+              updatedInPlace = true;
+            }
+          } catch (inPlaceErr: any) {
+            console.warn("[slides-studio] Could not update existing presentation in-place, creating a fresh deck:", inPlaceErr?.message || inPlaceErr);
           }
         }
-      }
-    }
 
-    // Batch 3: Native Presenter Speaker Notes
-    if (!(await checkpoint("building", "Writing presenter speaker notes...", 88))) return;
-    try {
-      const notesMap = await gslidesGetSlideNotesIds(googleAccessToken, presentationId);
-      const noteRequests: Array<Record<string, unknown>> = [];
-      for (const slide of storyboard.slides) {
-        const notesObjId = notesMap.get(slide.id);
-        const cleanNotes = sanitizeSlideText(slide.speakerNotes);
-        if (notesObjId && cleanNotes) {
-          noteRequests.push({
-            insertText: {
-              objectId: notesObjId,
-              insertionIndex: 0,
-              text: cleanNotes,
-            },
-          });
+        if (!gPresentationId) {
+          const created = await gslidesCreatePresentation(googleAccessToken, presentationTitle);
+          gPresentationId = created.presentationId;
+          gPresentationUrl = created.webViewLink;
+          initialSlideIdToDelete = created.initialSlideId;
         }
+
+        // Stage ephemeral brand logo if configured in user's Brand Kit
+        let brandLogoUrl: string | undefined;
+        if (brandKit?.logoDataUrl) {
+          try {
+            const { decodeBrandLogoDataUrl } = await import("./brand-kit");
+            const decoded = decodeBrandLogoDataUrl(brandKit.logoDataUrl);
+            if (decoded) {
+              const logoAssetId = `brand-logo-cover-${crypto.randomBytes(4).toString("hex")}`;
+              await store.saveWhitePaperAssetBlob(userId, current.id, {
+                assetId: logoAssetId,
+                fileName: decoded.mimeType === "image/png" ? "brand-logo.png" : "brand-logo.jpg",
+                mimeType: decoded.mimeType,
+                data: decoded.data,
+              });
+              ephemeralAssetIdsToClean.push(logoAssetId);
+              const logoTok = crypto.randomBytes(24).toString("hex");
+              await store.saveEphemeralSlideMediaToken({
+                token: logoTok,
+                userId,
+                reportId: current.id,
+                assetId: logoAssetId,
+                expiresAt: Date.now() + 15 * 60 * 1000,
+              });
+              tokensToClean.push(logoTok);
+              brandLogoUrl = `${publicBaseUrl.replace(/\/+$/, "")}/api/slides/media/${logoTok}`;
+            }
+          } catch {}
+        }
+
+        const { structureRequests, imageRequests, slideTextRegistry } = buildSlidesApiRequests({
+          storyboard,
+          theme,
+          imagesBySlideId,
+          sources: current.sources || [],
+          dateLabel: dateCtx.fullDate,
+          initialSlideIdToDelete,
+          slideIdsToDelete,
+          idPrefix: revIdPrefix,
+          brandName: brandKit?.brandName,
+          brandLogoUrl,
+        });
+
+        await sendSlidesBatches(googleAccessToken, gPresentationId, structureRequests, 90_000);
+
+        if (imageRequests.length > 0) {
+          if (!(await checkpoint("building", `Embedding ${imageRequests.length} bespoke visuals & charts...`, 80))) return;
+          try {
+            await gslidesBatchUpdate(googleAccessToken, gPresentationId, imageRequests.map(i => i.request), 90_000);
+            embeddedVisualCount = imageRequests.length;
+          } catch (batchErr: any) {
+            console.warn("[slides-studio] Batch image insert fell back to individual inserts:", batchErr?.message || batchErr);
+            let inserted = 0;
+            for (const item of imageRequests) {
+              try {
+                await gslidesBatchUpdate(googleAccessToken, gPresentationId, [item.request], 45_000);
+                inserted++;
+              } catch (singleErr: any) {
+                console.warn(`[slides-studio] Single image insert skipped (${item.slideId}):`, singleErr?.message || singleErr);
+              }
+            }
+            embeddedVisualCount = Math.max(embeddedVisualCount, inserted);
+          }
+        }
+
+        if (!(await checkpoint("building", "Writing presenter speaker notes...", 88))) return;
+        try {
+          const notesMap = await gslidesGetSlideNotesIds(googleAccessToken, gPresentationId);
+          const noteRequests: Array<Record<string, unknown>> = [];
+          for (const slide of storyboard.slides) {
+            const notesObjId = notesMap.get(slide.id);
+            const cleanNotes = sanitizeSlideText(slide.speakerNotes);
+            if (notesObjId && cleanNotes) {
+              noteRequests.push({
+                insertText: { objectId: notesObjId, insertionIndex: 0, text: cleanNotes },
+              });
+            }
+          }
+          if (noteRequests.length > 0) {
+            await sendSlidesBatches(googleAccessToken, gPresentationId, noteRequests, 45_000);
+          }
+        } catch (notesErr: any) {
+          console.warn("[slides-studio] Speaker notes warning:", notesErr?.message || notesErr);
+        }
+
+        if (!(await checkpoint("building", "Running Multimodal Vision QA on rendered slides...", 93))) return;
+        try {
+          qaFixes = await runVisualQaAndPatch({
+            ai,
+            googleAccessToken,
+            presentationId: gPresentationId,
+            storyboard,
+            slideTextRegistry,
+            userId,
+          });
+        } catch (qaErr: any) {
+          console.warn("[slides-studio] Vision QA skipped (non-fatal):", qaErr?.message || qaErr);
+        }
+
+        if (!updatedInPlace) {
+          if (!(await checkpoint("building", "Filing deck into Meeker Presentations...", 97))) return;
+          try {
+            const folder = await gdriveEnsureFolder(googleAccessToken, "Meeker Presentations");
+            folderUrl = folder.webViewLink;
+            await gdriveMoveFileToFolder(googleAccessToken, gPresentationId, folder.id);
+          } catch (folderErr: any) {
+            console.warn("[slides-studio] Drive folder move warning:", folderErr?.message || folderErr);
+          }
+        }
+
+        presentationId = gPresentationId;
+        presentationUrl = gPresentationUrl;
+        syncedToGoogleSlides = true;
+      } catch (googleSyncErr: any) {
+        // Non-fatal! Native deck + PPTX + Handout are already built and saved.
+        console.warn("[slides-studio] Optional Google Slides sync failed; keeping standalone native deck:", String(googleSyncErr?.message || googleSyncErr).slice(0, 180));
       }
-      if (noteRequests.length > 0) {
-        await sendSlidesBatches(googleAccessToken, presentationId, noteRequests, 45_000);
-      }
-    } catch (notesErr: any) {
-      console.warn("[slides-studio] Speaker notes warning:", notesErr?.message || notesErr);
     }
 
-    // Stage 4: Automated Multimodal Vision QA Loop (inspects rendered slide PNGs & patches overflow)
-    let qaFixes = 0;
-    if (!(await checkpoint("building", "Running Multimodal Vision QA on rendered slides...", 93))) return;
-    try {
-      qaFixes = await runVisualQaAndPatch({
-        ai,
-        googleAccessToken,
-        presentationId,
-        storyboard,
-        slideTextRegistry,
-        userId,
-      });
-    } catch (qaErr: any) {
-      console.warn("[slides-studio] Vision QA skipped (non-fatal):", qaErr?.message || qaErr);
-    }
-
-    // File presentation neatly into "Meeker Presentations" folder in Google Drive (skip redundant move on in-place update)
-    let folderUrl: string | undefined = current.googleSlidesFolderUrl;
-    if (!updatedInPlace) {
-      if (!(await checkpoint("building", "Filing deck into Meeker Presentations...", 97))) return;
-      try {
-        const folder = await gdriveEnsureFolder(googleAccessToken, "Meeker Presentations");
-        folderUrl = folder.webViewLink;
-        await gdriveMoveFileToFolder(googleAccessToken, presentationId, folder.id);
-      } catch (folderErr: any) {
-        console.warn("[slides-studio] Drive folder move warning:", folderErr?.message || folderErr);
-      }
-    }
+    // Save the final Native HTML5 deck (linking to Google Slides if synced)
+    const nativeDeckHtml = renderNativeSlideDeckHtml({
+      storyboard,
+      theme,
+      imagesBySlideId: embeddedImagesBySlideId,
+      googleSlidesUrl: presentationUrl || undefined,
+    });
+    await store.saveWhitePaperAssetBlob(userId, current.id, {
+      assetId: htmlAssetId,
+      fileName: `${nativeSlug}-slides.html`,
+      mimeType: "text/html; charset=utf-8",
+      data: Buffer.from(nativeDeckHtml, "utf8"),
+    });
 
     const now = new Date().toISOString();
     const qaSuffix = qaFixes > 0 ? ` · ${qaFixes} QA polish${qaFixes === 1 ? "" : "es"}` : "";
@@ -5882,16 +6012,25 @@ async function runGoogleSlidesPipeline(opts: {
       deckMode,
       slideCount: totalSlides,
       narrativeArcName: storyboard.narrativeArcName,
+      storyboardAssetId,
+      htmlAssetId,
+      handoutAssetId,
+      pptxAssetId,
+      thumbnailAssetId,
+      syncedToGoogleSlides,
       ...(slidesVisualQa ? { qa: slidesVisualQa } : {}),
       createdAt: now,
     });
+    const statusText = syncedToGoogleSlides
+      ? `${totalSlides} slides · ${embeddedVisualCount} visuals${qaSuffix} ${updatedInPlace ? "updated in Google Slides" : "ready (Native + Google Slides)"}`
+      : `${totalSlides} slides · ${embeddedVisualCount} visuals ready (Native + PPTX)`;
     await checkpoint(
       "completed",
-      `${totalSlides} slides · ${embeddedVisualCount} visuals${qaSuffix} ${updatedInPlace ? "updated in Google Slides" : "saved to Google Slides"}`,
+      statusText,
       100,
       {
         googleSlidesId: presentationId,
-        googleSlidesUrl: presentationUrl,
+        googleSlidesUrl: presentationUrl || current.googleSlidesUrl,
         googleSlidesFolderUrl: folderUrl,
         googleSlidesTitle: finalDeckTitle,
         googleSlidesStyle: style,
@@ -5910,11 +6049,11 @@ async function runGoogleSlidesPipeline(opts: {
     );
 
     console.log(
-      `[slides-studio] ${updatedInPlace ? "Refined in-place" : "Created"} Google Slides "${finalDeckTitle}" (${presentationId}, ${totalSlides} slides, ${embeddedVisualCount} visuals, mode=${deckMode}, style=${style}, theme=${resolvedVisualTheme.id}, variants=${nextVariants.length}, qaFixes=${qaFixes}, arc="${storyboard.narrativeArcName || "default"}")`,
+      `[slides-studio] ${syncedToGoogleSlides ? (updatedInPlace ? "Refined in-place" : "Created+Synced") : "Created Native"} Slides "${finalDeckTitle}" (${presentationId}, ${totalSlides} slides, ${embeddedVisualCount} visuals, mode=${deckMode}, style=${style}, theme=${resolvedVisualTheme.id}, variants=${nextVariants.length}, qaFixes=${qaFixes})`,
     );
     notifyUserJobCompletePush(store, userId, {
-      title: updatedInPlace ? "Google Slides Updated" : "Google Slides Deck Ready",
-      body: `${finalDeckTitle} · ${totalSlides} slides ${updatedInPlace ? "refined in Google Slides." : "saved to Google Slides."}`,
+      title: syncedToGoogleSlides && updatedInPlace ? "Slides Updated" : "Slide Deck Ready",
+      body: `${finalDeckTitle} · ${totalSlides} slides ready to present or export as PowerPoint.`,
       deepLink: `meeker://research?id=${encodeURIComponent(current.actionItemId || current.id)}`,
       threadId: "meeker-slides",
     }).catch(() => {});
@@ -5941,6 +6080,106 @@ async function runGoogleSlidesPipeline(opts: {
     }
   }
 }
+
+export async function syncSlidesVariantToGoogleSlides(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId?: string;
+  googleAccessToken: string;
+  publicBaseUrl: string;
+}): Promise<{ report: WhitePaperReport; slidesUrl: string; slidesId: string }> {
+  const { store, userId, reportId, variantId, googleAccessToken } = opts;
+  if (!googleAccessToken || googleAccessToken === "sandbox") {
+    throw new Error("Connect your Google account in Settings to sync to Google Slides.");
+  }
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) throw new Error("Research report not found");
+  const variant = resolveSlidesVariant(report, variantId);
+  if (!variant) throw new Error("Slide deck variant not found");
+  if (variant.syncedToGoogleSlides && variant.slidesUrl) {
+    return { report, slidesUrl: variant.slidesUrl, slidesId: variant.slidesId };
+  }
+  const sbAssetId = variant.storyboardAssetId || SLIDES_STORYBOARD_BLOB_ID;
+  const sbBlob = await store.getWhitePaperAssetBlob(userId, reportId, sbAssetId);
+  if (!sbBlob || !sbBlob.data.byteLength) {
+    throw new Error("Slide storyboard not found for syncing. Please regenerate the deck.");
+  }
+  const parsed = JSON.parse(sbBlob.data.toString("utf8"));
+  const storyboard: DeckStoryboard = parsed?.storyboard || parsed;
+  if (!storyboard || !Array.isArray(storyboard.slides) || storyboard.slides.length === 0) {
+    throw new Error("Invalid slide storyboard.");
+  }
+  const prefs = await store.getPreferences(userId).catch(() => null);
+  const brandKit = prefs?.brandKit?.enabled ? sanitizeBrandKit(prefs.brandKit) : undefined;
+  const style = normalizeReportStyle(parsed?.style || variant.style || report.style);
+  const theme = getSlideTheme(style, brandKit, variant.visualThemeId);
+  const dateCtx = getCurrentDateContext();
+
+  const created = await gslidesCreatePresentation(googleAccessToken, variant.title || storyboard.deckTitle);
+  const { structureRequests } = buildSlidesApiRequests({
+    storyboard,
+    theme,
+    imagesBySlideId: new Map(),
+    sources: report.sources || [],
+    dateLabel: dateCtx.fullDate,
+    initialSlideIdToDelete: created.initialSlideId,
+    brandName: brandKit?.brandName,
+  });
+  await sendSlidesBatches(googleAccessToken, created.presentationId, structureRequests, 90_000);
+
+  try {
+    const notesMap = await gslidesGetSlideNotesIds(googleAccessToken, created.presentationId);
+    const noteReqs: Array<Record<string, unknown>> = [];
+    for (const slide of storyboard.slides) {
+      const notesObjId = notesMap.get(slide.id);
+      const cleanNotes = sanitizeSlideText(slide.speakerNotes);
+      if (notesObjId && cleanNotes) {
+        noteReqs.push({ insertText: { objectId: notesObjId, insertionIndex: 0, text: cleanNotes } });
+      }
+    }
+    if (noteReqs.length > 0) {
+      await sendSlidesBatches(googleAccessToken, created.presentationId, noteReqs, 45_000);
+    }
+  } catch {}
+
+  let folderUrl = variant.folderUrl || report.googleSlidesFolderUrl;
+  try {
+    const folder = await gdriveEnsureFolder(googleAccessToken, "Meeker Presentations");
+    folderUrl = folder.webViewLink;
+    await gdriveMoveFileToFolder(googleAccessToken, created.presentationId, folder.id);
+  } catch {}
+
+  const updatedVariants = (report.slidesVariants || []).map(v =>
+    v.id === variant.id
+      ? {
+          ...v,
+          slidesId: created.presentationId,
+          slidesUrl: created.webViewLink,
+          ...(folderUrl ? { folderUrl } : {}),
+          syncedToGoogleSlides: true,
+        }
+      : v,
+  );
+  const saved = await store.upsertWhitePaperReport({
+    ...report,
+    googleSlidesId: created.presentationId,
+    googleSlidesUrl: created.webViewLink,
+    googleSlidesFolderUrl: folderUrl,
+    slidesVariants: updatedVariants,
+    updatedAt: new Date().toISOString(),
+  });
+  emitUserSyncEvent(userId, { type: "report_update", report: saved });
+  if (saved.actionItemId) {
+    const linked = await store.updateActionItem(userId, saved.actionItemId, {
+      googleSlidesUrl: created.webViewLink,
+    }).catch(() => null);
+    if (linked) emitUserSyncEvent(userId, { type: "action_upsert", item: linked });
+  }
+  return { report: saved, slidesUrl: created.webViewLink, slidesId: created.presentationId };
+}
+
+export { injectSlidesCspNonce };
 
 // ---- 8b. Targeted On-Demand Slide Deck Critique Presets --------------------
 

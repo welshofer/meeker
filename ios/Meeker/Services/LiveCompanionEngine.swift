@@ -450,6 +450,7 @@ final class LiveCompanionEngine {
         tutorialDrillMode: TutorialDrillMode? = nil,
         tutorialProtocolStandard: String? = nil,
         audioContext: LiveAudioContext? = nil,
+        slidesContext: LiveSlidesContext? = nil,
         preserveTurns: Bool = false
     ) async {
         // Always tear down any prior stale/wedged connection cleanly before starting fresh.
@@ -558,6 +559,24 @@ final class LiveCompanionEngine {
                 audObj["hostVoices"] = hv
             }
             startPayload["audioContext"] = audObj
+        }
+        if let slidesContext {
+            var slObj: [String: Any] = [
+                "reportId": slidesContext.reportId,
+                "deckTitle": slidesContext.deckTitle,
+                "activeSlideIndex": slidesContext.activeSlideIndex,
+                "totalSlides": slidesContext.totalSlides,
+                "slideTitle": slidesContext.slideTitle,
+                "slideBullets": slidesContext.slideBullets,
+                "speakerNotes": slidesContext.speakerNotes,
+            ]
+            if let vid = slidesContext.variantId, !vid.isEmpty {
+                slObj["variantId"] = vid
+            }
+            if let arc = slidesContext.narrativeArcName, !arc.isEmpty {
+                slObj["narrativeArcName"] = arc
+            }
+            startPayload["slidesContext"] = slObj
         }
 
         await openWebSocket(
