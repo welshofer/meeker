@@ -779,7 +779,7 @@ struct MeekerApp: App {
                     .modifier(WorkspaceStyle())
             }
             .projectWorkspacePresentation(item: $model.deepLinkedResearchItem) { item in
-                ResearchReportSheet(item: item) { depth in
+                ResearchReportSheet(item: item, initialLaunch: model.deepLinkedResearchLaunch) { depth in
                     await model.rerunResearch(item, depth: depth)
                 }
                 .environment(model)

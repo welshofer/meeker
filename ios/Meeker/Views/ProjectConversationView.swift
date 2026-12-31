@@ -1,5 +1,7 @@
 import MeekerCore
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 /// Per-account, in-memory threads. A project can be closed while its job finishes.
 @MainActor
@@ -33,6 +35,7 @@ final class ProjectChatStore {
         for key in victims {
             if let thread = threads.removeValue(forKey: key) {
                 thread.draft = ""
+                thread.stagedAttachments.removeAll()
                 thread.turns.removeAll()
             }
             recentOrder.removeAll { $0 == key }
@@ -55,6 +58,7 @@ final class ProjectChatStore {
     func reset() {
         for thread in threads.values {
             thread.draft = ""
+            thread.stagedAttachments.removeAll()
             thread.turns.removeAll()
         }
         threads.removeAll()
@@ -68,6 +72,8 @@ final class ProjectChatStore {
 @Observable @MainActor
 final class ProjectChatSession {
     var draft = ""
+    var stagedAttachments: [CaptureStagedAttachment] = []
+    var isAttachingSources = false
     fileprivate var turns: [ProjectTurn] = []
     fileprivate var submitting: UUID?
     fileprivate var lastDeck: UUID?
@@ -140,7 +146,28 @@ struct ProjectConversationView: View {
     @State private var startingMic = false
     @State private var active = false
     @State private var started = false
+    @State private var isPaneDropTargeted = false
+    @State private var isComposerDropTargeted = false
+    @State private var isFieldDropTargeted = false
+    @State private var isFileDropTargeted = false
     @FocusState private var focused: Bool
+
+    private var isDropTargeted: Bool { isPaneDropTargeted || isComposerDropTargeted || isFieldDropTargeted }
+    private var hasStagedAttachments: Bool { !session.stagedAttachments.isEmpty }
+    private var canSend: Bool {
+        !session.isAttachingSources
+            && (!session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasStagedAttachments)
+    }
+    private var composerPlaceholder: String {
+        if speech.isRecording { return "Listening…" }
+        guard hasStagedAttachments else { return "Ask this project" }
+        let count = session.stagedAttachments.count
+        let allPDF = session.stagedAttachments.allSatisfy { $0.kind == .pdf }
+        if count == 1 {
+            return allPDF ? "Add instructions for this PDF…" : "Add instructions for this file…"
+        }
+        return allPDF ? "Add instructions for these \(count) PDFs…" : "Add instructions for these \(count) files…"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -206,6 +233,37 @@ struct ProjectConversationView: View {
                 .frame(maxWidth: isSidePane ? .infinity : 760)
                 .frame(maxWidth: .infinity)
         }
+        .overlay {
+            if isDropTargeted {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(MeekerTheme.amber.opacity(0.08))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .strokeBorder(MeekerTheme.amber, style: StrokeStyle(lineWidth: 2.5, dash: [8, 6]))
+                        )
+                        .padding(8)
+                    HStack(spacing: 8) {
+                        Image(systemName: isFileDropTargeted ? "doc.badge.plus" : "text.badge.plus")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(MeekerTheme.amber)
+                        Text(isFileDropTargeted ? "Drop PDFs or files to attach" : "Drop text into message")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(MeekerTheme.amber.opacity(0.45), lineWidth: 1))
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+        }
+        .onDrop(
+            of: CaptureDropSupport.acceptedUTTypes,
+            delegate: makeDropDelegate(targeted: $isPaneDropTargeted, acceptText: true)
+        )
         .sheet(item: $editing) { draft in
             ProjectDeckEditor(title: title, draft: draft) { approved in
                 editing = nil
@@ -358,36 +416,157 @@ struct ProjectConversationView: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let micWarning { Text(micWarning).font(.footnote).foregroundStyle(.secondary) }
+            if hasStagedAttachments {
+                projectStagedAttachmentsBar
+            }
             HStack(spacing: 4) {
                 Button { stopDictation(); focused = false; onAttach() } label: {
                     Image(systemName: "paperclip").frame(width: 44, height: 46).contentShape(Rectangle())
                 }
                 .accessibilityLabel("Add a source")
-                TextField(speech.isRecording ? "Listening…" : "Ask this project", text: $session.draft, axis: .vertical)
+                .disabled(session.isAttachingSources)
+                TextField(composerPlaceholder, text: $session.draft, axis: .vertical)
                     .lineLimit(1...5)
                     .focused($focused)
-                    .disabled(speech.isRecording)
+                    .disabled(speech.isRecording || session.isAttachingSources)
                     .meekerPaste()
+                    .onDrop(
+                        of: CaptureDropSupport.fileOnlyUTTypes,
+                        delegate: makeDropDelegate(targeted: $isFieldDropTargeted, acceptText: false)
+                    )
                 Button {
                     if speech.isRecording { stopDictation() } else { beginDictation() }
                 } label: {
                     Image(systemName: speech.isRecording ? "stop.circle.fill" : "mic")
                         .font(.title3).frame(width: 44, height: 46).contentShape(Rectangle())
                 }
-                .disabled(startingMic)
+                .disabled(startingMic || session.isAttachingSources)
                 .accessibilityLabel(speech.isRecording ? "Stop dictation" : "Dictate")
-                if !session.draft.isEmpty {
+                if canSend {
                     Button(action: send) {
                         Image(systemName: "arrow.up.circle.fill").font(.title).frame(width: 44, height: 46)
                     }
                     .keyboardShortcut(.return, modifiers: .command)
-                    .accessibilityLabel("Send")
+                    .accessibilityLabel(hasStagedAttachments ? "Attach files and send" : "Send")
                 }
             }
             .padding(4)
             .modifier(ComposerSurface(isFocused: focused))
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
+        .onDrop(
+            of: CaptureDropSupport.acceptedUTTypes,
+            delegate: makeDropDelegate(targeted: $isComposerDropTargeted, acceptText: true)
+        )
+    }
+
+    private var projectStagedAttachmentsBar: some View {
+        let plan = CaptureAttachmentIntent.parse(session.draft)
+        let badgeTitle: String = {
+            guard let artifact = plan.artifact else { return "Attach to project" }
+            return "Attach · \(artifact.displayName)"
+        }()
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Image(systemName: plan.artifact?.iconName ?? "paperclip")
+                        .font(.caption.weight(.semibold))
+                    Text(badgeTitle)
+                        .font(.caption.weight(.semibold))
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .foregroundStyle(plan.artifact != nil ? MeekerTheme.amber : .secondary)
+                .background(
+                    plan.artifact != nil ? MeekerTheme.amber.opacity(0.14) : MeekerTheme.field.opacity(0.7),
+                    in: Capsule()
+                )
+                Spacer(minLength: 4)
+                Button("Clear") {
+                    session.stagedAttachments = []
+                    MeekerHaptics.lightTap()
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .buttonStyle(.plain)
+                .disabled(session.isAttachingSources)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(session.stagedAttachments) { attachment in
+                        let badge = PeerArtifactPalette.userSourceBadge(for: attachment.kind)
+                        HStack(spacing: 7) {
+                            Image(systemName: attachment.kind.iconName)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(badge.color)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(attachment.fileName)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text("\(badge.label) · \(attachment.formattedByteSize)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: 155, alignment: .leading)
+                            Button {
+                                session.stagedAttachments.removeAll { $0.id == attachment.id }
+                                MeekerHaptics.lightTap()
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24, height: 24)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(session.isAttachingSources)
+                            .accessibilityLabel("Remove \(attachment.fileName)")
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(badge.color.opacity(0.3), lineWidth: 1)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func makeDropDelegate(targeted: Binding<Bool>, acceptText: Bool) -> CaptureDropDelegate {
+        CaptureDropDelegate(
+            isTargeted: targeted,
+            isFileDrop: $isFileDropTargeted,
+            acceptText: acceptText,
+            onAttachments: { incoming, errors in
+                let outcome = CaptureStagedAttachmentLoader.merge(
+                    existing: session.stagedAttachments,
+                    incoming: incoming
+                )
+                session.stagedAttachments = outcome.merged
+                if outcome.addedCount > 0 {
+                    MeekerHaptics.lightTap()
+                    focused = true
+                }
+                if let firstError = errors.first {
+                    MeekerHaptics.warning()
+                    model.showToast(firstError)
+                } else if outcome.droppedForCap > 0 {
+                    model.showToast("Attached up to \(CaptureStagedAttachment.maxAttachments) files per message.")
+                }
+            },
+            onText: { droppedStrings in
+                guard let merged = AppleDropPayload.merge(existingDraft: session.draft, droppedStrings: droppedStrings) else {
+                    return
+                }
+                session.draft = merged
+                focused = true
+                MeekerHaptics.lightTap()
+            }
+        )
     }
 
     private func beginDictation() {
@@ -429,12 +608,136 @@ struct ProjectConversationView: View {
     private func send() {
         stopDictation()
         let prompt = session.draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else { return }
+        let attachments = session.stagedAttachments
+        guard !session.isAttachingSources else { return }
+        guard !prompt.isEmpty || !attachments.isEmpty else { return }
         session.draft = ""
         focused = false
         micWarning = nil
-        model.rememberProjectMessage(prompt, title: title)
 
+        if !attachments.isEmpty {
+            sendWithAttachments(prompt: prompt, attachments: attachments)
+            return
+        }
+
+        model.rememberProjectMessage(prompt, title: title)
+        processPromptTurn(prompt)
+    }
+
+    private func sendWithAttachments(prompt: String, attachments: [CaptureStagedAttachment]) {
+        let resolvedReportId = model.whitePaperReport(for: item)?.id
+            ?? item.whitePaperId
+            ?? model.googleSlidesReport(for: item)?.id
+            ?? model.infographicReport(for: item)?.id
+            ?? model.videoReport(for: item)?.id
+        guard let reportId = resolvedReportId, !reportId.isEmpty else {
+            session.draft = prompt
+            model.showToast("Create a brief or white paper for this project before attaching files.")
+            return
+        }
+
+        session.stagedAttachments = []
+        session.isAttachingSources = true
+        let displayPrompt = CaptureAttachmentIntent.formatTurnTranscript(
+            prompt: prompt,
+            fileNames: attachments.map(\.fileName)
+        )
+        model.rememberProjectMessage(displayPrompt, title: title)
+        let initialStatus = attachments.count == 1
+            ? "Attaching \(attachments[0].fileName)…"
+            : "Attaching 1 of \(attachments.count) files…"
+        let turn = ProjectTurn(prompt: displayPrompt, result: .loading(initialStatus))
+        let turnId = turn.id
+        session.turns.append(turn)
+
+        Task {
+            defer { session.isAttachingSources = false }
+            let prepared: [CaptureStagedAttachment] = await Task.detached(priority: .userInitiated) {
+                attachments.map { file in
+                    guard file.kind == .image, file.mimeType == "image/heic",
+                          let img = UIImage(data: file.data),
+                          let jpg = img.jpegData(compressionQuality: 0.85) else {
+                        return file
+                    }
+                    return CaptureStagedAttachment(
+                        id: file.id,
+                        kind: .image,
+                        fileName: file.fileName,
+                        mimeType: "image/jpeg",
+                        data: jpg,
+                        utf8Text: nil
+                    )
+                }
+            }.value
+
+            var attachedNames: [String] = []
+            var failedNames: [String] = []
+            for (idx, file) in prepared.enumerated() {
+                if prepared.count > 1 {
+                    update(turnId, .loading("Attaching \(idx + 1) of \(prepared.count) (\(file.fileName))…"))
+                }
+                let payload = file.apiPayload
+                do {
+                    _ = try await model.attachUserSource(
+                        to: item,
+                        reportId: reportId,
+                        kind: payload.kind,
+                        fileName: payload.fileName,
+                        mimeType: payload.mimeType,
+                        dataBase64: payload.dataBase64,
+                        text: payload.text,
+                        title: nil
+                    )
+                    attachedNames.append(file.fileName)
+                } catch {
+                    failedNames.append(file.fileName)
+                }
+            }
+
+            guard !attachedNames.isEmpty else {
+                session.stagedAttachments = attachments
+                if session.draft.isEmpty && !prompt.isEmpty { session.draft = prompt }
+                update(turnId, .answer("Could not attach the dropped files. Please try again."))
+                return
+            }
+
+            if prompt.isEmpty {
+                let note = failedNames.isEmpty
+                    ? "Attached \(attachedNames.joined(separator: ", ")) to this project."
+                    : "Attached \(attachedNames.joined(separator: ", ")). Couldn’t attach: \(failedNames.joined(separator: ", "))."
+                update(turnId, .answer(note))
+                return
+            }
+
+            let plan = CaptureAttachmentIntent.parse(prompt)
+            if let artifact = plan.artifact {
+                if artifact == .slides {
+                    let formatReq = ProjectFormat(prompt)
+                    let report = model.googleSlidesReport(for: item)
+                    let editingDeck = formatReq.isRevision
+                    let url = editingDeck ? (report?.googleSlidesUrl ?? item.googleSlidesUrl) : nil
+                    let theme = VisualThemePreset.resolve(
+                        url != nil ? report?.googleSlidesThemeId : model.preferences.defaultSlidesThemeId,
+                        fallbackStyle: report?.googleSlidesStyle ?? model.preferences.reportStyle
+                    )
+                    update(turnId, .proposal(ProjectDeckDraft(
+                        revisionURL: url,
+                        directions: prompt,
+                        count: plan.slideCount ?? (url != nil ? report?.googleSlidesCount : item.requestedSlideCount),
+                        mode: plan.slideDeckMode ?? report?.googleSlidesMode ?? model.preferences.brandKit?.defaultDeckMode ?? .strategy,
+                        theme: theme
+                    )))
+                } else {
+                    update(turnId, .format(artifact))
+                }
+                return
+            }
+
+            update(turnId, .matches(localPassages(prompt)))
+        }
+    }
+
+    private func processPromptTurn(_ prompt: String) {
         let formatReq = ProjectFormat(prompt)
         if formatReq.target != nil {
             session.turns.append(ProjectTurn(prompt: prompt, result: request(prompt)))
@@ -532,7 +835,8 @@ struct ProjectConversationView: View {
         var search = ProjectPassageSearch(keywords: keywords)
         search.include(report?.abstract ?? item.condensedAnswer ?? "", source: "Brief")
         search.include(report?.markdown ?? item.detailedAnswer ?? "", source: "Project")
-        for source in userSources {
+        let liveSources = report?.userSources ?? userSources
+        for source in liveSources {
             search.include(source.summary, source: source.title)
             search.include(source.extractedExcerpt, source: source.title)
             for point in source.keyPoints ?? [] { search.include(point, source: source.title) }

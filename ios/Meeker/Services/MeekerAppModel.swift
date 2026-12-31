@@ -216,6 +216,7 @@ final class MeekerAppModel {
     var requestedMemorySessionId: String?
     var activeHandoffProjectId: String? { deepLinkedResearchItem?.id ?? requestedProjectID }
     var deepLinkedResearchItem: ActionItem?
+    var deepLinkedResearchLaunch: ProjectWorkspaceInitialLaunch = .defaultTab
     let speech = SpeechCaptureEngine()
     @ObservationIgnored let projectChats = ProjectChatStore()
 
@@ -757,6 +758,24 @@ final class MeekerAppModel {
             )
             whitePaperReports[rep.id] = rep
             wpCache.saveReport(rep)
+        }
+        if isUITest && ProcessInfo.processInfo.arguments.contains("--capture-attachment-fixture") {
+            let pdfBytes1 = Data("%PDF-1.7\n% Quarterly Outlook fixture\n".utf8)
+            let pdfBytes2 = Data("%PDF-1.7\n% Appendix Charts fixture payload\n".utf8)
+            stagedCaptureAttachments = [
+                CaptureStagedAttachment(
+                    kind: .pdf,
+                    fileName: "Quarterly-Outlook.pdf",
+                    mimeType: "application/pdf",
+                    data: pdfBytes1
+                ),
+                CaptureStagedAttachment(
+                    kind: .pdf,
+                    fileName: "Appendix-Charts.pdf",
+                    mimeType: "application/pdf",
+                    data: pdfBytes2
+                ),
+            ]
         }
         if isUITest && ProcessInfo.processInfo.arguments.contains("--capture-math-fixture") {
             let solvePrompt = "Solve y=x^2-8x+15"
@@ -2700,6 +2719,8 @@ final class MeekerAppModel {
     var captureVisualCards: [String: LiveGeneratedImage] = [:]
     var captureAssistantStatus: String?
     var captureComposerMode: CaptureIntent.CaptureComposerMode = .chat
+    var stagedCaptureAttachments: [CaptureStagedAttachment] = []
+    var busyIngestingCaptureAttachments = false
 
     private func resetCaptureConversationState() {
         captureAnswers = [:]
@@ -2707,9 +2728,50 @@ final class MeekerAppModel {
         captureVisualCards = [:]
         captureAssistantStatus = nil
         captureComposerMode = .chat
+        stagedCaptureAttachments = []
+        busyIngestingCaptureAttachments = false
+    }
+
+    @discardableResult
+    func stageCaptureAttachments(
+        _ incoming: [CaptureStagedAttachment],
+        errors: [String] = []
+    ) -> Int {
+        let outcome = CaptureStagedAttachmentLoader.merge(
+            existing: stagedCaptureAttachments,
+            incoming: incoming
+        )
+        stagedCaptureAttachments = outcome.merged
+        if outcome.addedCount > 0 {
+            MeekerHaptics.lightTap()
+        }
+        if let firstError = errors.first {
+            MeekerHaptics.warning()
+            showToast(firstError)
+        } else if outcome.droppedForCap > 0 {
+            showToast("Attached up to \(CaptureStagedAttachment.maxAttachments) files per message.")
+        } else if outcome.addedCount == 0 && outcome.skippedDuplicates > 0 {
+            showToast(outcome.skippedDuplicates == 1 ? "That file is already attached." : "Those files are already attached.")
+        }
+        return outcome.addedCount
+    }
+
+    func removeStagedCaptureAttachment(id: UUID) {
+        stagedCaptureAttachments.removeAll { $0.id == id }
+        MeekerHaptics.lightTap()
+    }
+
+    func clearStagedCaptureAttachments() {
+        guard !stagedCaptureAttachments.isEmpty else { return }
+        stagedCaptureAttachments = []
+        MeekerHaptics.lightTap()
     }
 
     func submitCaptureMessage(_ message: String) async {
+        if !stagedCaptureAttachments.isEmpty {
+            await submitCaptureAttachments(prompt: message)
+            return
+        }
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         dismissUndoClearBanner()
@@ -2717,6 +2779,325 @@ final class MeekerAppModel {
         transcript = existing.isEmpty ? text : existing + "\n\n" + text
         proofResult = nil
         await processCaptureTurn(text)
+    }
+
+    /// Creates a brand-new Project from one or more staged Capture attachments (PDFs, PPTX, DOCX,
+    /// images, audio, Markdown/text) and kicks off any Studio artifact requested in `prompt`
+    /// (e.g. "create a slide deck based on this pdf").
+    func submitCaptureAttachments(prompt rawPrompt: String) async {
+        guard !busyIngestingCaptureAttachments else { return }
+        let attachments = stagedCaptureAttachments
+        guard !attachments.isEmpty else { return }
+
+        let trimmedPrompt = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hasCloudURL() else {
+            MeekerHaptics.warning()
+            if captureDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !trimmedPrompt.isEmpty {
+                captureDraft = trimmedPrompt
+            }
+            showToast("Connect your Meeker server in Settings to create projects from files.")
+            return
+        }
+
+        let plan = CaptureAttachmentIntent.parse(trimmedPrompt)
+        let turnText = CaptureAttachmentIntent.formatTurnTranscript(
+            prompt: trimmedPrompt,
+            fileNames: attachments.map(\.fileName)
+        )
+        let previousTranscript = transcript
+        let sessionId = activeSessionId
+        let accountReq = accountSession.request(for: cloudSettings)
+
+        dismissUndoClearBanner()
+        debounceTask?.cancel()
+        pendingSince = nil
+        activePipelineTask?.cancel()
+        pipelineGeneration += 1
+
+        stagedCaptureAttachments = []
+        let existing = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        transcript = existing.isEmpty ? turnText : existing + "\n\n" + turnText
+        proofResult = nil
+        busyIngestingCaptureAttachments = true
+        captureAssistantStatus = attachments.count == 1
+            ? "Reading \(attachments[0].fileName)…"
+            : "Reading 1 of \(attachments.count) files (\(attachments[0].fileName))…"
+
+        defer {
+            if activeSessionId == sessionId {
+                busyIngestingCaptureAttachments = false
+                captureAssistantStatus = nil
+            }
+        }
+
+        // Normalize HEIC/HEIF photos to JPEG off the main actor before upload.
+        let preparedAttachments: [CaptureStagedAttachment] = await Task.detached(priority: .userInitiated) {
+            attachments.map { item in
+                guard item.kind == .image, item.mimeType == "image/heic",
+                      let img = UIImage(data: item.data),
+                      let jpg = img.jpegData(compressionQuality: 0.85) else {
+                    return item
+                }
+                return CaptureStagedAttachment(
+                    id: item.id,
+                    kind: .image,
+                    fileName: item.fileName,
+                    mimeType: "image/jpeg",
+                    data: jpg,
+                    utf8Text: nil
+                )
+            }
+        }.value
+
+        guard accountSession.accepts(accountReq, in: cloudSettings) else { return }
+
+        let first = preparedAttachments[0]
+        let firstPayload = first.apiPayload
+        var createdItem: ActionItem
+        var latestReport: WhitePaperReport
+
+        do {
+            let ingested = try await ingestUserSource(
+                kind: firstPayload.kind,
+                fileName: firstPayload.fileName,
+                mimeType: firstPayload.mimeType,
+                dataBase64: firstPayload.dataBase64,
+                text: firstPayload.text,
+                title: nil,
+                instructions: plan.instructions
+            )
+            createdItem = ingested.item
+            latestReport = ingested.report
+        } catch {
+            guard accountSession.accepts(accountReq, in: cloudSettings) else { return }
+            if activeSessionId == sessionId {
+                transcript = previousTranscript
+                stagedCaptureAttachments = attachments
+                if captureDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !trimmedPrompt.isEmpty {
+                    captureDraft = trimmedPrompt
+                }
+            }
+            showToast("Could not create project from \(first.fileName): \(error.localizedDescription)")
+            return
+        }
+
+        guard accountSession.accepts(accountReq, in: cloudSettings) else { return }
+
+        var failedExtraFiles: [String] = []
+        if preparedAttachments.count > 1 {
+            for (offset, extra) in preparedAttachments.dropFirst().enumerated() {
+                if activeSessionId == sessionId {
+                    captureAssistantStatus = "Attaching \(offset + 2) of \(preparedAttachments.count) (\(extra.fileName))…"
+                }
+                let payload = extra.apiPayload
+                do {
+                    let attached = try await attachUserSource(
+                        to: createdItem,
+                        reportId: latestReport.id,
+                        kind: payload.kind,
+                        fileName: payload.fileName,
+                        mimeType: payload.mimeType,
+                        dataBase64: payload.dataBase64,
+                        text: payload.text,
+                        title: nil
+                    )
+                    latestReport = attached.report
+                    if let updated = actionItems.first(where: { $0.id == createdItem.id }) {
+                        createdItem = updated
+                    }
+                } catch {
+                    failedExtraFiles.append(extra.fileName)
+                }
+            }
+        }
+
+        // Anchor the newly created project to this Capture turn and session so it renders inline
+        // in the conversation thread with live progress and an "Open project" button.
+        if var synced = actionItems.first(where: { $0.id == createdItem.id }) {
+            if let reqKind = plan.requestedArtifactKind, synced.requestedArtifact == nil {
+                synced.requestedArtifact = reqKind
+            }
+            if synced.sourceText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+                || !turnText.localizedCaseInsensitiveContains(synced.sourceText ?? "") {
+                synced.sourceText = first.fileName
+            }
+            replaceItem(synced)
+            createdItem = synced
+        }
+        if activeSessionId == sessionId {
+            lastPlannedText = transcript
+            lastSentText = transcript
+            checkpointActiveDraft()
+            if let idx = sessions.firstIndex(where: { $0.id == sessionId }),
+               !sessions[idx].actionItemIds.contains(createdItem.id) {
+                sessions[idx].actionItemIds.append(createdItem.id)
+                persistAndReloadWidgets()
+            }
+        }
+
+        let attachedCount = preparedAttachments.count - failedExtraFiles.count
+        let sourceSummaryLabel = attachedCount == 1
+            ? first.fileName
+            : "\(attachedCount) files"
+
+        var artifactLaunchSucceeded = false
+        var artifactErrorMessage: String?
+
+        if let artifact = plan.artifact {
+            if activeSessionId == sessionId {
+                captureAssistantStatus = "Starting \(artifact.displayName)…"
+            }
+            do {
+                try await launchCaptureAttachmentArtifact(
+                    plan: plan,
+                    artifact: artifact,
+                    item: createdItem,
+                    report: latestReport
+                )
+                artifactLaunchSucceeded = true
+            } catch {
+                artifactErrorMessage = error.localizedDescription
+                MeekerHaptics.warning()
+                showToast("Project created, but couldn’t start \(artifact.displayName): \(error.localizedDescription)")
+            }
+        }
+
+        guard accountSession.accepts(accountReq, in: cloudSettings) else { return }
+
+        if activeSessionId == sessionId {
+            var summaryParts: [String] = []
+            if let artifact = plan.artifact {
+                if artifactLaunchSucceeded {
+                    let countNote = (artifact == .slides && plan.slideCount != nil) ? " (\(plan.slideCount!) slides)" : ""
+                    summaryParts.append("Created project “\(createdItem.title)” from \(sourceSummaryLabel) and started \(artifact.displayName)\(countNote).")
+                } else {
+                    summaryParts.append("Created project “\(createdItem.title)” from \(sourceSummaryLabel), but couldn’t start \(artifact.displayName): \(artifactErrorMessage ?? "please retry inside the project").")
+                }
+            } else {
+                summaryParts.append("Created project “\(createdItem.title)” from \(sourceSummaryLabel).")
+            }
+            if !failedExtraFiles.isEmpty {
+                summaryParts.append("Couldn’t attach: \(failedExtraFiles.joined(separator: ", ")).")
+            }
+            captureAnswers[turnText] = summaryParts.joined(separator: " ")
+            lastPlannedText = transcript
+            lastSentText = transcript
+            checkpointActiveDraft()
+        }
+
+        let freshItem = actionItems.first(where: { $0.id == createdItem.id }) ?? createdItem
+        openProject(freshItem, initialLaunch: artifactLaunchSucceeded ? .tab(.artifacts) : .defaultTab)
+    }
+
+    private func launchCaptureAttachmentArtifact(
+        plan: CaptureAttachmentPlan,
+        artifact: PeerArtifactKind,
+        item: ActionItem,
+        report: WhitePaperReport
+    ) async throws {
+        switch artifact {
+        case .slides:
+            try await startGoogleSlidesDeck(
+                for: item,
+                report: report,
+                style: nil,
+                visualTheme: nil,
+                createNewVariant: nil,
+                deckMode: plan.slideDeckMode,
+                targetSlideCount: plan.slideCount,
+                audience: nil,
+                instructions: plan.instructions,
+                force: false
+            )
+        case .whitePaper:
+            await generateWhitePaperVariant(
+                for: report.id,
+                style: report.style.rawValue,
+                editorialVoice: preferences.editorialVoice.rawValue,
+                instructions: plan.instructions
+            )
+            let wpRep = whitePaperReports[report.id]
+            let wpStarted = wpRep?.isWhitePaperVariantRunning == true
+                || wpRep?.whitePaperVariantStatus == "completed"
+                || (wpRep?.whitePaperVariants?.isEmpty == false)
+            if !wpStarted {
+                throw MeekerAPIError.httpError(500, wpRep?.whitePaperVariantError ?? "White Paper could not be started.")
+            }
+        case .tutorial:
+            await generateTutorial(
+                for: report.id,
+                style: ReportStyle.academic.rawValue,
+                visualThemeId: preferences.defaultTutorialThemeId,
+                learnerName: preferences.defaultTutorialLearnerName,
+                subject: .auto,
+                coachingMode: preferences.defaultTutorialCoachingMode,
+                instructions: plan.instructions,
+                forceRegenerate: false
+            )
+            let tutRep = whitePaperReports[report.id]
+            let tutStarted = tutRep?.isTutorialRunning == true || tutRep?.hasTutorial == true
+            if !tutStarted {
+                throw MeekerAPIError.httpError(500, tutRep?.tutorialError ?? "Tutorial could not be started.")
+            }
+        case .studyDeck:
+            let deckReport = await generateStudyDeck(
+                for: report.id,
+                subject: .auto,
+                cardCount: 18,
+                visualThemeId: preferences.defaultTutorialThemeId,
+                instructions: plan.instructions,
+                protocolStandard: nil,
+                force: false
+            )
+            if deckReport == nil {
+                let errMsg = whitePaperReports[report.id]?.studyDeckError ?? "Study Deck could not be started."
+                throw MeekerAPIError.httpError(500, errMsg)
+            }
+        case .video:
+            _ = try await startVideo(
+                for: item,
+                mode: plan.videoMode,
+                aspectRatio: plan.videoAspectRatio,
+                instructions: plan.instructions
+            )
+        case .parallaxStory:
+            await generateParallaxStory(
+                for: report.id,
+                style: report.style.rawValue,
+                visualThemeId: preferences.defaultInfographicThemeId ?? preferences.defaultVideoThemeId,
+                forceRegenerate: false
+            )
+            let storyRep = whitePaperReports[report.id]
+            let storyStarted = storyRep?.isParallaxStoryRunning == true || storyRep?.hasParallaxStory == true
+            if !storyStarted {
+                throw MeekerAPIError.httpError(500, storyRep?.parallaxStoryError ?? "Interactive Story could not be started.")
+            }
+        case .infographic:
+            try await startInfographic(
+                for: item,
+                report: report,
+                orientation: plan.infographicOrientation,
+                instructions: plan.instructions
+            )
+        case .audio:
+            try await startFullWhitePaperAudio(
+                report: report,
+                format: plan.audioFormat ?? .podcast
+            )
+        case .googleSheet:
+            try await startGoogleSheet(
+                for: item,
+                report: report,
+                style: report.style,
+                freshDataQuery: nil,
+                force: false
+            )
+        case .googleDoc:
+            _ = try await exportWhitePaperToGoogleDocs(
+                report: report,
+                style: report.style
+            )
+        }
     }
 
     private func processCaptureTurn(_ text: String) async {
@@ -13811,9 +14192,10 @@ final class MeekerAppModel {
         selectedTab = .capture
     }
 
-    func openProject(_ item: ActionItem) {
+    func openProject(_ item: ActionItem, initialLaunch: ProjectWorkspaceInitialLaunch = .defaultTab) {
         selectedTab = .projects
         requestedProjectID = nil
+        deepLinkedResearchLaunch = initialLaunch
         deepLinkedResearchItem = item
     }
 
