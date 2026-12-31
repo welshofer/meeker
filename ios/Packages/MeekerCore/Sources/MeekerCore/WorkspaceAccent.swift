@@ -85,4 +85,21 @@ public enum WCAGColorContrast: Sendable {
         let l2 = relativeLuminance(second)
         return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
     }
+
+    /// Returns `true` when pure black foreground ink achieves strictly higher WCAG 2.1 contrast
+    /// than pure white against `background`.
+    public static func prefersDarkForeground(
+        on background: (red: Double, green: Double, blue: Double)
+    ) -> Bool {
+        let black: (red: Double, green: Double, blue: Double) = (0, 0, 0)
+        let white: (red: Double, green: Double, blue: Double) = (1, 1, 1)
+        return contrastRatio(background, black) > contrastRatio(background, white)
+    }
+
+    /// Returns pure black `(0,0,0)` or pure white `(1,1,1)` maximizing WCAG 2.1 contrast on `background`.
+    public static func preferredForegroundInk(
+        on background: (red: Double, green: Double, blue: Double)
+    ) -> (red: Double, green: Double, blue: Double) {
+        prefersDarkForeground(on: background) ? (0, 0, 0) : (1, 1, 1)
+    }
 }

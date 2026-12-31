@@ -85,4 +85,46 @@ struct WorkspaceAccentTests {
         #expect(WCAGColorContrast.contrastRatio(legacySlidesGold, lightSurface) < 4.5)
         #expect(WCAGColorContrast.contrastRatio(legacyCobalt, darkSurface) < 4.5)
     }
+
+    @Test func actionItemCardApprovePillsMeetWCAGAAAcrossAllAppearancesAndStudioFills() {
+        let white: (red: Double, green: Double, blue: Double) = (1, 1, 1)
+
+        // All adaptive WorkspaceAccent & WorkspaceSemanticColor fills align with MeekerTheme.onAccent
+        // (white in Light Mode, black in Dark Mode) and achieve >= 4.5:1 (>= 7.0:1 Increase Contrast).
+        for dark in [false, true] {
+            for increasedContrast in [false, true] {
+                let minRequired = increasedContrast ? 7.0 : 4.5
+                for accent in WorkspaceAccent.allCases {
+                    let fill = accent.components(dark: dark, increasedContrast: increasedContrast)
+                    #expect(WCAGColorContrast.prefersDarkForeground(on: fill) == dark)
+                    let ink = WCAGColorContrast.preferredForegroundInk(on: fill)
+                    #expect(WCAGColorContrast.contrastRatio(fill, ink) >= minRequired)
+                }
+                for semantic in WorkspaceSemanticColor.allCases {
+                    let fill = semantic.components(dark: dark, increasedContrast: increasedContrast)
+                    #expect(WCAGColorContrast.prefersDarkForeground(on: fill) == dark)
+                    let ink = WCAGColorContrast.preferredForegroundInk(on: fill)
+                    #expect(WCAGColorContrast.contrastRatio(fill, ink) >= minRequired)
+                }
+            }
+        }
+
+        // Negative controls: hardcoded white ink fails WCAG AA (< 4.5:1) on Dark / Dark Increase Contrast fills.
+        #expect(WCAGColorContrast.contrastRatio(WorkspaceSemanticColor.sage.components(dark: true, increasedContrast: true), white) < 2.0)
+        #expect(WCAGColorContrast.contrastRatio(WorkspaceSemanticColor.slidesGold.components(dark: true, increasedContrast: true), white) < 2.0)
+        #expect(WCAGColorContrast.contrastRatio(WorkspaceAccent.amber.components(dark: true, increasedContrast: true), white) < 2.0)
+
+        // Fixed studio fills in ActionItemCard achieve >= 4.5:1 with luminance-aware foreground ink.
+        let fixedStudioFills: [(name: String, rgb: (red: Double, green: Double, blue: Double), expectDarkInk: Bool)] = [
+            ("infographicIndigo", (0.42, 0.30, 0.84), false),
+            ("videoRose", (0.78, 0.22, 0.44), false),
+            ("tutorialTeal", (0.09, 0.43, 0.45), false),
+            ("studyDeckIndigo", (0.39, 0.40, 0.95), true),
+        ]
+        for entry in fixedStudioFills {
+            #expect(WCAGColorContrast.prefersDarkForeground(on: entry.rgb) == entry.expectDarkInk)
+            let ink = WCAGColorContrast.preferredForegroundInk(on: entry.rgb)
+            #expect(WCAGColorContrast.contrastRatio(entry.rgb, ink) >= 4.5)
+        }
+    }
 }
