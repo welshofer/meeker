@@ -93,6 +93,7 @@ export interface ReportShareLink {
   includePracticeExam?: boolean;
   includeDecisionMatrix?: boolean;
   includeSheet?: boolean;
+  includeDoc?: boolean;
   allowStudentSync?: boolean;
   shareUrl?: string;
 }
@@ -746,6 +747,14 @@ export interface SlidesVariant {
   createdAt: string;
 }
 
+export type DocumentTemplateKind =
+  | "executive_memo"
+  | "prd_rfc"
+  | "meeting_brief"
+  | "lab_report"
+  | "literature_review"
+  | "whitepaper_export";
+
 export interface GoogleDocVariant {
   id: string;
   docId: string;
@@ -755,6 +764,12 @@ export interface GoogleDocVariant {
   style: ReportStyle;
   visualThemeId: string;
   visualThemeName: string;
+  templateKind?: DocumentTemplateKind;
+  markdownAssetId?: string;
+  htmlAssetId?: string;
+  docxAssetId?: string;
+  wordCount?: number;
+  syncedToGoogleDocs?: boolean;
   createdAt: string;
 }
 

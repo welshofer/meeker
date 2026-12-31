@@ -28,6 +28,7 @@ import { getKnowledgeMapVariant } from "./knowledge-map-studio";
 import { getPracticeExamVariant, practiceExamModeLabel } from "./practice-exam-studio";
 import { getDecisionMatrixVariant } from "./decision-matrix-studio";
 import { getSheetVariant } from "./sheets-studio";
+import { documentTemplateLabel, getDocumentVariant } from "./document-studio";
 
 const DEFAULT_SHARE_TTL_DAYS = 14;
 const MAX_SHARE_TTL_DAYS = 90;
@@ -113,6 +114,7 @@ export async function createOrRefreshShareLink(opts: {
   includePracticeExam?: boolean;
   includeDecisionMatrix?: boolean;
   includeSheet?: boolean;
+  includeDoc?: boolean;
   allowStudentSync?: boolean;
   regenerate?: boolean;
 }): Promise<ReportShareLink> {
@@ -139,6 +141,7 @@ export async function createOrRefreshShareLink(opts: {
       const wantPracticeExam = opts.includePracticeExam !== undefined ? Boolean(opts.includePracticeExam) : existing.includePracticeExam !== false;
       const wantDecisionMatrix = opts.includeDecisionMatrix !== undefined ? Boolean(opts.includeDecisionMatrix) : existing.includeDecisionMatrix !== false;
       const wantSheet = opts.includeSheet !== undefined ? Boolean(opts.includeSheet) : existing.includeSheet !== false;
+      const wantDoc = opts.includeDoc !== undefined ? Boolean(opts.includeDoc) : existing.includeDoc !== false;
       const wantSync = opts.allowStudentSync !== undefined ? Boolean(opts.allowStudentSync) : Boolean(existing.allowStudentSync);
       const needsUpdate =
         wantSlidesLink !== Boolean(existing.includeSlidesLink) ||
@@ -153,6 +156,7 @@ export async function createOrRefreshShareLink(opts: {
         wantPracticeExam !== (existing.includePracticeExam !== false) ||
         wantDecisionMatrix !== (existing.includeDecisionMatrix !== false) ||
         wantSheet !== (existing.includeSheet !== false) ||
+        wantDoc !== (existing.includeDoc !== false) ||
         wantSync !== Boolean(existing.allowStudentSync);
       if (needsUpdate) {
         const updatedLink = await store.saveReportShareLink({
@@ -169,6 +173,7 @@ export async function createOrRefreshShareLink(opts: {
           includePracticeExam: wantPracticeExam,
           includeDecisionMatrix: wantDecisionMatrix,
           includeSheet: wantSheet,
+          includeDoc: wantDoc,
           allowStudentSync: wantSync,
           shareUrl: `${cleanBase}/r/${existing.token}`,
         });
@@ -214,6 +219,7 @@ export async function createOrRefreshShareLink(opts: {
     includePracticeExam: opts.includePracticeExam !== false,
     includeDecisionMatrix: opts.includeDecisionMatrix !== false,
     includeSheet: opts.includeSheet !== false,
+    includeDoc: opts.includeDoc !== false,
     allowStudentSync,
     shareUrl,
   });
@@ -351,8 +357,34 @@ export function renderShareableReaderHTML(opts: {
   const activeSheetVariant = shareLink.includeSheet !== false
     ? getSheetVariant(report)
     : undefined;
+  const activeDocVariant = shareLink.includeDoc !== false
+    ? getDocumentVariant(report)
+    : undefined;
 
   const mediaBarParts: string[] = [];
+  if (activeDocVariant && (activeDocVariant.markdownAssetId || activeDocVariant.htmlAssetId || activeDocVariant.docUrl)) {
+    const docHref = `/r/${encodeURIComponent(shareLink.token)}/doc${activeDocVariant.id && activeDocVariant.id !== "doc-legacy" ? `?variantId=${encodeURIComponent(activeDocVariant.id)}` : ""}`;
+    const safeExternalDoc = activeDocVariant.docUrl && /^https?:\/\//i.test(activeDocVariant.docUrl.trim())
+      ? activeDocVariant.docUrl.trim()
+      : "";
+    const docMeta = [
+      documentTemplateLabel(activeDocVariant.templateKind),
+      activeDocVariant.wordCount ? `${activeDocVariant.wordCount} words` : "",
+      activeDocVariant.visualThemeName,
+    ].filter(Boolean).join(" · ");
+    mediaBarParts.push(`
+      <div class="share-media-card share-story-row">
+        <div>
+          <div class="share-pill share-pill-story" style="background:#EFF6FF;color:#1D4ED8;border-color:#BFDBFE;">${escapeHtml(documentTemplateLabel(activeDocVariant.templateKind).toUpperCase())}</div>
+          <div class="share-slides-title">${escapeHtml(activeDocVariant.title || report.title)}</div>
+          <div class="share-slides-sub">${escapeHtml(docMeta)}</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          ${(activeDocVariant.markdownAssetId || activeDocVariant.htmlAssetId) ? `<a class="share-cta share-cta-story" style="background:#1D4ED8;" href="${escapeHtml(docHref)}">Read Document →</a>` : ""}
+          ${safeExternalDoc ? `<a class="share-cta" style="background:#1E40AF;" href="${escapeHtml(safeExternalDoc)}" target="_blank" rel="noopener noreferrer">Open Google Doc ↗</a>` : ""}
+        </div>
+      </div>`);
+  }
   if (activeSheetVariant) {
     const sheetHref = `/r/${encodeURIComponent(shareLink.token)}/sheet${activeSheetVariant.id && activeSheetVariant.id !== "sheet-legacy" ? `?variantId=${encodeURIComponent(activeSheetVariant.id)}` : ""}`;
     const safeExternalSheet = activeSheetVariant.sheetUrl && /^https?:\/\//i.test(activeSheetVariant.sheetUrl.trim())

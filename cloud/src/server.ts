@@ -154,6 +154,13 @@ import {
   syncWorkbookToGoogleSheets,
 } from "./services/sheets-studio";
 import {
+  createNativeDocumentVariant,
+  getStoredDocumentContent,
+  getStoredDocumentExport,
+  normalizeDocumentTemplateKind,
+  syncDocumentVariantToGoogleDocs,
+} from "./services/document-studio";
+import {
   INFOGRAPHIC_ASSET_ID,
   INFOGRAPHIC_PLAN_ASSET_ID,
   deleteInfographicVariant,
@@ -671,6 +678,7 @@ app.get("/r/:token", shareReaderRateLimit, asyncHandler(async (req, res) => {
       includePracticeExam: shareLink.includePracticeExam,
       includeDecisionMatrix: shareLink.includeDecisionMatrix,
       includeSheet: shareLink.includeSheet,
+      includeDoc: shareLink.includeDoc,
       allowStudentSync: shareLink.allowStudentSync,
       brandKit: prefs?.brandKit,
       assetVersions: report.assets.map(a => `${a.id}:${a.createdAt || ""}`),
@@ -1302,6 +1310,47 @@ app.get("/r/:token/sheet", shareReaderRateLimit, asyncHandler(async (req, res) =
   } catch (err: any) {
     console.warn("[share-reader] Data workbook render failed:", err?.message || err);
     res.status(500).send("Could not render shared data workbook.");
+  }
+}));
+
+app.get("/r/:token/doc", shareReaderRateLimit, asyncHandler(async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).send("Shared document not found or link expired.");
+    return;
+  }
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || shareLink.includeDoc === false) {
+      res.status(404).send("This shared document link has expired or been revoked.");
+      return;
+    }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    if (!report || report.status !== "completed") {
+      res.status(404).send("Shared document is no longer available.");
+      return;
+    }
+    const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+      ? req.query.variantId.trim()
+      : undefined;
+    const prefs = await store.getPreferences(shareLink.userId).catch(() => null);
+    const loaded = await getStoredDocumentContent({
+      store,
+      userId: shareLink.userId,
+      report,
+      variantId,
+      brandKit: prefs?.brandKit,
+    });
+    if (!loaded) {
+      res.status(404).send("Document is not available for this report.");
+      return;
+    }
+    applyShareReaderSecurityHeaders((k, v) => res.setHeader(k, v));
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.status(200).send(loaded.html);
+  } catch (err: any) {
+    console.warn("[share-reader] Document render failed:", err?.message || err);
+    res.status(500).send("Could not render shared document.");
   }
 }));
 
@@ -2356,6 +2405,7 @@ const CreateShareLinkSchema = z.object({
   includePracticeExam: z.boolean().optional(),
   includeDecisionMatrix: z.boolean().optional(),
   includeSheet: z.boolean().optional(),
+  includeDoc: z.boolean().optional(),
   allowStudentSync: z.boolean().optional(),
   regenerate: z.boolean().optional(),
 });
@@ -2385,6 +2435,7 @@ api.post("/research/reports/:reportId/share", aiRateLimit, asyncHandler(async (r
       includePracticeExam: data.includePracticeExam,
       includeDecisionMatrix: data.includeDecisionMatrix,
       includeSheet: data.includeSheet,
+      includeDoc: data.includeDoc,
       allowStudentSync: data.allowStudentSync,
       regenerate: data.regenerate,
     });
@@ -2630,6 +2681,21 @@ api.get("/research/reports/:reportId/bundle.zip", asyncHandler(async (req, res) 
 const ExportGoogleDocSchema = z.object({
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   visualTheme: z.string().max(64).optional(),
+  visualThemeId: z.string().max(64).optional(),
+  templateKind: z.enum([
+    "executive_memo",
+    "prd_rfc",
+    "meeting_brief",
+    "lab_report",
+    "literature_review",
+    "whitepaper_export",
+  ]).optional(),
+  instructions: z.string().max(1200).optional(),
+  accessToken: z.string().min(10).optional(),
+});
+
+const SyncGoogleDocSchema = z.object({
+  variantId: z.string().max(80).optional(),
   accessToken: z.string().min(10).optional(),
 });
 
@@ -2637,27 +2703,40 @@ api.post("/research/reports/:reportId/google-doc", aiRateLimit, asyncHandler(asy
   const data = parseOr400(ExportGoogleDocSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const token = data.accessToken || googleAccessToken;
-  if (!token || token === "sandbox") {
-    res.status(401).json({
-      error: "Connect your Google account in Meeker Settings to save white papers directly to Google Drive.",
-      code: "GOOGLE_AUTH_REQUIRED",
-    });
-    return;
-  }
+  const rawToken = data.accessToken || googleAccessToken;
+  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
   const reportId = safeSeg(req.params.reportId, "wp");
+  const visualTheme = data.visualTheme || data.visualThemeId;
   try {
+    // When a purpose-built template or custom instructions are provided OR no Google token is connected,
+    // use the zero-OAuth native Purpose-Built Document Studio (.docx + Markdown + HTML + optional Drive sync).
+    const useNativeStudio = Boolean(data.templateKind || data.instructions?.trim() || !token);
+    if (useNativeStudio) {
+      const result = await createNativeDocumentVariant({
+        store,
+        userId,
+        reportId,
+        templateKind: data.templateKind ? normalizeDocumentTemplateKind(data.templateKind) : "executive_memo",
+        style: data.style,
+        visualTheme,
+        instructions: data.instructions,
+        googleAccessToken: token,
+      });
+      res.status(200).json({ ok: true, ...result });
+      return;
+    }
+
     const result = await exportWhitePaperToGoogleDocs({
       store,
       userId,
       reportId,
-      googleAccessToken: token,
+      googleAccessToken: token!,
       style: data.style,
-      visualTheme: data.visualTheme,
+      visualTheme,
     });
     res.status(200).json({ ok: true, ...result });
   } catch (error: any) {
-    const msg = String(error?.message || "Google Docs export failed");
+    const msg = String(error?.message || "Document creation failed");
     console.warn(`[google-doc] Failed for ${reportId} (user=${userId}):`, msg);
     if (/not found/i.test(msg)) {
       res.status(404).json({ error: msg });
@@ -2672,6 +2751,103 @@ api.post("/research/reports/:reportId/google-doc", aiRateLimit, asyncHandler(asy
       return;
     }
     res.status(500).json({ error: msg });
+  }
+}));
+
+api.get("/research/reports/:reportId/google-doc/content", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Research report not found" });
+    return;
+  }
+  const prefs = await store.getPreferences(userId).catch(() => null);
+  const loaded = await getStoredDocumentContent({
+    store,
+    userId,
+    report,
+    variantId,
+    brandKit: prefs?.brandKit,
+  });
+  if (!loaded) {
+    res.status(404).json({ error: "Document variant not found" });
+    return;
+  }
+  res.status(200).json({
+    ok: true,
+    variant: loaded.variant,
+    markdown: loaded.markdown,
+    html: loaded.html,
+    variants: report.googleDocVariants || [loaded.variant],
+  });
+}));
+
+api.get("/research/reports/:reportId/google-doc/export", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const rawFmt = String(req.query.format || "docx").toLowerCase();
+  const format: "docx" | "md" | "html" = rawFmt === "md" || rawFmt === "markdown"
+    ? "md"
+    : rawFmt === "html"
+      ? "html"
+      : "docx";
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Research report not found" });
+    return;
+  }
+  const prefs = await store.getPreferences(userId).catch(() => null);
+  const exported = await getStoredDocumentExport({
+    store,
+    userId,
+    report,
+    format,
+    variantId,
+    brandKit: prefs?.brandKit,
+  });
+  if (!exported) {
+    res.status(404).json({ error: "Document variant not found for export" });
+    return;
+  }
+  res.setHeader("Content-Type", exported.mimeType);
+  res.setHeader("Content-Disposition", `attachment; filename="${exported.fileName}"`);
+  res.setHeader("Cache-Control", "private, no-store");
+  res.status(200).send(exported.data);
+}));
+
+api.post("/research/reports/:reportId/google-doc/sync", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(SyncGoogleDocSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const token = data.accessToken || googleAccessToken;
+  if (!token || token === "sandbox") {
+    res.status(401).json({
+      error: "Connect your Google account in Meeker Settings to sync this document to Google Docs.",
+      code: "GOOGLE_AUTH_REQUIRED",
+    });
+    return;
+  }
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const synced = await syncDocumentVariantToGoogleDocs({
+      store,
+      userId,
+      reportId,
+      googleAccessToken: token,
+      variantId: data.variantId,
+    });
+    res.status(200).json({ ok: true, ...synced });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not sync document to Google Docs");
+    const status = /not found/i.test(msg) ? 404 : /401|unauthenticated/i.test(msg) ? 401 : /403|forbidden|permission/i.test(msg) ? 403 : 500;
+    res.status(status).json({ error: msg });
   }
 }));
 
