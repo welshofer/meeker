@@ -683,6 +683,26 @@ export const MAX_TRANSCRIPT_CHARS = 50_000;
 export const MAX_QUERY_CHARS = 2_000;
 export const MAX_AUDIO_BASE64_CHARS = 14_000_000;
 
+// Cloud Run HTTP/1.1 hard request size ceiling is 32 MiB (33,554,432 bytes).
+export const CLOUD_RUN_HTTP1_MAX_REQUEST_BYTES = 32 * 1024 * 1024;
+export const STANDARD_JSON_BODY_LIMIT = "2mb";
+export const STANDARD_JSON_BODY_LIMIT_BYTES = 2 * 1024 * 1024;
+export const LARGE_JSON_BODY_LIMIT = "30mb";
+export const LARGE_JSON_BODY_LIMIT_BYTES = 30 * 1024 * 1024;
+
+export function base64EncodedLength(byteLength: number): number {
+  if (!Number.isFinite(byteLength) || byteLength <= 0) return 0;
+  return Math.ceil(byteLength / 3) * 4;
+}
+
+export const LARGE_JSON_PATH_RE =
+  /^\/api\/(?:sources\/ingest|research\/reports\/[^/]+\/(?:sources|tutorial\/(?:drive|coach))|courses\/import-syllabus|transcribe-audio|meetings\/[^/]+\/chunk)\/?$/;
+
+export function isLargeJsonPath(pathOrUrl: string): boolean {
+  const cleanPath = String(pathOrUrl || "").split("?")[0];
+  return LARGE_JSON_PATH_RE.test(cleanPath);
+}
+
 export const ALLOWED_AUDIO_MIME_TYPES: ReadonlySet<string> = new Set([
   "audio/wav",
   "audio/x-wav",
@@ -1698,6 +1718,30 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.equal("visuals" in preservedChangedRaw, false, "empty visuals array must not be injected");
   assert.equal("correctedText" in preservedChangedRaw, false, "stale correctedText must drop when rawText changes");
   assert.deepEqual(preservedSessionArtifacts(null), {});
+
+  // FUNC-1: Large JSON route matcher and Cloud Run body-cap alignment
+  assert.equal(isLargeJsonPath("/api/research/reports/wp_1/tutorial/drive"), true);
+  assert.equal(isLargeJsonPath("/api/research/reports/wp_1/tutorial/drive/"), true);
+  assert.equal(isLargeJsonPath("/api/research/reports/wp_1/tutorial/coach"), true);
+  assert.equal(isLargeJsonPath("/api/research/reports/wp_1/sources"), true);
+  assert.equal(isLargeJsonPath("/api/sources/ingest"), true);
+  assert.equal(isLargeJsonPath("/api/sources/ingest?foo=1"), true);
+  assert.equal(isLargeJsonPath("/api/courses/import-syllabus"), true);
+  assert.equal(isLargeJsonPath("/api/transcribe-audio"), true);
+  assert.equal(isLargeJsonPath("/api/meetings/mtg_1/chunk"), true);
+  // Negative controls: standard routes stay capped at 2 MB
+  assert.equal(isLargeJsonPath("/api/actions"), false);
+  assert.equal(isLargeJsonPath("/api/research/reports/wp_1/tutorial"), false);
+  assert.equal(isLargeJsonPath("/api/research/reports/wp_1/tutorial/progress"), false);
+  assert.equal(isLargeJsonPath("/api/research/reports/wp_1/tutorial/drive/extra"), false);
+  assert.equal(isLargeJsonPath("/api/research/reports//tutorial/drive"), false);
+  assert.equal(base64EncodedLength(0), 0);
+  assert.equal(base64EncodedLength(3), 4);
+  assert.equal(base64EncodedLength(4), 8);
+  assert.ok(
+    LARGE_JSON_BODY_LIMIT_BYTES < CLOUD_RUN_HTTP1_MAX_REQUEST_BYTES,
+    "largeJsonParser limit must remain below Cloud Run's 32 MiB HTTP/1.1 ceiling",
+  );
 
   console.log("server-utils self-check ✓");
   })().catch(err => {

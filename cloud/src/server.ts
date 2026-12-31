@@ -15,9 +15,11 @@ import {
   routeReminderListWithDecisions,
 } from "./services/decisions";
 import {
+  LARGE_JSON_BODY_LIMIT,
   MAX_AUDIO_BASE64_CHARS,
   MAX_QUERY_CHARS,
   MAX_TRANSCRIPT_CHARS,
+  STANDARD_JSON_BODY_LIMIT,
   type ResearchDepth,
   SlidingWindowRateLimiter,
   applyReportHtmlSecurityHeaders,
@@ -37,6 +39,7 @@ import {
   hydrateReportAssetsBounded,
   isAllowedPatchOnAction,
   isAutoExecutable,
+  isLargeJsonPath,
   isOriginAllowed,
   isTerminalActionStatus,
   isValidIanaTimeZone,
@@ -182,6 +185,8 @@ import {
   updateTutorialProblemProgress,
 } from "./services/tutorial-studio";
 import {
+  MAX_AUDIO_SOURCE_BYTES,
+  MAX_INGEST_SOURCE_BASE64_CHARS,
   SourceIngestionError,
   attachUserSourceToReport,
   deleteUserSourceFromReport,
@@ -275,11 +280,10 @@ app.use(cors({
     }
   },
 }));
-const largeJsonParser = express.json({ limit: "26mb" });
-const standardJsonParser = express.json({ limit: "2mb" });
-const LARGE_JSON_PATH_RE = /^\/api\/(?:sources\/ingest|research\/reports\/[^/]+\/sources|courses\/import-syllabus|transcribe-audio|meetings\/[^/]+\/chunk)$/;
+const largeJsonParser = express.json({ limit: LARGE_JSON_BODY_LIMIT });
+const standardJsonParser = express.json({ limit: STANDARD_JSON_BODY_LIMIT });
 app.use((req, res, next) => {
-  if (LARGE_JSON_PATH_RE.test(req.path)) {
+  if (isLargeJsonPath(req.path)) {
     largeJsonParser(req, res, next);
   } else {
     standardJsonParser(req, res, next);
@@ -3293,10 +3297,12 @@ api.get("/research/reports/:reportId/tutorial/thumb/:assetId", asyncHandler(asyn
   });
 }));
 
+const MAX_TUTORIAL_DRIVE_PDF_BYTES = MAX_AUDIO_SOURCE_BYTES;
+
 const ExportTutorialDriveSchema = z.object({
   variantId: z.string().max(64).optional(),
   documentKind: z.enum(["tutor", "worksheet"]).optional(),
-  annotatedPdfBase64: z.string().max(35_000_000).optional(),
+  annotatedPdfBase64: z.string().max(MAX_INGEST_SOURCE_BASE64_CHARS).optional(),
   accessToken: z.string().min(10).optional(),
 });
 
@@ -3670,8 +3676,8 @@ api.post("/research/reports/:reportId/tutorial/drive", aiRateLimit, asyncHandler
   if (data.annotatedPdfBase64) {
     const cleanB64 = data.annotatedPdfBase64.replace(/^data:[^;]+;base64,/, "").trim();
     const buf = Buffer.from(cleanB64, "base64");
-    if (buf.byteLength > 25 * 1024 * 1024) {
-      res.status(413).json({ error: "Annotated PDF exceeds the 25 MB Drive upload limit." });
+    if (buf.byteLength > MAX_TUTORIAL_DRIVE_PDF_BYTES) {
+      res.status(413).json({ error: `Annotated PDF exceeds the ${Math.round(MAX_TUTORIAL_DRIVE_PDF_BYTES / (1024 * 1024))} MB Drive upload limit.` });
       return;
     }
     if (buf.byteLength < 100 || buf.subarray(0, 5).toString("ascii") !== "%PDF-") {
@@ -3855,7 +3861,7 @@ const ImportSyllabusSchema = z.object({
   url: z.string().max(2_048).optional(),
   fileName: z.string().max(260).optional(),
   mimeType: z.string().max(120).optional(),
-  dataBase64: z.string().max(26_000_000).optional(),
+  dataBase64: z.string().max(MAX_INGEST_SOURCE_BASE64_CHARS).optional(),
   text: z.string().max(120_000).optional(),
   title: z.string().max(300).optional(),
   courseNameOverride: z.string().max(120).optional(),
@@ -3902,7 +3908,7 @@ const IngestSourceSchema = z.object({
   url: z.string().max(2_048).optional(),
   fileName: z.string().max(260).optional(),
   mimeType: z.string().max(120).optional(),
-  dataBase64: z.string().max(26_000_000).optional(),
+  dataBase64: z.string().max(MAX_INGEST_SOURCE_BASE64_CHARS).optional(),
   text: z.string().max(120_000).optional(),
   title: z.string().max(300).optional(),
   instructions: z.string().max(1_500).optional(),
