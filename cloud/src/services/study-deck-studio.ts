@@ -976,6 +976,39 @@ export async function loadStudyDeckCards(params: {
   }
 }
 
+const studyDeckReviewQueues = new Map<string, Promise<void>>();
+
+async function withStudyDeckReviewLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = studyDeckReviewQueues.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  const next = prev.catch(() => {}).then(() => gate);
+  studyDeckReviewQueues.set(key, next);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (studyDeckReviewQueues.get(key) === next) {
+      studyDeckReviewQueues.delete(key);
+    }
+  }
+}
+
+export function aggregateStudyDeckVariantTotals(
+  variants: ReadonlyArray<Pick<StudyDeckVariant, "cardCount" | "dueCount">>,
+): { cardCount: number; dueCount: number } {
+  let cardCount = 0;
+  let dueCount = 0;
+  for (const v of variants) {
+    cardCount += v.cardCount || 0;
+    dueCount += v.dueCount || 0;
+  }
+  return { cardCount, dueCount };
+}
+
 export async function recordStudyCardReview(params: {
   store: DataStore;
   userId: string;
@@ -989,56 +1022,52 @@ export async function recordStudyCardReview(params: {
     throw new Error(`Invalid study card rating: ${String(rating)}`);
   }
 
-  const report = await store.getWhitePaperReport(userId, reportId);
-  if (!report) {
-    throw new Error("Research report not found");
-  }
+  // Serialize per userId:reportId so concurrent taps (including omitted vs explicit variantId
+  // and sibling variants on the same report) never clobber cards.json or parent report counters.
+  return withStudyDeckReviewLock(`${userId}:${reportId}`, async () => {
+    const report = await store.getWhitePaperReport(userId, reportId);
+    if (!report) {
+      throw new Error("Research report not found");
+    }
 
-  const variant = getStudyDeckVariant(report, variantId);
-  if (!variant) {
-    throw new Error("Study deck not found for this report");
-  }
+    const variant = getStudyDeckVariant(report, variantId);
+    if (!variant) {
+      throw new Error("Study deck not found for this report");
+    }
 
-  const blob = await store.getWhitePaperAssetBlob(userId, reportId, variant.cardsAssetId);
-  if (!blob || blob.data.byteLength === 0) {
-    throw new Error("Study deck cards data not found");
-  }
+    const blob = await store.getWhitePaperAssetBlob(userId, reportId, variant.cardsAssetId);
+    if (!blob || blob.data.byteLength === 0) {
+      throw new Error("Study deck cards data not found");
+    }
 
-  const now = new Date();
-  const nowIso = now.toISOString();
-  const cards = parseCardsBlobBuffer(blob.data, now);
-  const cardIndex = cards.findIndex(c => c.id === cardId);
-  if (cardIndex < 0) {
-    throw new Error(`Study card "${cardId}" not found in deck`);
-  }
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const cards = parseCardsBlobBuffer(blob.data, now);
+    const cardIndex = cards.findIndex(c => c.id === cardId);
+    if (cardIndex < 0) {
+      throw new Error(`Study card "${cardId}" not found in deck`);
+    }
 
-  const updatedCard: StudyCardItem = {
-    ...cards[cardIndex],
-    progress: computeSm2Schedule(cards[cardIndex].progress, rating, now),
-  };
-  const updatedCards = [...cards];
-  updatedCards[cardIndex] = updatedCard;
+    const updatedCard: StudyCardItem = {
+      ...cards[cardIndex],
+      progress: computeSm2Schedule(cards[cardIndex].progress, rating, now),
+    };
+    const updatedCards = [...cards];
+    updatedCards[cardIndex] = updatedCard;
 
-  const stats = computeDeckStats(updatedCards, now);
-  const htmlAssetId = variant.htmlAssetId || `sdeck-${variant.id}-html`;
-  const updatedVariant: StudyDeckVariant = {
-    ...variant,
-    cardCount: stats.cardCount,
-    dueCount: stats.dueCount,
-    masteredCount: stats.masteredCount,
-    htmlAssetId,
-    updatedAt: nowIso,
-  };
+    const stats = computeDeckStats(updatedCards, now);
+    const updatedVariant: StudyDeckVariant = {
+      ...variant,
+      cardCount: stats.cardCount,
+      dueCount: stats.dueCount,
+      masteredCount: stats.masteredCount,
+      updatedAt: nowIso,
+    };
 
-  const fileSlug = safeSeg(updatedVariant.title.toLowerCase().replace(/\s+/g, "-"), "study-deck").slice(0, 48);
-  const refreshedHtml = renderStudyDeckInteractiveHtml({
-    deck: updatedVariant,
-    cards: updatedCards,
-    reportTitle: report.title,
-  });
+    const fileSlug = safeSeg(updatedVariant.title.toLowerCase().replace(/\s+/g, "-"), "study-deck").slice(0, 48);
 
-  await Promise.all([
-    store.saveWhitePaperAssetBlob(userId, reportId, {
+    // Persist only cards.json — renderStoredStudyDeckHtml always renders interactive HTML live from cards.json.
+    await store.saveWhitePaperAssetBlob(userId, reportId, {
       assetId: updatedVariant.cardsAssetId,
       fileName: `${fileSlug}-cards.json`,
       mimeType: "application/json; charset=utf-8",
@@ -1052,52 +1081,45 @@ export async function recordStudyCardReview(params: {
         }),
         "utf8",
       ),
-    }),
-    store.saveWhitePaperAssetBlob(userId, reportId, {
-      assetId: htmlAssetId,
-      fileName: `${fileSlug}.html`,
-      mimeType: "text/html; charset=utf-8",
-      data: Buffer.from(refreshedHtml, "utf8"),
-    }),
-  ]);
+    });
 
-  const latestReport = (await store.getWhitePaperReport(userId, reportId)) || report;
-  const variants = [...(latestReport.studyDeckVariants || [])];
-  const vIdx = variants.findIndex(v => v.id === updatedVariant.id);
-  if (vIdx >= 0) {
-    variants[vIdx] = updatedVariant;
-  } else {
-    variants.push(updatedVariant);
-  }
+    const latestReport = (await store.getWhitePaperReport(userId, reportId)) || report;
+    const variants = [...(latestReport.studyDeckVariants || [])];
+    const vIdx = variants.findIndex(v => v.id === updatedVariant.id);
+    if (vIdx >= 0) {
+      variants[vIdx] = updatedVariant;
+    } else {
+      variants.push(updatedVariant);
+    }
 
-  const activeVariantId = latestReport.studyDeckActiveVariantId || variants[variants.length - 1]?.id;
-  const activeVariant = variants.find(v => v.id === activeVariantId) || updatedVariant;
+    const totals = aggregateStudyDeckVariantTotals(variants);
 
-  const finalReport = await store.upsertWhitePaperReport({
-    ...latestReport,
-    studyDeckVariants: variants,
-    studyDeckCardCount: activeVariant.cardCount,
-    studyDeckDueCount: activeVariant.dueCount,
-    updatedAt: nowIso,
+    const finalReport = await store.upsertWhitePaperReport({
+      ...latestReport,
+      studyDeckVariants: variants,
+      studyDeckCardCount: totals.cardCount,
+      studyDeckDueCount: totals.dueCount,
+      updatedAt: nowIso,
+    });
+
+    let updatedItem: ActionItemRecord | null = null;
+    if (finalReport.actionItemId) {
+      updatedItem = await store
+        .updateActionItem(userId, finalReport.actionItemId, {
+          studyDeckCount: variants.length,
+          studyDeckCardCount: totals.cardCount,
+          studyDeckDueCount: totals.dueCount,
+        })
+        .catch(() => null);
+    }
+
+    emitUserSyncEvent(userId, { type: "report_update", report: finalReport });
+    if (updatedItem) {
+      emitUserSyncEvent(userId, { type: "action_upsert", item: updatedItem });
+    }
+
+    return { variant: updatedVariant, card: updatedCard };
   });
-
-  let updatedItem: ActionItemRecord | null = null;
-  if (finalReport.actionItemId) {
-    updatedItem = await store
-      .updateActionItem(userId, finalReport.actionItemId, {
-        studyDeckCount: variants.length,
-        studyDeckCardCount: activeVariant.cardCount,
-        studyDeckDueCount: activeVariant.dueCount,
-      })
-      .catch(() => null);
-  }
-
-  emitUserSyncEvent(userId, { type: "report_update", report: finalReport });
-  if (updatedItem) {
-    emitUserSyncEvent(userId, { type: "action_upsert", item: updatedItem });
-  }
-
-  return { variant: updatedVariant, card: updatedCard };
 }
 
 // ---- 4. Crisp SVG Cover Thumbnail Generator --------------------------------
@@ -1756,6 +1778,7 @@ export async function generateStudyDeckForReport(
 
       const latest = (await store.getWhitePaperReport(userId, reportId)) || existing;
       const nextVariants = [...(latest.studyDeckVariants || []), variant].slice(-MAX_STUDY_DECK_VARIANTS);
+      const totals = aggregateStudyDeckVariantTotals(nextVariants);
       const stageSummary = `${stats.cardCount} ${stats.cardCount === 1 ? "card" : "cards"} · ${stats.dueCount} due`;
 
       const finalReport = await store.upsertWhitePaperReport({
@@ -1764,8 +1787,8 @@ export async function generateStudyDeckForReport(
         studyDeckProgress: 100,
         studyDeckStage: `Study deck ready (${stageSummary})`,
         studyDeckTitle: variant.title,
-        studyDeckCardCount: stats.cardCount,
-        studyDeckDueCount: stats.dueCount,
+        studyDeckCardCount: totals.cardCount,
+        studyDeckDueCount: totals.dueCount,
         studyDeckActiveVariantId: variant.id,
         studyDeckError: undefined,
         studyDeckVariants: nextVariants,
@@ -1779,8 +1802,8 @@ export async function generateStudyDeckForReport(
             studyDeckStatus: "completed",
             studyDeckProgress: 100,
             studyDeckCount: nextVariants.length,
-            studyDeckCardCount: stats.cardCount,
-            studyDeckDueCount: stats.dueCount,
+            studyDeckCardCount: totals.cardCount,
+            studyDeckDueCount: totals.dueCount,
           })
           .catch(() => null);
       }
@@ -3401,6 +3424,97 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       assert.equal(summary.totalDueCards, 2);
       assert.equal(summary.topDecks[0].collectionName, "CHEM 101");
       assert.equal(summary.topDecks[0].dueCount, 2);
+
+      // PERF-1: Concurrent reviews serialize without clobbering cards.json, skip redundant HTML writes,
+      // recover cleanly after rejected reviews, and aggregate multi-variant totals consistently.
+      const savedAssetIds: string[] = [];
+      const origSaveBlob = memStore.saveWhitePaperAssetBlob.bind(memStore);
+      const origGetBlob = memStore.getWhitePaperAssetBlob.bind(memStore);
+      memStore.saveWhitePaperAssetBlob = async (u, r, b) => {
+        savedAssetIds.push(b.assetId);
+        return origSaveBlob(u, r, b);
+      };
+      memStore.getWhitePaperAssetBlob = async (u, r, a) => {
+        await new Promise(resolve => setTimeout(resolve, 12));
+        return origGetBlob(u, r, a);
+      };
+      try {
+        const [r2, r3] = await Promise.all([
+          recordStudyCardReview({ store: memStore, userId: uid, reportId: "wp_chem_1", cardId: "card_2", rating: "good" }),
+          recordStudyCardReview({ store: memStore, userId: uid, reportId: "wp_chem_1", cardId: "card_3", rating: "easy" }),
+        ]);
+        assert.equal(r2.card.progress.repetitions, 1);
+        assert.equal(r3.card.progress.repetitions, 1);
+        assert.equal(savedAssetIds.length, 2, "Must write exactly 1 blob (cards.json) per review without htmlAssetId");
+        assert.ok(
+          savedAssetIds.every(id => id === createdVariant.cardsAssetId),
+          "Review writes must target only cardsAssetId (skipping unused htmlAssetId rebuilds)",
+        );
+        const afterConcurrent = await loadStudyDeckCards({ store: memStore, userId: uid, reportId: "wp_chem_1" });
+        const c2 = afterConcurrent?.cards.find(c => c.id === "card_2");
+        const c3 = afterConcurrent?.cards.find(c => c.id === "card_3");
+        assert.equal(c2?.progress.repetitions, 1, "Concurrent review for card_2 must not be overwritten by card_3");
+        assert.equal(c3?.progress.repetitions, 1, "Concurrent review for card_3 must persist");
+        assert.equal(afterConcurrent?.variant.dueCount, 0);
+
+        // Rejected review must not poison the per-deck lock for subsequent reviews
+        await assert.rejects(
+          () => recordStudyCardReview({ store: memStore, userId: uid, reportId: "wp_chem_1", cardId: "missing_card", rating: "good" }),
+          /not found/,
+        );
+        const afterRecovery = await recordStudyCardReview({
+          store: memStore,
+          userId: uid,
+          reportId: "wp_chem_1",
+          cardId: "card_2",
+          rating: "again",
+        });
+        assert.equal(afterRecovery.card.progress.repetitions, 0, "Queue must recover cleanly after a rejected review");
+        assert.equal(afterRecovery.card.progress.lapses, 1, "Rating again must record a lapse after queue recovery");
+      } finally {
+        memStore.saveWhitePaperAssetBlob = origSaveBlob;
+        memStore.getWhitePaperAssetBlob = origGetBlob;
+      }
+
+      // Multi-variant aggregation: adding a 2nd & 3rd deck sums cardCount & dueCount across all variants
+      const secondVariant = await generateStudyDeckForReport({
+        store: memStore,
+        userId: uid,
+        reportId: "wp_chem_1",
+        subject: "chemistry",
+        force: true,
+        cardsOverride: sampleCards.slice(0, 2).map(({ progress: _p, ...rest }) => rest),
+      });
+      const thirdVariant = await generateStudyDeckForReport({
+        store: memStore,
+        userId: uid,
+        reportId: "wp_chem_1",
+        subject: "chemistry",
+        force: true,
+        cardsOverride: sampleCards.slice(0, 2).map(({ progress: _p, ...rest }) => rest),
+      });
+      const multiReport = await memStore.getWhitePaperReport(uid, "wp_chem_1");
+      const multiItem = await memStore.getActionItem(uid, item.id);
+      assert.equal(multiReport?.studyDeckVariants?.length, 3);
+      assert.equal(multiReport?.studyDeckCardCount, 7, "studyDeckCardCount must aggregate across all variants (3 + 2 + 2)");
+      assert.equal(multiReport?.studyDeckDueCount, 4, "studyDeckDueCount must aggregate across all variants (0 + 2 + 2)");
+      assert.equal(multiItem?.studyDeckCardCount, 7);
+      assert.equal(multiItem?.studyDeckDueCount, 4);
+
+      await recordStudyCardReview({
+        store: memStore,
+        userId: uid,
+        reportId: "wp_chem_1",
+        variantId: secondVariant.id,
+        cardId: "card_1",
+        rating: "good",
+      });
+      const afterMultiReview = await memStore.getWhitePaperReport(uid, "wp_chem_1");
+      const afterMultiItem = await memStore.getActionItem(uid, item.id);
+      assert.equal(afterMultiReview?.studyDeckCardCount, 7);
+      assert.equal(afterMultiReview?.studyDeckDueCount, 3, "Reviewing non-active variant 2 must update aggregated dueCount across all variants");
+      assert.equal(afterMultiItem?.studyDeckDueCount, 3);
+      assert.equal(afterMultiReview?.studyDeckActiveVariantId, thirdVariant.id);
     } finally {
       unsub();
     }
