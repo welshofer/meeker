@@ -15,7 +15,9 @@ export type RequestedArtifactKind =
   | "parallax_story"
   | "tutorial"
   | "study_deck"
-  | "interactive_explainer";
+  | "interactive_explainer"
+  | "knowledge_map";
+export type KnowledgeMapMode = "concept_prerequisite" | "causal_argument";
 export type ExplainerDomainKind =
   | "auto"
   | "climate"
@@ -81,6 +83,7 @@ export interface ReportShareLink {
   includeStudyDeck?: boolean;
   includeExplainer?: boolean;
   includeInfographic?: boolean;
+  includeKnowledgeMap?: boolean;
   allowStudentSync?: boolean;
   shareUrl?: string;
 }
@@ -321,6 +324,33 @@ export interface InteractiveExplainerVariant {
   visualCount: number;
   presetCount: number;
   specAssetId: string;
+  htmlAssetId: string;
+  thumbnailAssetId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type WhitePaperKnowledgeMapStatus =
+  | "queued"
+  | "extracting"
+  | "layout"
+  | "rendering"
+  | "completed"
+  | "failed";
+
+export interface KnowledgeMapVariant {
+  id: string;
+  title: string;
+  subtitle?: string;
+  mode: KnowledgeMapMode;
+  style: ReportStyle;
+  visualThemeId: string;
+  visualThemeName: string;
+  nodeCount: number;
+  edgeCount: number;
+  clusterCount: number;
+  specAssetId: string;
+  svgAssetId: string;
   htmlAssetId: string;
   thumbnailAssetId?: string;
   createdAt: string;
@@ -811,6 +841,18 @@ export interface WhitePaperReport {
   explainerError?: string;
   explainerVariants?: InteractiveExplainerVariant[];
   exportedExplainerAt?: string;
+  knowledgeMapStatus?: WhitePaperKnowledgeMapStatus;
+  knowledgeMapProgress?: number;
+  knowledgeMapStage?: string;
+  knowledgeMapTitle?: string;
+  knowledgeMapMode?: KnowledgeMapMode;
+  knowledgeMapThemeId?: string;
+  knowledgeMapNodeCount?: number;
+  knowledgeMapEdgeCount?: number;
+  knowledgeMapThumbnailAssetId?: string;
+  knowledgeMapActiveVariantId?: string;
+  knowledgeMapError?: string;
+  knowledgeMapVariants?: KnowledgeMapVariant[];
   shareToken?: string;
   shareUrl?: string;
   shareExpiresAt?: string;
@@ -1014,6 +1056,10 @@ export interface ActionItemRecord {
   explainerCount?: number;
   explainerControlCount?: number;
   explainerVisualCount?: number;
+  knowledgeMapStatus?: WhitePaperKnowledgeMapStatus;
+  knowledgeMapProgress?: number;
+  knowledgeMapCount?: number;
+  knowledgeMapNodeCount?: number;
   userSourceCount?: number;
   requestedArtifact?: RequestedArtifactKind;
   requestedSlideCount?: number;

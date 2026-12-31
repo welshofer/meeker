@@ -11,7 +11,7 @@ enum PeerArtifactPalette {
     static let audioAccent = Color(red: 0.88, green: 0.50, blue: 0.12)
 
     static let orderedKinds: [PeerArtifactKind] = [
-        .whitePaper, .tutorial, .studyDeck, .interactiveExplainer, .slides, .googleDoc, .googleSheet,
+        .whitePaper, .tutorial, .studyDeck, .interactiveExplainer, .knowledgeMap, .slides, .googleDoc, .googleSheet,
         .infographic, .audio, .video, .parallaxStory
     ]
 
@@ -21,6 +21,7 @@ enum PeerArtifactPalette {
         case .tutorial: return TutorialStudioPalette.teal
         case .studyDeck: return studyDeckAccent
         case .interactiveExplainer: return InteractiveExplainerPalette.accent
+        case .knowledgeMap: return KnowledgeMapPalette.accent
         case .video: return VideoStudioCardView.videoAccent
         case .parallaxStory: return ParallaxStoryStudioCard.parallaxAccent
         case .audio: return audioAccent
@@ -49,6 +50,8 @@ enum PeerArtifactPalette {
             return [Color(red: 0.14, green: 0.13, blue: 0.34), Color(red: 0.39, green: 0.40, blue: 0.95)]
         case .interactiveExplainer:
             return [Color(red: 0.05, green: 0.22, blue: 0.20), Color(red: 0.06, green: 0.54, blue: 0.44)]
+        case .knowledgeMap:
+            return [Color(red: 0.10, green: 0.11, blue: 0.30), Color(red: 0.24, green: 0.23, blue: 0.72)]
         case .video:
             return [Color(red: 0.22, green: 0.08, blue: 0.13), Color(red: 0.58, green: 0.15, blue: 0.26)]
         case .parallaxStory:
@@ -1056,6 +1059,20 @@ private enum WorkspaceReportResolver {
             )
         }
 
+        if r.isKnowledgeMapRunning, seenKinds.insert("knowledge_map").inserted {
+            let pct = max(4, min(99, r.knowledgeMapProgress ?? 10))
+            let stage = r.knowledgeMapStage?.trimmingCharacters(in: .whitespacesAndNewlines)
+            jobs.append(
+                WorkspaceRunningJob(
+                    id: "\(reportId)-kmap",
+                    kind: .knowledgeMap,
+                    title: "Building Knowledge Map",
+                    stage: (stage?.isEmpty == false) ? stage! : "Mapping concepts, prerequisites & citations...",
+                    progress: pct
+                )
+            )
+        }
+
         if r.isGeneratingInfographic, seenKinds.insert("infographic").inserted {
             let pct = max(4, min(99, r.infographicProgress ?? 10))
             let stage = r.infographicStage?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1539,6 +1556,20 @@ private enum WorkspaceReportResolver {
     }
 
     @inline(never)
+    static func resolveKnowledgeMapPresentation(
+        for artifact: UnifiedArtifactDescriptor,
+        in model: MeekerAppModel
+    ) -> KnowledgeMapPresentation? {
+        guard let report = model.whitePaperReports[artifact.reportId] else { return nil }
+        let variants = report.knowledgeMapVariants ?? []
+        let matched = variants.first(where: { $0.id == artifact.variantId })
+            ?? report.activeKnowledgeMapVariant
+            ?? variants.last
+        guard let matched else { return nil }
+        return KnowledgeMapPresentation(reportId: artifact.reportId, variant: matched)
+    }
+
+    @inline(never)
     static func resolveNativeSlidesPresentation(
         for artifact: UnifiedArtifactDescriptor,
         in model: MeekerAppModel
@@ -1677,6 +1708,8 @@ private enum WorkspaceReportResolver {
             return await model.loadStudyDeckThumbnail(reportId: reportId, assetId: trimmedAsset)
         case .interactiveExplainer:
             return await model.loadInteractiveExplainerThumbnail(reportId: reportId, assetId: trimmedAsset)
+        case .knowledgeMap:
+            return await model.loadKnowledgeMapThumbnail(reportId: reportId, assetId: trimmedAsset)
         case .infographic:
             let cacheKey = MeekerAppModel.infographicCacheKey(reportId: reportId, assetId: trimmedAsset)
             let data: Data?
@@ -1741,6 +1774,7 @@ struct ProjectWorkspaceSheet: View {
     @State private var tutorialPresentation: TutorialPlayerPresentation?
     @State private var studyDeckPresentation: StudyDeckPresentation?
     @State private var explainerPresentation: InteractiveExplainerPresentation?
+    @State private var knowledgeMapPresentation: KnowledgeMapPresentation?
     @State private var nativeSlidesPresentation: NativeSlidesPresentation?
     @State private var infographicLightboxPresentation: InfographicLightboxPresentation?
     @State private var audioPlayerPresentation: AudioPlayerPresentation?
@@ -1799,6 +1833,7 @@ struct ProjectWorkspaceSheet: View {
             || tutorialPresentation != nil
             || studyDeckPresentation != nil
             || explainerPresentation != nil
+            || knowledgeMapPresentation != nil
             || nativeSlidesPresentation != nil
             || infographicLightboxPresentation != nil
             || pendingDeleteArtifact != nil
@@ -2082,6 +2117,7 @@ struct ProjectWorkspaceSheet: View {
                     tutorialPresentation: $tutorialPresentation,
                     studyDeckPresentation: $studyDeckPresentation,
                     explainerPresentation: $explainerPresentation,
+                    knowledgeMapPresentation: $knowledgeMapPresentation,
                     nativeSlidesPresentation: $nativeSlidesPresentation,
                     parallaxPlayerShareURL: $parallaxPlayerShareURL,
                     infographicLightboxPresentation: $infographicLightboxPresentation,
@@ -2501,6 +2537,22 @@ struct ProjectWorkspaceSheet: View {
                     } else {
                         MeekerHaptics.warning()
                         workspaceError = "Interactive Explainer is still syncing — try again in a moment."
+                    }
+                }
+            }
+
+        case .knowledgeMap:
+            guard let appModel else { return }
+            if let presentation = WorkspaceReportResolver.resolveKnowledgeMapPresentation(for: artifact, in: appModel) {
+                knowledgeMapPresentation = presentation
+            } else {
+                Task {
+                    await appModel.loadWhitePaperReport(for: liveItem)
+                    if let loaded = WorkspaceReportResolver.resolveKnowledgeMapPresentation(for: artifact, in: appModel) {
+                        knowledgeMapPresentation = loaded
+                    } else {
+                        MeekerHaptics.warning()
+                        workspaceError = "Knowledge Map is still syncing — try again in a moment."
                     }
                 }
             }
@@ -2979,6 +3031,7 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
     @Binding var tutorialPresentation: TutorialPlayerPresentation?
     @Binding var studyDeckPresentation: StudyDeckPresentation?
     @Binding var explainerPresentation: InteractiveExplainerPresentation?
+    @Binding var knowledgeMapPresentation: KnowledgeMapPresentation?
     @Binding var nativeSlidesPresentation: NativeSlidesPresentation?
     @Binding var parallaxPlayerShareURL: URL?
     @Binding var infographicLightboxPresentation: InfographicLightboxPresentation?
@@ -3077,6 +3130,18 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
                     .environment(appModel)
                 }
             }
+            .fullScreenCover(item: $knowledgeMapPresentation) { presentation in
+                if let appModel {
+                    KnowledgeMapReaderSheet(
+                        reportId: presentation.reportId,
+                        variant: presentation.variant,
+                        onShareLink: {
+                            onShareParallaxStory(presentation.reportId)
+                        }
+                    )
+                    .environment(appModel)
+                }
+            }
             .fullScreenCover(item: $nativeSlidesPresentation) { presentation in
                 if let appModel {
                     NativeSlidesPlayerSheet(
@@ -3131,6 +3196,7 @@ extension PeerArtifactKind {
         case .tutorial: "Tutorial"
         case .studyDeck: "Study Deck"
         case .interactiveExplainer: "Interactive explainer"
+        case .knowledgeMap: "Knowledge map"
         case .slides: "Slides"
         case .googleDoc: "Document"
         case .googleSheet: "Spreadsheet"
@@ -3147,6 +3213,7 @@ extension PeerArtifactKind {
         case .tutorial: "Step-by-step worked solutions, exact graphs and coaching PDF"
         case .studyDeck: "Spaced-repetition flashcards, cloze & active-recall quiz deck"
         case .interactiveExplainer: "Interactive HTML model with sliders, switches & live charts"
+        case .knowledgeMap: "Interactive concept graph, prerequisites & live mastery heatmap"
         case .slides: "Native 16:9 deck, PowerPoint export & optional Google Slides sync"
         case .googleDoc: "Editable document in Google Docs"
         case .googleSheet: "Workbook with formulas in Google Sheets"

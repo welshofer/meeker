@@ -194,6 +194,7 @@ enum ResearchJobBannerKind: Sendable, Equatable {
     case tutorial
     case studyDeck
     case interactiveExplainer
+    case knowledgeMap
     case audio
 }
 
@@ -397,6 +398,7 @@ final class MeekerAppModel {
     @ObservationIgnored private var tutorialPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var studyDeckPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var explainerPollTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var knowledgeMapPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var whitePaperVariantPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var enrichResearchPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var pollTokens: [String: UUID] = [:]
@@ -909,6 +911,7 @@ final class MeekerAppModel {
         protected.formUnion(tutorialPollTasks.keys)
         protected.formUnion(studyDeckPollTasks.keys)
         protected.formUnion(explainerPollTasks.keys)
+        protected.formUnion(knowledgeMapPollTasks.keys)
         if let visibleItemId = MeekerNotificationManager.shared.activeVisibleResearchItemId {
             protected.insert(Self.briefSlidesReportId(for: visibleItemId))
             protected.insert(Self.briefSheetReportId(for: visibleItemId))
@@ -932,6 +935,7 @@ final class MeekerAppModel {
             || report.isTutorialRunning
             || report.isStudyDeckRunning
             || report.isInteractiveExplainerRunning
+            || report.isKnowledgeMapRunning
             || report.isWhitePaperVariantRunning
             || report.isEnrichingResearch {
             protected.insert(reportId)
@@ -3068,6 +3072,18 @@ final class MeekerAppModel {
             )
             if expReport == nil {
                 let errMsg = whitePaperReports[report.id]?.explainerError ?? "Interactive Explainer could not be started."
+                throw MeekerAPIError.httpError(500, errMsg)
+            }
+        case .knowledgeMap:
+            let kmReport = await generateKnowledgeMap(
+                for: report.id,
+                mode: nil,
+                visualThemeId: nil,
+                instructions: plan.instructions,
+                force: false
+            )
+            if kmReport == nil {
+                let errMsg = whitePaperReports[report.id]?.knowledgeMapError ?? "Knowledge Map could not be started."
                 throw MeekerAPIError.httpError(500, errMsg)
             }
         case .video:
@@ -8599,6 +8615,12 @@ final class MeekerAppModel {
                     linked.explainerProgress = updated.explainerProgress
                     linked.explainerControlCount = updated.explainerControlCount
                     linked.explainerVisualCount = updated.explainerVisualCount
+                case .knowledgeMap:
+                    let count = updated.knowledgeMapVariants?.count ?? 0
+                    linked.knowledgeMapCount = count == 0 ? nil : count
+                    linked.knowledgeMapStatus = updated.knowledgeMapStatus
+                    linked.knowledgeMapProgress = updated.knowledgeMapProgress
+                    linked.knowledgeMapNodeCount = updated.knowledgeMapNodeCount
                 case .parallaxStory:
                     let count = updated.parallaxStoryVariants?.count ?? 0
                     linked.parallaxStoryCount = count == 0 ? nil : count
@@ -8740,6 +8762,7 @@ final class MeekerAppModel {
             || report.isTutorialRunning
             || report.isStudyDeckRunning
             || report.isInteractiveExplainerRunning
+            || report.isKnowledgeMapRunning
             || report.isGeneratingFullAudio
     }
 
@@ -10125,6 +10148,194 @@ final class MeekerAppModel {
         return try await performAuthedCloudCall {
             try await self.api.downloadInteractiveExplainerHTML(reportId: reportId, variantId: variantId)
         }
+    }
+
+    // MARK: - Interactive Knowledge Map & Prerequisite Graph Studio
+
+    private func applyKnowledgeMapReport(_ report: WhitePaperReport, itemId: String?, isStandaloneBrief: Bool) {
+        whitePaperReports[report.id] = report
+        guard let itemId, let idx = actionItems.firstIndex(where: { $0.id == itemId }) else { return }
+        var updated = actionItems[idx]
+        updated.applyArtifactMetadata(from: report, isStandaloneBrief: isStandaloneBrief)
+        replaceItem(updated)
+    }
+
+    @discardableResult
+    func generateKnowledgeMap(
+        for reportId: String,
+        mode: KnowledgeMapMode? = nil,
+        visualThemeId: String? = nil,
+        style: String? = nil,
+        instructions: String? = nil,
+        force: Bool = false
+    ) async -> WhitePaperReport? {
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+
+        let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
+        let isStandaloneBrief = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+
+        if var existing = whitePaperReports[reportId] {
+            existing.knowledgeMapStatus = WhitePaperKnowledgeMapStatus.queued.rawValue
+            existing.knowledgeMapProgress = 6
+            existing.knowledgeMapStage = "Mapping concepts, prerequisites & citations..."
+            existing.knowledgeMapError = nil
+            whitePaperReports[reportId] = existing
+        }
+        if let matchedItemId, let idx = actionItems.firstIndex(where: { $0.id == matchedItemId }) {
+            var optItem = actionItems[idx]
+            optItem.knowledgeMapStatus = WhitePaperKnowledgeMapStatus.queued.rawValue
+            optItem.knowledgeMapProgress = 6
+            replaceItem(optItem)
+        }
+
+        do {
+            let report = try await performAuthedCloudCall {
+                try await self.api.generateKnowledgeMap(
+                    reportId: reportId,
+                    mode: mode,
+                    visualThemeId: visualThemeId,
+                    style: style,
+                    instructions: instructions,
+                    force: force
+                )
+            }
+            applyKnowledgeMapReport(report, itemId: matchedItemId, isStandaloneBrief: isStandaloneBrief)
+            if report.isKnowledgeMapRunning {
+                startPollingKnowledgeMap(reportId: report.id, itemId: matchedItemId, isStandaloneBrief: isStandaloneBrief)
+                showToast("Building Knowledge Map...")
+            } else if report.hasKnowledgeMap {
+                MeekerHaptics.actionApproved()
+                showToast("Knowledge Map ready!")
+            } else if report.knowledgeMapStatus == WhitePaperKnowledgeMapStatus.failed.rawValue {
+                MeekerHaptics.warning()
+                showToast("Knowledge Map failed: \(report.knowledgeMapError ?? "Unknown error")")
+            }
+            return report
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Could not start Knowledge Map: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private func startPollingKnowledgeMap(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
+        let bgKey = "meeker-kmap-\(reportId)"
+        let token = UUID()
+        knowledgeMapPollTasks[reportId]?.cancel()
+        pollTokens[bgKey] = token
+        beginManagedBackgroundTask(key: bgKey)
+        knowledgeMapPollTasks[reportId] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.pollTokens[bgKey] == token {
+                    self.pollTokens.removeValue(forKey: bgKey)
+                    self.knowledgeMapPollTasks.removeValue(forKey: reportId)
+                    self.endManagedBackgroundTask(key: bgKey)
+                }
+            }
+            let deadline = Date().addingTimeInterval(900)
+            while Date() < deadline {
+                if Task.isCancelled || self.pollTokens[bgKey] != token { return }
+                if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
+                if Task.isCancelled || self.pollTokens[bgKey] != token { return }
+                if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                do {
+                    let remote = try await self.performAuthedCloudCall {
+                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    }
+                    if Task.isCancelled || self.pollTokens[bgKey] != token { return }
+                    if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    self.applyKnowledgeMapReport(remote, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+
+                    if remote.knowledgeMapStatus == WhitePaperKnowledgeMapStatus.completed.rawValue && !remote.isKnowledgeMapRunning {
+                        MeekerHaptics.actionApproved()
+                        self.showToast("Knowledge Map ready!")
+                        return
+                    }
+                    if remote.knowledgeMapStatus == WhitePaperKnowledgeMapStatus.failed.rawValue {
+                        MeekerHaptics.warning()
+                        self.showToast("Knowledge Map failed: \(remote.knowledgeMapError ?? "Unknown error")")
+                        return
+                    }
+                    if !remote.isKnowledgeMapRunning && remote.hasKnowledgeMap {
+                        return
+                    }
+                } catch {
+                    // Retry through transient hiccups
+                }
+            }
+        }
+    }
+
+    func downloadKnowledgeMapHTML(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> Data {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.downloadKnowledgeMapHTML(reportId: reportId, variantId: variantId)
+        }
+    }
+
+    func downloadKnowledgeMapSVG(
+        reportId: String,
+        variantId: String? = nil,
+        includeMastery: Bool = false
+    ) async throws -> Data {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.downloadKnowledgeMapSVG(
+                reportId: reportId,
+                variantId: variantId,
+                includeMastery: includeMastery
+            )
+        }
+    }
+
+    func loadKnowledgeMapThumbnail(
+        reportId: String,
+        variantId: String? = nil,
+        assetId: String? = nil
+    ) async -> UIImage? {
+        let resolvedVariantId: String? = {
+            if let vid = variantId?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+                return vid
+            }
+            if let aid = assetId?.trimmingCharacters(in: .whitespacesAndNewlines), !aid.isEmpty,
+               let report = whitePaperReports[reportId],
+               let matched = report.knowledgeMapVariants?.first(where: { $0.thumbnailAssetId == aid || $0.id == aid }) {
+                return matched.id
+            }
+            return whitePaperReports[reportId]?.knowledgeMapActiveVariantId
+                ?? whitePaperReports[reportId]?.knowledgeMapVariants?.last?.id
+        }()
+        let cacheKey = "kmap::\(reportId)::\(resolvedVariantId ?? assetId ?? "active")"
+        let maxPx = ThumbnailDecodePolicy.shelfCardMaxPixelDimension
+        if let cached = studyDeckThumbnailCache.data(forKey: cacheKey), !cached.isEmpty {
+            return await DecodedImageCache.shared.image(
+                namespace: "kmap-thumb",
+                id: cacheKey,
+                data: cached,
+                maxPixelDimension: maxPx
+            )
+        }
+        await ensureFirebaseAuthSession()
+        guard let data = try? await performAuthedCloudCall({
+            try await self.api.downloadKnowledgeMapThumbnail(reportId: reportId, variantId: resolvedVariantId)
+        }), !data.isEmpty else {
+            return nil
+        }
+        studyDeckThumbnailCache.setData(data, forKey: cacheKey)
+        return await DecodedImageCache.shared.image(
+            namespace: "kmap-thumb",
+            id: cacheKey,
+            data: data,
+            maxPixelDimension: maxPx
+        )
     }
 
     func loadInteractiveExplainerThumbnail(
@@ -11696,6 +11907,9 @@ final class MeekerAppModel {
 
         case .interactiveExplainer:
             return await loadInteractiveExplainerThumbnail(reportId: reportId, assetId: trimmedAssetId.isEmpty ? nil : trimmedAssetId)
+
+        case .knowledgeMap:
+            return await loadKnowledgeMapThumbnail(reportId: reportId, assetId: trimmedAssetId.isEmpty ? nil : trimmedAssetId)
 
         case .video:
             guard let data = try? await loadVideoThumbnailData(

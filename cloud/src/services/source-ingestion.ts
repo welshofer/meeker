@@ -3541,6 +3541,15 @@ export async function ingestUserSourceToNewResearch(opts: {
             visualThemeId,
             instructions: input.instructions,
           });
+        } else if (autoLaunchArtifact === "knowledge_map") {
+          const { startKnowledgeMapJob } = await import("./knowledge-map-studio");
+          await startKnowledgeMapJob({
+            store,
+            userId,
+            reportId: report.id,
+            visualTheme: visualThemeId,
+            instructions: input.instructions,
+          });
         } else if (autoLaunchArtifact === "audio") {
           const { startFullWhitePaperAudioJob } = await import("./whitepaper-extras");
           await startFullWhitePaperAudioJob({

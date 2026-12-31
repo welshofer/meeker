@@ -2304,6 +2304,114 @@ public struct MeekerAPIClient: Sendable {
         return try await performDataGet(req, defaultErrorMessage: "Could not download interactive explainer thumbnail")
     }
 
+    // MARK: - Interactive Knowledge Map & Prerequisite Graph Studio
+
+    public func generateKnowledgeMap(
+        reportId: String,
+        mode: KnowledgeMapMode? = nil,
+        visualThemeId: String? = nil,
+        style: String? = nil,
+        instructions: String? = nil,
+        force: Bool = false
+    ) async throws -> WhitePaperReport {
+        struct Req: Encodable {
+            let mode: String?
+            let visualThemeId: String?
+            let style: String?
+            let instructions: String?
+            let force: Bool
+        }
+        struct ReportEnvelope: Decodable {
+            let report: WhitePaperReport
+
+            private enum CodingKeys: String, CodingKey { case report }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                if container.contains(.report) {
+                    self.report = try container.decode(WhitePaperReport.self, forKey: .report)
+                } else {
+                    self.report = try WhitePaperReport(from: decoder)
+                }
+            }
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                mode: mode?.rawValue,
+                visualThemeId: cleanOptionalString(visualThemeId),
+                style: cleanOptionalString(style),
+                instructions: cleanOptionalString(instructions),
+                force: force
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/knowledge-map",
+            method: "POST",
+            body: body,
+            timeout: 60
+        )
+        return try await perform(req, as: ReportEnvelope.self).report
+    }
+
+    public func downloadKnowledgeMapHTML(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> Data {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/knowledge-map/html"
+        if let cleanVariant = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(cleanVariant))"
+        }
+        var req = try makeRequest(path: path, timeout: 60)
+        req.setValue("text/html, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not download knowledge map HTML")
+    }
+
+    public func downloadKnowledgeMapSVG(
+        reportId: String,
+        variantId: String? = nil,
+        includeMastery: Bool = false
+    ) async throws -> Data {
+        var query: [String] = []
+        if let cleanVariant = cleanOptionalString(variantId) {
+            query.append("variantId=\(encodeQueryValue(cleanVariant))")
+        }
+        if includeMastery {
+            query.append("mastery=1")
+        }
+        let qs = query.isEmpty ? "" : "?\(query.joined(separator: "&"))"
+        var req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/knowledge-map/svg\(qs)",
+            timeout: 60
+        )
+        req.setValue("image/svg+xml, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not download knowledge map SVG")
+    }
+
+    public func fetchKnowledgeMapMastery(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> KnowledgeMapMasteryResponse {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/knowledge-map/mastery"
+        if let cleanVariant = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(cleanVariant))"
+        }
+        let req = try makeRequest(path: path, timeout: 30)
+        return try await perform(req, as: KnowledgeMapMasteryResponse.self)
+    }
+
+    public func downloadKnowledgeMapThumbnail(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> Data {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/knowledge-map/thumbnail"
+        if let cleanVariant = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(cleanVariant))"
+        }
+        var req = try makeRequest(path: path, timeout: 30)
+        req.setValue("image/svg+xml, image/*, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not download knowledge map thumbnail")
+    }
+
     /// Records an SM-2 flashcard review (`again` / `hard` / `good` / `easy`) and returns the updated card and deck variant stats.
     public func recordStudyCardReview(
         reportId: String,
@@ -3447,6 +3555,7 @@ public struct MeekerAPIClient: Sendable {
         includeParallaxStory: Bool? = true,
         includeStudyDeck: Bool = true,
         includeExplainer: Bool = true,
+        includeKnowledgeMap: Bool = true,
         allowStudentSync: Bool? = nil,
         regenerate: Bool = false
     ) async throws -> ReportShareLinkInfo {
@@ -3458,6 +3567,7 @@ public struct MeekerAPIClient: Sendable {
             let includeParallaxStory: Bool?
             let includeStudyDeck: Bool
             let includeExplainer: Bool
+            let includeKnowledgeMap: Bool
             let allowStudentSync: Bool?
             let regenerate: Bool
         }
@@ -3471,6 +3581,7 @@ public struct MeekerAPIClient: Sendable {
                 includeParallaxStory: includeParallaxStory,
                 includeStudyDeck: includeStudyDeck,
                 includeExplainer: includeExplainer,
+                includeKnowledgeMap: includeKnowledgeMap,
                 allowStudentSync: allowStudentSync,
                 regenerate: regenerate
             )

@@ -1269,6 +1269,37 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     },
   },
   {
+    name: "create_knowledge_map",
+    description:
+      "Create an Interactive Knowledge Map & Prerequisite Graph (Concept/Prerequisite Dependency Graph for courses & tutorials, or Causal/Argument Evidence Map for research projects) with pan/zoom, collapsible clusters, source citations, vector SVG export, and live Mastery Heatmap overlay. Runs in the background in Projects.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        reportId: {
+          type: Type.STRING,
+          description: "Optional exact project/report ID to attach the Knowledge Map to.",
+        },
+        topic: {
+          type: Type.STRING,
+          description: "Topic for a new Knowledge Map OR title/keyword matching an existing project (or 'latest').",
+        },
+        mode: {
+          type: Type.STRING,
+          description: "Optional graph mode: concept_prerequisite (prerequisite learning graph) or causal_argument (causal/evidence claim graph).",
+        },
+        visualTheme: {
+          type: Type.STRING,
+          description: "Optional curated Visual Theme ID.",
+        },
+        instructions: {
+          type: Type.STRING,
+          description: "Optional focus concepts, clusters, or exam chapters to map.",
+        },
+      },
+    },
+  },
+  {
     name: "start_scenario_drill",
     description:
       "Start a timed Practical Skills Checkoff scenario drill (especially for KINES 303 Emergency Care / AHA BLS / Red Cross First Aid / CPR / AED, or rapid-fire oral lab/exam checkoffs for CHEM 110 or GER 189N). Sends a live ordered checklist rubric and timer to the student's screen.",
@@ -4474,6 +4505,136 @@ export async function executeLiveToolCall(
     };
   }
 
+  if (name === "create_knowledge_map") {
+    const rawReportId = String(args.reportId || args.report_id || "").trim();
+    const rawTopic = String(args.topic || args.query || args.title || "").trim().slice(0, 180);
+    const rawMode = String(args.mode || "").trim() || undefined;
+    const visualTheme = String(args.visualTheme || args.visual_theme || "").trim() || undefined;
+    const instructions = String(args.instructions || "").trim().slice(0, 1200) || undefined;
+
+    const { startKnowledgeMapJob, briefKnowledgeMapReportIdForItem, normalizeKnowledgeMapMode } =
+      await import("./knowledge-map-studio");
+    const mode = rawMode ? normalizeKnowledgeMapMode(rawMode) : undefined;
+
+    let targetReport = rawReportId ? await ctx.store.getWhitePaperReport(ctx.userId, rawReportId) : null;
+    if (!targetReport && rawTopic) {
+      const allReports = await ctx.store.listWhitePaperReports(ctx.userId);
+      const qLower = rawTopic.toLowerCase();
+      targetReport = allReports.find(r =>
+        r.status === "completed" && (qLower === "latest" || r.title.toLowerCase().includes(qLower)),
+      ) || null;
+    }
+
+    if (targetReport) {
+      const reportId = targetReport.id;
+      void startKnowledgeMapJob({
+        store: ctx.store,
+        userId: ctx.userId,
+        reportId,
+        mode,
+        visualTheme,
+        instructions,
+      }).catch(err => console.warn("[live-companion] Existing-report create_knowledge_map failed:", err?.message || err));
+      ctx.emitToClient({
+        type: "action_executed",
+        tool: "create_knowledge_map",
+        mode: "existing_report_knowledge_map",
+        reportId,
+        title: targetReport.title,
+        status: "queued",
+        requestedArtifact: "knowledge_map",
+      });
+      return {
+        ok: true,
+        status: "queued",
+        mode: "existing_report_knowledge_map",
+        reportId,
+        title: targetReport.title,
+        safeToLeave: true,
+        message: `Queued an Interactive Knowledge Map for "${targetReport.title}". It will appear in Projects shortly.`,
+      };
+    }
+
+    if (!rawTopic) {
+      return { ok: false, error: "Tell me which topic or project you want mapped." };
+    }
+    const now = new Date().toISOString();
+    const actionId = `act_live_kmap_${crypto.randomBytes(4).toString("hex")}`;
+    const reportId = briefKnowledgeMapReportIdForItem(actionId);
+    const createdItem = await ctx.store.upsertActionItem({
+      id: actionId,
+      userId: ctx.userId,
+      sessionId: ctx.sessionId,
+      kind: "searchQuery",
+      title: rawTopic,
+      notes: instructions || "Interactive Knowledge Map & Prerequisite Graph",
+      status: "completed",
+      uncertain: false,
+      explicitCommand: true,
+      whitePaperId: reportId,
+      whitePaperStatus: "completed",
+      requestedArtifact: "knowledge_map",
+      knowledgeMapStatus: "queued",
+      knowledgeMapProgress: 5,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await ctx.store.upsertWhitePaperReport({
+      id: reportId,
+      userId: ctx.userId,
+      actionItemId: actionId,
+      query: rawTopic,
+      title: rawTopic,
+      abstract: instructions || `Interactive knowledge map exploring ${rawTopic}.`,
+      markdown: `## Overview\n${rawTopic}\n${instructions || ""}`,
+      sources: [],
+      assets: [],
+      style: ctx.prefs.reportStyle || "editorial",
+      engine: "knowledge-map-standalone",
+      status: "completed",
+      stageLabel: "Complete",
+      progressPercent: 100,
+      wordCount: 20,
+      estimatedReadMinutes: 1,
+      knowledgeMapStatus: "queued",
+      knowledgeMapProgress: 5,
+      knowledgeMapStage: "Mapping concepts, prerequisites & evidence links...",
+      createdAt: now,
+      updatedAt: now,
+    });
+    ctx.touchedActionIds.add(actionId);
+    ctx.emitToClient({ type: "action_upsert", item: createdItem });
+    ctx.emitToClient({
+      type: "action_executed",
+      tool: "create_knowledge_map",
+      mode: "standalone_knowledge_map",
+      actionId,
+      reportId,
+      title: rawTopic,
+      status: "queued",
+      requestedArtifact: "knowledge_map",
+    });
+    void startKnowledgeMapJob({
+      store: ctx.store,
+      userId: ctx.userId,
+      reportId,
+      mode,
+      visualTheme,
+      instructions,
+    }).catch(err => console.warn("[live-companion] Standalone create_knowledge_map failed:", err?.message || err));
+
+    return {
+      ok: true,
+      status: "queued",
+      mode: "standalone_knowledge_map",
+      id: actionId,
+      reportId,
+      title: rawTopic,
+      safeToLeave: true,
+      message: `Queued your Interactive Knowledge Map on "${rawTopic}" in Projects right now.`,
+    };
+  }
+
   if (name === "start_scenario_drill") {
     const scenarioTitle = String(args.scenarioTitle || args.scenario_title || args.title || "").trim().slice(0, 160);
     const rawSteps = Array.isArray(args.steps) ? args.steps : [];
@@ -6803,10 +6964,14 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(normalizeThinkingLevel("bogus"), DEFAULT_LIVE_THINKING_LEVEL);
 
     // Verify all declared tools are NON_BLOCKING (required for gemini-4-live thinking levels).
-    assert.equal(LIVE_TOOL_DECLARATIONS.length, 32);
+    assert.equal(LIVE_TOOL_DECLARATIONS.length, 33);
     assert.ok(
       LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "create_interactive_explainer"),
       "create_interactive_explainer must be declared as a Live Companion tool",
+    );
+    assert.ok(
+      LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "create_knowledge_map"),
+      "create_knowledge_map must be declared as a Live Companion tool",
     );
     for (const fn of LIVE_TOOL_DECLARATIONS) {
       assert.equal(fn.behavior, Behavior.NON_BLOCKING, `${fn.name} must be NON_BLOCKING`);

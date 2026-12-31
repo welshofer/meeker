@@ -262,7 +262,7 @@ function sanitizeDeliverableAudience(raw: unknown): string | undefined {
 export function isActionBackgroundJobActive(item: ActionItemRecord): boolean {
   return [
     item.whitePaperStatus, item.googleSlidesStatus, item.googleSheetStatus, item.infographicStatus,
-    item.videoStatus, item.parallaxStoryStatus, item.tutorialStatus, item.studyDeckStatus, item.explainerStatus, item.fullAudioStatus,
+    item.videoStatus, item.parallaxStoryStatus, item.tutorialStatus, item.studyDeckStatus, item.explainerStatus, item.knowledgeMapStatus, item.fullAudioStatus,
   ].some(status => status && status !== "completed" && status !== "failed");
 }
 
@@ -420,6 +420,8 @@ function mergePlanIntoActionItems(
         briefParts.push("Spaced-Repetition Flashcard & Quiz Deck");
       } else if (q.requestedArtifact === "interactive_explainer") {
         briefParts.push("Interactive HTML Explainer & Live Model");
+      } else if (q.requestedArtifact === "knowledge_map") {
+        briefParts.push("Interactive Knowledge Map & Prerequisite Graph");
       } else if (q.requestedArtifact === "whitepaper" || q.whitePaper) {
         briefParts.push("Full illustrated White Paper");
       }
@@ -687,6 +689,18 @@ const ARTIFACT_SUMMARY_FIELDS = [
   "explainerError",
   "explainerVariants",
   "exportedExplainerAt",
+  "knowledgeMapStatus",
+  "knowledgeMapProgress",
+  "knowledgeMapStage",
+  "knowledgeMapTitle",
+  "knowledgeMapMode",
+  "knowledgeMapThemeId",
+  "knowledgeMapNodeCount",
+  "knowledgeMapEdgeCount",
+  "knowledgeMapThumbnailAssetId",
+  "knowledgeMapActiveVariantId",
+  "knowledgeMapError",
+  "knowledgeMapVariants",
   "userSourceCount",
   "fullAudioStatus",
   "fullAudioProgress",
@@ -1553,6 +1567,14 @@ export function hydrateResearchArtifacts(
       if (primary.fullAudioFormat) patch.fullAudioFormat = primary.fullAudioFormat;
       const audioCount = primary.audioVariants?.length || (primary.fullAudioStatus === "completed" && primary.fullAudioAssetId ? 1 : 0);
       if (audioCount > 0) patch.audioVariantCount = audioCount;
+    }
+
+    if (primary && (primary.knowledgeMapStatus || (primary.knowledgeMapVariants && primary.knowledgeMapVariants.length > 0))) {
+      patch.knowledgeMapStatus = primary.knowledgeMapStatus || "completed";
+      if (primary.knowledgeMapProgress !== undefined) patch.knowledgeMapProgress = primary.knowledgeMapProgress;
+      const kmCount = primary.knowledgeMapVariants?.length || (primary.knowledgeMapActiveVariantId ? 1 : 0);
+      if (kmCount > 0) patch.knowledgeMapCount = kmCount;
+      if (primary.knowledgeMapNodeCount !== undefined) patch.knowledgeMapNodeCount = primary.knowledgeMapNodeCount;
     }
 
     const primaryUserSourceCount = primary?.userSources?.length ?? primary?.userSourceCount ?? 0;

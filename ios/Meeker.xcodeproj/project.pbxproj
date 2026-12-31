@@ -31,6 +31,7 @@
 		3424E373F4F76493B0A8FE57 /* InteractiveExplainerViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDD8F5B59BD22A4F71943777 /* InteractiveExplainerViews.swift */; };
 		3760CD190E7C29A9BB189517 /* MeekerMediaCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F6A103A49393CA42B52A6F4 /* MeekerMediaCache.swift */; };
 		3820A45F57CBE97657449986 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 93D1A0DD39B867AE0FD24F12 /* PrivacyInfo.xcprivacy */; };
+		3CE33CD109432C22B57D2BA6 /* KnowledgeMapViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66283083945E5BA86F33482E /* KnowledgeMapViews.swift */; };
 		43F40BF6A83A90D099CADCA9 /* SpeechCaptureEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FB2C4C51A7D27F917AF9BFD /* SpeechCaptureEngine.swift */; };
 		476EC6646846DB5D47FB3C0A /* MeekerAppIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9881754FC3DA6401339A65C0 /* MeekerAppIntents.swift */; };
 		499E5F42FDD4F3A7CB9E0EDE /* MeekerShortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE0E6C848C9F142BB7B9D6B4 /* MeekerShortcuts.swift */; };
@@ -134,6 +135,7 @@
 		624F4C1288BC215B299EE444 /* BiometricLockManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BiometricLockManager.swift; sourceTree = "<group>"; };
 		6341DD4EAD3429F1C22ED0EE /* EditActionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditActionSheet.swift; sourceTree = "<group>"; };
 		659258C61547A425C2710BAE /* MemoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryView.swift; sourceTree = "<group>"; };
+		66283083945E5BA86F33482E /* KnowledgeMapViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KnowledgeMapViews.swift; sourceTree = "<group>"; };
 		66740A1D640DA8BD661A28BD /* Meeker.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Meeker.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		67A5414F6DDB59C5763CBB84 /* MeekerWidgets.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MeekerWidgets.entitlements; sourceTree = "<group>"; };
 		67FC3EA855822FA93EB3C9D3 /* VisualThemePickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisualThemePickerView.swift; sourceTree = "<group>"; };
@@ -321,6 +323,7 @@
 				6341DD4EAD3429F1C22ED0EE /* EditActionSheet.swift */,
 				A687077C1B45BD651A96FBE7 /* ImportSourceViews.swift */,
 				EDD8F5B59BD22A4F71943777 /* InteractiveExplainerViews.swift */,
+				66283083945E5BA86F33482E /* KnowledgeMapViews.swift */,
 				B98FC59D3B914F3E20FFDD6D /* LiveCompanionSheet.swift */,
 				A4552D68F7DDDD06088FC330 /* MathExpressionCardView.swift */,
 				A340DD199E1057F0A162100B /* MeekerTheme.swift */,
@@ -553,6 +556,7 @@
 				744A088B7E91EA3F72982014 /* GoogleAuthManager.swift in Sources */,
 				60AAFFCBA72296FC31B50DDC /* ImportSourceViews.swift in Sources */,
 				3424E373F4F76493B0A8FE57 /* InteractiveExplainerViews.swift in Sources */,
+				3CE33CD109432C22B57D2BA6 /* KnowledgeMapViews.swift in Sources */,
 				1499AF799C03FA0AB8E126F4 /* LiveActivityManager.swift in Sources */,
 				DCFDA20C58F68B95CB2BDA18 /* LiveCameraCaptureBridge.swift in Sources */,
 				49D61C7DE573B046978CD73A /* LiveCompanionEngine.swift in Sources */,

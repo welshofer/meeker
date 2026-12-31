@@ -10,6 +10,7 @@ import type {
   WhitePaperExplainerStatus,
   WhitePaperInfographicStatus,
   WhitePaperJobStatus,
+  WhitePaperKnowledgeMapStatus,
   WhitePaperParallaxStoryStatus,
   WhitePaperReport,
   WhitePaperSheetStatus,
@@ -473,7 +474,8 @@ export type StudioJobKind =
   | "audio"
   | "parallax_story"
   | "tutorial"
-  | "interactive_explainer";
+  | "interactive_explainer"
+  | "knowledge_map";
 
 export interface RegisteredStudioJob {
   kind: StudioJobKind;
@@ -502,6 +504,7 @@ const ALL_STUDIO_JOB_KINDS: readonly StudioJobKind[] = [
   "parallax_story",
   "tutorial",
   "interactive_explainer",
+  "knowledge_map",
 ];
 
 const activeStudioJobs = new Map<string, RegisteredStudioJob>();
@@ -570,6 +573,7 @@ export function activeStudioJobSummary(): {
     parallax_story: 0,
     tutorial: 0,
     interactive_explainer: 0,
+    knowledge_map: 0,
   };
   for (const job of activeStudioJobs.values()) {
     byKind[job.kind]++;
@@ -639,6 +643,10 @@ function isActiveExplainerStatus(s?: WhitePaperExplainerStatus): boolean {
   return s === "queued" || s === "planning" || s === "verifying" || s === "rendering";
 }
 
+function isActiveKnowledgeMapStatus(s?: WhitePaperKnowledgeMapStatus): boolean {
+  return s === "queued" || s === "extracting" || s === "layout" || s === "rendering";
+}
+
 function isReportKindActive(report: WhitePaperReport, kind: StudioJobKind): boolean {
   switch (kind) {
     case "whitepaper":
@@ -663,6 +671,8 @@ function isReportKindActive(report: WhitePaperReport, kind: StudioJobKind): bool
       return isActiveTutorialStatus(report.tutorialStatus);
     case "interactive_explainer":
       return isActiveExplainerStatus(report.explainerStatus);
+    case "knowledge_map":
+      return isActiveKnowledgeMapStatus(report.knowledgeMapStatus);
   }
 }
 
@@ -690,6 +700,8 @@ function isReportKindCompleted(report: WhitePaperReport, kind: StudioJobKind): b
       return report.tutorialStatus === "completed";
     case "interactive_explainer":
       return report.explainerStatus === "completed";
+    case "knowledge_map":
+      return report.knowledgeMapStatus === "completed";
   }
 }
 
@@ -716,6 +728,8 @@ function isItemKindActive(item: ActionItemRecord, kind: StudioJobKind): boolean 
       return isActiveTutorialStatus(item.tutorialStatus);
     case "interactive_explainer":
       return isActiveExplainerStatus(item.explainerStatus);
+    case "knowledge_map":
+      return isActiveKnowledgeMapStatus(item.knowledgeMapStatus);
   }
 }
 
@@ -815,6 +829,14 @@ function applyFailureToReport(
         explainerError: errorMessage,
         updatedAt: nowIso,
       };
+    case "knowledge_map":
+      return {
+        ...report,
+        knowledgeMapStatus: "failed",
+        knowledgeMapStage: stageLabel,
+        knowledgeMapError: errorMessage,
+        updatedAt: nowIso,
+      };
   }
 }
 
@@ -845,6 +867,8 @@ function buildActionItemFailurePatch(kind: StudioJobKind, errorMessage: string):
       return { tutorialStatus: "failed" };
     case "interactive_explainer":
       return { explainerStatus: "failed" };
+    case "knowledge_map":
+      return { knowledgeMapStatus: "failed" };
   }
 }
 
@@ -897,6 +921,11 @@ function candidateReportIdsForItemKind(item: ActionItemRecord, kind: StudioJobKi
       break;
     case "interactive_explainer":
       ids.push(`wp_exp_${seg}`.slice(0, 64));
+      ids.push(`wp_src_${seg}`.slice(0, 64));
+      ids.push(`wp_${seg}`.slice(0, 64));
+      break;
+    case "knowledge_map":
+      ids.push(`wp_kmap_${seg}`.slice(0, 64));
       ids.push(`wp_src_${seg}`.slice(0, 64));
       ids.push(`wp_${seg}`.slice(0, 64));
       break;

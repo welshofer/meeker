@@ -5667,14 +5667,15 @@ struct MeekerCoreTests {
         #expect(WhitePaperLengthPreset.comprehensive.displayName == "Comprehensive")
         #expect(WhitePaperLengthPreset.comprehensive.detailLabel == "~3.5K–4.5K words")
 
-        // PeerArtifactKind (all 11 equal peer studio artifact types)
+        // PeerArtifactKind (all 12 equal peer studio artifact types)
         #expect(PeerArtifactKind.allCases == [
-            .whitePaper, .tutorial, .studyDeck, .interactiveExplainer, .video, .parallaxStory, .audio, .infographic, .slides, .googleDoc, .googleSheet,
+            .whitePaper, .tutorial, .studyDeck, .interactiveExplainer, .knowledgeMap, .video, .parallaxStory, .audio, .infographic, .slides, .googleDoc, .googleSheet,
         ])
         #expect(PeerArtifactKind.whitePaper.displayName == "White Paper")
         #expect(PeerArtifactKind.tutorial.displayName == "Tutorial")
         #expect(PeerArtifactKind.studyDeck.displayName == "Study Deck")
         #expect(PeerArtifactKind.interactiveExplainer.displayName == "Interactive Explainer")
+        #expect(PeerArtifactKind.knowledgeMap.displayName == "Knowledge Map")
         #expect(PeerArtifactKind.video.displayName == "Video")
         #expect(PeerArtifactKind.parallaxStory.displayName == "2.5D Story")
         #expect(PeerArtifactKind.audio.displayName == "Audio")
@@ -6153,6 +6154,22 @@ struct MeekerCoreTests {
                     updatedAt: "2026-12-15T07:10:00Z"
                 )
             ],
+            knowledgeMapStatus: "completed",
+            knowledgeMapVariants: [
+                KnowledgeMapVariant(
+                    id: "km_v1",
+                    title: "Quantum Prerequisites",
+                    mode: "concept_prerequisite",
+                    nodeCount: 12,
+                    edgeCount: 16,
+                    clusterCount: 4,
+                    specAssetId: "kmap-spec-km_v1",
+                    svgAssetId: "kmap-svg-km_v1",
+                    htmlAssetId: "kmap-html-km_v1",
+                    createdAt: "2026-12-15T07:05:00Z",
+                    updatedAt: "2026-12-15T07:05:00Z"
+                )
+            ],
             fullAudioStatus: .completed,
             fullAudioAssetId: "aud_1",
             fullAudioDurationSeconds: 425,
@@ -6164,7 +6181,7 @@ struct MeekerCoreTests {
         )
 
         let artifacts = richReport.unifiedArtifacts()
-        #expect(artifacts.count == 12) // 2 whitepapers + 10 other peer kinds
+        #expect(artifacts.count == 13) // 2 whitepapers + 11 other peer kinds
         #expect(Set(artifacts.map(\.kind)) == Set(PeerArtifactKind.allCases))
 
         // Verify strict newest-first order including fractional second ordering (12:00:00.500Z > 12:00:00Z)
@@ -6181,6 +6198,7 @@ struct MeekerCoreTests {
             "tut_v1",     // 07:30:00Z
             "deck_v1",    // 07:15:00Z
             "exp_v1",     // 07:10:00Z
+            "km_v1",      // 07:05:00Z
         ])
 
         // Check deterministic IDs and key fields

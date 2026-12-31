@@ -564,6 +564,7 @@ struct ActionItemCard: View {
         case .tutorial: return "graduationcap.fill"
         case .studyDeck: return "rectangle.on.rectangle.angled"
         case .interactiveExplainer: return "slider.horizontal.below.square.and.square.filled"
+        case .knowledgeMap: return "point.3.connected.trianglepath.dotted"
         case .whitepaper: return "book.pages.fill"
         default: return "sparkles"
         }
@@ -579,6 +580,7 @@ struct ActionItemCard: View {
         case .tutorial: return TutorialStudioPalette.teal
         case .studyDeck: return Self.studyDeckIndigo
         case .interactiveExplainer: return InteractiveExplainerPalette.accent
+        case .knowledgeMap: return KnowledgeMapPalette.accent
         default: return accentColor
         }
     }
@@ -597,6 +599,8 @@ struct ActionItemCard: View {
         case .studyDeck:
             return WCAGColorContrast.prefersDarkForeground(on: Self.studyDeckIndigoRGB) ? .black : .white
         case .interactiveExplainer:
+            return .white
+        case .knowledgeMap:
             return .white
         default:
             return MeekerTheme.onAccent
@@ -904,6 +908,8 @@ private struct ResearchLiveProgressBannerView: View {
             return Color(red: 0.39, green: 0.40, blue: 0.95)
         case .interactiveExplainer:
             return InteractiveExplainerPalette.accent
+        case .knowledgeMap:
+            return KnowledgeMapPalette.accent
         case .audio:
             return MeekerTheme.sage
         }
@@ -1009,6 +1015,7 @@ private struct DeliverableQuickLaunchPill: View {
         case .tutorial: return TutorialStudioPalette.teal
         case .studyDeck: return Color(red: 0.39, green: 0.40, blue: 0.95)
         case .interactiveExplainer: return InteractiveExplainerPalette.accent
+        case .knowledgeMap: return KnowledgeMapPalette.accent
         case .video: return Color(red: 0.78, green: 0.22, blue: 0.44)
         case .parallaxStory: return Color(red: 0.44, green: 0.30, blue: 0.86)
         case .audio: return MeekerTheme.sage

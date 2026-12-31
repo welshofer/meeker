@@ -74,6 +74,10 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         rootDirectory.appendingPathComponent("slides", isDirectory: true)
     }
 
+    public var knowledgeMapsRootDirectory: URL {
+        rootDirectory.appendingPathComponent("knowledge_maps", isDirectory: true)
+    }
+
     /// Returns an isolated per-variant directory under `slides/` for offline `WKWebView` sandboxing.
     public func slidesDirectory(reportId: String, variantId: String) -> URL {
         let safeReport = Self.sanitizeDirectorySegment(reportId, fallback: "report")
@@ -185,6 +189,44 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         defer { lock.unlock() }
         let fm = FileManager.default
         let url = tutorialFileURL(reportId: reportId, variantId: variantId, ext: ext)
+        let parentDir = url.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        try data.write(to: url, options: AppleDataProtection.cacheWriteOptions)
+        AppleDataProtection.applyProtection(to: url, excludeFromBackup: true)
+        Self.touchAccessDate(at: url, date: Date())
+        Self.touchAccessDate(at: parentDir, date: Date())
+        return url
+    }
+
+    /// Returns an isolated per-variant directory under `knowledge_maps/` for offline `WKWebView` sandboxing.
+    public func knowledgeMapDirectory(reportId: String, variantId: String) -> URL {
+        let safeReport = Self.sanitizeDirectorySegment(reportId, fallback: "report")
+        let safeVariant = Self.sanitizeDirectorySegment(variantId, fallback: "variant")
+        return knowledgeMapsRootDirectory
+            .appendingPathComponent("\(safeReport)_\(safeVariant)", isDirectory: true)
+    }
+
+    public func knowledgeMapHTMLURL(reportId: String, variantId: String) -> URL {
+        knowledgeMapDirectory(reportId: reportId, variantId: variantId)
+            .appendingPathComponent("index.html", isDirectory: false)
+    }
+
+    public func cachedKnowledgeMapHTMLURL(reportId: String, variantId: String) -> URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        let url = knowledgeMapHTMLURL(reportId: reportId, variantId: variantId)
+        guard Self.isNonEmptyRegularFile(at: url) else { return nil }
+        Self.touchAccessDate(at: url, date: Date())
+        return url
+    }
+
+    @discardableResult
+    public func writeKnowledgeMapHTML(reportId: String, variantId: String, data: Data) throws -> URL {
+        guard !data.isEmpty else { throw ParallaxStoryCacheError.emptyHTML }
+        lock.lock()
+        defer { lock.unlock() }
+        let fm = FileManager.default
+        let url = knowledgeMapHTMLURL(reportId: reportId, variantId: variantId)
         let parentDir = url.deletingLastPathComponent()
         try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
         try data.write(to: url, options: AppleDataProtection.cacheWriteOptions)
