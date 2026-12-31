@@ -145,7 +145,14 @@ import {
   startGoogleSlidesJob,
   syncSlidesVariantToGoogleSlides,
 } from "./services/slides-studio";
-import { refineGoogleSheetJob, startGoogleSheetJob } from "./services/sheets-studio";
+import {
+  getStoredWorkbookExport,
+  getStoredWorkbookSpec,
+  refineGoogleSheetJob,
+  renderStoredWorkbookHtml,
+  startGoogleSheetJob,
+  syncWorkbookToGoogleSheets,
+} from "./services/sheets-studio";
 import {
   INFOGRAPHIC_ASSET_ID,
   INFOGRAPHIC_PLAN_ASSET_ID,
@@ -663,6 +670,7 @@ app.get("/r/:token", shareReaderRateLimit, asyncHandler(async (req, res) => {
       includeKnowledgeMap: shareLink.includeKnowledgeMap,
       includePracticeExam: shareLink.includePracticeExam,
       includeDecisionMatrix: shareLink.includeDecisionMatrix,
+      includeSheet: shareLink.includeSheet,
       allowStudentSync: shareLink.allowStudentSync,
       brandKit: prefs?.brandKit,
       assetVersions: report.assets.map(a => `${a.id}:${a.createdAt || ""}`),
@@ -1244,6 +1252,56 @@ app.get("/r/:token/decision", shareReaderRateLimit, asyncHandler(async (req, res
   } catch (err: any) {
     console.warn("[share-reader] Decision matrix render failed:", err?.message || err);
     res.status(500).send("Could not render shared decision matrix.");
+  }
+}));
+
+app.get("/r/:token/sheet", shareReaderRateLimit, asyncHandler(async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).send("Shared data workbook not found or link expired.");
+    return;
+  }
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || shareLink.includeSheet === false) {
+      res.status(404).send("This shared data workbook link has expired or been revoked.");
+      return;
+    }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    if (!report || report.status !== "completed") {
+      res.status(404).send("Shared data workbook is no longer available.");
+      return;
+    }
+    const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+      ? req.query.variantId.trim()
+      : undefined;
+    const prefs = await store.getPreferences(shareLink.userId).catch(() => null);
+    const nonce = crypto.randomBytes(16).toString("base64");
+    const rendered = await renderStoredWorkbookHtml({
+      store,
+      userId: shareLink.userId,
+      report,
+      variantId,
+      cspNonce: nonce,
+      brandKit: prefs?.brandKit,
+    });
+    if (!rendered) {
+      res.status(404).send("Interactive data workbook is not available for this report.");
+      return;
+    }
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader(
+      "Content-Security-Policy",
+      `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+    );
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    res.status(200).send(rendered.html);
+  } catch (err: any) {
+    console.warn("[share-reader] Data workbook render failed:", err?.message || err);
+    res.status(500).send("Could not render shared data workbook.");
   }
 }));
 
@@ -2297,6 +2355,7 @@ const CreateShareLinkSchema = z.object({
   includeKnowledgeMap: z.boolean().optional(),
   includePracticeExam: z.boolean().optional(),
   includeDecisionMatrix: z.boolean().optional(),
+  includeSheet: z.boolean().optional(),
   allowStudentSync: z.boolean().optional(),
   regenerate: z.boolean().optional(),
 });
@@ -2325,6 +2384,7 @@ api.post("/research/reports/:reportId/share", aiRateLimit, asyncHandler(async (r
       includeKnowledgeMap: data.includeKnowledgeMap,
       includePracticeExam: data.includePracticeExam,
       includeDecisionMatrix: data.includeDecisionMatrix,
+      includeSheet: data.includeSheet,
       allowStudentSync: data.allowStudentSync,
       regenerate: data.regenerate,
     });
@@ -5318,6 +5378,8 @@ api.delete("/research/reports/:reportId/sources/:sourceId", asyncHandler(async (
 const RefineSheetSchema = z.object({
   instructions: z.string().min(3).max(1500),
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
+  visualTheme: z.string().max(64).optional(),
+  visualThemeId: z.string().max(64).optional(),
   accessToken: z.string().min(10).optional(),
 });
 
@@ -5325,14 +5387,8 @@ api.post("/research/reports/:reportId/google-sheet/refine", aiRateLimit, asyncHa
   const data = parseOr400(RefineSheetSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const token = data.accessToken || googleAccessToken;
-  if (!token || token === "sandbox") {
-    res.status(401).json({
-      error: "Connect your Google account in Meeker Settings to refine Google Sheets.",
-      code: "GOOGLE_AUTH_REQUIRED",
-    });
-    return;
-  }
+  const rawToken = data.accessToken || googleAccessToken;
+  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
   const reportId = safeSeg(req.params.reportId, "sheet");
   try {
     const report = await refineGoogleSheetJob({
@@ -5342,10 +5398,11 @@ api.post("/research/reports/:reportId/google-sheet/refine", aiRateLimit, asyncHa
       googleAccessToken: token,
       instructions: data.instructions,
       style: data.style,
+      visualTheme: data.visualTheme || data.visualThemeId,
     });
     res.status(202).json({ ok: true, report });
   } catch (error: any) {
-    const msg = String(error?.message || "Could not refine Google Sheet");
+    const msg = String(error?.message || "Could not refine Data Workbook");
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
   }
@@ -5490,6 +5547,8 @@ const OptionalMarkdownFallbackSchema = FallbackWhitePaperSchema.extend({
 
 const GoogleSheetSchema = z.object({
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
+  visualTheme: z.string().max(64).optional(),
+  visualThemeId: z.string().max(64).optional(),
   freshDataQuery: z.string().max(MAX_QUERY_CHARS).optional(),
   accessToken: z.string().min(10).optional(),
   force: z.boolean().optional(),
@@ -5499,7 +5558,14 @@ const GoogleSheetSchema = z.object({
 const StandaloneGoogleSheetSchema = z.object({
   query: z.string().min(2).max(MAX_QUERY_CHARS),
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
+  visualTheme: z.string().max(64).optional(),
+  visualThemeId: z.string().max(64).optional(),
   actionItemId: z.string().max(120).optional(),
+  accessToken: z.string().min(10).optional(),
+});
+
+const SyncGoogleSheetSchema = z.object({
+  variantId: z.string().max(80).optional(),
   accessToken: z.string().min(10).optional(),
 });
 
@@ -5507,14 +5573,8 @@ api.post("/research/reports/:reportId/google-sheet", aiRateLimit, asyncHandler(a
   const data = parseOr400(GoogleSheetSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const token = data.accessToken || googleAccessToken;
-  if (!token || token === "sandbox") {
-    res.status(401).json({
-      error: "Connect your Google account in Meeker Settings to create and save Google Sheets.",
-      code: "GOOGLE_AUTH_REQUIRED",
-    });
-    return;
-  }
+  const rawToken = data.accessToken || googleAccessToken;
+  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
   const reportId = safeSeg(req.params.reportId, "sheet");
   const trimmedFreshDataQuery = data.freshDataQuery?.trim() || undefined;
   try {
@@ -5524,6 +5584,7 @@ api.post("/research/reports/:reportId/google-sheet", aiRateLimit, asyncHandler(a
       reportId,
       googleAccessToken: token,
       style: data.style,
+      visualTheme: data.visualTheme || data.visualThemeId,
       freshDataQuery: trimmedFreshDataQuery,
       force: data.force,
       fallbackReport: data.fallbackReport
@@ -5539,9 +5600,129 @@ api.post("/research/reports/:reportId/google-sheet", aiRateLimit, asyncHandler(a
     });
     res.status(202).json({ ok: true, report });
   } catch (error: any) {
-    const msg = String(error?.message || "Could not start Google Sheets Studio");
+    const msg = String(error?.message || "Could not start Data Workbook Studio");
     console.warn(`[google-sheet] Failed for ${reportId} (user=${userId}):`, msg);
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
+    res.status(status).json({ error: msg });
+  }
+}));
+
+api.get("/research/reports/:reportId/google-sheet/spec", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "sheet");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Research report not found" });
+    return;
+  }
+  const loaded = await getStoredWorkbookSpec({ store, userId, report, variantId });
+  if (!loaded) {
+    res.status(404).json({ error: "Native data workbook not found for this report" });
+    return;
+  }
+  res.status(200).json({
+    ok: true,
+    variant: loaded.variant,
+    spec: loaded.spec,
+    variants: report.sheetVariants || [loaded.variant],
+  });
+}));
+
+api.get("/research/reports/:reportId/google-sheet/export", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "sheet");
+  const format = String(req.query.format || "xlsx").toLowerCase() === "csv" ? "csv" : "xlsx";
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const tabIndex = typeof req.query.tab === "string" ? Number.parseInt(req.query.tab, 10) || 0 : 0;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Research report not found" });
+    return;
+  }
+  const prefs = await store.getPreferences(userId).catch(() => null);
+  const exported = await getStoredWorkbookExport({
+    store,
+    userId,
+    report,
+    format,
+    variantId,
+    tabIndex,
+    brandKit: prefs?.brandKit,
+  });
+  if (!exported) {
+    res.status(404).json({ error: "Native data workbook not found for export" });
+    return;
+  }
+  res.setHeader("Content-Type", exported.mimeType);
+  res.setHeader("Content-Disposition", `attachment; filename="${exported.fileName}"`);
+  res.setHeader("Cache-Control", "private, no-store");
+  res.status(200).send(exported.data);
+}));
+
+api.get("/research/reports/:reportId/google-sheet/html", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "sheet");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Research report not found" });
+    return;
+  }
+  const prefs = await store.getPreferences(userId).catch(() => null);
+  const nonce = crypto.randomBytes(16).toString("base64");
+  const rendered = await renderStoredWorkbookHtml({
+    store,
+    userId,
+    report,
+    variantId,
+    cspNonce: nonce,
+    brandKit: prefs?.brandKit,
+  });
+  if (!rendered) {
+    res.status(404).json({ error: "Native data workbook HTML not found" });
+    return;
+  }
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader(
+    "Content-Security-Policy",
+    `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+  );
+  res.status(200).send(rendered.html);
+}));
+
+api.post("/research/reports/:reportId/google-sheet/sync", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(SyncGoogleSheetSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const token = data.accessToken || googleAccessToken;
+  if (!token || token === "sandbox") {
+    res.status(401).json({
+      error: "Connect your Google account in Meeker Settings to sync this workbook to Google Sheets.",
+      code: "GOOGLE_AUTH_REQUIRED",
+    });
+    return;
+  }
+  const reportId = safeSeg(req.params.reportId, "sheet");
+  try {
+    const synced = await syncWorkbookToGoogleSheets({
+      store,
+      userId,
+      reportId,
+      googleAccessToken: token,
+      variantId: data.variantId,
+    });
+    res.status(200).json({ ok: true, ...synced });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not sync workbook to Google Sheets");
+    const status = /not found/i.test(msg) ? 404 : /401|unauthenticated/i.test(msg) ? 401 : /403|forbidden|permission/i.test(msg) ? 403 : 500;
     res.status(status).json({ error: msg });
   }
 }));
@@ -5550,14 +5731,8 @@ api.post("/research/google-sheet", aiRateLimit, asyncHandler(async (req, res) =>
   const data = parseOr400(StandaloneGoogleSheetSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const token = data.accessToken || googleAccessToken;
-  if (!token || token === "sandbox") {
-    res.status(401).json({
-      error: "Connect your Google account in Meeker Settings to create and save Google Sheets.",
-      code: "GOOGLE_AUTH_REQUIRED",
-    });
-    return;
-  }
+  const rawToken = data.accessToken || googleAccessToken;
+  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
   try {
     const now = new Date().toISOString();
     const trimmedQuery = data.query.trim();
@@ -5570,11 +5745,11 @@ api.post("/research/google-sheet", aiRateLimit, asyncHandler(async (req, res) =>
       ? await store.getActionItem(userId, actionItemId).catch(() => null)
       : null;
     if (existingItem && existingItem.kind !== "searchQuery") {
-      res.status(400).json({ error: "Google Sheet generation requires a research item" });
+      res.status(400).json({ error: "Data Workbook generation requires a research item" });
       return;
     }
     if (existingItem && isTerminalActionStatus(existingItem.status)) {
-      res.status(409).json({ error: `Cannot start Google Sheet generation on a ${existingItem.status} action item.` });
+      res.status(409).json({ error: `Cannot start Data Workbook generation on a ${existingItem.status} action item.` });
       return;
     }
     const targetItem = existingItem
@@ -5589,7 +5764,7 @@ api.post("/research/google-sheet", aiRateLimit, asyncHandler(async (req, res) =>
           sessionId: "sheets-studio",
           kind: "searchQuery",
           title: trimmedQuery,
-          notes: "Data research & Google Sheet queued via Sheets Studio",
+          notes: "Data research & Native Workbook queued via Sheets Studio",
           status: "pending",
           requestedArtifact: "sheet",
           googleSheetStatus: "researching",
@@ -5607,6 +5782,7 @@ api.post("/research/google-sheet", aiRateLimit, asyncHandler(async (req, res) =>
       reportId,
       googleAccessToken: token,
       style: data.style,
+      visualTheme: data.visualTheme || data.visualThemeId,
       freshDataQuery: trimmedQuery,
       fallbackReport: {
         actionItemId: targetItem.id,
@@ -5619,7 +5795,7 @@ api.post("/research/google-sheet", aiRateLimit, asyncHandler(async (req, res) =>
     });
     res.status(202).json({ ok: true, item: targetItem, report });
   } catch (error: any) {
-    const msg = String(error?.message || "Could not start standalone Google Sheet research");
+    const msg = String(error?.message || "Could not start standalone Data Workbook research");
     console.warn(`[google-sheet] Standalone start failed (user=${userId}):`, msg);
     res.status(500).json({ error: msg });
   }
@@ -6141,22 +6317,16 @@ async function executeActionItemRecordImpl(
         return await store.getActionItem(item.userId, item.id);
       }
 
-      if (effectiveArtifact === "sheet" && (!item.googleSheetUrl || isRetry)) {
-        if (isSandbox) {
-          return await store.updateActionItem(item.userId, item.id, {
-            status: "failed",
-            error: "Connect your Google account in Meeker Settings to create and save Google Sheets.",
-          });
-        }
+      if (effectiveArtifact === "sheet" && (!item.googleSheetStatus || item.googleSheetStatus === "failed" || isRetry)) {
         const prefs = await store.getPreferences(item.userId).catch(() => null);
         await startGoogleSheetJob({
           store,
           userId: item.userId,
           reportId: briefSheetReportIdForItem(item.id),
-          googleAccessToken: googleAccessToken!,
+          googleAccessToken: isSandbox ? undefined : googleAccessToken,
           style: prefs?.reportStyle,
           freshDataQuery: item.title,
-          force: isRetry || Boolean(item.googleSheetUrl),
+          force: isRetry || Boolean(item.googleSheetUrl) || item.googleSheetStatus === "completed",
           fallbackReport: {
             actionItemId: item.id,
             query: item.title,

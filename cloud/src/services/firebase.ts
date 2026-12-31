@@ -616,6 +616,11 @@ const ARTIFACT_SUMMARY_FIELDS = [
   "googleSheetProgress",
   "googleSheetStage",
   "googleSheetTabCount",
+  "googleSheetThemeId",
+  "googleSheetSpecAssetId",
+  "googleSheetXlsxAssetId",
+  "googleSheetHtmlAssetId",
+  "sheetVariants",
   "infographicStatus",
   "infographicProgress",
   "infographicStage",
@@ -1338,8 +1343,12 @@ function hasActiveOrCompletedSheet(report?: WhitePaperReport): boolean {
   ) {
     return true;
   }
+  const hasNativeWorkbook = Boolean(
+    (Array.isArray(report.sheetVariants) && report.sheetVariants.length > 0)
+    || report.googleSheetSpecAssetId?.trim(),
+  );
   return Boolean(
-    report.googleSheetUrl?.trim()
+    (report.googleSheetUrl?.trim() || hasNativeWorkbook)
     && (!report.googleSheetStatus || report.googleSheetStatus === "completed"),
   );
 }
@@ -1526,9 +1535,17 @@ export function hydrateResearchArtifacts(
         : undefined;
     if (sheetSrc) {
       if (sheetSrc.googleSheetUrl) patch.googleSheetUrl = sheetSrc.googleSheetUrl;
-      patch.googleSheetStatus = sheetSrc.googleSheetStatus ?? (sheetSrc.googleSheetUrl ? "completed" : undefined);
+      const hasSheetContent = Boolean(
+        sheetSrc.googleSheetUrl
+        || sheetSrc.googleSheetSpecAssetId
+        || (sheetSrc.sheetVariants && sheetSrc.sheetVariants.length > 0),
+      );
+      patch.googleSheetStatus = sheetSrc.googleSheetStatus ?? (hasSheetContent ? "completed" : undefined);
       if (sheetSrc.googleSheetProgress !== undefined) patch.googleSheetProgress = sheetSrc.googleSheetProgress;
       if (sheetSrc.googleSheetTabCount !== undefined) patch.googleSheetTabCount = sheetSrc.googleSheetTabCount;
+      if (Array.isArray(sheetSrc.sheetVariants) && sheetSrc.sheetVariants.length > 0) {
+        patch.googleSheetVariantCount = sheetSrc.sheetVariants.length;
+      }
     }
 
     const infoSrc = hasActiveOrCompletedInfographic(primary)

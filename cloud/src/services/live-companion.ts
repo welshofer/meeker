@@ -3043,13 +3043,7 @@ export async function executeLiveToolCall(
   }
 
   if (name === "create_google_sheet") {
-    const token = ctx.googleAccessToken;
-    if (!token || token === "sandbox") {
-      return {
-        status: "auth_required",
-        error: "Connect your Google account in Meeker Settings so I can create and save Google Sheets directly to your Google Drive.",
-      };
-    }
+    const token = ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox" ? ctx.googleAccessToken : undefined;
 
     const rawTopic = String(args.topic_or_query || args.query || args.topic || "").trim();
     if (!rawTopic) {
@@ -3183,18 +3177,22 @@ export async function executeLiveToolCall(
       return { error: "Please share what changes you would like me to make." };
     }
     const topicQuery = String(args.topic_query || "latest").trim().toLowerCase();
-    const token = ctx.googleAccessToken;
-    if ((name === "refine_google_slides" || name === "refine_google_sheet") && (!token || token === "sandbox")) {
+    const token = ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox" ? ctx.googleAccessToken : undefined;
+    if (name === "refine_google_slides" && !token) {
       return {
         status: "auth_required",
-        error: "Connect your Google account in Meeker Settings to refine Google Slides or Google Sheets.",
+        error: "Connect your Google account in Meeker Settings to refine Google Slides.",
       };
     }
 
     const reports = await ctx.store.listWhitePaperReports(ctx.userId, 50);
     const eligible = reports.filter(r => {
       if (name === "refine_google_slides") return Boolean(r.googleSlidesId || r.googleSlidesUrl);
-      if (name === "refine_google_sheet") return Boolean(r.googleSheetId || r.googleSheetUrl);
+      if (name === "refine_google_sheet") {
+        return Boolean(
+          r.googleSheetId || r.googleSheetUrl || r.googleSheetSpecAssetId || (r.sheetVariants && r.sheetVariants.length > 0),
+        );
+      }
       return r.status === "completed" && (r.markdown || "").trim().length > 80;
     });
     if (!eligible.length) {
@@ -3247,7 +3245,7 @@ export async function executeLiveToolCall(
         store: ctx.store,
         userId: ctx.userId,
         reportId: matched.id,
-        googleAccessToken: token!,
+        googleAccessToken: token,
         instructions,
         onActionUpsert: item => ctx.emitToClient({ type: "action_upsert", item }),
       });
@@ -3257,7 +3255,7 @@ export async function executeLiveToolCall(
         reportId: queued.id,
         title: matched.googleSheetTitle || matched.title,
         safeToLeave: true,
-        message: `Got it — Meeker is updating "${matched.googleSheetTitle || matched.title}" in place right now (same Google Sheets link). Feel free to leave the conversation or close the app.`,
+        message: `Got it — Meeker is updating "${matched.googleSheetTitle || matched.title}" right now with your new columns and formulas. Feel free to leave the conversation or close the app.`,
       };
     }
 

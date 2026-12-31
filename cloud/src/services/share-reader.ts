@@ -27,6 +27,7 @@ import { explainerDomainLabel, getExplainerVariant } from "./explainer-studio";
 import { getKnowledgeMapVariant } from "./knowledge-map-studio";
 import { getPracticeExamVariant, practiceExamModeLabel } from "./practice-exam-studio";
 import { getDecisionMatrixVariant } from "./decision-matrix-studio";
+import { getSheetVariant } from "./sheets-studio";
 
 const DEFAULT_SHARE_TTL_DAYS = 14;
 const MAX_SHARE_TTL_DAYS = 90;
@@ -111,6 +112,7 @@ export async function createOrRefreshShareLink(opts: {
   includeKnowledgeMap?: boolean;
   includePracticeExam?: boolean;
   includeDecisionMatrix?: boolean;
+  includeSheet?: boolean;
   allowStudentSync?: boolean;
   regenerate?: boolean;
 }): Promise<ReportShareLink> {
@@ -136,6 +138,7 @@ export async function createOrRefreshShareLink(opts: {
       const wantKnowledgeMap = opts.includeKnowledgeMap !== undefined ? Boolean(opts.includeKnowledgeMap) : existing.includeKnowledgeMap !== false;
       const wantPracticeExam = opts.includePracticeExam !== undefined ? Boolean(opts.includePracticeExam) : existing.includePracticeExam !== false;
       const wantDecisionMatrix = opts.includeDecisionMatrix !== undefined ? Boolean(opts.includeDecisionMatrix) : existing.includeDecisionMatrix !== false;
+      const wantSheet = opts.includeSheet !== undefined ? Boolean(opts.includeSheet) : existing.includeSheet !== false;
       const wantSync = opts.allowStudentSync !== undefined ? Boolean(opts.allowStudentSync) : Boolean(existing.allowStudentSync);
       const needsUpdate =
         wantSlidesLink !== Boolean(existing.includeSlidesLink) ||
@@ -149,6 +152,7 @@ export async function createOrRefreshShareLink(opts: {
         wantKnowledgeMap !== (existing.includeKnowledgeMap !== false) ||
         wantPracticeExam !== (existing.includePracticeExam !== false) ||
         wantDecisionMatrix !== (existing.includeDecisionMatrix !== false) ||
+        wantSheet !== (existing.includeSheet !== false) ||
         wantSync !== Boolean(existing.allowStudentSync);
       if (needsUpdate) {
         const updatedLink = await store.saveReportShareLink({
@@ -164,6 +168,7 @@ export async function createOrRefreshShareLink(opts: {
           includeKnowledgeMap: wantKnowledgeMap,
           includePracticeExam: wantPracticeExam,
           includeDecisionMatrix: wantDecisionMatrix,
+          includeSheet: wantSheet,
           allowStudentSync: wantSync,
           shareUrl: `${cleanBase}/r/${existing.token}`,
         });
@@ -208,6 +213,7 @@ export async function createOrRefreshShareLink(opts: {
     includeKnowledgeMap: opts.includeKnowledgeMap !== false,
     includePracticeExam: opts.includePracticeExam !== false,
     includeDecisionMatrix: opts.includeDecisionMatrix !== false,
+    includeSheet: opts.includeSheet !== false,
     allowStudentSync,
     shareUrl,
   });
@@ -342,8 +348,34 @@ export function renderShareableReaderHTML(opts: {
   const activeDecisionMatrix = shareLink.includeDecisionMatrix !== false
     ? getDecisionMatrixVariant(report)
     : undefined;
+  const activeSheetVariant = shareLink.includeSheet !== false
+    ? getSheetVariant(report)
+    : undefined;
 
   const mediaBarParts: string[] = [];
+  if (activeSheetVariant) {
+    const sheetHref = `/r/${encodeURIComponent(shareLink.token)}/sheet${activeSheetVariant.id && activeSheetVariant.id !== "sheet-legacy" ? `?variantId=${encodeURIComponent(activeSheetVariant.id)}` : ""}`;
+    const safeExternalSheet = activeSheetVariant.sheetUrl && /^https?:\/\//i.test(activeSheetVariant.sheetUrl.trim())
+      ? activeSheetVariant.sheetUrl.trim()
+      : "";
+    const sheetMeta = [
+      `${activeSheetVariant.tabCount || 1} tabs`,
+      activeSheetVariant.rowCount ? `${activeSheetVariant.rowCount} rows` : "",
+      "Interactive What-If Explorer",
+    ].filter(Boolean).join(" · ");
+    mediaBarParts.push(`
+      <div class="share-media-card share-story-row">
+        <div>
+          <div class="share-pill share-pill-story" style="background:#ECFDF5;color:#065F46;border-color:#A7F3D0;">INTERACTIVE DATA WORKBOOK</div>
+          <div class="share-slides-title">${escapeHtml(activeSheetVariant.title || report.googleSheetTitle || report.title)}</div>
+          <div class="share-slides-sub">${escapeHtml(sheetMeta)}</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          ${activeSheetVariant.specAssetId ? `<a class="share-cta share-cta-story" style="background:#047857;" href="${escapeHtml(sheetHref)}">Explore Data & What-If →</a>` : ""}
+          ${safeExternalSheet ? `<a class="share-cta" style="background:#065F46;" href="${escapeHtml(safeExternalSheet)}" target="_blank" rel="noopener noreferrer">Open Google Sheet ↗</a>` : ""}
+        </div>
+      </div>`);
+  }
   if (activeDecisionMatrix) {
     const decHref = `/r/${encodeURIComponent(shareLink.token)}/decision`;
     const decMeta = [

@@ -92,6 +92,7 @@ export interface ReportShareLink {
   includeKnowledgeMap?: boolean;
   includePracticeExam?: boolean;
   includeDecisionMatrix?: boolean;
+  includeSheet?: boolean;
   allowStudentSync?: boolean;
   shareUrl?: string;
 }
@@ -622,6 +623,24 @@ export interface TutorialVariant {
   createdAt: string;
 }
 
+export interface SheetVariant {
+  id: string;
+  sheetId?: string;
+  sheetUrl?: string;
+  folderUrl?: string;
+  title: string;
+  style: ReportStyle;
+  visualThemeId?: string;
+  visualThemeName?: string;
+  tabCount: number;
+  rowCount: number;
+  specAssetId?: string;
+  xlsxAssetId?: string;
+  htmlAssetId?: string;
+  syncedToGoogleSheets?: boolean;
+  createdAt: string;
+}
+
 export interface ParallaxStorySceneMeta {
   id: string;
   index: number;
@@ -830,6 +849,11 @@ export interface WhitePaperReport {
   googleSheetProgress?: number;
   googleSheetStage?: string;
   googleSheetError?: string;
+  googleSheetThemeId?: string;
+  googleSheetSpecAssetId?: string;
+  googleSheetXlsxAssetId?: string;
+  googleSheetHtmlAssetId?: string;
+  sheetVariants?: SheetVariant[];
   exportedToSheetsAt?: string;
   infographicStatus?: WhitePaperInfographicStatus;
   infographicProgress?: number;
@@ -1127,6 +1151,7 @@ export interface ActionItemRecord {
   googleSheetStatus?: WhitePaperSheetStatus;
   googleSheetProgress?: number;
   googleSheetTabCount?: number;
+  googleSheetVariantCount?: number;
   infographicStatus?: WhitePaperInfographicStatus;
   infographicProgress?: number;
   infographicOrientation?: InfographicOrientation;

@@ -12556,13 +12556,6 @@ final class MeekerAppModel {
             await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
         }
         await ensureFirebaseAuthSession(forceRefresh: cloudSettings.needsGoogleTokenRefresh())
-        if (cloudSettings.googleAccessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            await signInWithGoogle()
-            await ensureFirebaseAuthSession()
-        }
-        guard let gToken = cloudSettings.googleAccessToken, !gToken.isEmpty else {
-            throw MeekerAPIError.httpError(401, "Connect your Google account in Settings to create and save Google Sheets.")
-        }
 
         let chosenStyle = style ?? report?.style ?? preferences.reportStyle
         let isStandaloneBrief = (report == nil || report?.status != .completed)
@@ -13189,13 +13182,6 @@ final class MeekerAppModel {
             await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
         }
         await ensureFirebaseAuthSession(forceRefresh: cloudSettings.needsGoogleTokenRefresh())
-        if (cloudSettings.googleAccessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            await signInWithGoogle()
-            await ensureFirebaseAuthSession()
-        }
-        guard let gToken = cloudSettings.googleAccessToken, !gToken.isEmpty else {
-            throw MeekerAPIError.httpError(401, "Connect your Google account in Settings to refine Google Sheets.")
-        }
         let isStandaloneBrief = report.id == Self.briefSheetReportId(for: item.id)
         let previousReport = whitePaperReports[report.id]
         let previousItem = actionItems.first(where: { $0.id == item.id })
@@ -13231,6 +13217,64 @@ final class MeekerAppModel {
             if let previousItem { replaceItem(previousItem) }
             throw error
         }
+    }
+
+    func fetchWorkbookSpec(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> WorkbookSpecResponse {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.fetchWorkbookSpec(reportId: reportId, variantId: variantId)
+        }
+    }
+
+    func exportWorkbookFile(
+        reportId: String,
+        title: String,
+        format: String = "xlsx",
+        variantId: String? = nil,
+        tabIndex: Int = 0
+    ) async throws -> URL {
+        await ensureFirebaseAuthSession()
+        let data = try await performAuthedCloudCall {
+            try await self.api.downloadWorkbookExport(
+                reportId: reportId,
+                format: format,
+                variantId: variantId,
+                tabIndex: tabIndex
+            )
+        }
+        let cleanTitle = title
+            .replacingOccurrences(of: #"[^A-Za-z0-9_-]+"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let baseName = cleanTitle.isEmpty ? "Meeker-Workbook" : String(cleanTitle.prefix(64))
+        let ext = format.lowercased() == "csv" ? "csv" : "xlsx"
+        let outURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(baseName)-\(UUID().uuidString.prefix(6)).\(ext)")
+        try data.write(to: outURL, options: .atomic)
+        return outURL
+    }
+
+    func syncWorkbookToGoogleSheets(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> WorkbookSyncResponse {
+        await ensureFirebaseAuthSession(forceRefresh: cloudSettings.needsGoogleTokenRefresh())
+        if (cloudSettings.googleAccessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            await signInWithGoogle()
+            await ensureFirebaseAuthSession()
+        }
+        guard let gToken = cloudSettings.googleAccessToken, !gToken.isEmpty else {
+            throw MeekerAPIError.httpError(401, "Connect your Google account in Settings to sync to Google Sheets.")
+        }
+        let response = try await performAuthedCloudCall {
+            try await self.api.syncWorkbookToGoogleSheets(reportId: reportId, variantId: variantId)
+        }
+        applyFetchedWhitePaper(response.report, itemId: response.report.actionItemId)
+        MeekerHaptics.actionApproved()
+        showToast("Synced to Google Sheets!")
+        return response
     }
 
     /// Surgically refines an existing completed White Paper from voice or text instructions.
