@@ -567,22 +567,28 @@ public struct MeekerAPIClient: Sendable {
         return try await performDataGet(req, defaultErrorMessage: "Could not download white paper bundle")
     }
 
-    /// Exports a completed White Paper + ALL embedded visuals straight to the user's Google Drive
-    /// as a native Google Doc (plus a Drive visual assets subfolder) and returns the live Google Docs URL.
+    /// Generates a purpose-built native Document (.docx, Markdown, HTML) with zero Google OAuth
+    /// required, or exports directly to Google Docs when Google Drive is connected.
     public func exportWhitePaperToGoogleDocs(
         reportId: String,
         style: ReportStyle? = nil,
-        visualTheme: String? = nil
+        visualTheme: String? = nil,
+        templateKind: DocumentTemplateKind? = nil,
+        instructions: String? = nil
     ) async throws -> WhitePaperGoogleDocExportResponse {
         struct Req: Encodable {
             let style: String?
             let visualTheme: String?
+            let templateKind: String?
+            let instructions: String?
             let accessToken: String?
         }
         let body = try JSONEncoder().encode(
             Req(
                 style: style?.rawValue,
                 visualTheme: cleanOptionalString(visualTheme),
+                templateKind: templateKind?.rawValue,
+                instructions: cleanOptionalString(instructions),
                 accessToken: sanitizedGoogleAccessToken
             )
         )
@@ -593,6 +599,53 @@ public struct MeekerAPIClient: Sendable {
             timeout: 120
         )
         return try await perform(req, as: WhitePaperGoogleDocExportResponse.self)
+    }
+
+    public func fetchDocumentContent(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> DocumentContentResponse {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/google-doc/content"
+        if let cleanVariant = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(cleanVariant))"
+        }
+        let req = try makeRequest(path: path, method: "GET", timeout: 30)
+        return try await perform(req, as: DocumentContentResponse.self)
+    }
+
+    public func downloadDocumentExport(
+        reportId: String,
+        format: String = "docx",
+        variantId: String? = nil
+    ) async throws -> Data {
+        var query = ["format=\(encodeQueryValue(format))"]
+        if let cleanVariant = cleanOptionalString(variantId) {
+            query.append("variantId=\(encodeQueryValue(cleanVariant))")
+        }
+        let path = "/api/research/reports/\(encodePathSegment(reportId))/google-doc/export?\(query.joined(separator: "&"))"
+        var req = try makeRequest(path: path, method: "GET", timeout: 45)
+        req.setValue("application/vnd.openxmlformats-officedocument.wordprocessingml.document, text/markdown, text/html, application/octet-stream, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not export document")
+    }
+
+    public func syncDocumentToGoogleDocs(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> DocumentSyncResponse {
+        struct Req: Encodable {
+            let variantId: String?
+            let accessToken: String?
+        }
+        let body = try JSONEncoder().encode(
+            Req(variantId: variantId, accessToken: sanitizedGoogleAccessToken)
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/google-doc/sync",
+            method: "POST",
+            body: body,
+            timeout: 60
+        )
+        return try await perform(req, as: DocumentSyncResponse.self)
     }
 
     private struct FallbackWhitePaperPayload: Encodable {
@@ -4147,6 +4200,7 @@ public struct WhitePaperAssetMutationResponse: Codable, Sendable {
 public struct WhitePaperGoogleDocExportResponse: Codable, Sendable {
     public var ok: Bool?
     public var report: WhitePaperReport
+    public var variant: GoogleDocVariant?
     public var googleDocId: String
     public var googleDocUrl: String
     public var googleDriveFolderUrl: String?

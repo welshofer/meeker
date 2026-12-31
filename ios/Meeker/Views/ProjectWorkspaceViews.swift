@@ -1661,6 +1661,19 @@ private enum WorkspaceReportResolver {
     }
 
     @inline(never)
+    static func resolveDocumentStudioPresentation(
+        for artifact: UnifiedArtifactDescriptor,
+        in model: MeekerAppModel
+    ) -> DocumentStudioPresentation? {
+        guard let report = model.whitePaperReports[artifact.reportId] else { return nil }
+        let variants = report.resolvedGoogleDocVariants
+        let matched = variants.first(where: { $0.id == artifact.variantId || $0.docId == artifact.variantId })
+            ?? variants.last
+        guard let matched, matched.hasNativeDocument else { return nil }
+        return DocumentStudioPresentation(reportId: artifact.reportId, variant: matched)
+    }
+
+    @inline(never)
     static func resolveAudioPlayerMeta(
         for item: ActionItem,
         preferredReportId: String?,
@@ -1861,6 +1874,7 @@ struct ProjectWorkspaceSheet: View {
     @State private var decisionMatrixPresentation: DecisionMatrixPresentation?
     @State private var nativeSlidesPresentation: NativeSlidesPresentation?
     @State private var dataWorkbookPresentation: DataWorkbookPresentation?
+    @State private var documentStudioPresentation: DocumentStudioPresentation?
     @State private var infographicLightboxPresentation: InfographicLightboxPresentation?
     @State private var audioPlayerPresentation: AudioPlayerPresentation?
     @State private var showImportSourceSheet = false
@@ -1923,6 +1937,7 @@ struct ProjectWorkspaceSheet: View {
             || decisionMatrixPresentation != nil
             || nativeSlidesPresentation != nil
             || dataWorkbookPresentation != nil
+            || documentStudioPresentation != nil
             || infographicLightboxPresentation != nil
             || pendingDeleteArtifact != nil
             || confirmWeb
@@ -2210,6 +2225,7 @@ struct ProjectWorkspaceSheet: View {
                     decisionMatrixPresentation: $decisionMatrixPresentation,
                     nativeSlidesPresentation: $nativeSlidesPresentation,
                     dataWorkbookPresentation: $dataWorkbookPresentation,
+                    documentStudioPresentation: $documentStudioPresentation,
                     parallaxPlayerShareURL: $parallaxPlayerShareURL,
                     infographicLightboxPresentation: $infographicLightboxPresentation,
                     onPresentCreator: { kind in presentArtifactCreator(initialKind: kind) },
@@ -2740,11 +2756,23 @@ struct ProjectWorkspaceSheet: View {
             }
 
         case .googleDoc:
-            if let url = ExternalWebURL.validated(artifact.externalURL) {
+            guard let appModel else { return }
+            if let native = WorkspaceReportResolver.resolveDocumentStudioPresentation(for: artifact, in: appModel) {
+                documentStudioPresentation = native
+            } else if let url = ExternalWebURL.validated(artifact.externalURL) {
                 openURL(url)
             } else {
-                MeekerHaptics.warning()
-                workspaceError = "Link for \(artifact.kind.displayName) is not ready yet."
+                Task {
+                    await appModel.loadWhitePaperReport(for: liveItem)
+                    if let loaded = WorkspaceReportResolver.resolveDocumentStudioPresentation(for: artifact, in: appModel) {
+                        documentStudioPresentation = loaded
+                    } else if let url = ExternalWebURL.validated(artifact.externalURL) {
+                        openURL(url)
+                    } else {
+                        MeekerHaptics.warning()
+                        workspaceError = "Document is still syncing — try again in a moment."
+                    }
+                }
             }
         }
     }
@@ -3179,6 +3207,7 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
     @Binding var decisionMatrixPresentation: DecisionMatrixPresentation?
     @Binding var nativeSlidesPresentation: NativeSlidesPresentation?
     @Binding var dataWorkbookPresentation: DataWorkbookPresentation?
+    @Binding var documentStudioPresentation: DocumentStudioPresentation?
     @Binding var parallaxPlayerShareURL: URL?
     @Binding var infographicLightboxPresentation: InfographicLightboxPresentation?
     private enum InfographicFollowUp: Equatable, Sendable {
@@ -3336,6 +3365,18 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
                     .environment(appModel)
                 }
             }
+            .fullScreenCover(item: $documentStudioPresentation) { presentation in
+                if let appModel {
+                    DocumentStudioReaderSheet(
+                        reportId: presentation.reportId,
+                        variant: presentation.variant,
+                        onShareLink: {
+                            onShareParallaxStory(presentation.reportId)
+                        }
+                    )
+                    .environment(appModel)
+                }
+            }
             .fullScreenCover(item: $infographicLightboxPresentation, onDismiss: {
                 if pendingInfographicFollowUp.consume() == .renderAnotherStyle {
                     onPresentCreator(.infographic)
@@ -3401,7 +3442,7 @@ extension PeerArtifactKind {
         case .practiceExam: "Timed mock exam with auto-graded diagnostics & printable packet"
         case .decisionMatrix: "Weighted trade-off matrix, sensitivity flips & 1-page decision memo"
         case .slides: "Native 16:9 deck, PowerPoint export & optional Google Slides sync"
-        case .googleDoc: "Editable document in Google Docs"
+        case .googleDoc: "Executive Memo, PRD, Brief, Lab Report & .docx"
         case .googleSheet: "Native Excel (.xlsx), What-If model & Google Sheets"
         case .infographic: "High-resolution poster for sharing"
         case .audio: "Audiobook, two-host podcast or immersive podcast"

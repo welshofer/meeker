@@ -1515,6 +1515,11 @@ export function hydrateResearchArtifacts(
 
     const docUrl = primary?.googleDocUrl?.trim() || briefSlides?.googleDocUrl?.trim() || item.googleDocUrl;
     if (docUrl) patch.googleDocUrl = docUrl;
+    const docVarCount = Math.max(
+      primary?.googleDocVariants?.length ?? 0,
+      briefSlides?.googleDocVariants?.length ?? 0,
+    );
+    if (docVarCount > 0) patch.googleDocVariantCount = docVarCount;
 
     const slidesSrc = hasActiveOrCompletedSlides(primary)
       ? primary

@@ -81,6 +81,7 @@
 		EBD9CF098E3478EEF46AAB54 /* MeekerAppIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9881754FC3DA6401339A65C0 /* MeekerAppIntents.swift */; };
 		F0A575C9F36C12DBE8905F8C /* ResearchReportSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A61CC5CA9DC4418E5C573078 /* ResearchReportSheet.swift */; };
 		F2CF9829A2EB79E12F5A0AA3 /* WhitePaperReaderSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3467212F2275B55AF8CD3DD /* WhitePaperReaderSheet.swift */; };
+		F835754B60795C531AFD3DB6 /* DocumentStudioViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE75B9BED400270FD94BAE16 /* DocumentStudioViews.swift */; };
 		FE45211EAA3FD3774A2A6DF2 /* QuickCaptureControlWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04285260532091CFA83A7697 /* QuickCaptureControlWidget.swift */; };
 /* End PBXBuildFile section */
 
@@ -182,6 +183,7 @@
 		D7A9BC7D546810ED03917FB6 /* LiveActivityManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityManager.swift; sourceTree = "<group>"; };
 		DB1898F451D1D8EC070B65C2 /* Meeker.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Meeker.entitlements; sourceTree = "<group>"; };
 		DE0E6C848C9F142BB7B9D6B4 /* MeekerShortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeekerShortcuts.swift; sourceTree = "<group>"; };
+		DE75B9BED400270FD94BAE16 /* DocumentStudioViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DocumentStudioViews.swift; sourceTree = "<group>"; };
 		DEFF452BD5734059114006BC /* WhitePaperFigureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhitePaperFigureView.swift; sourceTree = "<group>"; };
 		E2C2A1BD1B7E28E5A59CE7FD /* GoogleAuthManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoogleAuthManager.swift; sourceTree = "<group>"; };
 		E3FFAEE55746D82C1DFC31C3 /* WhitePaperAssetCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhitePaperAssetCache.swift; sourceTree = "<group>"; };
@@ -327,6 +329,7 @@
 				6147818651F51826A3F71215 /* DataWorkbookViews.swift */,
 				93AC17829A9A4638CF04C19A /* DayScheduleViews.swift */,
 				4F13E364997398D23592CA65 /* DecisionMatrixViews.swift */,
+				DE75B9BED400270FD94BAE16 /* DocumentStudioViews.swift */,
 				B4C38540421E8A9401D88156 /* DuoAdaptiveLayout.swift */,
 				6341DD4EAD3429F1C22ED0EE /* EditActionSheet.swift */,
 				A687077C1B45BD651A96FBE7 /* ImportSourceViews.swift */,
@@ -561,6 +564,7 @@
 				11F5D3E8B4EF8C6374E064E8 /* DataWorkbookViews.swift in Sources */,
 				85A2CE5F3D013D3FC4D34168 /* DayScheduleViews.swift in Sources */,
 				E26C16F941808F8C3F422F28 /* DecisionMatrixViews.swift in Sources */,
+				F835754B60795C531AFD3DB6 /* DocumentStudioViews.swift in Sources */,
 				B0F790293B50975A967B0691 /* DuoAdaptiveLayout.swift in Sources */,
 				BDD924EF8A3BEB231ABA82F6 /* EditActionSheet.swift in Sources */,
 				93B72E5FB3F87DA2C8A289B7 /* EventKitBridge.swift in Sources */,

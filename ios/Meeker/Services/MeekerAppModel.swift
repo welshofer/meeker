@@ -6356,21 +6356,16 @@ final class MeekerAppModel {
         return try await ResearchPDFExporter.writeBundleZip(data: zipData, title: report.title)
     }
 
-    /// Exports a completed White Paper (including cover, rasterized SVG charts, and visuals)
-    /// directly to the user's Google Drive as a native Google Doc, returning its live URL.
+    /// Generates a purpose-built native Document (.docx, Markdown, HTML) with zero Google OAuth
+    /// required, and automatically syncs to Google Docs when Google Drive is connected.
     func exportWhitePaperToGoogleDocs(
         report: WhitePaperReport,
         style: ReportStyle? = nil,
-        visualTheme: String? = nil
+        visualTheme: String? = nil,
+        templateKind: DocumentTemplateKind? = nil,
+        instructions: String? = nil
     ) async throws -> WhitePaperGoogleDocExportResponse {
         await ensureFirebaseAuthSession()
-        if (cloudSettings.googleAccessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            await signInWithGoogle()
-            await ensureFirebaseAuthSession()
-        }
-        guard let gToken = cloudSettings.googleAccessToken, !gToken.isEmpty else {
-            throw MeekerAPIError.httpError(401, "Connect your Google account in Settings to save white papers to Google Docs.")
-        }
         let chosenStyle = style ?? preferences.reportStyle
         let trimmedTheme = visualTheme?.trimmingCharacters(in: .whitespacesAndNewlines)
         let chosenTheme: String? = (trimmedTheme?.isEmpty == false)
@@ -6380,12 +6375,75 @@ final class MeekerAppModel {
             try await self.api.exportWhitePaperToGoogleDocs(
                 reportId: report.id,
                 style: chosenStyle,
-                visualTheme: chosenTheme
+                visualTheme: chosenTheme,
+                templateKind: templateKind,
+                instructions: instructions
             )
         }
         applyFetchedWhitePaper(response.report, itemId: report.actionItemId)
         MeekerHaptics.actionApproved()
-        showToast("Saved to Google Docs + Drive visuals folder!")
+        if !response.googleDocUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            showToast("Document ready & saved to Google Docs!")
+        } else {
+            let label = templateKind?.shortName ?? "Document"
+            showToast("\(label) ready (.docx & PDF export available)!")
+        }
+        return response
+    }
+
+    func fetchDocumentContent(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> DocumentContentResponse {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.fetchDocumentContent(reportId: reportId, variantId: variantId)
+        }
+    }
+
+    func exportDocumentFile(
+        reportId: String,
+        title: String,
+        format: String = "docx",
+        variantId: String? = nil
+    ) async throws -> URL {
+        await ensureFirebaseAuthSession()
+        let data = try await performAuthedCloudCall {
+            try await self.api.downloadDocumentExport(
+                reportId: reportId,
+                format: format,
+                variantId: variantId
+            )
+        }
+        let cleanTitle = title
+            .replacingOccurrences(of: #"[^A-Za-z0-9_-]+"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let baseName = cleanTitle.isEmpty ? "Meeker-Document" : String(cleanTitle.prefix(64))
+        let ext = format.lowercased() == "md" ? "md" : format.lowercased() == "html" ? "html" : "docx"
+        let outURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(baseName)-\(UUID().uuidString.prefix(6)).\(ext)")
+        try data.write(to: outURL, options: .atomic)
+        return outURL
+    }
+
+    func syncDocumentToGoogleDocs(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> DocumentSyncResponse {
+        await ensureFirebaseAuthSession(forceRefresh: cloudSettings.needsGoogleTokenRefresh())
+        if (cloudSettings.googleAccessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            await signInWithGoogle()
+            await ensureFirebaseAuthSession()
+        }
+        guard let gToken = cloudSettings.googleAccessToken, !gToken.isEmpty else {
+            throw MeekerAPIError.httpError(401, "Connect your Google account in Settings to save to Google Docs.")
+        }
+        let response = try await performAuthedCloudCall {
+            try await self.api.syncDocumentToGoogleDocs(reportId: reportId, variantId: variantId)
+        }
+        applyFetchedWhitePaper(response.report, itemId: response.report.actionItemId)
+        MeekerHaptics.actionApproved()
+        showToast("Saved to Google Docs!")
         return response
     }
 

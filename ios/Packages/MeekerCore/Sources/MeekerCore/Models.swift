@@ -4876,6 +4876,83 @@ public struct WorkbookSyncResponse: Codable, Sendable {
     public var googleSheetFolderUrl: String?
 }
 
+public enum DocumentTemplateKind: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case executiveMemo = "executive_memo"
+    case prdRfc = "prd_rfc"
+    case meetingBrief = "meeting_brief"
+    case labReport = "lab_report"
+    case literatureReview = "literature_review"
+    case whitepaperExport = "whitepaper_export"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .executiveMemo: return "Executive Memo"
+        case .prdRfc: return "PRD / Technical RFC"
+        case .meetingBrief: return "Meeting Brief"
+        case .labReport: return "Lab Report"
+        case .literatureReview: return "Literature Review"
+        case .whitepaperExport: return "Publication Document"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .executiveMemo: return "Exec Memo"
+        case .prdRfc: return "PRD / RFC"
+        case .meetingBrief: return "Meeting Brief"
+        case .labReport: return "Lab Report"
+        case .literatureReview: return "Lit Review"
+        case .whitepaperExport: return "Full Doc"
+        }
+    }
+
+    public var tagline: String {
+        switch self {
+        case .executiveMemo: return "1–2 page BLUF memo with stakes, evidence, risks & decision ask"
+        case .prdRfc: return "Problem, goals/non-goals, proposed design, alternatives & rollout"
+        case .meetingBrief: return "Decisions made, discussion highlights & owner-assigned actions"
+        case .labReport: return "Abstract, hypothesis, methods, quantitative results & error analysis"
+        case .literatureReview: return "Thematic synthesis, consensus vs. gaps & annotated bibliography"
+        case .whitepaperExport: return "Full publication manuscript formatted for Word (.docx), PDF & Docs"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .executiveMemo: return "doc.plaintext.fill"
+        case .prdRfc: return "doc.badge.gearshape.fill"
+        case .meetingBrief: return "person.2.wave.2.fill"
+        case .labReport: return "flask.fill"
+        case .literatureReview: return "books.vertical.fill"
+        case .whitepaperExport: return "doc.richtext.fill"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self))?.lowercased() ?? "whitepaper_export"
+        self = DocumentTemplateKind(rawValue: raw) ?? .whitepaperExport
+    }
+}
+
+public struct DocumentContentResponse: Codable, Sendable {
+    public var ok: Bool
+    public var variant: GoogleDocVariant
+    public var markdown: String
+    public var html: String
+    public var variants: [GoogleDocVariant]?
+}
+
+public struct DocumentSyncResponse: Codable, Sendable {
+    public var ok: Bool
+    public var report: WhitePaperReport
+    public var variant: GoogleDocVariant
+    public var googleDocId: String
+    public var googleDocUrl: String
+    public var googleDriveFolderUrl: String?
+}
+
 public struct GoogleDocVariant: Codable, Hashable, Sendable, Identifiable {
     public var id: String
     public var docId: String
@@ -4885,17 +4962,29 @@ public struct GoogleDocVariant: Codable, Hashable, Sendable, Identifiable {
     public var style: ReportStyle
     public var visualThemeId: String
     public var visualThemeName: String
+    public var templateKind: String?
+    public var markdownAssetId: String?
+    public var htmlAssetId: String?
+    public var docxAssetId: String?
+    public var wordCount: Int?
+    public var syncedToGoogleDocs: Bool?
     public var createdAt: String
 
     public init(
         id: String,
-        docId: String,
-        docUrl: String,
+        docId: String = "",
+        docUrl: String = "",
         folderUrl: String? = nil,
         title: String,
         style: ReportStyle = .editorial,
         visualThemeId: String,
         visualThemeName: String,
+        templateKind: String? = nil,
+        markdownAssetId: String? = nil,
+        htmlAssetId: String? = nil,
+        docxAssetId: String? = nil,
+        wordCount: Int? = nil,
+        syncedToGoogleDocs: Bool? = nil,
         createdAt: String = DateFormatting.isoString()
     ) {
         self.id = id
@@ -4906,11 +4995,18 @@ public struct GoogleDocVariant: Codable, Hashable, Sendable, Identifiable {
         self.style = style
         self.visualThemeId = visualThemeId
         self.visualThemeName = visualThemeName
+        self.templateKind = templateKind
+        self.markdownAssetId = markdownAssetId
+        self.htmlAssetId = htmlAssetId
+        self.docxAssetId = docxAssetId
+        self.wordCount = wordCount
+        self.syncedToGoogleDocs = syncedToGoogleDocs
         self.createdAt = createdAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, docId, docUrl, folderUrl, title, style, visualThemeId, visualThemeName, createdAt
+        case id, docId, docUrl, folderUrl, title, style, visualThemeId, visualThemeName
+        case templateKind, markdownAssetId, htmlAssetId, docxAssetId, wordCount, syncedToGoogleDocs, createdAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -4925,7 +5021,7 @@ public struct GoogleDocVariant: Codable, Hashable, Sendable, Identifiable {
         self.folderUrl = try? c.decodeIfPresent(String.self, forKey: .folderUrl)
         let rawTitle = (try? c.decodeIfPresent(String.self, forKey: .title))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        self.title = (rawTitle?.isEmpty == false) ? rawTitle! : "Google Doc"
+        self.title = (rawTitle?.isEmpty == false) ? rawTitle! : "Document"
         let resolvedStyle = (try? c.decodeIfPresent(ReportStyle.self, forKey: .style)) ?? .editorial
         self.style = resolvedStyle
         let rawThemeId = (try? c.decodeIfPresent(String.self, forKey: .visualThemeId))?
@@ -4935,11 +5031,36 @@ public struct GoogleDocVariant: Codable, Hashable, Sendable, Identifiable {
         let rawThemeName = (try? c.decodeIfPresent(String.self, forKey: .visualThemeName))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         self.visualThemeName = (rawThemeName?.isEmpty == false) ? rawThemeName! : resolvedTheme.name
+        self.templateKind = try? c.decodeIfPresent(String.self, forKey: .templateKind)
+        self.markdownAssetId = try? c.decodeIfPresent(String.self, forKey: .markdownAssetId)
+        self.htmlAssetId = try? c.decodeIfPresent(String.self, forKey: .htmlAssetId)
+        self.docxAssetId = try? c.decodeIfPresent(String.self, forKey: .docxAssetId)
+        self.wordCount = try? c.decodeIfPresent(Int.self, forKey: .wordCount)
+        self.syncedToGoogleDocs = try? c.decodeIfPresent(Bool.self, forKey: .syncedToGoogleDocs)
         self.createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? DateFormatting.isoString()
     }
 
     public var visualTheme: VisualThemePreset {
         VisualThemePreset.resolve(visualThemeId, fallbackStyle: style)
+    }
+
+    public var parsedTemplateKind: DocumentTemplateKind {
+        guard let raw = templateKind?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return .whitepaperExport
+        }
+        return DocumentTemplateKind(rawValue: raw) ?? .whitepaperExport
+    }
+
+    public var hasNativeDocument: Bool {
+        if let md = markdownAssetId?.trimmingCharacters(in: .whitespacesAndNewlines), !md.isEmpty { return true }
+        if let html = htmlAssetId?.trimmingCharacters(in: .whitespacesAndNewlines), !html.isEmpty { return true }
+        if let docx = docxAssetId?.trimmingCharacters(in: .whitespacesAndNewlines), !docx.isEmpty { return true }
+        return false
+    }
+
+    public var isSyncedToGoogleDocs: Bool {
+        if syncedToGoogleDocs == true { return true }
+        return !docUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
 
@@ -7898,11 +8019,23 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
             )
         }
 
-        // 7. Google Doc variants (or legacy googleDocUrl)
+        // 7. Purpose-Built Document / Google Doc variants (or legacy googleDocUrl)
         let docsToEmit = resolvedGoogleDocVariants
         for v in docsToEmit {
             let trimmedTitle = v.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedTitle = trimmedTitle.isEmpty ? title : trimmedTitle
+            let tmpl = v.parsedTemplateKind
+            var subtitleParts: [String] = [tmpl.shortName]
+            if let wc = v.wordCount, wc > 0 {
+                subtitleParts.append("\(wc) words")
+            }
+            if v.hasNativeDocument {
+                subtitleParts.append(v.isSyncedToGoogleDocs ? "Word + Docs" : "Native .docx")
+            } else {
+                subtitleParts.append(v.visualThemeName)
+                subtitleParts.append("Google Docs")
+            }
+            let cleanDocUrl = v.docUrl.trimmingCharacters(in: .whitespacesAndNewlines)
             items.append(
                 UnifiedArtifactDescriptor(
                     id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .googleDoc, variantId: v.id),
@@ -7912,11 +8045,11 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
                     kind: .googleDoc,
                     variantId: v.id,
                     title: resolvedTitle,
-                    subtitle: "\(v.visualThemeName) · Google Docs",
-                    badge: PeerArtifactKind.googleDoc.shortLabel,
+                    subtitle: subtitleParts.joined(separator: " · "),
+                    badge: v.hasNativeDocument ? tmpl.shortName : PeerArtifactKind.googleDoc.shortLabel,
                     visualThemeId: v.visualThemeId,
                     thumbnailAssetId: nil,
-                    externalURL: v.docUrl,
+                    externalURL: cleanDocUrl.isEmpty ? nil : cleanDocUrl,
                     createdAt: v.createdAt
                 )
             )
@@ -8780,6 +8913,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     }
 
     public var hasCompletedGoogleDoc: Bool {
+        if (googleDocVariantCount ?? 0) > 0 { return true }
         guard let url = googleDocUrl?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
         return !url.isEmpty
     }
@@ -9326,6 +9460,7 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     }
 
     public var hasCompletedDoc: Bool {
+        if (googleDocVariantCount ?? 0) > 0 { return true }
         guard let url = googleDocUrl?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
         return !url.isEmpty
     }
@@ -10121,6 +10256,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
     public var includePracticeExam: Bool?
     public var includeDecisionMatrix: Bool?
     public var includeSheet: Bool?
+    public var includeDoc: Bool?
     public var allowStudentSync: Bool?
     public var shareUrl: String?
 
@@ -10141,6 +10277,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         includePracticeExam: Bool? = nil,
         includeDecisionMatrix: Bool? = nil,
         includeSheet: Bool? = nil,
+        includeDoc: Bool? = nil,
         allowStudentSync: Bool? = nil,
         shareUrl: String? = nil
     ) {
@@ -10160,6 +10297,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         self.includePracticeExam = includePracticeExam
         self.includeDecisionMatrix = includeDecisionMatrix
         self.includeSheet = includeSheet
+        self.includeDoc = includeDoc
         self.allowStudentSync = allowStudentSync
         self.shareUrl = shareUrl
     }

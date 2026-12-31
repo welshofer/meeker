@@ -309,6 +309,7 @@ private struct CreatorSubmissionPayload: Sendable {
     let practiceExamSubject: TutorialSubject
     let practiceExamQuestionCount: Int
     let practiceExamTimeLimitMinutes: Int
+    let documentTemplateKind: DocumentTemplateKind
     let instructions: String?
 }
 
@@ -331,6 +332,7 @@ struct ArtifactCreatorSheet: View {
     @State private var selectedReportStyle: ReportStyle = .editorial
     @State private var selectedEditorialVoice: EditorialVoice? = .briefer
     @State private var selectedLength: WhitePaperLengthPreset = .comprehensive
+    @State private var selectedDocumentTemplate: DocumentTemplateKind = .executiveMemo
     @State private var selectedThemeByKind: [PeerArtifactKind: String] = [:]
 
     @State private var selectedVideoMode: VideoProductionMode = .explainer
@@ -511,6 +513,7 @@ struct ArtifactCreatorSheet: View {
                                 practiceExamSubject: $practiceExamSubject,
                                 practiceExamQuestionCount: $practiceExamQuestionCount,
                                 practiceExamTimeLimitMinutes: $practiceExamTimeLimitMinutes,
+                                documentTemplateKind: $selectedDocumentTemplate,
                                 customInstructions: $customInstructions,
                                 onOpenThemePicker: {
                                     showThemePicker = true
@@ -700,6 +703,7 @@ struct ArtifactCreatorSheet: View {
             practiceExamSubject: practiceExamSubject,
             practiceExamQuestionCount: practiceExamQuestionCount,
             practiceExamTimeLimitMinutes: practiceExamTimeLimitMinutes,
+            documentTemplateKind: selectedDocumentTemplate,
             instructions: effectiveInstructions
         )
 
@@ -968,7 +972,9 @@ struct ArtifactCreatorSheet: View {
                 _ = try await model.exportWhitePaperToGoogleDocs(
                     report: report,
                     style: payload.reportStyle,
-                    visualTheme: payload.themeId
+                    visualTheme: payload.themeId,
+                    templateKind: payload.documentTemplateKind,
+                    instructions: payload.instructions
                 )
 
             case .googleSheet:
@@ -1032,6 +1038,7 @@ private struct CreatorOptionsRouterView: View {
     @Binding var practiceExamSubject: TutorialSubject
     @Binding var practiceExamQuestionCount: Int
     @Binding var practiceExamTimeLimitMinutes: Int
+    @Binding var documentTemplateKind: DocumentTemplateKind
     @Binding var customInstructions: String
 
     let onOpenThemePicker: () -> Void
@@ -1135,7 +1142,9 @@ private struct CreatorOptionsRouterView: View {
             )
         case .googleDoc:
             GoogleDocCreatorOptionsView(
+                selectedTemplate: $documentTemplateKind,
                 selectedStyle: $selectedReportStyle,
+                instructions: $customInstructions,
                 activeTheme: activeTheme,
                 onOpenThemePicker: onOpenThemePicker
             )
@@ -2423,10 +2432,12 @@ struct SlidesCreatorOptionsView: View {
     }
 }
 
-// MARK: - 7. Google Doc Options
+// MARK: - 7. Purpose-Built Document Options
 
 private struct GoogleDocCreatorOptionsView: View {
+    @Binding var selectedTemplate: DocumentTemplateKind
     @Binding var selectedStyle: ReportStyle
+    @Binding var instructions: String
     let activeTheme: VisualThemePreset
     let onOpenThemePicker: () -> Void
 
@@ -2434,6 +2445,44 @@ private struct GoogleDocCreatorOptionsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("DOCUMENT TEMPLATE")
+                    .font(.caption2.weight(.bold))
+                    .tracking(0.8)
+                    .foregroundStyle(.secondary)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 8)], spacing: 8) {
+                    ForEach(DocumentTemplateKind.allCases) { tmpl in
+                        let isSelected = selectedTemplate == tmpl
+                        Button {
+                            selectedTemplate = tmpl
+                            MeekerHaptics.lightTap()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label(tmpl.shortName, systemImage: tmpl.systemImage)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(isSelected ? .white : .primary)
+                                Text(tmpl.tagline)
+                                    .font(.caption2)
+                                    .foregroundStyle(isSelected ? .white.opacity(0.88) : .secondary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(isSelected ? accent : accent.opacity(0.07))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(isSelected ? accent : accent.opacity(0.22), lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
             CreatorThemePickerCard(
                 theme: activeTheme,
                 accent: accent,
@@ -2446,12 +2495,19 @@ private struct GoogleDocCreatorOptionsView: View {
                 accent: accent
             )
 
+            CreatorInstructionsCard(
+                title: "Directions (optional)",
+                placeholder: "e.g. Audience is the CFO; focus on Q3 CapEx trade-offs and key milestones",
+                text: $instructions,
+                accent: accent
+            )
+
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "doc.text.fill")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(accent)
                     .padding(.top, 2)
-                Text("Saved in Google Drive with the figures and style you selected.")
+                Text("Generates a native Word (.docx), PDF, and Markdown document with zero sign-in required — plus 1-tap sync to Google Docs.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2832,7 +2888,7 @@ private struct CreatorBottomCTABar: View {
         if kind == .audio && existingCount > 0 { return "Replace audio" }
         if isImmersive { return "Create full podcast" }
         if kind == .googleSheet && existingCount > 0 { return "Update spreadsheet" }
-        if kind == .googleDoc { return "Save to Google Docs" }
+        if kind == .googleDoc { return "Generate Document" }
         return "Create \(kind.projectLabel.lowercased())"
     }
 

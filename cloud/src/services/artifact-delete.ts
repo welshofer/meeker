@@ -743,6 +743,12 @@ export async function deleteReportArtifact(opts: {
         if (targetIdx === -1) {
           throw new Error("Google Doc variant not found");
         }
+        const target = variants[targetIdx];
+        await deleteBlobsBestEffort(store, userId, reportId, [
+          target.markdownAssetId,
+          target.htmlAssetId,
+          target.docxAssetId,
+        ]);
         const remaining = variants.filter((_, idx) => idx !== targetIdx);
         if (remaining.length === 0) {
           updatedReport = {
