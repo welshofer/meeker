@@ -911,6 +911,8 @@ public struct MeekerAPIClient: Sendable {
     public func startWhitePaperInfographic(
         reportId: String,
         orientation: InfographicOrientation = .portrait,
+        format: InfographicFormat? = nil,
+        renderMode: InfographicRenderMode? = nil,
         style: ReportStyle? = nil,
         instructions: String? = nil,
         force: Bool = false,
@@ -920,6 +922,8 @@ public struct MeekerAPIClient: Sendable {
     ) async throws -> WhitePaperReport {
         struct Req: Encodable {
             let orientation: String
+            let format: String?
+            let renderMode: String?
             let style: String?
             let visualTheme: String?
             let createNewVariant: Bool?
@@ -932,6 +936,8 @@ public struct MeekerAPIClient: Sendable {
         let body = try JSONEncoder().encode(
             Req(
                 orientation: orientation.rawValue,
+                format: format?.rawValue,
+                renderMode: renderMode?.rawValue,
                 style: style?.rawValue,
                 visualTheme: cleanOptionalString(visualTheme),
                 createNewVariant: createNewVariant,
@@ -954,6 +960,8 @@ public struct MeekerAPIClient: Sendable {
     public func startStandaloneInfographic(
         query: String,
         orientation: InfographicOrientation = .portrait,
+        format: InfographicFormat? = nil,
+        renderMode: InfographicRenderMode? = nil,
         style: ReportStyle? = nil,
         actionItemId: String? = nil,
         instructions: String? = nil,
@@ -962,6 +970,8 @@ public struct MeekerAPIClient: Sendable {
         struct Req: Encodable {
             let query: String
             let orientation: String
+            let format: String?
+            let renderMode: String?
             let style: String?
             let visualTheme: String?
             let actionItemId: String?
@@ -973,6 +983,8 @@ public struct MeekerAPIClient: Sendable {
             Req(
                 query: query,
                 orientation: orientation.rawValue,
+                format: format?.rawValue,
+                renderMode: renderMode?.rawValue,
                 style: style?.rawValue,
                 visualTheme: cleanOptionalString(visualTheme),
                 actionItemId: actionItemId,
@@ -987,6 +999,74 @@ public struct MeekerAPIClient: Sendable {
             timeout: 45
         )
         return try await perform(req, as: Res.self).report
+    }
+
+    /// Fetches selectable-text vector SVG markup for a hybrid-vector infographic variant.
+    public func fetchInfographicSVG(reportId: String, variantId: String? = nil) async throws -> String {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/infographic/svg"
+        if let vid = variantId?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+            path += "?variantId=\(encodePathSegment(vid))"
+        }
+        let req = try makeRequest(path: path, timeout: 45)
+        let data = try await performDataGet(req, defaultErrorMessage: "Could not download vector infographic SVG")
+        guard let svg = String(data: data, encoding: .utf8), !svg.isEmpty else {
+            throw MeekerAPIError.decodingError("Empty SVG payload.")
+        }
+        return svg
+    }
+
+    /// Fetches the structured section plan for inline copy editing of an infographic variant.
+    public func fetchInfographicPlan(reportId: String, variantId: String? = nil) async throws -> InfographicPlanPayload {
+        struct Res: Decodable { let plan: InfographicPlanPayload }
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/infographic/plan"
+        if let vid = variantId?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+            path += "?variantId=\(encodePathSegment(vid))"
+        }
+        let req = try makeRequest(path: path, timeout: 30)
+        return try await perform(req, as: Res.self).plan
+    }
+
+    /// Applies instant inline copy edits to a hybrid-vector infographic or carousel without AI regeneration.
+    public func patchInfographicVariantText(
+        reportId: String,
+        variantId: String,
+        title: String? = nil,
+        subtitle: String? = nil,
+        footerSourceLine: String? = nil,
+        sections: [InfographicSectionPlan]? = nil
+    ) async throws -> (report: WhitePaperReport, plan: InfographicPlanPayload) {
+        struct SectionPatch: Encodable {
+            let heading: String
+            let stat: String?
+            let statLabel: String?
+            let bullets: [String]
+        }
+        struct Req: Encodable {
+            let title: String?
+            let subtitle: String?
+            let footerSourceLine: String?
+            let sections: [SectionPatch]?
+        }
+        struct Res: Decodable {
+            let report: WhitePaperReport
+            let plan: InfographicPlanPayload
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                title: title,
+                subtitle: subtitle,
+                footerSourceLine: footerSourceLine,
+                sections: sections?.map { SectionPatch(heading: $0.heading, stat: $0.stat, statLabel: $0.statLabel, bullets: $0.bullets) }
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/infographic/variants/\(encodePathSegment(variantId))",
+            method: "PATCH",
+            body: body,
+            timeout: 45
+        )
+        let res = try await perform(req, as: Res.self)
+        return (res.report, res.plan)
     }
 
     /// Surgically refines an existing Infographic in-place (or into a new gallery variant) from voice/text instructions.

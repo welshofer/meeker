@@ -104,6 +104,7 @@ export async function createOrRefreshShareLink(opts: {
   includeTutorial?: boolean;
   includeStudyDeck?: boolean;
   includeExplainer?: boolean;
+  includeInfographic?: boolean;
   allowStudentSync?: boolean;
   regenerate?: boolean;
 }): Promise<ReportShareLink> {
@@ -125,6 +126,7 @@ export async function createOrRefreshShareLink(opts: {
       const wantTutorial = opts.includeTutorial !== undefined ? Boolean(opts.includeTutorial) : existing.includeTutorial !== false;
       const wantStudyDeck = opts.includeStudyDeck !== undefined ? Boolean(opts.includeStudyDeck) : existing.includeStudyDeck !== false;
       const wantExplainer = opts.includeExplainer !== undefined ? Boolean(opts.includeExplainer) : existing.includeExplainer !== false;
+      const wantInfographic = opts.includeInfographic !== undefined ? Boolean(opts.includeInfographic) : existing.includeInfographic !== false;
       const wantSync = opts.allowStudentSync !== undefined ? Boolean(opts.allowStudentSync) : Boolean(existing.allowStudentSync);
       const needsUpdate =
         wantSlidesLink !== Boolean(existing.includeSlidesLink) ||
@@ -134,6 +136,7 @@ export async function createOrRefreshShareLink(opts: {
         wantTutorial !== (existing.includeTutorial !== false) ||
         wantStudyDeck !== (existing.includeStudyDeck !== false) ||
         wantExplainer !== (existing.includeExplainer !== false) ||
+        wantInfographic !== (existing.includeInfographic !== false) ||
         wantSync !== Boolean(existing.allowStudentSync);
       if (needsUpdate) {
         const updatedLink = await store.saveReportShareLink({
@@ -145,6 +148,7 @@ export async function createOrRefreshShareLink(opts: {
           includeTutorial: wantTutorial,
           includeStudyDeck: wantStudyDeck,
           includeExplainer: wantExplainer,
+          includeInfographic: wantInfographic,
           allowStudentSync: wantSync,
           shareUrl: `${cleanBase}/r/${existing.token}`,
         });
@@ -185,6 +189,7 @@ export async function createOrRefreshShareLink(opts: {
     includeTutorial: opts.includeTutorial !== false,
     includeStudyDeck: opts.includeStudyDeck !== false,
     includeExplainer: opts.includeExplainer !== false,
+    includeInfographic: opts.includeInfographic !== false,
     allowStudentSync,
     shareUrl,
   });
@@ -249,6 +254,19 @@ export function renderShareableReaderHTML(opts: {
     ? (report.slidesVariants || []).slice().reverse().find(v => Boolean(v.htmlAssetId))
     : undefined;
   const hasNativeSlides = Boolean(nativeSlidesVariant?.htmlAssetId);
+  const activeInfographicVariant = shareLink.includeInfographic !== false && report.infographicStatus === "completed"
+    ? ((report.infographicVariants || []).slice().reverse()[0]
+      || (report.infographicAssetId
+        ? {
+            id: "legacy-main",
+            title: report.infographicTitle || report.title,
+            visualThemeName: "Infographic",
+            format: report.infographicOrientation === "landscape" ? "landscape" : "portrait",
+            renderMode: "illustrated",
+            carouselAssetIds: undefined,
+          }
+        : undefined))
+    : undefined;
   const hasAudio = Boolean(shareLink.includeAudio && report.fullAudioStatus === "completed" && report.fullAudioAssetId);
 
   const activeVideoVariant =
@@ -507,6 +525,26 @@ export function renderShareableReaderHTML(opts: {
           ${hasNativeSlides ? `<a class="share-cta" href="${nativeSlidesHref}" target="_blank" rel="noopener noreferrer">Present Slides ↗</a>` : ""}
           ${safeSlidesUrl ? `<a class="share-cta" href="${escapeHtml(safeSlidesUrl)}" target="_blank" rel="noopener noreferrer">Open Slides ↗</a>` : ""}
         </div>
+      </div>`);
+  }
+  if (activeInfographicVariant) {
+    const fmtLabel = activeInfographicVariant.format === "carousel"
+      ? `${activeInfographicVariant.carouselAssetIds?.length || 6}-Card Swipeable Carousel`
+      : activeInfographicVariant.format === "print_sheet"
+        ? "Print 1-Pager"
+        : activeInfographicVariant.format === "landscape"
+          ? "16:9 Widescreen"
+          : "3:4 Poster";
+    const modeLabel = activeInfographicVariant.renderMode === "hybrid_vector" ? "Hybrid Vector" : "4K Poster";
+    const infoHref = `/r/${escapeHtml(shareLink.token)}/infographic${activeInfographicVariant.id !== "legacy-main" ? `?variantId=${encodeURIComponent(activeInfographicVariant.id)}` : ""}`;
+    mediaBarParts.push(`
+      <div class="share-media-card share-slides-row">
+        <div>
+          <div class="share-pill">${escapeHtml(modeLabel.toUpperCase())} INFOGRAPHIC</div>
+          <div class="share-slides-title">${escapeHtml(activeInfographicVariant.title || report.title)}</div>
+          <div class="share-slides-sub">${escapeHtml([fmtLabel, activeInfographicVariant.visualThemeName].filter(Boolean).join(" · "))}</div>
+        </div>
+        <a class="share-cta" href="${infoHref}" target="_blank" rel="noopener noreferrer">Open Infographic ↗</a>
       </div>`);
   }
 

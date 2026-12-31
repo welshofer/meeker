@@ -15,7 +15,9 @@ import type {
   ActionItemRecord,
   BrandKit,
   GroundingSource,
+  InfographicFormat,
   InfographicOrientation,
+  InfographicRenderMode,
   InfographicVariant,
   ReportStyle,
   VisualQaSummary,
@@ -59,7 +61,13 @@ import {
   resolveGroundingSources,
   slugifyTitle,
 } from "./whitepaper";
-import { hydrateFallbackWhitePaperReport, type FallbackWhitePaperSeed } from "./whitepaper-extras";
+import { hydrateFallbackWhitePaperReport, rasterizeSvgToPng, type FallbackWhitePaperSeed } from "./whitepaper-extras";
+import { cleanRgbaPngBuffer } from "./parallax-studio";
+import {
+  composeCarouselCardSvgs,
+  composeHybridVectorInfographicSvg,
+  renderPublicInfographicHtml,
+} from "./infographic-vector";
 import {
   buildVisualQaSummaryFromPipeline,
   runPaperVizPipeline,
@@ -112,6 +120,39 @@ export function normalizeInfographicOrientation(raw?: string | null): Infographi
     return "landscape";
   }
   return "portrait";
+}
+
+export function normalizeInfographicFormat(raw?: string | null, fallbackOrientation?: InfographicOrientation): InfographicFormat {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (clean === "carousel" || clean === "cards" || clean === "social") return "carousel";
+  if (clean === "print_sheet" || clean === "print" || clean === "letter" || clean === "handout") return "print_sheet";
+  if (clean === "landscape" || clean === "wide" || clean === "16:9") return "landscape";
+  if (clean === "portrait" || clean === "poster" || clean === "3:4") return "portrait";
+  return fallbackOrientation === "landscape" ? "landscape" : "portrait";
+}
+
+export function normalizeInfographicRenderMode(raw?: string | null, format?: InfographicFormat): InfographicRenderMode {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (clean === "hybrid_vector" || clean === "vector" || clean === "hybrid") return "hybrid_vector";
+  if (clean === "illustrated" || clean === "raster" || clean === "4k") {
+    // Carousels and print sheets always compose deterministically in hybrid vector mode
+    return format === "carousel" || format === "print_sheet" ? "hybrid_vector" : "illustrated";
+  }
+  if (format === "carousel" || format === "print_sheet") return "hybrid_vector";
+  return "illustrated";
+}
+
+export function resolveInfographicVariant(
+  report: WhitePaperReport,
+  requestedVariantId?: string,
+): InfographicVariant | null {
+  const variants = ensureLegacyVariantSeeded(report);
+  const clean = String(requestedVariantId || "").trim();
+  if (clean && variants.length > 0) {
+    const hit = variants.find(v => v.id === clean || v.assetId === clean);
+    if (hit) return hit;
+  }
+  return variants.length > 0 ? variants[variants.length - 1] : null;
 }
 
 export function briefInfographicReportIdForItem(actionItemId: string): string {
@@ -972,6 +1013,8 @@ async function runInfographicPipeline(opts: {
   userId: string;
   report: WhitePaperReport;
   orientation: InfographicOrientation;
+  format?: InfographicFormat;
+  renderMode?: InfographicRenderMode;
   style: ReportStyle;
   visualTheme?: string;
   paletteVisualThemeId?: string;
@@ -1001,6 +1044,8 @@ async function runInfographicPipeline(opts: {
     jobKey,
     runId,
   } = opts;
+  const format = normalizeInfographicFormat(opts.format, orientation);
+  const renderMode = normalizeInfographicRenderMode(opts.renderMode, format);
   let current = { ...opts.report };
   const theme = resolveVisualTheme(visualTheme, style);
   const effectivePaletteThemeId = paletteVisualThemeId !== undefined
@@ -1231,7 +1276,7 @@ async function runInfographicPipeline(opts: {
       }),
     ]);
 
-    // Stage 2: High-res infographic rendering (Nano Banana 3 -> Nano Banana 2.1 fallback)
+    // Stage 2: Render Hybrid Vector SVG (+ optional 5-8 Card Carousel) OR 4K Illustrated Poster
     const renderStats = STUDIO_RENDER_SEMAPHORE.stats();
     if (renderStats.active >= renderStats.maxConcurrent) {
       if (!(await checkpoint("rendering", "Waiting for render slot...", 60))) {
@@ -1239,35 +1284,131 @@ async function runInfographicPipeline(opts: {
       }
     }
 
-    const rendered = await STUDIO_RENDER_SEMAPHORE.withPermit(async () => {
-      reg.touch();
-      if (!(await checkpoint(
-        "rendering",
-        `Rendering high-res ${theme.shortName} ${orientationLabel} infographic...`,
-        66,
-        current.infographicAssetId
-          ? {}
-          : {
-              infographicTitle: plan.title,
-              infographicCaption: plan.subtitle,
-            },
-      ))) {
-        return null;
-      }
-      return await renderInfographicImage(ai, plan, style, brandKit, effectivePaletteThemeId, async (stageLabel, round) => {
-        const pct = round === 0 ? 64 : round === 1 ? 74 : 84;
-        await checkpoint("rendering", stageLabel, pct);
+    let svgAssetId: string | undefined;
+    let carouselAssetIds: string[] | undefined;
+    const slug = slugifyTitle(plan.title || current.title || "infographic").slice(0, 44);
+    let rendered: {
+      data: Buffer;
+      mimeType: string;
+      model: string;
+      aspectRatio: string;
+      qa?: VisualQaSummary;
+    } | null = null;
+
+    if (renderMode === "hybrid_vector") {
+      rendered = await STUDIO_RENDER_SEMAPHORE.withPermit(async () => {
+        reg.touch();
+        const modeStage = format === "carousel"
+          ? `Composing ${theme.shortName} swipeable vector carousel...`
+          : `Composing ${theme.shortName} hybrid-vector infographic...`;
+        if (!(await checkpoint(
+          "rendering",
+          modeStage,
+          68,
+          current.infographicAssetId ? {} : { infographicTitle: plan.title, infographicCaption: plan.subtitle },
+        ))) {
+          return null;
+        }
+        const palette = resolveInfographicPalette(style, brandKit, effectivePaletteThemeId);
+        // Optional focal transparent cutout from Nano Banana (strictly non-fatal fallback to pure vector)
+        let cutoutPngBase64: string | undefined;
+        try {
+          const focalSubject = plan.sections[0]?.visualCue || plan.title;
+          const cutRes = await generateImageWithGoogleModel(
+            ai,
+            `Single clean minimalist editorial illustration icon of "${focalSubject}" on a pure solid #FFFFFF background, zero text, zero numbers, crisp vector-style geometry matching ${palette.accentHex} and ${palette.secondaryHex}.`,
+            WHITEPAPER_IMAGE_MODEL,
+            "1:1",
+            "1K",
+            { thinkingLevel: "MINIMAL" },
+          );
+          if (cutRes?.data && cutRes.data.byteLength > 256) {
+            const cleaned = await cleanRgbaPngBuffer(cutRes.data).catch(() => cutRes.data);
+            cutoutPngBase64 = cleaned.toString("base64");
+          }
+        } catch {
+          cutoutPngBase64 = undefined;
+        }
+
+        const primarySvg = composeHybridVectorInfographicSvg({
+          plan,
+          palette,
+          format: format === "carousel" ? "portrait" : format,
+          cutoutPngBase64,
+        });
+        svgAssetId = `infographic-svg-${variantId}`;
+        await store.saveWhitePaperAssetBlob(userId, current.id, {
+          assetId: svgAssetId,
+          fileName: `${slug}-infographic-${theme.id}-${format}.svg`,
+          mimeType: "image/svg+xml",
+          data: Buffer.from(primarySvg, "utf8"),
+        });
+
+        let previewSvgForRaster = primarySvg;
+        if (format === "carousel") {
+          const cardSvgs = composeCarouselCardSvgs({ plan, palette, cutoutPngBase64 });
+          carouselAssetIds = [];
+          await Promise.all(
+            cardSvgs.map(async (cardSvg, idx) => {
+              const cardId = `infographic-card-${variantId}-${idx + 1}`;
+              carouselAssetIds!.push(cardId);
+              const cardPng = await rasterizeSvgToPng(Buffer.from(cardSvg, "utf8"), 1080).catch(() => null);
+              await store.saveWhitePaperAssetBlob(userId, current.id, {
+                assetId: cardId,
+                fileName: `${slug}-card-${idx + 1}.${cardPng ? "png" : "svg"}`,
+                mimeType: cardPng ? "image/png" : "image/svg+xml",
+                data: cardPng || Buffer.from(cardSvg, "utf8"),
+              });
+            }),
+          );
+          // Preserve deterministic ordering of carouselAssetIds (1..N)
+          carouselAssetIds = cardSvgs.map((_, idx) => `infographic-card-${variantId}-${idx + 1}`);
+          previewSvgForRaster = cardSvgs[0] || primarySvg;
+        }
+
+        const rasterPng = await rasterizeSvgToPng(
+          Buffer.from(previewSvgForRaster, "utf8"),
+          format === "landscape" ? 1920 : 1440,
+        ).catch(() => null);
+        return {
+          data: rasterPng || Buffer.from(previewSvgForRaster, "utf8"),
+          mimeType: rasterPng ? "image/png" : "image/svg+xml",
+          model: "hybrid-vector-svg",
+          aspectRatio: format === "landscape" ? "16:9" : format === "carousel" ? "4:5" : "3:4",
+        };
       });
-    });
+    } else {
+      rendered = await STUDIO_RENDER_SEMAPHORE.withPermit(async () => {
+        reg.touch();
+        if (!(await checkpoint(
+          "rendering",
+          `Rendering high-res ${theme.shortName} ${orientationLabel} infographic...`,
+          66,
+          current.infographicAssetId
+            ? {}
+            : {
+                infographicTitle: plan.title,
+                infographicCaption: plan.subtitle,
+              },
+        ))) {
+          return null;
+        }
+        return await renderInfographicImage(ai, plan, style, brandKit, effectivePaletteThemeId, async (stageLabel, round) => {
+          const pct = round === 0 ? 64 : round === 1 ? 74 : 84;
+          await checkpoint("rendering", stageLabel, pct);
+        });
+      });
+    }
     if (!rendered || isSuperseded()) return;
 
-    const ext = rendered.mimeType.includes("jpeg") || rendered.mimeType.includes("jpg")
-      ? "jpg"
-      : rendered.mimeType.includes("webp")
-        ? "webp"
-        : "png";
-    const slug = slugifyTitle(plan.title || current.title || "infographic").slice(0, 44);
-    const fileName = `${slug}-infographic-${theme.id}-${orientation}.${ext}`;
+    const ext = rendered.mimeType.includes("svg")
+      ? "svg"
+      : rendered.mimeType.includes("jpeg") || rendered.mimeType.includes("jpg")
+        ? "jpg"
+        : rendered.mimeType.includes("webp")
+          ? "webp"
+          : "png";
+    const fileName = `${slug}-infographic-${theme.id}-${format}.${ext}`;
 
     await store.saveWhitePaperAssetBlob(userId, current.id, {
       assetId,
@@ -1305,6 +1446,11 @@ async function runInfographicPipeline(opts: {
       id: variantId,
       assetId,
       orientation,
+      format,
+      renderMode,
+      ...(svgAssetId ? { svgAssetId } : {}),
+      ...(carouselAssetIds && carouselAssetIds.length > 0 ? { carouselAssetIds } : {}),
+      planAssetId,
       style,
       visualThemeId: theme.id,
       visualThemeName: theme.name,
@@ -1320,6 +1466,8 @@ async function runInfographicPipeline(opts: {
         droppedVariants.flatMap(dropped => [
           store.deleteWhitePaperAssetBlob(userId, current.id, dropped.assetId).catch(() => {}),
           store.deleteWhitePaperAssetBlob(userId, current.id, `infographic-plan-${dropped.id}`).catch(() => {}),
+          ...(dropped.svgAssetId ? [store.deleteWhitePaperAssetBlob(userId, current.id, dropped.svgAssetId).catch(() => {})] : []),
+          ...(dropped.carouselAssetIds || []).map(cid => store.deleteWhitePaperAssetBlob(userId, current.id, cid).catch(() => {})),
         ]),
       );
     }
@@ -1399,6 +1547,8 @@ export async function startWhitePaperInfographic(opts: {
   userId: string;
   reportId: string;
   orientation?: InfographicOrientation;
+  format?: InfographicFormat;
+  renderMode?: InfographicRenderMode;
   style?: ReportStyle;
   visualTheme?: string;
   createNewVariant?: boolean;
@@ -1456,9 +1606,11 @@ export async function startWhitePaperInfographic(opts: {
     || normalizeVisualThemeId(prefs?.defaultInfographicThemeId)
     || (!brandKit?.enabled ? visualThemeId : undefined);
 
-  // Return immediately if an existing variant already matches BOTH orientation AND visualThemeId
+  const format = normalizeInfographicFormat(opts.format, orientation);
+  const renderMode = normalizeInfographicRenderMode(opts.renderMode, format);
+  // Return immediately if an existing variant already matches orientation, format, renderMode AND visualThemeId
   // (unless forced, instructed, or explicitly asked to create a new variant)
-  if (!force && !cleanInstructions && !opts.createNewVariant) {
+  if (!force && !cleanInstructions && !opts.createNewVariant && renderMode === "illustrated" && (format === "portrait" || format === "landscape")) {
     const matched = findMatchingInfographicVariant(report, orientation, visualThemeId);
     if (matched) {
       const existingAsset = await store.openWhitePaperAssetStream(userId, reportId, matched.assetId).catch(() => null);
@@ -1542,6 +1694,8 @@ export async function startWhitePaperInfographic(opts: {
     userId,
     report: queued,
     orientation,
+    format,
+    renderMode,
     style,
     visualTheme: visualThemeId,
     paletteVisualThemeId,
@@ -1568,6 +1722,8 @@ export async function startStandaloneInfographic(opts: {
   userId: string;
   query: string;
   orientation?: InfographicOrientation;
+  format?: InfographicFormat;
+  renderMode?: InfographicRenderMode;
   style?: ReportStyle;
   visualTheme?: string;
   createNewVariant?: boolean;
@@ -1702,11 +1858,15 @@ export async function startStandaloneInfographic(opts: {
   });
 
   const runId = crypto.randomBytes(6).toString("hex");
+  const format = normalizeInfographicFormat(opts.format, orientation);
+  const renderMode = normalizeInfographicRenderMode(opts.renderMode, format);
   const promise = runInfographicPipeline({
     store,
     userId,
     report: saved,
     orientation,
+    format,
+    renderMode,
     style,
     visualTheme: visualThemeId,
     paletteVisualThemeId,
@@ -1735,6 +1895,8 @@ export async function refineWhitePaperInfographic(opts: {
   reportId: string;
   instructions: string;
   orientation?: InfographicOrientation;
+  format?: InfographicFormat;
+  renderMode?: InfographicRenderMode;
   style?: ReportStyle;
   visualTheme?: string;
   createNewVariant?: boolean;
@@ -1764,6 +1926,8 @@ export async function refineWhitePaperInfographic(opts: {
   const orientation = normalizeInfographicOrientation(
     opts.orientation || sourceVariant?.orientation || report.infographicOrientation || prefs?.defaultInfographicOrientation,
   );
+  const format = normalizeInfographicFormat(opts.format || sourceVariant?.format, orientation);
+  const renderMode = normalizeInfographicRenderMode(opts.renderMode || sourceVariant?.renderMode, format);
   const explicitThemeFromOpt = getVisualThemeById(opts.visualTheme);
   const style = normalizeReportStyle(
     opts.style || explicitThemeFromOpt?.baseStyle || sourceVariant?.style || report.infographicStyle || report.style || prefs?.reportStyle,
@@ -1813,6 +1977,8 @@ export async function refineWhitePaperInfographic(opts: {
     userId,
     report: queued,
     orientation,
+    format,
+    renderMode,
     style,
     visualTheme: visualThemeId,
     paletteVisualThemeId,
@@ -1861,7 +2027,13 @@ export async function deleteInfographicVariant(opts: {
   }
 
   const target = currentVariants[targetIndex];
-  const blobsToDelete = [target.assetId, `infographic-plan-${target.id}`];
+  const blobsToDelete = [
+    target.assetId,
+    `infographic-plan-${target.id}`,
+    ...(target.planAssetId ? [target.planAssetId] : []),
+    ...(target.svgAssetId ? [target.svgAssetId] : []),
+    ...(target.carouselAssetIds || []),
+  ];
   if (
     currentVariants.length === 1
     && (target.id === "legacy-main" || target.assetId === INFOGRAPHIC_ASSET_ID)
@@ -1942,6 +2114,137 @@ export async function deleteInfographicVariant(opts: {
   await mirrorInfographicStateToActionItem(store, userId, saved.actionItemId, actionPatch);
   return saved;
 }
+
+/**
+ * Instant deterministic copy patch for Hybrid Vector infographics & carousels (<150ms, zero AI regen).
+ */
+export async function patchInfographicVariantText(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId: string;
+  title?: string;
+  subtitle?: string;
+  footerSourceLine?: string;
+  sections?: Array<{ heading: string; stat?: string; statLabel?: string; bullets: string[] }>;
+}): Promise<{ report: WhitePaperReport; plan: InfographicPlan }> {
+  const { store, userId, reportId, variantId } = opts;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) throw new Error("White paper report not found");
+  const variant = resolveInfographicVariant(report, variantId);
+  if (!variant) throw new Error("Infographic variant not found");
+
+  const planAssetId = variant.planAssetId || `infographic-plan-${variant.id}`;
+  const planBlob = (await store.getWhitePaperAssetBlob(userId, reportId, planAssetId).catch(() => null))
+    || (await store.getWhitePaperAssetBlob(userId, reportId, INFOGRAPHIC_PLAN_ASSET_ID).catch(() => null));
+  if (!planBlob || !planBlob.data.byteLength) {
+    throw new Error("Structured infographic plan not found for inline editing.");
+  }
+  const existingPlan = JSON.parse(planBlob.data.toString("utf8")) as InfographicPlan;
+  const nextPlan: InfographicPlan = {
+    ...existingPlan,
+    ...(opts.title !== undefined && opts.title.trim() ? { title: opts.title.trim().slice(0, 120) } : {}),
+    ...(opts.subtitle !== undefined ? { subtitle: opts.subtitle.trim().slice(0, 220) } : {}),
+    ...(opts.footerSourceLine !== undefined ? { footerSourceLine: opts.footerSourceLine.trim().slice(0, 160) } : {}),
+    ...(Array.isArray(opts.sections) && opts.sections.length > 0
+      ? {
+          sections: opts.sections.slice(0, 6).map((s, idx) => ({
+            heading: String(s.heading || existingPlan.sections[idx]?.heading || `Section ${idx + 1}`).trim().slice(0, 80),
+            ...(s.stat?.trim() ? { stat: s.stat.trim().slice(0, 28) } : {}),
+            ...(s.statLabel?.trim() ? { statLabel: s.statLabel.trim().slice(0, 56) } : {}),
+            bullets: (Array.isArray(s.bullets) ? s.bullets : []).map(b => String(b).trim().slice(0, 160)).filter(Boolean).slice(0, 5),
+            visualCue: existingPlan.sections[idx]?.visualCue || "Structured card",
+          })),
+        }
+      : {}),
+  };
+
+  const prefs = await store.getPreferences(userId).catch(() => null);
+  const brandKit = prefs?.brandKit?.enabled ? sanitizeBrandKit(prefs.brandKit) : undefined;
+  const palette = resolveInfographicPalette(variant.style, brandKit, variant.visualThemeId);
+  const format: InfographicFormat = variant.format || (variant.orientation === "landscape" ? "landscape" : "portrait");
+  const svgAssetId = variant.svgAssetId || `infographic-svg-${variant.id}`;
+  const slug = slugifyTitle(nextPlan.title || report.title || "infographic").slice(0, 44);
+
+  const primarySvg = composeHybridVectorInfographicSvg({
+    plan: nextPlan,
+    palette,
+    format: format === "carousel" ? "portrait" : format,
+  });
+
+  const writes: Promise<unknown>[] = [
+    store.saveWhitePaperAssetBlob(userId, reportId, {
+      assetId: planAssetId,
+      fileName: `${planAssetId}.json`,
+      mimeType: "application/json",
+      data: Buffer.from(JSON.stringify(nextPlan, null, 2), "utf8"),
+    }),
+    store.saveWhitePaperAssetBlob(userId, reportId, {
+      assetId: svgAssetId,
+      fileName: `${slug}-infographic-${variant.visualThemeId}-${format}.svg`,
+      mimeType: "image/svg+xml",
+      data: Buffer.from(primarySvg, "utf8"),
+    }),
+  ];
+
+  let nextCarouselAssetIds = variant.carouselAssetIds;
+  let previewSvg = primarySvg;
+  if (format === "carousel") {
+    const cards = composeCarouselCardSvgs({ plan: nextPlan, palette });
+    nextCarouselAssetIds = cards.map((_, idx) => `infographic-card-${variant.id}-${idx + 1}`);
+    previewSvg = cards[0] || primarySvg;
+    cards.forEach((cardSvg, idx) => {
+      const cid = nextCarouselAssetIds![idx];
+      writes.push(
+        (async () => {
+          const png = await rasterizeSvgToPng(Buffer.from(cardSvg, "utf8"), 1080).catch(() => null);
+          await store.saveWhitePaperAssetBlob(userId, reportId, {
+            assetId: cid,
+            fileName: `${slug}-card-${idx + 1}.${png ? "png" : "svg"}`,
+            mimeType: png ? "image/png" : "image/svg+xml",
+            data: png || Buffer.from(cardSvg, "utf8"),
+          });
+        })(),
+      );
+    });
+  }
+
+  const previewPng = await rasterizeSvgToPng(Buffer.from(previewSvg, "utf8"), format === "landscape" ? 1920 : 1440).catch(() => null);
+  writes.push(
+    store.saveWhitePaperAssetBlob(userId, reportId, {
+      assetId: variant.assetId,
+      fileName: `${slug}-infographic-${variant.visualThemeId}-${format}.${previewPng ? "png" : "svg"}`,
+      mimeType: previewPng ? "image/png" : "image/svg+xml",
+      data: previewPng || Buffer.from(previewSvg, "utf8"),
+    }),
+  );
+  await Promise.all(writes);
+
+  const nextVariants = (report.infographicVariants || []).map(v =>
+    v.id === variant.id
+      ? {
+          ...v,
+          title: nextPlan.title,
+          caption: nextPlan.subtitle || v.caption,
+          renderMode: "hybrid_vector" as const,
+          svgAssetId,
+          planAssetId,
+          ...(nextCarouselAssetIds ? { carouselAssetIds: nextCarouselAssetIds } : {}),
+        }
+      : v,
+  );
+  const saved = await store.upsertWhitePaperReport({
+    ...report,
+    infographicTitle: report.infographicAssetId === variant.assetId ? nextPlan.title : report.infographicTitle,
+    infographicCaption: report.infographicAssetId === variant.assetId ? nextPlan.subtitle : report.infographicCaption,
+    infographicVariants: nextVariants,
+    updatedAt: new Date().toISOString(),
+  });
+  emitUserSyncEvent(userId, { type: "report_update", report: saved });
+  return { report: saved, plan: nextPlan };
+}
+
+export { renderPublicInfographicHtml };
 
 // ---- 7. Built-in Self-Tests (`tsx src/services/infographic-studio.ts`) -----
 

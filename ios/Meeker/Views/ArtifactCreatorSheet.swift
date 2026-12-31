@@ -278,6 +278,8 @@ private struct CreatorSubmissionPayload: Sendable {
     let podcastStyle: PodcastStyle
     let immersive: ImmersivePodcastSettings?
     let infographicOrientation: InfographicOrientation
+    let infographicFormat: InfographicFormat
+    let infographicRenderMode: InfographicRenderMode
     let slidesDeckMode: SlideDeckMode
     let slidesTargetCount: Int?
     let tutorialLearnerName: String?
@@ -322,6 +324,8 @@ struct ArtifactCreatorSheet: View {
     @State private var audioSuggestions: [ImmersiveRecommendation] = []
 
     @State private var selectedInfographicOrientation: InfographicOrientation = .portrait
+    @State private var selectedInfographicFormat: InfographicFormat = .portrait
+    @State private var selectedInfographicRenderMode: InfographicRenderMode = .hybridVector
 
     @State private var selectedSlidesDeckMode: SlideDeckMode = .strategy
     @State private var selectedSlidesTargetCount: Int? = nil
@@ -466,6 +470,8 @@ struct ArtifactCreatorSheet: View {
                                 selectedAudioFormat: $selectedAudioFormat,
                                 selectedPodcastStyle: $selectedPodcastStyle,
                                 selectedInfographicOrientation: $selectedInfographicOrientation,
+                                selectedInfographicFormat: $selectedInfographicFormat,
+                                selectedInfographicRenderMode: $selectedInfographicRenderMode,
                                 selectedSlidesDeckMode: $selectedSlidesDeckMode,
                                 selectedSlidesTargetCount: $selectedSlidesTargetCount,
                                 tutorialLearnerName: $tutorialLearnerName,
@@ -647,7 +653,9 @@ struct ArtifactCreatorSheet: View {
             audioFormat: selectedAudioFormat,
             podcastStyle: selectedPodcastStyle,
             immersive: isImmersive ? immersive : nil,
-            infographicOrientation: selectedInfographicOrientation,
+            infographicOrientation: selectedInfographicFormat == .landscape ? .landscape : selectedInfographicOrientation,
+            infographicFormat: selectedInfographicFormat,
+            infographicRenderMode: selectedInfographicRenderMode,
             slidesDeckMode: selectedSlidesDeckMode,
             slidesTargetCount: selectedSlidesTargetCount,
             tutorialLearnerName: effectiveLearner,
@@ -865,6 +873,8 @@ struct ArtifactCreatorSheet: View {
                     for: item,
                     report: report,
                     orientation: payload.infographicOrientation,
+                    format: payload.infographicFormat,
+                    renderMode: payload.infographicRenderMode,
                     style: resolvedTheme.baseStyle,
                     visualTheme: payload.themeId,
                     createNewVariant: true,
@@ -939,6 +949,8 @@ private struct CreatorOptionsRouterView: View {
     @Binding var selectedAudioFormat: AudioProductionFormat
     @Binding var selectedPodcastStyle: PodcastStyle
     @Binding var selectedInfographicOrientation: InfographicOrientation
+    @Binding var selectedInfographicFormat: InfographicFormat
+    @Binding var selectedInfographicRenderMode: InfographicRenderMode
     @Binding var selectedSlidesDeckMode: SlideDeckMode
     @Binding var selectedSlidesTargetCount: Int?
     @Binding var tutorialLearnerName: String
@@ -1012,6 +1024,8 @@ private struct CreatorOptionsRouterView: View {
         case .infographic:
             InfographicCreatorOptionsView(
                 selectedOrientation: $selectedInfographicOrientation,
+                selectedFormat: $selectedInfographicFormat,
+                selectedRenderMode: $selectedInfographicRenderMode,
                 instructions: $customInstructions,
                 activeTheme: activeTheme,
                 onOpenThemePicker: onOpenThemePicker
@@ -2129,6 +2143,8 @@ private struct ImmersivePreviewBar: View {
 
 private struct InfographicCreatorOptionsView: View {
     @Binding var selectedOrientation: InfographicOrientation
+    @Binding var selectedFormat: InfographicFormat
+    @Binding var selectedRenderMode: InfographicRenderMode
     @Binding var instructions: String
     let activeTheme: VisualThemePreset
     let onOpenThemePicker: () -> Void
@@ -2139,27 +2155,78 @@ private struct InfographicCreatorOptionsView: View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("Orientation")
+                    Text("Render Engine")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    PillBadge("Native 4K RGBA/PNG", systemImage: "sparkles", color: accent)
+                    PillBadge(
+                        selectedRenderMode == .hybridVector ? "Vector Text + Edit Copy" : "Native 4K RGBA/PNG",
+                        systemImage: selectedRenderMode == .hybridVector ? "square.on.square.squareshape.controlhandles" : "sparkles",
+                        color: accent
+                    )
                 }
 
                 HStack(spacing: 10) {
-                    ForEach(InfographicOrientation.allCases) { orientation in
-                        let isSelected = selectedOrientation == orientation
+                    ForEach(InfographicRenderMode.allCases) { mode in
+                        let isSelected = selectedRenderMode == mode
                         Button {
                             MeekerHaptics.lightTap()
-                            selectedOrientation = orientation
+                            selectedRenderMode = mode
+                            if mode == .illustrated && (selectedFormat == .carousel || selectedFormat == .printSheet) {
+                                selectedFormat = selectedOrientation == .landscape ? .landscape : .portrait
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(mode.displayName)
+                                    .font(.caption.weight(.bold))
+                                Text(mode.tagline)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                isSelected ? accent.opacity(0.14) : Color.primary.opacity(0.035),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(isSelected ? accent.opacity(0.5) : Color.primary.opacity(0.08), lineWidth: 1)
+                            )
+                            .foregroundStyle(isSelected ? accent : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Format")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                    ForEach(InfographicFormat.allCases) { fmt in
+                        let isSelected = selectedFormat == fmt
+                        Button {
+                            MeekerHaptics.lightTap()
+                            selectedFormat = fmt
+                            selectedOrientation = fmt == .landscape ? .landscape : .portrait
+                            if fmt == .carousel || fmt == .printSheet {
+                                selectedRenderMode = .hybridVector
+                            }
                         } label: {
                             HStack(spacing: 8) {
-                                Image(systemName: orientation.iconName)
+                                Image(systemName: fmt.iconName)
                                     .font(.subheadline.weight(.bold))
                                 VStack(alignment: .leading, spacing: 1) {
-                                    Text(orientation.shortName)
+                                    Text(fmt.displayName)
                                         .font(.caption.weight(.bold))
-                                    Text(orientation == .landscape ? "16:9 Widescreen" : "3:4 Poster")
+                                    Text(fmt.ratioLabel)
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
@@ -2182,8 +2249,8 @@ private struct InfographicCreatorOptionsView: View {
                         .hoverEffect(.highlight)
                         .accessibilityLabel(
                             SelectionAccessibilityFormatter.combinedLabel(
-                                title: orientation.shortName,
-                                detail: orientation == .landscape ? "16:9 Widescreen" : "3:4 Poster"
+                                title: fmt.displayName,
+                                detail: fmt.ratioLabel
                             )
                         )
                         .accessibilityAddTraits(isSelected ? .isSelected : [])
