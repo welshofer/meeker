@@ -34,6 +34,7 @@ private enum PostImportStudioAction: String, CaseIterable, Identifiable {
     case tutorial
     case studyDeck = "study_deck"
     case interactiveExplainer = "interactive_explainer"
+    case knowledgeMap = "knowledge_map"
     case video
     case parallaxStory = "parallax_story"
     case infographic
@@ -49,6 +50,7 @@ private enum PostImportStudioAction: String, CaseIterable, Identifiable {
         case .tutorial: return "Tutorial"
         case .studyDeck: return "Study Deck"
         case .interactiveExplainer: return "Interactive explainer"
+        case .knowledgeMap: return "Knowledge map"
         case .video: return "Video"
         case .parallaxStory: return "Interactive story"
         case .infographic: return "Infographic"
@@ -64,6 +66,7 @@ private enum PostImportStudioAction: String, CaseIterable, Identifiable {
         case .tutorial: return "graduationcap.fill"
         case .studyDeck: return "rectangle.on.rectangle.angled"
         case .interactiveExplainer: return "slider.horizontal.below.square.and.square.filled"
+        case .knowledgeMap: return "point.3.connected.trianglepath.dotted"
         case .video: return "film.stack.fill"
         case .parallaxStory: return "square.3.layers.3d.top.filled"
         case .infographic: return "rectangle.3.group.fill"
@@ -942,6 +945,14 @@ struct ImportSourceSheet: View {
                         visualThemeId: nil,
                         instructions: nil,
                         sourceVariantId: nil,
+                        force: false
+                    )
+                case .knowledgeMap:
+                    _ = await model.generateKnowledgeMap(
+                        for: report.id,
+                        mode: nil,
+                        visualThemeId: nil,
+                        instructions: nil,
                         force: false
                     )
                 case .video:

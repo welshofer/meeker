@@ -14,6 +14,7 @@ export type DeletableArtifactKind =
   | "tutorial"
   | "study_deck"
   | "interactive_explainer"
+  | "knowledge_map"
   | "parallax_story"
   | "whitepaper"
   | "slides"
@@ -27,6 +28,7 @@ const DELETABLE_KINDS = new Set<string>([
   "tutorial",
   "study_deck",
   "interactive_explainer",
+  "knowledge_map",
   "parallax_story",
   "whitepaper",
   "slides",
@@ -43,6 +45,7 @@ export function normalizeDeletableArtifactKind(raw: string): DeletableArtifactKi
   if (clean === "white_paper") return "whitepaper";
   if (clean === "studydeck") return "study_deck";
   if (clean === "explainer" || clean === "interactiveexplainer") return "interactive_explainer";
+  if (clean === "knowledgemap" || clean === "conceptmap" || clean === "map") return "knowledge_map";
   if (clean === "parallaxstory") return "parallax_story";
   if (clean === "googledoc") return "google_doc";
   if (clean === "googlesheet") return "google_sheet";
@@ -333,6 +336,65 @@ export async function deleteReportArtifact(opts: {
           explainerCount: remaining.length,
           explainerControlCount: nextActive.controlCount,
           explainerVisualCount: nextActive.visualCount,
+        };
+      }
+      break;
+    }
+
+    case "knowledge_map": {
+      const variants = Array.isArray(report.knowledgeMapVariants) ? report.knowledgeMapVariants : [];
+      const targetIdx = cleanVariantId
+        ? variants.findIndex(v => v.id === cleanVariantId)
+        : variants.length - 1;
+      if (targetIdx === -1) {
+        throw new Error("Knowledge map variant not found");
+      }
+      const target = variants[targetIdx];
+      await deleteBlobsBestEffort(store, userId, reportId, [
+        target.specAssetId,
+        target.svgAssetId,
+        target.htmlAssetId,
+        target.thumbnailAssetId,
+      ]);
+      const remaining = variants.filter((_, idx) => idx !== targetIdx);
+      if (remaining.length === 0) {
+        updatedReport = {
+          ...updatedReport,
+          knowledgeMapVariants: [],
+          knowledgeMapStatus: undefined,
+          knowledgeMapProgress: undefined,
+          knowledgeMapStage: undefined,
+          knowledgeMapTitle: undefined,
+          knowledgeMapMode: undefined,
+          knowledgeMapThemeId: undefined,
+          knowledgeMapNodeCount: undefined,
+          knowledgeMapEdgeCount: undefined,
+          knowledgeMapThumbnailAssetId: undefined,
+          knowledgeMapActiveVariantId: undefined,
+          knowledgeMapError: undefined,
+        };
+        actionPatch = {
+          knowledgeMapStatus: undefined,
+          knowledgeMapProgress: undefined,
+          knowledgeMapCount: 0,
+          knowledgeMapNodeCount: undefined,
+        };
+      } else {
+        const nextActive = remaining.find(v => v.id === report.knowledgeMapActiveVariantId) || remaining[remaining.length - 1];
+        updatedReport = {
+          ...updatedReport,
+          knowledgeMapVariants: remaining,
+          knowledgeMapActiveVariantId: nextActive.id,
+          knowledgeMapTitle: nextActive.title,
+          knowledgeMapMode: nextActive.mode,
+          knowledgeMapThemeId: nextActive.visualThemeId,
+          knowledgeMapNodeCount: nextActive.nodeCount,
+          knowledgeMapEdgeCount: nextActive.edgeCount,
+          knowledgeMapThumbnailAssetId: nextActive.thumbnailAssetId,
+        };
+        actionPatch = {
+          knowledgeMapCount: remaining.length,
+          knowledgeMapNodeCount: nextActive.nodeCount,
         };
       }
       break;

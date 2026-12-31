@@ -43,6 +43,7 @@ public struct CaptureAttachmentPlan: Equatable, Sendable {
         case .tutorial: return .tutorial
         case .studyDeck: return .studyDeck
         case .interactiveExplainer: return .interactiveExplainer
+        case .knowledgeMap: return .knowledgeMap
         case .audio, .googleDoc, .none: return nil
         }
     }
@@ -282,6 +283,10 @@ public enum CaptureAttachmentIntent {
             (
                 .interactiveExplainer,
                 #"\b(?:interactive\s+(?:explainer|model|simulat(?:or|ion)|diagram|calculator|sandbox|workbench)|explorable\s+explanation|live\s+(?:model|simulat(?:or|ion))|what[- ]if\s+simulat(?:or|ion))\b"#
+            ),
+            (
+                .knowledgeMap,
+                #"\b(?:knowledge\s+map|concept\s+map|prerequisite\s+(?:graph|map|tree)|dependency\s+graph|causal\s+(?:map|graph)|argument\s+map|mind\s*map)\b"#
             ),
             (
                 .studyDeck,

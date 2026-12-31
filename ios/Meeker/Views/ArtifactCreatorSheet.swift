@@ -8,6 +8,7 @@ private extension PeerArtifactKind {
         switch self {
         case .studyDeck: return TutorialStudioPalette.teal
         case .interactiveExplainer: return InteractiveExplainerPalette.accent
+        case .knowledgeMap: return KnowledgeMapPalette.accent
         default: return MeekerTheme.amber
         }
     }
@@ -18,6 +19,7 @@ private extension PeerArtifactKind {
         case .tutorial: return "Tutorial Visual Theme"
         case .studyDeck: return "Study Deck Visual Theme"
         case .interactiveExplainer: return "Interactive Explainer Visual Theme"
+        case .knowledgeMap: return "Knowledge Map Visual Theme"
         case .video: return "Video Visual Theme"
         case .parallaxStory: return "2.5D Story Visual Theme"
         case .infographic: return "4K Poster Visual Theme"
@@ -37,6 +39,8 @@ private extension PeerArtifactKind {
             return "Choose the accent palette & typography mood for your interactive Study Deck and shared student flashcards."
         case .interactiveExplainer:
             return "Choose the palette & typography mood for your interactive sliders, live SVG charts, and system diagrams."
+        case .knowledgeMap:
+            return "Choose the color & typography direction for your interactive node graph and vector SVG export."
         case .video:
             return "Choose from 21 curated art directions for your narrated video overview."
         case .parallaxStory:
@@ -195,6 +199,7 @@ private struct ArtifactCreatorSnapshot: Sendable {
             .tutorial: tutorialThemeId,
             .studyDeck: studyDeckThemeId,
             .interactiveExplainer: resolveThemeId(report.explainerThemeId ?? defaultInfographicThemeId, fallbackStyle: fallbackStyle),
+            .knowledgeMap: resolveThemeId(report.knowledgeMapThemeId ?? defaultTutorialThemeId, fallbackStyle: fallbackStyle),
             .video: videoThemeId,
             .parallaxStory: parallaxThemeId,
             .infographic: infoThemeId,
@@ -289,6 +294,7 @@ private struct CreatorSubmissionPayload: Sendable {
     let studyDeckCardCount: Int
     let studyDeckProtocolStandard: String?
     let explainerDomain: ExplainerDomainKind
+    let knowledgeMapMode: KnowledgeMapMode
     let instructions: String?
 }
 
@@ -338,6 +344,7 @@ struct ArtifactCreatorSheet: View {
     @State private var studyDeckCardCount: Int = 18
     @State private var studyDeckProtocolStandard: String = ""
     @State private var explainerDomain: ExplainerDomainKind = .auto
+    @State private var knowledgeMapMode: KnowledgeMapMode = .conceptPrerequisite
 
     @State private var customInstructions: String = ""
 
@@ -481,6 +488,7 @@ struct ArtifactCreatorSheet: View {
                                 studyDeckCardCount: $studyDeckCardCount,
                                 studyDeckProtocolStandard: $studyDeckProtocolStandard,
                                 explainerDomain: $explainerDomain,
+                                knowledgeMapMode: $knowledgeMapMode,
                                 customInstructions: $customInstructions,
                                 onOpenThemePicker: {
                                     showThemePicker = true
@@ -665,6 +673,7 @@ struct ArtifactCreatorSheet: View {
             studyDeckCardCount: studyDeckCardCount,
             studyDeckProtocolStandard: effectiveProtocol,
             explainerDomain: explainerDomain,
+            knowledgeMapMode: knowledgeMapMode,
             instructions: effectiveInstructions
         )
 
@@ -834,6 +843,16 @@ struct ArtifactCreatorSheet: View {
                     force: true
                 )
 
+            case .knowledgeMap:
+                _ = await model.generateKnowledgeMap(
+                    for: report.id,
+                    mode: payload.knowledgeMapMode,
+                    visualThemeId: payload.themeId,
+                    style: resolvedTheme.baseStyle.rawValue,
+                    instructions: payload.instructions,
+                    force: true
+                )
+
             case .video:
                 let item = resolveActionItem(for: report, in: model)
                 _ = try await model.startVideo(
@@ -960,6 +979,7 @@ private struct CreatorOptionsRouterView: View {
     @Binding var studyDeckCardCount: Int
     @Binding var studyDeckProtocolStandard: String
     @Binding var explainerDomain: ExplainerDomainKind
+    @Binding var knowledgeMapMode: KnowledgeMapMode
     @Binding var customInstructions: String
 
     let onOpenThemePicker: () -> Void
@@ -996,6 +1016,13 @@ private struct CreatorOptionsRouterView: View {
         case .interactiveExplainer:
             InteractiveExplainerCreatorOptionsView(
                 selectedDomain: $explainerDomain,
+                instructions: $customInstructions,
+                activeTheme: activeTheme,
+                onOpenThemePicker: onOpenThemePicker
+            )
+        case .knowledgeMap:
+            KnowledgeMapCreatorOptionsView(
+                selectedMode: $knowledgeMapMode,
                 instructions: $customInstructions,
                 activeTheme: activeTheme,
                 onOpenThemePicker: onOpenThemePicker
@@ -2541,6 +2568,72 @@ private struct InteractiveExplainerCreatorOptionsView: View {
             CreatorInstructionsCard(
                 title: "Custom Levers & Scenarios (Optional)",
                 placeholder: "e.g. Add sliders for carbon price & renewable speed, a methane toggle, and 1.5°C vs Baseline presets",
+                text: $instructions,
+                accent: accent
+            )
+        }
+    }
+}
+
+// MARK: - Knowledge Map Options
+
+private struct KnowledgeMapCreatorOptionsView: View {
+    @Binding var selectedMode: KnowledgeMapMode
+    @Binding var instructions: String
+    let activeTheme: VisualThemePreset
+    let onOpenThemePicker: () -> Void
+
+    private var accent: Color { KnowledgeMapPalette.accent }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Graph Mode")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(selectedMode.displayName)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(accent)
+                }
+                HStack(spacing: 8) {
+                    ForEach(KnowledgeMapMode.allCases) { mode in
+                        let selected = selectedMode == mode
+                        Button {
+                            MeekerHaptics.lightTap()
+                            selectedMode = mode
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(mode.shortName)
+                                    .font(.caption.weight(.bold))
+                                Text(mode.subtitle)
+                                    .font(.caption2)
+                                    .lineLimit(2)
+                                    .opacity(selected ? 0.92 : 0.72)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(selected ? accent : MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .foregroundStyle(selected ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+
+            CreatorThemePickerCard(
+                theme: activeTheme,
+                accent: accent,
+                onOpenThemePicker: onOpenThemePicker
+            )
+
+            CreatorInstructionsCard(
+                title: "Focus Concepts or Chapters (Optional)",
+                placeholder: "e.g. Map Chapters 4–6 reaction mechanisms and highlight exam prerequisites",
                 text: $instructions,
                 accent: accent
             )

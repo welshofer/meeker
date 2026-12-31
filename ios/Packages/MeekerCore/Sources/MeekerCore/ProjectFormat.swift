@@ -12,6 +12,7 @@ public struct ProjectFormat: Sendable {
         (.googleSheet, ["workbook", "spreadsheet", "sheet"]), (.infographic, ["infographic", "poster"]),
         (.video, ["video", "film"]), (.audio, ["audio", "podcast", "audiobook"]), (.parallaxStory, ["story"]),
         (.interactiveExplainer, ["explainer", "simulator", "simulation", "interactive", "model"]),
+        (.knowledgeMap, ["map", "graph", "mindmap", "prerequisites", "conceptmap"]),
         (.tutorial, ["tutorial", "tutorials", "tutor", "walkthrough", "studyguide"])
     ]
 

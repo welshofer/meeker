@@ -3092,6 +3092,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
     case tutorial = "tutorial"
     case studyDeck = "study_deck"
     case interactiveExplainer = "interactive_explainer"
+    case knowledgeMap = "knowledge_map"
     case video = "video"
     case parallaxStory = "parallax_story"
     case audio = "audio"
@@ -3108,6 +3109,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         case .tutorial: return "Tutorial"
         case .studyDeck: return "Study Deck"
         case .interactiveExplainer: return "Interactive Explainer"
+        case .knowledgeMap: return "Knowledge Map"
         case .video: return "Video"
         case .parallaxStory: return "2.5D Story"
         case .audio: return "Audio"
@@ -3124,6 +3126,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         case .tutorial: return "Tutorial"
         case .studyDeck: return "Cards"
         case .interactiveExplainer: return "Explainer"
+        case .knowledgeMap: return "Map"
         case .video: return "Video"
         case .parallaxStory: return "2.5D Story"
         case .audio: return "Audio"
@@ -3140,6 +3143,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         case .tutorial: return "graduationcap.fill"
         case .studyDeck: return "rectangle.on.rectangle.angled"
         case .interactiveExplainer: return "slider.horizontal.below.square.and.square.filled"
+        case .knowledgeMap: return "point.3.connected.trianglepath.dotted"
         case .video: return "play.rectangle.fill"
         case .parallaxStory: return "square.3.layers.3d.top.filled"
         case .audio: return "headphones"
@@ -3156,6 +3160,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         case .tutorial: return "Step-by-step worked solutions, exact graphs & coaching PDF"
         case .studyDeck: return "Spaced-repetition flashcards, cloze & active-recall quiz deck"
         case .interactiveExplainer: return "Live HTML model with sliders, switches & reactive SVG charts"
+        case .knowledgeMap: return "Interactive concept graph, prerequisites & live mastery heatmap"
         case .video: return "Narrated explainer, 2.5D parallax, or Veo cinematic MP4"
         case .parallaxStory: return "Interactive multi-plane 2.5D scroll story"
         case .audio: return "Audiobook, two-host podcast or immersive show"
@@ -3165,6 +3170,121 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         case .googleSheet: return "Structured multi-tab Google Sheet with live formulas"
         }
     }
+}
+
+public enum KnowledgeMapMode: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case conceptPrerequisite = "concept_prerequisite"
+    case causalArgument = "causal_argument"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .conceptPrerequisite: return "Prerequisite Graph"
+        case .causalArgument: return "Causal & Argument Map"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .conceptPrerequisite: return "Prerequisites"
+        case .causalArgument: return "Causal Map"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .conceptPrerequisite: return "Layered study roadmap with live mastery heatmap"
+        case .causalArgument: return "Claims, causes, supporting evidence & counter-arguments"
+        }
+    }
+}
+
+public enum WhitePaperKnowledgeMapStatus: String, Codable, Sendable {
+    case queued
+    case extracting
+    case layout
+    case rendering
+    case completed
+    case failed
+
+    public var isActive: Bool {
+        switch self {
+        case .queued, .extracting, .layout, .rendering: return true
+        case .completed, .failed: return false
+        }
+    }
+}
+
+public struct KnowledgeMapVariant: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var title: String
+    public var subtitle: String?
+    public var mode: String
+    public var style: String
+    public var visualThemeId: String
+    public var visualThemeName: String
+    public var nodeCount: Int
+    public var edgeCount: Int
+    public var clusterCount: Int
+    public var specAssetId: String
+    public var svgAssetId: String
+    public var htmlAssetId: String
+    public var thumbnailAssetId: String?
+    public var createdAt: String
+    public var updatedAt: String
+
+    public var parsedMode: KnowledgeMapMode {
+        KnowledgeMapMode(rawValue: mode) ?? .conceptPrerequisite
+    }
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String? = nil,
+        mode: String = "concept_prerequisite",
+        style: String = "editorial",
+        visualThemeId: String = "executive_summary",
+        visualThemeName: String = "Executive Summary",
+        nodeCount: Int = 10,
+        edgeCount: Int = 12,
+        clusterCount: Int = 3,
+        specAssetId: String = "",
+        svgAssetId: String = "",
+        htmlAssetId: String = "",
+        thumbnailAssetId: String? = nil,
+        createdAt: String = DateFormatting.isoString(),
+        updatedAt: String = DateFormatting.isoString()
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.mode = mode
+        self.style = style
+        self.visualThemeId = visualThemeId
+        self.visualThemeName = visualThemeName
+        self.nodeCount = nodeCount
+        self.edgeCount = edgeCount
+        self.clusterCount = clusterCount
+        self.specAssetId = specAssetId
+        self.svgAssetId = svgAssetId
+        self.htmlAssetId = htmlAssetId
+        self.thumbnailAssetId = thumbnailAssetId
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct KnowledgeMapNodeMastery: Codable, Hashable, Sendable {
+    public var nodeId: String
+    public var status: String
+    public var lapseCount: Int
+    public var masteryScore: Int
+}
+
+public struct KnowledgeMapMasteryResponse: Codable, Hashable, Sendable {
+    public var variantId: String
+    public var mastery: [KnowledgeMapNodeMastery]
 }
 
 public struct UnifiedArtifactDescriptor: Codable, Identifiable, Sendable, Hashable {
@@ -3532,6 +3652,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
     case tutorial
     case studyDeck = "study_deck"
     case interactiveExplainer = "interactive_explainer"
+    case knowledgeMap = "knowledge_map"
 
     public var id: String { rawValue }
 
@@ -3547,6 +3668,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .tutorial: return "Tutorial Guide"
         case .studyDeck: return "Study Deck"
         case .interactiveExplainer: return "Interactive Explainer"
+        case .knowledgeMap: return "Knowledge Map"
         }
     }
 
@@ -3562,6 +3684,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .tutorial: return "Tutorial"
         case .studyDeck: return "Cards"
         case .interactiveExplainer: return "Explainer"
+        case .knowledgeMap: return "Map"
         }
     }
 
@@ -3577,6 +3700,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .tutorial: return "graduationcap.fill"
         case .studyDeck: return "rectangle.on.rectangle.angled"
         case .interactiveExplainer: return "slider.horizontal.below.square.and.square.filled"
+        case .knowledgeMap: return "point.3.connected.trianglepath.dotted"
         }
     }
 }
@@ -4592,6 +4716,18 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var explainerError: String?
     public var explainerVariants: [InteractiveExplainerVariant]?
     public var exportedExplainerAt: String?
+    public var knowledgeMapStatus: String?
+    public var knowledgeMapProgress: Int?
+    public var knowledgeMapStage: String?
+    public var knowledgeMapTitle: String?
+    public var knowledgeMapMode: String?
+    public var knowledgeMapThemeId: String?
+    public var knowledgeMapNodeCount: Int?
+    public var knowledgeMapEdgeCount: Int?
+    public var knowledgeMapThumbnailAssetId: String?
+    public var knowledgeMapActiveVariantId: String?
+    public var knowledgeMapError: String?
+    public var knowledgeMapVariants: [KnowledgeMapVariant]?
     public var shareToken: String?
     public var shareUrl: String?
     public var shareExpiresAt: String?
@@ -4773,6 +4909,18 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         explainerError: String? = nil,
         explainerVariants: [InteractiveExplainerVariant]? = nil,
         exportedExplainerAt: String? = nil,
+        knowledgeMapStatus: String? = nil,
+        knowledgeMapProgress: Int? = nil,
+        knowledgeMapStage: String? = nil,
+        knowledgeMapTitle: String? = nil,
+        knowledgeMapMode: String? = nil,
+        knowledgeMapThemeId: String? = nil,
+        knowledgeMapNodeCount: Int? = nil,
+        knowledgeMapEdgeCount: Int? = nil,
+        knowledgeMapThumbnailAssetId: String? = nil,
+        knowledgeMapActiveVariantId: String? = nil,
+        knowledgeMapError: String? = nil,
+        knowledgeMapVariants: [KnowledgeMapVariant]? = nil,
         shareToken: String? = nil,
         shareUrl: String? = nil,
         shareExpiresAt: String? = nil,
@@ -4953,6 +5101,18 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.explainerError = explainerError
         self.explainerVariants = explainerVariants
         self.exportedExplainerAt = exportedExplainerAt
+        self.knowledgeMapStatus = knowledgeMapStatus
+        self.knowledgeMapProgress = knowledgeMapProgress
+        self.knowledgeMapStage = knowledgeMapStage
+        self.knowledgeMapTitle = knowledgeMapTitle
+        self.knowledgeMapMode = knowledgeMapMode
+        self.knowledgeMapThemeId = knowledgeMapThemeId
+        self.knowledgeMapNodeCount = knowledgeMapNodeCount
+        self.knowledgeMapEdgeCount = knowledgeMapEdgeCount
+        self.knowledgeMapThumbnailAssetId = knowledgeMapThumbnailAssetId
+        self.knowledgeMapActiveVariantId = knowledgeMapActiveVariantId
+        self.knowledgeMapError = knowledgeMapError
+        self.knowledgeMapVariants = knowledgeMapVariants
         self.shareToken = shareToken
         self.shareUrl = shareUrl
         self.shareExpiresAt = shareExpiresAt
@@ -5184,6 +5344,31 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         return parsed.isActive
     }
 
+    public var activeKnowledgeMapVariant: KnowledgeMapVariant? {
+        let variants = knowledgeMapVariants ?? []
+        guard !variants.isEmpty else { return nil }
+        if let activeId = knowledgeMapActiveVariantId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !activeId.isEmpty,
+           let matched = variants.first(where: { $0.id == activeId }) {
+            return matched
+        }
+        return variants.last
+    }
+
+    public var hasKnowledgeMap: Bool {
+        let variants = knowledgeMapVariants ?? []
+        if !variants.isEmpty { return true }
+        return knowledgeMapStatus == WhitePaperKnowledgeMapStatus.completed.rawValue
+    }
+
+    public var isKnowledgeMapRunning: Bool {
+        guard let raw = knowledgeMapStatus,
+              let parsed = WhitePaperKnowledgeMapStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
     public var resolvedVideoVariants: [VideoVariant] {
         if let variants = videoVariants, !variants.isEmpty {
             return variants
@@ -5400,13 +5585,14 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         case .tutorial: return 1
         case .studyDeck: return 2
         case .interactiveExplainer: return 3
-        case .video: return 4
-        case .parallaxStory: return 5
-        case .audio: return 6
-        case .infographic: return 7
-        case .slides: return 8
-        case .googleDoc: return 9
-        case .googleSheet: return 10
+        case .knowledgeMap: return 4
+        case .video: return 5
+        case .parallaxStory: return 6
+        case .audio: return 7
+        case .infographic: return 8
+        case .slides: return 9
+        case .googleDoc: return 10
+        case .googleSheet: return 11
         }
     }
 
@@ -5601,6 +5787,32 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
                     actionItemId: actionItemId,
                     projectTitle: title,
                     kind: .interactiveExplainer,
+                    variantId: v.id,
+                    title: resolvedTitle,
+                    subtitle: subtitle,
+                    badge: badge,
+                    visualThemeId: v.visualThemeId,
+                    thumbnailAssetId: v.thumbnailAssetId,
+                    externalURL: nil,
+                    createdAt: v.createdAt
+                )
+            )
+        }
+
+        // 1e. Knowledge Map variants
+        let knowledgeMaps = knowledgeMapVariants ?? []
+        for v in knowledgeMaps {
+            let trimmedTitle = v.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = trimmedTitle.isEmpty ? "\(title) Map" : trimmedTitle
+            let badge = "\(v.nodeCount) nodes"
+            let subtitle = "\(v.parsedMode.shortName) · \(v.nodeCount) nodes · \(v.edgeCount) links"
+            items.append(
+                UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .knowledgeMap, variantId: v.id),
+                    reportId: id,
+                    actionItemId: actionItemId,
+                    projectTitle: title,
+                    kind: .knowledgeMap,
                     variantId: v.id,
                     title: resolvedTitle,
                     subtitle: subtitle,
@@ -6258,6 +6470,10 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var explainerCount: Int?
     public var explainerControlCount: Int?
     public var explainerVisualCount: Int?
+    public var knowledgeMapStatus: String?
+    public var knowledgeMapProgress: Int?
+    public var knowledgeMapCount: Int?
+    public var knowledgeMapNodeCount: Int?
     public var userSourceCount: Int?
     public var requestedArtifact: RequestedArtifactKind?
     public var requestedSlideCount: Int?
@@ -6353,6 +6569,10 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         explainerCount: Int? = nil,
         explainerControlCount: Int? = nil,
         explainerVisualCount: Int? = nil,
+        knowledgeMapStatus: String? = nil,
+        knowledgeMapProgress: Int? = nil,
+        knowledgeMapCount: Int? = nil,
+        knowledgeMapNodeCount: Int? = nil,
         userSourceCount: Int? = nil,
         requestedArtifact: RequestedArtifactKind? = nil,
         requestedSlideCount: Int? = nil,
@@ -6447,6 +6667,10 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         self.explainerCount = explainerCount
         self.explainerControlCount = explainerControlCount
         self.explainerVisualCount = explainerVisualCount
+        self.knowledgeMapStatus = knowledgeMapStatus
+        self.knowledgeMapProgress = knowledgeMapProgress
+        self.knowledgeMapCount = knowledgeMapCount
+        self.knowledgeMapNodeCount = knowledgeMapNodeCount
         self.userSourceCount = userSourceCount
         self.requestedArtifact = requestedArtifact
         self.requestedSlideCount = requestedSlideCount
@@ -6536,6 +6760,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
             || isGeneratingTutorial
             || isGeneratingStudyDeck
             || isGeneratingInteractiveExplainer
+            || isGeneratingKnowledgeMap
             || isGeneratingFullAudio
     }
 
@@ -6610,6 +6835,21 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var isGeneratingInteractiveExplainer: Bool {
         guard let raw = explainerStatus,
               let parsed = WhitePaperExplainerStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
+    public var hasCompletedKnowledgeMap: Bool {
+        if knowledgeMapStatus == WhitePaperKnowledgeMapStatus.completed.rawValue {
+            return true
+        }
+        return (knowledgeMapCount ?? 0) > 0
+    }
+
+    public var isGeneratingKnowledgeMap: Bool {
+        guard let raw = knowledgeMapStatus,
+              let parsed = WhitePaperKnowledgeMapStatus(rawValue: raw) else {
             return false
         }
         return parsed.isActive
@@ -6800,6 +7040,17 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         } else if report.hasInteractiveExplainer && (self.explainerCount ?? 0) == 0 {
             self.explainerCount = 1
         }
+        if let kmStatus = report.knowledgeMapStatus {
+            self.knowledgeMapStatus = kmStatus
+            self.knowledgeMapProgress = report.knowledgeMapProgress
+        }
+        let kmVariants = report.knowledgeMapVariants ?? []
+        if !kmVariants.isEmpty {
+            self.knowledgeMapCount = kmVariants.count
+            self.knowledgeMapNodeCount = report.knowledgeMapNodeCount ?? kmVariants.last?.nodeCount
+        } else if report.hasKnowledgeMap && (self.knowledgeMapCount ?? 0) == 0 {
+            self.knowledgeMapCount = 1
+        }
         if let srcCount = report.userSources?.count, srcCount > 0 {
             self.userSourceCount = srcCount
         }
@@ -6933,6 +7184,10 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     public var explainerCount: Int?
     public var explainerControlCount: Int?
     public var explainerVisualCount: Int?
+    public var knowledgeMapStatus: String?
+    public var knowledgeMapProgress: Int?
+    public var knowledgeMapCount: Int?
+    public var knowledgeMapNodeCount: Int?
     public var studyDeckReportId: String?
     public var googleDocUrl: String?
     public var googleDocVariantCount: Int?
@@ -6984,6 +7239,10 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         explainerCount: Int? = nil,
         explainerControlCount: Int? = nil,
         explainerVisualCount: Int? = nil,
+        knowledgeMapStatus: String? = nil,
+        knowledgeMapProgress: Int? = nil,
+        knowledgeMapCount: Int? = nil,
+        knowledgeMapNodeCount: Int? = nil,
         studyDeckReportId: String? = nil,
         googleDocUrl: String? = nil,
         googleDocVariantCount: Int? = nil,
@@ -7034,6 +7293,10 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         self.explainerCount = explainerCount
         self.explainerControlCount = explainerControlCount
         self.explainerVisualCount = explainerVisualCount
+        self.knowledgeMapStatus = knowledgeMapStatus
+        self.knowledgeMapProgress = knowledgeMapProgress
+        self.knowledgeMapCount = knowledgeMapCount
+        self.knowledgeMapNodeCount = knowledgeMapNodeCount
         self.studyDeckReportId = studyDeckReportId
         self.googleDocUrl = googleDocUrl
         self.googleDocVariantCount = googleDocVariantCount
@@ -7161,6 +7424,21 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     public var isGeneratingInteractiveExplainer: Bool {
         guard let raw = explainerStatus,
               let parsed = WhitePaperExplainerStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
+    public var hasCompletedKnowledgeMap: Bool {
+        if knowledgeMapStatus == WhitePaperKnowledgeMapStatus.completed.rawValue {
+            return true
+        }
+        return (knowledgeMapCount ?? 0) > 0
+    }
+
+    public var isGeneratingKnowledgeMap: Bool {
+        guard let raw = knowledgeMapStatus,
+              let parsed = WhitePaperKnowledgeMapStatus(rawValue: raw) else {
             return false
         }
         return parsed.isActive
@@ -7844,6 +8122,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
     public var includeParallaxStory: Bool?
     public var includeExplainer: Bool?
     public var includeInfographic: Bool?
+    public var includeKnowledgeMap: Bool?
     public var allowStudentSync: Bool?
     public var shareUrl: String?
 
@@ -7860,6 +8139,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         includeParallaxStory: Bool? = nil,
         includeExplainer: Bool? = nil,
         includeInfographic: Bool? = nil,
+        includeKnowledgeMap: Bool? = nil,
         allowStudentSync: Bool? = nil,
         shareUrl: String? = nil
     ) {
@@ -7875,6 +8155,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         self.includeParallaxStory = includeParallaxStory
         self.includeExplainer = includeExplainer
         self.includeInfographic = includeInfographic
+        self.includeKnowledgeMap = includeKnowledgeMap
         self.allowStudentSync = allowStudentSync
         self.shareUrl = shareUrl
     }

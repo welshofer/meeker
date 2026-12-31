@@ -24,6 +24,7 @@ import { getParallaxStoryVariant } from "./parallax-studio";
 import { getTutorialVariant } from "./tutorial-studio";
 import { getStudyDeckVariant, studySubjectDisplayLabel } from "./study-deck-studio";
 import { explainerDomainLabel, getExplainerVariant } from "./explainer-studio";
+import { getKnowledgeMapVariant } from "./knowledge-map-studio";
 
 const DEFAULT_SHARE_TTL_DAYS = 14;
 const MAX_SHARE_TTL_DAYS = 90;
@@ -105,6 +106,7 @@ export async function createOrRefreshShareLink(opts: {
   includeStudyDeck?: boolean;
   includeExplainer?: boolean;
   includeInfographic?: boolean;
+  includeKnowledgeMap?: boolean;
   allowStudentSync?: boolean;
   regenerate?: boolean;
 }): Promise<ReportShareLink> {
@@ -127,6 +129,7 @@ export async function createOrRefreshShareLink(opts: {
       const wantStudyDeck = opts.includeStudyDeck !== undefined ? Boolean(opts.includeStudyDeck) : existing.includeStudyDeck !== false;
       const wantExplainer = opts.includeExplainer !== undefined ? Boolean(opts.includeExplainer) : existing.includeExplainer !== false;
       const wantInfographic = opts.includeInfographic !== undefined ? Boolean(opts.includeInfographic) : existing.includeInfographic !== false;
+      const wantKnowledgeMap = opts.includeKnowledgeMap !== undefined ? Boolean(opts.includeKnowledgeMap) : existing.includeKnowledgeMap !== false;
       const wantSync = opts.allowStudentSync !== undefined ? Boolean(opts.allowStudentSync) : Boolean(existing.allowStudentSync);
       const needsUpdate =
         wantSlidesLink !== Boolean(existing.includeSlidesLink) ||
@@ -137,6 +140,7 @@ export async function createOrRefreshShareLink(opts: {
         wantStudyDeck !== (existing.includeStudyDeck !== false) ||
         wantExplainer !== (existing.includeExplainer !== false) ||
         wantInfographic !== (existing.includeInfographic !== false) ||
+        wantKnowledgeMap !== (existing.includeKnowledgeMap !== false) ||
         wantSync !== Boolean(existing.allowStudentSync);
       if (needsUpdate) {
         const updatedLink = await store.saveReportShareLink({
@@ -149,6 +153,7 @@ export async function createOrRefreshShareLink(opts: {
           includeStudyDeck: wantStudyDeck,
           includeExplainer: wantExplainer,
           includeInfographic: wantInfographic,
+          includeKnowledgeMap: wantKnowledgeMap,
           allowStudentSync: wantSync,
           shareUrl: `${cleanBase}/r/${existing.token}`,
         });
@@ -190,6 +195,7 @@ export async function createOrRefreshShareLink(opts: {
     includeStudyDeck: opts.includeStudyDeck !== false,
     includeExplainer: opts.includeExplainer !== false,
     includeInfographic: opts.includeInfographic !== false,
+    includeKnowledgeMap: opts.includeKnowledgeMap !== false,
     allowStudentSync,
     shareUrl,
   });
@@ -315,8 +321,28 @@ export function renderShareableReaderHTML(opts: {
   const activeExplainer = shareLink.includeExplainer !== false
     ? getExplainerVariant(report)
     : undefined;
+  const activeKnowledgeMap = shareLink.includeKnowledgeMap !== false
+    ? getKnowledgeMapVariant(report)
+    : undefined;
 
   const mediaBarParts: string[] = [];
+  if (activeKnowledgeMap) {
+    const kmHref = `/r/${encodeURIComponent(shareLink.token)}/map`;
+    const kmMeta = [
+      activeKnowledgeMap.mode === "concept_prerequisite" ? "Prerequisite Graph" : "Causal & Argument Map",
+      `${activeKnowledgeMap.nodeCount} nodes`,
+      `${activeKnowledgeMap.edgeCount} links`,
+    ].join(" · ");
+    mediaBarParts.push(`
+      <div class="share-media-card share-story-row">
+        <div>
+          <div class="share-pill share-pill-story" style="background:#EEF2FF;color:#3730A3;border-color:#C7D2FE;">INTERACTIVE KNOWLEDGE MAP</div>
+          <div class="share-slides-title">${escapeHtml(activeKnowledgeMap.title || report.knowledgeMapTitle || report.title)}</div>
+          <div class="share-slides-sub">${escapeHtml(kmMeta)}</div>
+        </div>
+        <a class="share-cta share-cta-story" style="background:#3730A3;" href="${escapeHtml(kmHref)}">Explore Graph →</a>
+      </div>`);
+  }
   if (activeExplainer) {
     const expHref = `/r/${encodeURIComponent(shareLink.token)}/explainer`;
     const expMeta = [
