@@ -66,11 +66,24 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         rootDirectory.appendingPathComponent("tutorials", isDirectory: true)
     }
 
-    public func tutorialFileURL(reportId: String, variantId: String, ext: String) -> URL {
+    /// Returns an isolated directory per `(reportId, variantId, ext)` under `tutorials/`
+    /// so `WKWebView.loadFileURL(_:allowingReadAccessTo:)` never exposes sibling tutorials,
+    /// PDFs, worksheets, or audio files to JavaScript running in a cached tutorial HTML document.
+    public func tutorialDirectory(reportId: String, variantId: String, ext: String) -> URL {
         let safeReport = Self.sanitizeDirectorySegment(reportId, fallback: "report")
         let safeVariant = Self.sanitizeDirectorySegment(variantId, fallback: "variant")
-        let safeExt = ext.lowercased().filter { $0.isLetter || $0.isNumber }
-        return tutorialsRootDirectory.appendingPathComponent("\(safeReport)_\(safeVariant).\(safeExt.isEmpty ? "dat" : safeExt)", isDirectory: false)
+        let cleanExt = ext.lowercased().filter { $0.isLetter || $0.isNumber }
+        let safeExt = cleanExt.isEmpty ? "dat" : cleanExt
+        return tutorialsRootDirectory
+            .appendingPathComponent("\(safeReport)_\(safeVariant)", isDirectory: true)
+            .appendingPathComponent(safeExt, isDirectory: true)
+    }
+
+    public func tutorialFileURL(reportId: String, variantId: String, ext: String) -> URL {
+        let cleanExt = ext.lowercased().filter { $0.isLetter || $0.isNumber }
+        let safeExt = cleanExt.isEmpty ? "dat" : cleanExt
+        return tutorialDirectory(reportId: reportId, variantId: variantId, ext: safeExt)
+            .appendingPathComponent("tutorial.\(safeExt)", isDirectory: false)
     }
 
     public func cachedTutorialFileURL(reportId: String, variantId: String, ext: String) -> URL? {
@@ -87,11 +100,13 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         let fm = FileManager.default
-        try fm.createDirectory(at: tutorialsRootDirectory, withIntermediateDirectories: true)
         let url = tutorialFileURL(reportId: reportId, variantId: variantId, ext: ext)
+        let parentDir = url.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
         try data.write(to: url, options: AppleDataProtection.cacheWriteOptions)
         AppleDataProtection.applyProtection(to: url, excludeFromBackup: true)
         Self.touchAccessDate(at: url, date: Date())
+        Self.touchAccessDate(at: parentDir, date: Date())
         return url
     }
 

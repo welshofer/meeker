@@ -391,11 +391,16 @@ struct MeekerTimelineProvider: TimelineProvider {
         guard remoteActions.allSatisfy({ $0.userId == expected.cloudSettings.userId }) else { return }
 
         SharedStore.shared.applyWidgetRefresh(matching: expected) { persisted in
+            let protectedSessionIds = Set(persisted.sessions.filter {
+                $0.userId == persisted.cloudSettings.userId
+                    && ($0.composerDraft != nil || $0.captureAnswers != nil || $0.pendingMemorySync == true)
+            }.map(\.id))
             persisted.actionItems = ActionSyncMerger.mergeActions(
                 local: persisted.actionItems,
                 remote: remoteActions,
                 pendingMutations: persisted.pendingMutations,
-                authoritativeRemote: true
+                authoritativeRemote: true,
+                protectedSessionIds: protectedSessionIds
             )
             SharedStore.pruneDailyBriefing(in: &persisted)
             persisted.cloudSettings.lastSyncISO = DateFormatting.isoString()

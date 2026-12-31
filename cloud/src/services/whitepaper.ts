@@ -39,7 +39,14 @@ import {
   type ChartSlopeItem,
   type PublicationChartSpec,
 } from "./chart-svg";
-import { buildWhitePaperExportMarkdown, normalizeReportStyle, renderWhitePaperStandaloneHTML } from "./report-html";
+import {
+  buildWhitePaperExportMarkdown,
+  isSvgAssetBlob,
+  normalizeReportStyle,
+  normalizeSafeRasterMime,
+  renderWhitePaperStandaloneHTML,
+  sanitizeSvgMarkup,
+} from "./report-html";
 import { getVisualThemeById, normalizeVisualThemeId, resolveVisualTheme } from "./visual-themes";
 import { buildZipArchive } from "./zip-builder";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
@@ -2226,22 +2233,39 @@ export async function generateImageWithGoogleModel(
                 .map((p: any) => p.text)
                 .join("\n")
             : "";
-          const svgMatch = textBlob.match(/<svg[\s\S]*?<\/svg>/i);
+          const sanitizedSvg = /<svg(?=[\s/>])/i.test(textBlob) ? sanitizeSvgMarkup(textBlob) : "";
           const img = parts.find((p: any) => p.inlineData?.data && p.inlineData?.mimeType?.startsWith("image/"));
           if (img?.inlineData?.data) {
-            return {
-              data: Buffer.from(img.inlineData.data, "base64"),
-              mimeType: img.inlineData.mimeType || "image/png",
-              model,
-              ...(svgMatch ? { svgText: svgMatch[0] } : {}),
-            };
+            const rawMime = String(img.inlineData.mimeType || "");
+            const rawBuf = Buffer.from(img.inlineData.data, "base64");
+            if (isSvgAssetBlob(rawMime, undefined, rawBuf)) {
+              const cleanInlineSvg = sanitizeSvgMarkup(rawBuf.toString("utf8"));
+              if (cleanInlineSvg) {
+                return {
+                  data: Buffer.from(cleanInlineSvg, "utf8"),
+                  mimeType: "image/svg+xml",
+                  model,
+                  svgText: cleanInlineSvg,
+                };
+              }
+            } else {
+              const safeRasterMime = normalizeSafeRasterMime(rawMime);
+              if (safeRasterMime) {
+                return {
+                  data: rawBuf,
+                  mimeType: safeRasterMime,
+                  model,
+                  ...(sanitizedSvg ? { svgText: sanitizedSvg } : {}),
+                };
+              }
+            }
           }
-          if (svgMatch) {
+          if (sanitizedSvg) {
             return {
-              data: Buffer.from(svgMatch[0], "utf8"),
+              data: Buffer.from(sanitizedSvg, "utf8"),
               mimeType: "image/svg+xml",
               model,
-              svgText: svgMatch[0],
+              svgText: sanitizedSvg,
             };
           }
           lastErr = new Error(`Model ${model} (${size}) returned no image data`);
@@ -2764,7 +2788,8 @@ export async function materializeVisualAsset(
       qaSummary = buildVisualQaSummaryFromPipeline(paperViz, "paperviz");
     }
 
-    const ext = generated.mimeType.includes("jpeg") || generated.mimeType.includes("jpg") ? "jpg"
+    const ext = generated.mimeType.includes("svg") ? "svg"
+      : generated.mimeType.includes("jpeg") || generated.mimeType.includes("jpg") ? "jpg"
       : generated.mimeType.includes("webp") ? "webp" : "png";
     const fileName = brief.id === "cover" ? `cover.${ext}` : `${brief.id}-${slug}.${ext}`;
     return {
@@ -3402,7 +3427,8 @@ export async function regenerateSingleWhitePaperAsset(opts: {
       }),
   });
 
-  const ext = paperViz.mimeType.includes("jpeg") || paperViz.mimeType.includes("jpg") ? "jpg"
+  const ext = paperViz.mimeType.includes("svg") ? "svg"
+    : paperViz.mimeType.includes("jpeg") || paperViz.mimeType.includes("jpg") ? "jpg"
     : paperViz.mimeType.includes("webp") ? "webp" : "png";
   const oldFileName = existing.fileName;
   const newFileName = existing.id === "cover"
@@ -3848,7 +3874,12 @@ export async function buildWhitePaperZipBundle(opts: {
   const slug = slugifyTitle(report.title);
   const style = normalizeReportStyle(opts.style || report.style);
   const markdown = buildWhitePaperExportMarkdown(report);
-  const standaloneHtml = renderWhitePaperStandaloneHTML(report, blobs, style);
+  const sanitizedBlobs = blobs.map(b => {
+    if (!isSvgAssetBlob(b.mimeType, b.fileName, b.data)) return b;
+    const safe = sanitizeSvgMarkup(b.data.toString("utf8"));
+    return safe ? { ...b, data: Buffer.from(safe, "utf8") } : { ...b, data: Buffer.alloc(0) };
+  });
+  const standaloneHtml = renderWhitePaperStandaloneHTML(report, sanitizedBlobs, style);
 
   const sourcesManifest: Record<string, unknown> = {
     title: report.title,
@@ -3861,7 +3892,7 @@ export async function buildWhitePaperZipBundle(opts: {
     { name: `${slug}/${slug}.md`, data: markdown },
     { name: `${slug}/${slug}.html`, data: standaloneHtml },
     { name: `${slug}/sources.json`, data: JSON.stringify(sourcesManifest, null, 2) },
-    ...blobs.map(b => ({ name: `${slug}/assets/${b.fileName}`, data: b.data })),
+    ...sanitizedBlobs.map(b => ({ name: `${slug}/assets/${b.fileName}`, data: b.data })),
   ];
 
   return {
@@ -5925,6 +5956,55 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       const fullBundle = await buildWhitePaperZipBundle({ store: smallStore, userId: "u_zip", reportId: smallReport.id });
       const fullManifest = JSON.parse(parseZipEntries(fullBundle.buffer).get("zip-hydration-bounds/sources.json")!.toString("utf8"));
       assert.equal("omittedAssetIds" in fullManifest, false, "sources.json must omit omittedAssetIds when all assets hydrated cleanly");
+      // SEC-3: generateImageWithGoogleModel & ZIP bundle must sanitize SVG outputs (inlineData + text)
+      const hostileModelSvg = `<svg onload="alert(1)"><script>alert(2)</script><desc><title/></desc><use xlink:href="#g1"/><rect width="10" height="10"/></svg>`;
+      const mockTextSvgAi = {
+        models: {
+          generateContent: async () => ({
+            candidates: [{ content: { parts: [{ text: hostileModelSvg }] } }],
+          }),
+        },
+      } as any;
+      const textSvgGen = await generateImageWithGoogleModel(mockTextSvgAi, "chart", "gemini-3.1-flash-image-preview", "16:9", "1K", { task: ImageTask.SVG_LAYERING });
+      assert.equal(textSvgGen.mimeType, "image/svg+xml");
+      const textSvgOut = textSvgGen.data.toString("utf8");
+      assert.ok(!/<script/i.test(textSvgOut) && !/onload=/i.test(textSvgOut) && textSvgOut.includes(`xmlns:xlink="http://www.w3.org/1999/xlink"`), "generateImageWithGoogleModel text SVG must be sanitized");
+
+      const mockInlineSvgAi = {
+        models: {
+          generateContent: async () => ({
+            candidates: [{
+              content: {
+                parts: [{
+                  inlineData: {
+                    mimeType: "image/svg+xml; charset=utf-8",
+                    data: Buffer.from(hostileModelSvg, "utf8").toString("base64"),
+                  },
+                }],
+              },
+            }],
+          }),
+        },
+      } as any;
+      const inlineSvgGen = await generateImageWithGoogleModel(mockInlineSvgAi, "chart", "gemini-3.1-flash-image-preview", "16:9", "1K");
+      assert.equal(inlineSvgGen.mimeType, "image/svg+xml");
+      assert.ok(!/<script/i.test(inlineSvgGen.data.toString("utf8")) && !/onload=/i.test(inlineSvgGen.data.toString("utf8")), "generateImageWithGoogleModel inlineData SVG must be sanitized");
+
+      const xssSvgStore = {
+        getWhitePaperReport: async () => smallReport,
+        getWhitePaperAssetBlob: async () => ({
+          assetId: "a1",
+          fileName: "fig1.svg",
+          mimeType: "image/svg+xml; charset=utf-8",
+          data: Buffer.from(hostileModelSvg, "utf8"),
+        }),
+      } as unknown as DataStore;
+      const xssZip = await buildWhitePaperZipBundle({ store: xssSvgStore, userId: "u_zip", reportId: smallReport.id });
+      const xssEntries = parseZipEntries(xssZip.buffer);
+      const zipSvg = xssEntries.get("zip-hydration-bounds/assets/fig1.svg")!.toString("utf8");
+      const zipHtml = xssEntries.get("zip-hydration-bounds/zip-hydration-bounds.html")!.toString("utf8");
+      assert.ok(!/<script/i.test(zipSvg) && !/onload=/i.test(zipSvg) && !/<title\/>/i.test(zipSvg) && zipSvg.includes(`<rect width="10" height="10"/>`), "ZIP assets/*.svg must be sanitized and keep safe geometry");
+      assert.ok(!/<script/i.test(zipHtml) && !/onload=/i.test(zipHtml), "ZIP standalone HTML must strip script and event handlers");
     }
 
     console.log("whitepaper self-check ✓");

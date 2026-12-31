@@ -2842,6 +2842,10 @@ export function isSandboxAuthAllowed(env: NodeJS.ProcessEnv = process.env): bool
  */
 export async function verifyAuthHeaders(
   headers: Record<string, string | string[] | undefined>,
+  options?: {
+    verifyIdToken?: (token: string) => Promise<{ uid: string }>;
+    firebaseReady?: boolean;
+  },
 ): Promise<AuthResolution | AuthFailure> {
   // Note: Google Frontend (Cloud Run edge) strips all `X-Google-*` headers before forwarding,
   // so clients send `X-Meeker-Workspace-Token` (falling back to `X-Google-Access-Token` for local dev).
@@ -2850,24 +2854,32 @@ export async function verifyAuthHeaders(
     || readHeader(headers, "x-google-access-token")
     || undefined;
   const authHeader = readHeader(headers, "authorization");
-  const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  const hasBearerScheme = /^Bearer(?:\s|$)/i.test(authHeader);
+  const bearer = hasBearerScheme ? authHeader.replace(/^Bearer\s*/i, "").trim() : "";
+  const isFirebaseReady = options?.firebaseReady ?? firebaseInitialized;
 
-  if (bearer && firebaseInitialized) {
+  if (hasBearerScheme && isFirebaseReady) {
+    if (!bearer) {
+      return {
+        ok: false,
+        status: 401,
+        error: "Invalid Firebase auth token: empty Bearer token",
+      };
+    }
     try {
-      const decoded = await admin.auth().verifyIdToken(bearer);
+      const verifyFn = options?.verifyIdToken ?? ((token: string) => admin.auth().verifyIdToken(token));
+      const decoded = await verifyFn(bearer);
       return {
         ok: true,
         userId: safeSeg(decoded.uid, "user"),
         googleAccessToken,
       };
     } catch (err: any) {
-      if (process.env.ALLOW_SANDBOX_AUTH !== "true") {
-        return {
-          ok: false,
-          status: 401,
-          error: `Invalid Firebase auth token: ${err?.message || "unauthorized"}`,
-        };
-      }
+      return {
+        ok: false,
+        status: 401,
+        error: `Invalid Firebase auth token: ${err?.message || "unauthorized"}`,
+      };
     }
   }
 
@@ -3693,6 +3705,52 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       process.env.ALLOW_SANDBOX_AUTH = "true";
       process.env.NODE_ENV = "production";
       assert.equal(isSandboxAuthAllowed(), true);
+
+      // SEC-4: Forged or empty Authorization Bearer tokens MUST return 401 even when ALLOW_SANDBOX_AUTH=true
+      const forgedBearer = await verifyAuthHeaders(
+        { authorization: "Bearer forged_token", "x-meeker-user-id": "victim_uid" },
+        {
+          firebaseReady: true,
+          verifyIdToken: async () => { throw new Error("Firebase ID token has invalid signature"); },
+        },
+      );
+      assert.equal(forgedBearer.ok, false, "Forged Bearer token must fail closed with 401 even when ALLOW_SANDBOX_AUTH=true");
+      if (!forgedBearer.ok) assert.equal(forgedBearer.status, 401);
+
+      const lowerForged = await verifyAuthHeaders(
+        { authorization: "bearer forged_lower", "x-meeker-user-id": "victim_uid" },
+        {
+          firebaseReady: true,
+          verifyIdToken: async () => { throw new Error("expired"); },
+        },
+      );
+      assert.equal(lowerForged.ok, false, "Case-insensitive Bearer scheme must also fail closed with 401");
+      if (!lowerForged.ok) assert.equal(lowerForged.status, 401);
+
+      const emptyBearer = await verifyAuthHeaders(
+        { authorization: "Bearer   ", "x-meeker-user-id": "victim_uid" },
+        { firebaseReady: true },
+      );
+      assert.equal(emptyBearer.ok, false, "Empty Bearer header must fail closed with 401");
+      if (!emptyBearer.ok) assert.equal(emptyBearer.status, 401);
+
+      const validBearer = await verifyAuthHeaders(
+        { authorization: "Bearer valid_token", "x-meeker-user-id": "spoofed_uid" },
+        {
+          firebaseReady: true,
+          verifyIdToken: async () => ({ uid: "real_firebase_uid" }),
+        },
+      );
+      assert.equal(validBearer.ok, true);
+      if (validBearer.ok) assert.equal(validBearer.userId, "real_firebase_uid");
+
+      // Local sandbox dev fallback still works when NO Authorization Bearer header is sent
+      const noBearerSandbox = await verifyAuthHeaders(
+        { "x-meeker-user-id": "local_dev_user" },
+        { firebaseReady: true },
+      );
+      assert.equal(noBearerSandbox.ok, true);
+      if (noBearerSandbox.ok) assert.equal(noBearerSandbox.userId, "local_dev_user");
     } finally {
       if (prevAllowSandbox === undefined) delete process.env.ALLOW_SANDBOX_AUTH;
       else process.env.ALLOW_SANDBOX_AUTH = prevAllowSandbox;

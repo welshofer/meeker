@@ -1,3 +1,4 @@
+import ImageIO
 import MeekerCore
 import PDFKit
 import PencilKit
@@ -1120,7 +1121,41 @@ struct TutorialQuickScanSheet: View {
     @State private var coachingMode: TutorialCoachingMode = .tutor
     @State private var instructions: String = ""
     @State private var isSubmitting = false
+    @State private var isLoadingAttachment = false
+    @State private var attachmentLoadGeneration = 0
     @State private var errorMessage: String?
+
+    nonisolated private static let maxImportFileBytes: Int = 18 * 1024 * 1024
+    nonisolated private static let maxScannedPages: Int = 16
+    nonisolated private static let maxPagePixelDimension: CGFloat = 2200
+
+    private enum LoadedAttachment: Sendable {
+        case pdf(data: Data, name: String)
+        case image(UIImage)
+    }
+
+    private enum AttachmentLoadError: LocalizedError, Sendable {
+        case fileTooLarge(limitMB: Int)
+        case emptyFile
+        case invalidPDF
+        case unreadableImage
+        case readFailed(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .fileTooLarge(let limitMB):
+                return "Selected file exceeds the \(limitMB) MB limit. Choose a smaller PDF or compressed image."
+            case .emptyFile:
+                return "Selected file is empty."
+            case .invalidPDF:
+                return "Selected PDF appears invalid or corrupted."
+            case .unreadableImage:
+                return "Could not decode the selected image."
+            case .readFailed(let message):
+                return "Could not read selected file: \(message)"
+            }
+        }
+    }
 
     private var hasAttachment: Bool {
         !scannedImages.isEmpty || pickedPDFData != nil
@@ -1162,6 +1197,16 @@ struct TutorialQuickScanSheet: View {
                         )
                     }
 
+                    if isLoadingAttachment {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Preparing assignment attachment…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
                     if !scannedImages.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 10) {
@@ -1176,16 +1221,24 @@ struct TutorialQuickScanSheet: View {
                                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                                                     .stroke(TutorialStudioPalette.teal.opacity(0.35), lineWidth: 1)
                                             )
+                                            .allowsHitTesting(false)
+                                            .accessibilityHidden(true)
                                         Button {
+                                            guard scannedImages.indices.contains(idx) else { return }
                                             scannedImages.remove(at: idx)
                                         } label: {
                                             Image(systemName: "xmark.circle.fill")
                                                 .font(.caption)
                                                 .foregroundStyle(.white, .black.opacity(0.75))
+                                                .frame(width: 44, height: 44, alignment: .topTrailing)
+                                                .contentShape(Rectangle())
                                         }
-                                        .offset(x: 5, y: -5)
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("Remove page \(idx + 1)")
+                                        .offset(x: 6, y: -6)
                                     }
-                                    .padding(.top, 6)
+                                    .padding(.top, 8)
+                                    .padding(.trailing, 8)
                                 }
                             }
                         }
@@ -1238,7 +1291,7 @@ struct TutorialQuickScanSheet: View {
                             Spacer()
                         }
                     }
-                    .disabled(isSubmitting || !hasAttachment)
+                    .disabled(isSubmitting || isLoadingAttachment || !hasAttachment)
                     .tint(TutorialStudioPalette.teal)
                 }
             }
@@ -1269,43 +1322,133 @@ struct TutorialQuickScanSheet: View {
                 guard !items.isEmpty else { return }
                 let picked = items
                 photoItems = []
+                attachmentLoadGeneration &+= 1
+                let generation = attachmentLoadGeneration
+                let remainingSlots = max(0, Self.maxScannedPages - scannedImages.count)
+                errorMessage = nil
+                isLoadingAttachment = true
                 Task {
-                    for item in picked {
-                        if let data = try? await item.loadTransferable(type: Data.self),
-                           let img = UIImage(data: data) {
-                            scannedImages.append(img)
-                            pickedPDFData = nil
-                            pickedPDFName = nil
+                    defer {
+                        if generation == attachmentLoadGeneration {
+                            isLoadingAttachment = false
                         }
+                    }
+                    guard remainingSlots > 0 else {
+                        errorMessage = "You can attach up to \(Self.maxScannedPages) pages per assignment."
+                        MeekerHaptics.warning()
+                        return
+                    }
+                    let slice = Array(picked.prefix(remainingSlots))
+                    let skippedForCap = picked.count - slice.count
+                    var loaded: [UIImage] = []
+                    var failedCount = 0
+                    for item in slice {
+                        guard !Task.isCancelled, generation == attachmentLoadGeneration else { return }
+                        guard let rawData = try? await item.loadTransferable(type: Data.self),
+                              !rawData.isEmpty,
+                              rawData.count <= Self.maxImportFileBytes else {
+                            failedCount += 1
+                            continue
+                        }
+                        let downsampled = await Task.detached(priority: .userInitiated) {
+                            Self.downsampleImage(from: rawData, maxPixelDimension: Self.maxPagePixelDimension)
+                        }.value
+                        if let downsampled {
+                            loaded.append(downsampled)
+                        } else {
+                            failedCount += 1
+                        }
+                    }
+                    guard !Task.isCancelled, generation == attachmentLoadGeneration else { return }
+                    if !loaded.isEmpty {
+                        scannedImages.append(contentsOf: loaded)
+                        pickedPDFData = nil
+                        pickedPDFName = nil
+                        MeekerHaptics.lightTap()
+                    }
+                    if failedCount > 0 {
+                        errorMessage = loaded.isEmpty
+                            ? "Could not load selected photo\(picked.count == 1 ? "" : "s"). Try a smaller or standard image."
+                            : "Added \(loaded.count) page\(loaded.count == 1 ? "" : "s"); \(failedCount) photo\(failedCount == 1 ? "" : "s") could not be decoded or exceeded 18 MB."
+                        MeekerHaptics.warning()
+                    } else if skippedForCap > 0 {
+                        errorMessage = "Reached the \(Self.maxScannedPages)-page limit; \(skippedForCap) extra photo\(skippedForCap == 1 ? "" : "s") skipped."
                     }
                 }
             }
             .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.pdf, .image]) { res in
-                guard case .success(let url) = res else { return }
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                guard let data = try? Data(contentsOf: url) else {
-                    errorMessage = "Could not read selected file."
-                    return
-                }
-                if url.pathExtension.lowercased() == "pdf" {
-                    pickedPDFData = data
-                    pickedPDFName = url.lastPathComponent
-                    scannedImages = []
-                } else if let img = UIImage(data: data) {
-                    scannedImages.append(img)
-                    pickedPDFData = nil
-                    pickedPDFName = nil
+                switch res {
+                case .failure(let error):
+                    errorMessage = "Could not open file: \(error.localizedDescription)"
+                    MeekerHaptics.warning()
+                case .success(let url):
+                    attachmentLoadGeneration &+= 1
+                    let generation = attachmentLoadGeneration
+                    errorMessage = nil
+                    isLoadingAttachment = true
+                    Task {
+                        defer {
+                            if generation == attachmentLoadGeneration {
+                                isLoadingAttachment = false
+                            }
+                        }
+                        let outcome: Result<LoadedAttachment, Error> = await Task.detached(priority: .userInitiated) {
+                            Result { try Self.loadImportedFile(from: url) }
+                        }.value
+                        guard !Task.isCancelled, generation == attachmentLoadGeneration else { return }
+                        switch outcome {
+                        case .failure(let error):
+                            errorMessage = error.localizedDescription
+                            MeekerHaptics.warning()
+                        case .success(.pdf(let data, let name)):
+                            pickedPDFData = data
+                            pickedPDFName = name
+                            scannedImages = []
+                            MeekerHaptics.lightTap()
+                        case .success(.image(let img)):
+                            guard scannedImages.count < Self.maxScannedPages else {
+                                errorMessage = "You can attach up to \(Self.maxScannedPages) pages per assignment."
+                                MeekerHaptics.warning()
+                                return
+                            }
+                            scannedImages.append(img)
+                            pickedPDFData = nil
+                            pickedPDFName = nil
+                            MeekerHaptics.lightTap()
+                        }
+                    }
                 }
             }
             #if canImport(VisionKit) && !targetEnvironment(macCatalyst)
             .fullScreenCover(isPresented: $showScanner) {
                 QuickTutorialDocumentScanner { images in
                     showScanner = false
-                    if !images.isEmpty {
-                        scannedImages.append(contentsOf: images)
+                    guard !images.isEmpty else { return }
+                    attachmentLoadGeneration &+= 1
+                    let generation = attachmentLoadGeneration
+                    let remainingSlots = max(0, Self.maxScannedPages - scannedImages.count)
+                    guard remainingSlots > 0 else {
+                        errorMessage = "You can attach up to \(Self.maxScannedPages) pages per assignment."
+                        MeekerHaptics.warning()
+                        return
+                    }
+                    let slice = Array(images.prefix(remainingSlots))
+                    errorMessage = nil
+                    isLoadingAttachment = true
+                    Task {
+                        defer {
+                            if generation == attachmentLoadGeneration {
+                                isLoadingAttachment = false
+                            }
+                        }
+                        let resized = await Task.detached(priority: .userInitiated) {
+                            slice.map { Self.downsampleImage($0, maxPixelDimension: Self.maxPagePixelDimension) }
+                        }.value
+                        guard !Task.isCancelled, generation == attachmentLoadGeneration else { return }
+                        scannedImages.append(contentsOf: resized)
                         pickedPDFData = nil
                         pickedPDFName = nil
+                        MeekerHaptics.lightTap()
                     }
                 }
                 .ignoresSafeArea()
@@ -1333,16 +1476,18 @@ struct TutorialQuickScanSheet: View {
                 fileName = pickedPDFName ?? "assignment.pdf"
                 mimeType = "application/pdf"
                 payloadData = pdfData
-            } else if scannedImages.count == 1, let singleJpeg = Self.compressPageImage(scannedImages[0]) {
-                payloadKind = .image
-                fileName = "assignment-page-1.jpg"
-                mimeType = "image/jpeg"
-                payloadData = singleJpeg
             } else {
-                payloadKind = .pdf
-                fileName = "scanned-assignment.pdf"
-                mimeType = "application/pdf"
-                payloadData = Self.assembleMultiPagePDF(from: scannedImages)
+                let pages = scannedImages
+                let prepared: (UserSourceKind, String, String, Data) = await Task.detached(priority: .userInitiated) {
+                    if pages.count == 1, let singleJpeg = Self.compressPageImage(pages[0]) {
+                        return (.image, "assignment-page-1.jpg", "image/jpeg", singleJpeg)
+                    }
+                    return (.pdf, "scanned-assignment.pdf", "application/pdf", Self.assembleMultiPagePDF(from: pages))
+                }.value
+                payloadKind = prepared.0
+                fileName = prepared.1
+                mimeType = prepared.2
+                payloadData = prepared.3
             }
 
             let created = try await model.quickScanAssignmentToTutorial(
@@ -1364,8 +1509,80 @@ struct TutorialQuickScanSheet: View {
         }
     }
 
-    private static func compressPageImage(_ image: UIImage) -> Data? {
-        let maxDim: CGFloat = 2200
+    nonisolated private static func loadImportedFile(from url: URL) throws -> LoadedAttachment {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey])
+        if let fileSize = values?.fileSize, fileSize > maxImportFileBytes {
+            throw AttachmentLoadError.fileTooLarge(limitMB: maxImportFileBytes / (1024 * 1024))
+        }
+
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            throw AttachmentLoadError.readFailed(error.localizedDescription)
+        }
+
+        guard !data.isEmpty else {
+            throw AttachmentLoadError.emptyFile
+        }
+        if data.count > maxImportFileBytes {
+            throw AttachmentLoadError.fileTooLarge(limitMB: maxImportFileBytes / (1024 * 1024))
+        }
+
+        let isPDF = values?.contentType?.conforms(to: .pdf) == true
+            || url.pathExtension.lowercased() == "pdf"
+        if isPDF {
+            guard data.count >= 5, data.prefix(5) == Data("%PDF-".utf8) else {
+                throw AttachmentLoadError.invalidPDF
+            }
+            return .pdf(data: data, name: url.lastPathComponent)
+        }
+
+        guard let downsampled = downsampleImage(from: data, maxPixelDimension: maxPagePixelDimension) else {
+            throw AttachmentLoadError.unreadableImage
+        }
+        return .image(downsampled)
+    }
+
+    nonisolated private static func downsampleImage(from data: Data, maxPixelDimension: CGFloat) -> UIImage? {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(1, Int(maxPixelDimension)),
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
+    nonisolated private static func downsampleImage(_ image: UIImage, maxPixelDimension: CGFloat) -> UIImage {
+        let pixelWidth = image.size.width * image.scale
+        let pixelHeight = image.size.height * image.scale
+        let longestSide = max(pixelWidth, pixelHeight, 1)
+        guard longestSide > maxPixelDimension else { return image }
+        let scale = maxPixelDimension / longestSide
+        let target = CGSize(
+            width: max(1, floor(pixelWidth * scale)),
+            height: max(1, floor(pixelHeight * scale))
+        )
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1
+        return UIGraphicsImageRenderer(size: target, format: fmt).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+    }
+
+    nonisolated private static func compressPageImage(_ image: UIImage) -> Data? {
+        let maxDim: CGFloat = maxPagePixelDimension
         let scale = min(1.0, maxDim / max(image.size.width, image.size.height, 1))
         let target = CGSize(width: max(1, floor(image.size.width * scale)), height: max(1, floor(image.size.height * scale)))
         let fmt = UIGraphicsImageRendererFormat()
@@ -1376,7 +1593,7 @@ struct TutorialQuickScanSheet: View {
         return resized.jpegData(compressionQuality: 0.80)
     }
 
-    private static func assembleMultiPagePDF(from images: [UIImage]) -> Data {
+    nonisolated private static func assembleMultiPagePDF(from images: [UIImage]) -> Data {
         let letterBounds = CGRect(x: 0, y: 0, width: 612, height: 792)
         let renderer = UIGraphicsPDFRenderer(bounds: letterBounds)
         return renderer.pdfData { ctx in

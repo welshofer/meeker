@@ -5835,6 +5835,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
             || isGeneratingVideo
             || isGeneratingParallaxStory
             || isGeneratingTutorial
+            || isGeneratingStudyDeck
             || isGeneratingFullAudio
     }
 

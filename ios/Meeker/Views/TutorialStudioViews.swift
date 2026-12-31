@@ -1160,7 +1160,11 @@ struct TutorialReaderSheet: View {
                 fileURL: htmlURL,
                 reloadToken: htmlReloadToken,
                 jumpAnchor: pendingWebAnchor,
-                jumpNonce: webJumpNonce
+                jumpNonce: webJumpNonce,
+                onSecurityPolicyFailed: { message in
+                    self.htmlURL = nil
+                    self.errorMessage = message
+                }
             )
         } else if isLoadingHTML {
             ProgressView("Loading interactive tutorial…")
@@ -2020,6 +2024,7 @@ private struct TutorialInteractiveWebView: UIViewRepresentable {
     let reloadToken: Int
     let jumpAnchor: String?
     let jumpNonce: Int
+    let onSecurityPolicyFailed: ((String) -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(allowedFileURL: fileURL, lastReloadToken: reloadToken)
@@ -2034,16 +2039,23 @@ private struct TutorialInteractiveWebView: UIViewRepresentable {
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear
-        webView.loadFileURL(fileURL, allowingReadAccessTo: fileURL.deletingLastPathComponent())
+        webView.isInspectable = false
+        context.coordinator.loadFileIfNeeded(
+            fileURL: fileURL,
+            reloadToken: reloadToken,
+            in: webView,
+            onSecurityPolicyFailed: onSecurityPolicyFailed
+        )
         return webView
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
-        if context.coordinator.allowedFileURL != fileURL || context.coordinator.lastReloadToken != reloadToken {
-            context.coordinator.allowedFileURL = fileURL
-            context.coordinator.lastReloadToken = reloadToken
-            uiView.loadFileURL(fileURL, allowingReadAccessTo: fileURL.deletingLastPathComponent())
-        }
+        context.coordinator.loadFileIfNeeded(
+            fileURL: fileURL,
+            reloadToken: reloadToken,
+            in: uiView,
+            onSecurityPolicyFailed: onSecurityPolicyFailed
+        )
         if let anchor = jumpAnchor, context.coordinator.lastJumpNonce != jumpNonce {
             context.coordinator.lastJumpNonce = jumpNonce
             let safeAnchor = anchor.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "", options: .regularExpression)
@@ -2053,14 +2065,92 @@ private struct TutorialInteractiveWebView: UIViewRepresentable {
         }
     }
 
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.teardown(webView: uiView)
+    }
+
+    @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate {
+        private static var cachedOfflineRuleList: WKContentRuleList?
+
         var allowedFileURL: URL
         var lastReloadToken: Int
         var lastJumpNonce: Int = 0
+        private var hasTriggeredInitialLoad = false
+        private var pendingLoadTask: Task<Void, Never>?
 
         init(allowedFileURL: URL, lastReloadToken: Int) {
             self.allowedFileURL = allowedFileURL
             self.lastReloadToken = lastReloadToken
+        }
+
+        func loadFileIfNeeded(
+            fileURL: URL,
+            reloadToken: Int,
+            in webView: WKWebView,
+            onSecurityPolicyFailed: ((String) -> Void)?
+        ) {
+            if hasTriggeredInitialLoad && allowedFileURL == fileURL && lastReloadToken == reloadToken {
+                return
+            }
+            hasTriggeredInitialLoad = true
+            allowedFileURL = fileURL
+            lastReloadToken = reloadToken
+            pendingLoadTask?.cancel()
+            loadWithOfflineRules(fileURL: fileURL, in: webView, onSecurityPolicyFailed: onSecurityPolicyFailed)
+        }
+
+        private func loadWithOfflineRules(
+            fileURL: URL,
+            in webView: WKWebView,
+            onSecurityPolicyFailed: ((String) -> Void)?
+        ) {
+            let isolatedDir = fileURL.deletingLastPathComponent()
+            if let cached = Self.cachedOfflineRuleList {
+                webView.configuration.userContentController.removeAllContentRuleLists()
+                webView.configuration.userContentController.add(cached)
+                webView.loadFileURL(fileURL, allowingReadAccessTo: isolatedDir)
+                return
+            }
+            pendingLoadTask = Task { @MainActor [weak self, weak webView] in
+                let ruleList = await Self.compileOfflineRuleList()
+                guard !Task.isCancelled,
+                      let self,
+                      let webView,
+                      self.allowedFileURL == fileURL else { return }
+                guard let ruleList else {
+                    // Fail closed: never execute cached tutorial HTML/JS without egress rules.
+                    self.hasTriggeredInitialLoad = false
+                    onSecurityPolicyFailed?(
+                        "Could not initialize the offline security sandbox for this tutorial. Tap Retry to try again."
+                    )
+                    return
+                }
+                Self.cachedOfflineRuleList = ruleList
+                webView.configuration.userContentController.removeAllContentRuleLists()
+                webView.configuration.userContentController.add(ruleList)
+                webView.loadFileURL(fileURL, allowingReadAccessTo: isolatedDir)
+            }
+        }
+
+        private static func compileOfflineRuleList() async -> WKContentRuleList? {
+            guard let store = WKContentRuleListStore.default() else { return nil }
+            return await withCheckedContinuation { continuation in
+                store.compileContentRuleList(
+                    forIdentifier: ParallaxStoryWebPolicy.offlineContentRuleListIdentifier,
+                    encodedContentRuleList: ParallaxStoryWebPolicy.offlineContentRuleListJSON
+                ) { ruleList, _ in
+                    continuation.resume(returning: ruleList)
+                }
+            }
+        }
+
+        func teardown(webView: WKWebView) {
+            pendingLoadTask?.cancel()
+            pendingLoadTask = nil
+            webView.stopLoading()
+            webView.navigationDelegate = nil
+            webView.configuration.userContentController.removeAllContentRuleLists()
         }
 
         func webView(
@@ -2072,12 +2162,14 @@ private struct TutorialInteractiveWebView: UIViewRepresentable {
                 decisionHandler(.cancel)
                 return
             }
-            if target.isFileURL,
-               target.standardizedFileURL.path == allowedFileURL.standardizedFileURL.path {
-                decisionHandler(.allow)
+            let allowedRoot = allowedFileURL.deletingLastPathComponent()
+            guard ParallaxStoryWebPolicy.isAllowedFileNavigation(url: target, bundleRoot: allowedRoot),
+                  target.standardizedFileURL.resolvingSymlinksInPath().path
+                    == allowedFileURL.standardizedFileURL.resolvingSymlinksInPath().path else {
+                decisionHandler(.cancel)
                 return
             }
-            decisionHandler(.cancel)
+            decisionHandler(.allow)
         }
     }
 }

@@ -31,10 +31,19 @@ import { generateParallaxStoryForReport } from "./parallax-studio";
 import type { generateWhitePaperVariantForReport } from "./whitepaper";
 import { emitUserSyncEvent, subscribeToUserSyncEvents, type UserSyncEvent } from "./sync-events";
 import { withRetry } from "../utils/resilience";
-import { cleanJsonString, safeSeg } from "../utils/server-utils";
+import {
+  CLOUD_RUN_HTTP1_MAX_REQUEST_BYTES,
+  LARGE_JSON_BODY_LIMIT_BYTES,
+  base64EncodedLength,
+  cleanJsonString,
+  safeSeg,
+} from "../utils/server-utils";
 
 export const MAX_USER_SOURCE_BYTES = 18 * 1024 * 1024;
-export const MAX_AUDIO_SOURCE_BYTES = 24 * 1024 * 1024;
+// 22 MiB raw audio encodes to ~29.33 MiB base64 (30,758,232 chars), fitting inside both
+// MAX_INGEST_SOURCE_BASE64_CHARS, the 30 MiB large JSON parser, and Cloud Run's 32 MiB HTTP/1.1 ceiling.
+export const MAX_AUDIO_SOURCE_BYTES = 22 * 1024 * 1024;
+export const MAX_INGEST_SOURCE_BASE64_CHARS = base64EncodedLength(MAX_AUDIO_SOURCE_BYTES) + 128;
 export const MAX_SOURCES_PER_REPORT = 25;
 
 // Hardened OOXML ZIP parser security bounds
@@ -5028,6 +5037,25 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         assert.equal(studyDeckLaunchCalls[0].reportId, autoDeck.report.id);
         assert.equal(studyDeckLaunchCalls[0].subject, "chemistry");
         assert.equal(studyDeckLaunchCalls[0].visualThemeId, "academic_clean");
+
+        // FUNC-1: Verify MAX_AUDIO_SOURCE_BYTES base64 size aligns with schema & largeJsonParser within Cloud Run 32 MiB ceiling
+        const maxAudioB64Chars = base64EncodedLength(MAX_AUDIO_SOURCE_BYTES);
+        assert.ok(
+          maxAudioB64Chars <= MAX_INGEST_SOURCE_BASE64_CHARS,
+          "MAX_AUDIO_SOURCE_BYTES base64 payload must fit inside MAX_INGEST_SOURCE_BASE64_CHARS",
+        );
+        assert.ok(
+          MAX_INGEST_SOURCE_BASE64_CHARS + 200_000 <= LARGE_JSON_BODY_LIMIT_BYTES,
+          "MAX_INGEST_SOURCE_BASE64_CHARS plus JSON wrapper/text headroom must fit inside LARGE_JSON_BODY_LIMIT_BYTES",
+        );
+        assert.ok(
+          LARGE_JSON_BODY_LIMIT_BYTES < CLOUD_RUN_HTTP1_MAX_REQUEST_BYTES,
+          "LARGE_JSON_BODY_LIMIT_BYTES must stay strictly under Cloud Run's 32 MiB HTTP/1.1 limit",
+        );
+        assert.ok(
+          base64EncodedLength(MAX_USER_SOURCE_BYTES) <= MAX_INGEST_SOURCE_BASE64_CHARS,
+          "MAX_USER_SOURCE_BYTES base64 payload must fit inside MAX_INGEST_SOURCE_BASE64_CHARS",
+        );
       }
     } finally {
       unsub();

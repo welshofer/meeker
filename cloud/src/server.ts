@@ -15,9 +15,11 @@ import {
   routeReminderListWithDecisions,
 } from "./services/decisions";
 import {
+  LARGE_JSON_BODY_LIMIT,
   MAX_AUDIO_BASE64_CHARS,
   MAX_QUERY_CHARS,
   MAX_TRANSCRIPT_CHARS,
+  STANDARD_JSON_BODY_LIMIT,
   type ResearchDepth,
   SlidingWindowRateLimiter,
   applyReportHtmlSecurityHeaders,
@@ -37,6 +39,7 @@ import {
   hydrateReportAssetsBounded,
   isAllowedPatchOnAction,
   isAutoExecutable,
+  isLargeJsonPath,
   isOriginAllowed,
   isTerminalActionStatus,
   isValidIanaTimeZone,
@@ -163,6 +166,8 @@ import {
   renderParallaxStoryHTML,
 } from "./services/parallax-studio";
 import {
+  TutorialProgressValidationError,
+  TutorialWorksheetError,
   briefTutorialReportIdForItem,
   cleanLearnerName,
   coachTutorialProblem,
@@ -178,10 +183,13 @@ import {
   getTutorialVariant,
   regenerateTutorialDiagram,
   renderStoredTutorialHtml,
+  resolveTutorialProgressQuery,
   retypesetTutorialVariant,
   updateTutorialProblemProgress,
 } from "./services/tutorial-studio";
 import {
+  MAX_AUDIO_SOURCE_BYTES,
+  MAX_INGEST_SOURCE_BASE64_CHARS,
   SourceIngestionError,
   attachUserSourceToReport,
   deleteUserSourceFromReport,
@@ -189,11 +197,14 @@ import {
 } from "./services/source-ingestion";
 import {
   collectDueStudyDecksSummary,
+  findCachedStudyDeckVariant,
   generateStudyDeckForReport,
   getStudyDeckVariant,
+  isStudyDeckJobInFlight,
   loadStudyDeckCards,
   recordStudyCardReview,
   renderStoredStudyDeckHtml,
+  restoreCompletedStudyDeckStatus,
 } from "./services/study-deck-studio";
 import { importCourseSyllabus } from "./services/syllabus-importer";
 import { listVisualThemeSummaries, normalizeVisualThemeId } from "./services/visual-themes";
@@ -275,11 +286,10 @@ app.use(cors({
     }
   },
 }));
-const largeJsonParser = express.json({ limit: "26mb" });
-const standardJsonParser = express.json({ limit: "2mb" });
-const LARGE_JSON_PATH_RE = /^\/api\/(?:sources\/ingest|research\/reports\/[^/]+\/sources|courses\/import-syllabus|transcribe-audio|meetings\/[^/]+\/chunk)$/;
+const largeJsonParser = express.json({ limit: LARGE_JSON_BODY_LIMIT });
+const standardJsonParser = express.json({ limit: STANDARD_JSON_BODY_LIMIT });
 app.use((req, res, next) => {
-  if (LARGE_JSON_PATH_RE.test(req.path)) {
+  if (isLargeJsonPath(req.path)) {
     largeJsonParser(req, res, next);
   } else {
     standardJsonParser(req, res, next);
@@ -600,6 +610,9 @@ app.get("/r/:token", shareReaderRateLimit, asyncHandler(async (req, res) => {
       includeAudio: shareLink.includeAudio,
       includeVideo: shareLink.includeVideo,
       includeParallaxStory: shareLink.includeParallaxStory,
+      includeTutorial: shareLink.includeTutorial,
+      includeStudyDeck: shareLink.includeStudyDeck,
+      allowStudentSync: shareLink.allowStudentSync,
       brandKit: prefs?.brandKit,
       assetVersions: report.assets.map(a => `${a.id}:${a.createdAt || ""}`),
     });
@@ -901,48 +914,29 @@ app.post("/r/:token/tutorial/checkin", shareReaderRateLimit, asyncHandler(async 
       res.status(403).json({ error: "Student check-in sync is not enabled for this link." });
       return;
     }
-    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
-    if (!report || report.status !== "completed") {
-      res.status(404).json({ error: "Shared tutorial is no longer available." });
-      return;
-    }
-    const variants = [...(report.tutorialVariants || [])];
-    const targetVariant = getTutorialVariant(report, data.variantId);
-    if (!targetVariant) {
-      res.status(404).json({ error: "Tutorial variant not found." });
-      return;
-    }
-    const idx = variants.findIndex(v => v.id === targetVariant.id);
-    if (idx < 0) {
-      res.status(404).json({ error: "Tutorial variant not found." });
-      return;
-    }
-    const now = new Date().toISOString();
-    const nextProgress = { ...(targetVariant.problemProgress || {}) };
-    const cleanNote = data.note?.trim();
-    if (data.status === "unreviewed" && !cleanNote) {
-      delete nextProgress[data.problemId];
-    } else {
-      nextProgress[data.problemId] = {
-        status: data.status,
-        ...(cleanNote ? { note: cleanNote } : {}),
-        updatedAt: now,
-      };
-    }
-    variants[idx] = { ...targetVariant, problemProgress: nextProgress };
-    const updated = await store.upsertWhitePaperReport({
-      ...report,
-      tutorialVariants: variants,
-      updatedAt: now,
+    const out = await updateTutorialProblemProgress({
+      store,
+      userId: shareLink.userId,
+      reportId: shareLink.reportId,
+      variantId: data.variantId,
+      problemId: data.problemId,
+      status: data.status,
+      note: data.note,
+      requireKnownProblemId: true,
+      requireCompletedReport: true,
     });
-    emitUserSyncEvent(shareLink.userId, { type: "report_update", report: updated });
     res.setHeader("Cache-Control", "private, no-store");
     res.status(200).json({
       ok: true,
-      problemId: data.problemId,
-      entry: nextProgress[data.problemId] || { status: "unreviewed", updatedAt: now },
+      variantId: out.variant.id,
+      problemId: out.problemId,
+      entry: out.entry,
     });
   } catch (err: any) {
+    if (err instanceof TutorialProgressValidationError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
     console.warn("[share-reader] Student check-in failed:", err?.message || err);
     res.status(500).json({ error: "Could not save check-in." });
   }
@@ -954,26 +948,38 @@ app.get("/r/:token/tutorial/progress", shareReaderRateLimit, asyncHandler(async 
     res.status(404).json({ error: "Shared tutorial not found." });
     return;
   }
+  if (req.query.variantId !== undefined && typeof req.query.variantId !== "string") {
+    res.status(400).json({ error: "Invalid variantId." });
+    return;
+  }
   try {
     const shareLink = await store.getReportShareLink(token);
     if (!shareLink || shareLink.includeTutorial === false || shareLink.allowStudentSync !== true) {
       res.status(404).json({ error: "Progress sync is not enabled for this link." });
       return;
     }
-    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
-    const variant = report ? getTutorialVariant(report) : null;
-    if (!variant) {
-      res.status(404).json({ error: "Tutorial not found." });
-      return;
-    }
+    const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+      ? req.query.variantId.trim()
+      : undefined;
+    const resolved = await resolveTutorialProgressQuery({
+      store,
+      userId: shareLink.userId,
+      reportId: shareLink.reportId,
+      variantId,
+      requireCompletedReport: true,
+    });
     res.setHeader("Cache-Control", "private, no-store");
     res.json({
       ok: true,
-      variantId: variant.id,
+      variantId: resolved.variantId,
       allowStudentSync: true,
-      progress: variant.problemProgress || {},
+      progress: resolved.progress,
     });
   } catch (err: any) {
+    if (err instanceof TutorialProgressValidationError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
     res.status(500).json({ error: "Could not load progress." });
   }
 }));
@@ -1126,6 +1132,11 @@ app.get("/r/:token/tutorial-worksheet.pdf", shareReaderRateLimit, asyncHandler(a
       res.status(404).end();
       return;
     }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    if (!report || report.status !== "completed") {
+      res.status(404).end();
+      return;
+    }
     const ensured = await ensureTutorialWorksheetPdf({
       store,
       userId: shareLink.userId,
@@ -1147,6 +1158,14 @@ app.get("/r/:token/tutorial-worksheet.pdf", shareReaderRateLimit, asyncHandler(a
       },
     });
   } catch (err: any) {
+    if (err instanceof TutorialWorksheetError && err.statusCode === 404) {
+      res.status(404).end();
+      return;
+    }
+    if (err instanceof TutorialWorksheetError && err.statusCode === 503) {
+      res.status(503).end();
+      return;
+    }
     console.warn("[share-reader] Tutorial worksheet PDF stream failed:", err?.message || err);
     res.status(500).end();
   }
@@ -1192,7 +1211,7 @@ app.get("/r/:token/story/layer/:assetId", shareReaderRateLimit, asyncHandler(asy
     const isJpeg = assetId.endsWith("-scene");
     await streamAssetDescriptor(req, res, descriptor, {
       defaultMimeType: isJpeg ? "image/jpeg" : "image/png",
-      cacheControl: "public, max-age=3600",
+      cacheControl: "private, no-store",
       disposition: "inline",
       extraHeaders: {
         "X-Content-Type-Options": "nosniff",
@@ -3293,20 +3312,35 @@ api.get("/research/reports/:reportId/tutorial/thumb/:assetId", asyncHandler(asyn
   });
 }));
 
+const MAX_TUTORIAL_DRIVE_PDF_BYTES = MAX_AUDIO_SOURCE_BYTES;
+
 const ExportTutorialDriveSchema = z.object({
   variantId: z.string().max(64).optional(),
   documentKind: z.enum(["tutor", "worksheet"]).optional(),
-  annotatedPdfBase64: z.string().max(35_000_000).optional(),
+  annotatedPdfBase64: z.string().max(MAX_INGEST_SOURCE_BASE64_CHARS).optional(),
   accessToken: z.string().min(10).optional(),
 });
 
-api.get("/research/reports/:reportId/tutorial/worksheet/pdf", asyncHandler(async (req, res) => {
+function isTruthyRefreshQuery(raw: unknown): boolean {
+  if (Array.isArray(raw)) return raw.some(isTruthyRefreshQuery);
+  return raw === "1" || raw === "true";
+}
+
+const worksheetRefreshRateLimit: express.RequestHandler = (req, res, next) => {
+  if (isTruthyRefreshQuery(req.query.refresh)) {
+    aiRateLimit(req, res, next);
+    return;
+  }
+  next();
+};
+
+api.get("/research/reports/:reportId/tutorial/worksheet/pdf", worksheetRefreshRateLimit, asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const reportId = safeSeg(req.params.reportId, "wp");
   const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
     ? req.query.variantId.trim()
     : undefined;
-  const forceRegenerate = req.query.refresh === "1" || req.query.refresh === "true";
+  const forceRegenerate = isTruthyRefreshQuery(req.query.refresh);
   try {
     const ensured = await ensureTutorialWorksheetPdf({
       store,
@@ -3329,7 +3363,13 @@ api.get("/research/reports/:reportId/tutorial/worksheet/pdf", asyncHandler(async
     });
   } catch (error: any) {
     const msg = String(error?.message || "Could not compile Student Worksheet PDF");
-    const status = /not found|not been generated/i.test(msg) ? 404 : /not available|unavailable/i.test(msg) ? 503 : 500;
+    const status = error instanceof TutorialWorksheetError
+      ? error.statusCode
+      : /not found|not been generated/i.test(msg)
+        ? 404
+        : /unavailable/i.test(msg)
+          ? 503
+          : 500;
     res.status(status).json({ error: msg });
   }
 }));
@@ -3379,6 +3419,10 @@ api.patch("/research/reports/:reportId/tutorial/progress", asyncHandler(async (r
       problemProgress: out.problemProgress,
     });
   } catch (error: any) {
+    if (error instanceof TutorialProgressValidationError) {
+      res.status(error.statusCode).json({ error: error.message });
+      return;
+    }
     const msg = String(error?.message || "Could not update problem progress");
     const status = /not found|not been generated/i.test(msg) ? 404 : 500;
     res.status(status).json({ error: msg });
@@ -3670,8 +3714,8 @@ api.post("/research/reports/:reportId/tutorial/drive", aiRateLimit, asyncHandler
   if (data.annotatedPdfBase64) {
     const cleanB64 = data.annotatedPdfBase64.replace(/^data:[^;]+;base64,/, "").trim();
     const buf = Buffer.from(cleanB64, "base64");
-    if (buf.byteLength > 25 * 1024 * 1024) {
-      res.status(413).json({ error: "Annotated PDF exceeds the 25 MB Drive upload limit." });
+    if (buf.byteLength > MAX_TUTORIAL_DRIVE_PDF_BYTES) {
+      res.status(413).json({ error: `Annotated PDF exceeds the ${Math.round(MAX_TUTORIAL_DRIVE_PDF_BYTES / (1024 * 1024))} MB Drive upload limit.` });
       return;
     }
     if (buf.byteLength < 100 || buf.subarray(0, 5).toString("ascii") !== "%PDF-") {
@@ -3724,6 +3768,47 @@ api.post("/research/reports/:reportId/study-deck", aiRateLimit, asyncHandler(asy
       return;
     }
     const force = Boolean(data.force ?? data.forceRegenerate);
+    const requestedThemeId = data.visualThemeId || data.visualTheme;
+
+    if (isStudyDeckJobInFlight(userId, reportId)) {
+      res.status(202).json({
+        ok: true,
+        report: existing,
+        status: existing.studyDeckStatus || "queued",
+      });
+      return;
+    }
+
+    if (!force) {
+      const cachedVariant = await findCachedStudyDeckVariant({
+        store,
+        userId,
+        report: existing,
+        subject: data.subject,
+        cardCount: data.cardCount,
+        visualThemeId: requestedThemeId,
+        instructions: data.instructions,
+        protocolStandard: data.protocolStandard,
+        force: false,
+      });
+      if (cachedVariant) {
+        const restoredReport = (await restoreCompletedStudyDeckStatus({
+          store,
+          userId,
+          reportId,
+          variant: cachedVariant,
+        })) || existing;
+        res.status(200).json({
+          ok: true,
+          report: restoredReport,
+          variant: cachedVariant,
+          status: "completed",
+          cached: true,
+        });
+        return;
+      }
+    }
+
     const now = new Date().toISOString();
     const queuedReport = await store.upsertWhitePaperReport({
       ...existing,
@@ -3741,7 +3826,7 @@ api.post("/research/reports/:reportId/study-deck", aiRateLimit, asyncHandler(asy
       reportId,
       subject: data.subject,
       cardCount: data.cardCount,
-      visualThemeId: data.visualThemeId || data.visualTheme,
+      visualThemeId: requestedThemeId,
       instructions: data.instructions,
       protocolStandard: data.protocolStandard,
       force,
@@ -3855,7 +3940,7 @@ const ImportSyllabusSchema = z.object({
   url: z.string().max(2_048).optional(),
   fileName: z.string().max(260).optional(),
   mimeType: z.string().max(120).optional(),
-  dataBase64: z.string().max(26_000_000).optional(),
+  dataBase64: z.string().max(MAX_INGEST_SOURCE_BASE64_CHARS).optional(),
   text: z.string().max(120_000).optional(),
   title: z.string().max(300).optional(),
   courseNameOverride: z.string().max(120).optional(),
@@ -3902,7 +3987,7 @@ const IngestSourceSchema = z.object({
   url: z.string().max(2_048).optional(),
   fileName: z.string().max(260).optional(),
   mimeType: z.string().max(120).optional(),
-  dataBase64: z.string().max(26_000_000).optional(),
+  dataBase64: z.string().max(MAX_INGEST_SOURCE_BASE64_CHARS).optional(),
   text: z.string().max(120_000).optional(),
   title: z.string().max(300).optional(),
   instructions: z.string().max(1_500).optional(),

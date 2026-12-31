@@ -2,6 +2,7 @@ import MeekerCore
 import QuickLook
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct CaptureView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -15,11 +16,12 @@ struct CaptureView: View {
     @State private var showingLiveCompanion = false
     @State private var liveCompanionAutoCamera = false
     @State private var showingMeetingMode = false
-    private enum CaptureTool { case live, meeting, options, compose, scanTutorial, source(ImportSourceSheet.Start) }
+    private enum CaptureTool { case live, meeting, options, compose, scanTutorial, attachFiles, source(ImportSourceSheet.Start) }
     @State private var nextTool: CaptureTool?
     @State private var lastInsertion: CaptureTemplate.Insertion?
     @State private var sourceStart = ImportSourceSheet.Start.link
     @State private var importing = false
+    @State private var showingAttachmentPicker = false
     @State private var showingQuickTutorialScan = false
     @State private var importedProject: ActionItem?
     @State private var editingTranscript = false
@@ -34,14 +36,43 @@ struct CaptureView: View {
     @State private var selection: Set<String> = []
     @State private var lastDismissed: ActionItem?
     @State private var approving = false
-    @State private var isDropTargeted = false
+    @State private var isPaneDropTargeted = false
+    @State private var isComposerDropTargeted = false
+    @State private var isFieldDropTargeted = false
+    @State private var isFileDropTargeted = false
     @FocusState private var editorFocused: Bool
 
     private var recording: Bool { model.speech.isRecording }
-    private var processing: Bool { model.busyTranscribingAudio || model.isFinalizingRecording || model.busyProof || model.busyPlan || model.busySummary }
+    private var processing: Bool {
+        model.busyTranscribingAudio
+            || model.isFinalizingRecording
+            || model.busyProof
+            || model.busyPlan
+            || model.busySummary
+            || model.busyIngestingCaptureAttachments
+    }
     private var busy: Bool { requestingMic || recording || processing || approving }
     private var hasText: Bool { !model.transcript.isEmpty || !model.activeSessionItems.isEmpty }
     private var draft: String { model.captureDraft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var hasStagedAttachments: Bool { !model.stagedCaptureAttachments.isEmpty }
+    private var canSendComposer: Bool { !draft.isEmpty || hasStagedAttachments }
+    private var isDropTargeted: Bool { isPaneDropTargeted || isComposerDropTargeted || isFieldDropTargeted }
+    private var stagedAttachmentPlan: CaptureAttachmentPlan { CaptureAttachmentIntent.parse(model.captureDraft) }
+    private var composerPlaceholder: String {
+        let attachments = model.stagedCaptureAttachments
+        guard !attachments.isEmpty else {
+            return model.captureComposerMode.placeholder
+        }
+        let allPDF = attachments.allSatisfy { $0.kind == .pdf }
+        if attachments.count == 1 {
+            return allPDF
+                ? "Ask Meeker what to create from this PDF…"
+                : "Ask Meeker what to create from this file…"
+        }
+        return allPDF
+            ? "Ask Meeker what to create from these \(attachments.count) PDFs…"
+            : "Ask Meeker what to create from these \(attachments.count) files…"
+    }
     private var exchanges: [CaptureExchange] {
         let answeredKeys = Set(model.captureAnswers.keys)
             .union(model.captureMathCards.keys)
@@ -86,22 +117,63 @@ struct CaptureView: View {
             .background(MeekerTheme.canvas.ignoresSafeArea())
             .overlay {
                 if isDropTargeted {
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .strokeBorder(MeekerTheme.amber, style: StrokeStyle(lineWidth: 2.5, dash: [8, 6]))
-                        .padding(8)
-                        .allowsHitTesting(false)
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .fill(MeekerTheme.amber.opacity(0.08))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                    .strokeBorder(MeekerTheme.amber, style: StrokeStyle(lineWidth: 2.5, dash: [8, 6]))
+                            )
+                            .padding(8)
+                        HStack(spacing: 10) {
+                            Image(systemName: isFileDropTargeted ? "doc.badge.plus" : "text.badge.plus")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(MeekerTheme.amber)
+                            Text(isFileDropTargeted ? "Drop PDFs or files to attach" : "Drop text into message")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 12)
+                        .background(.regularMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(MeekerTheme.amber.opacity(0.45), lineWidth: 1))
+                        .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
                 }
             }
-            .dropDestination(for: String.self) { items, _ in
-                guard let merged = AppleDropPayload.merge(existingDraft: model.captureDraft, droppedStrings: items) else {
-                    return false
+            .onDrop(
+                of: CaptureDropSupport.acceptedUTTypes,
+                delegate: makeDropDelegate(targeted: $isPaneDropTargeted, acceptText: true)
+            )
+            .background {
+                Group {
+                    if !editorFocused && !busy && !showingTools && !editingTranscript && !showingOptions
+                        && !importing && !showingAttachmentPicker && !model.showSettings && model.selectedTab == .capture {
+                        Button("Paste into Capture") {
+                            pasteFromClipboard(allowPlainText: true)
+                        }
+                        .keyboardShortcut("v", modifiers: .command)
+                    }
+                    if !busy && !showingTools && !editingTranscript && !showingOptions
+                        && !importing && !showingAttachmentPicker && !model.showSettings && model.selectedTab == .capture {
+                        Button("Paste file or image") {
+                            pasteFromClipboard(allowPlainText: false)
+                        }
+                        .keyboardShortcut("v", modifiers: [.command, .option])
+                    }
                 }
-                model.captureDraft = merged
-                editorFocused = true
-                MeekerHaptics.lightTap()
-                return true
-            } isTargeted: { targeted in
-                isDropTargeted = targeted
+                .frame(width: 0, height: 0)
+                .opacity(0.001)
+                .accessibilityHidden(true)
+            }
+            .fileImporter(
+                isPresented: $showingAttachmentPicker,
+                allowedContentTypes: CaptureDropSupport.pickerUTTypes,
+                allowsMultipleSelection: true
+            ) { result in
+                handlePickedAttachmentFiles(result)
             }
             .toolbar(.hidden, for: .navigationBar)
             .sheet(item: $editingItem) { item in
@@ -381,12 +453,143 @@ struct CaptureView: View {
                 }
             }
             if !recording {
-                composerModeBar
+                if hasStagedAttachments {
+                    stagedAttachmentsBar
+                } else {
+                    composerModeBar
+                }
             }
             composer.disabled(recording || requestingMic)
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 14)
+        .onDrop(
+            of: CaptureDropSupport.acceptedUTTypes,
+            delegate: makeDropDelegate(targeted: $isComposerDropTargeted, acceptText: true)
+        )
+    }
+
+    private var stagedAttachmentsBar: some View {
+        let plan = stagedAttachmentPlan
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Image(systemName: plan.artifact?.iconName ?? "folder.badge.plus")
+                        .font(.caption.weight(.semibold))
+                    Text(plan.composerBadgeLabel)
+                        .font(.caption.weight(.semibold))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .foregroundStyle(plan.artifact != nil ? MeekerTheme.amber : .secondary)
+                .background(
+                    plan.artifact != nil ? MeekerTheme.amber.opacity(0.15) : MeekerTheme.field.opacity(0.75),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().stroke(
+                        plan.artifact != nil ? MeekerTheme.amber.opacity(0.45) : Color.primary.opacity(0.1),
+                        lineWidth: 1
+                    )
+                )
+                .accessibilityIdentifier("capture.attachments.planBadge")
+
+                Spacer(minLength: 4)
+
+                if model.stagedCaptureAttachments.count < CaptureStagedAttachment.maxAttachments {
+                    Button {
+                        editorFocused = false
+                        showingAttachmentPicker = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "plus")
+                                .font(.caption2.weight(.bold))
+                            Text("Add file")
+                                .font(.caption.weight(.medium))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .foregroundStyle(.secondary)
+                        .background(MeekerTheme.field.opacity(0.65), in: Capsule())
+                        .higTouchTarget()
+                    }
+                    .buttonStyle(.plain)
+                    .hoverEffect(.highlight)
+                    .disabled(busy)
+                    .accessibilityLabel("Add another file")
+                    .accessibilityIdentifier("capture.attachments.add")
+                }
+
+                Button {
+                    model.clearStagedCaptureAttachments()
+                } label: {
+                    Text("Clear")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .foregroundStyle(.secondary)
+                        .higTouchTarget()
+                }
+                .buttonStyle(.plain)
+                .hoverEffect(.highlight)
+                .disabled(busy)
+                .accessibilityLabel("Clear attached files")
+                .accessibilityIdentifier("capture.attachments.clear")
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(model.stagedCaptureAttachments) { attachment in
+                        let badge = PeerArtifactPalette.userSourceBadge(for: attachment.kind)
+                        HStack(spacing: 8) {
+                            Image(systemName: attachment.kind.iconName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(badge.color)
+                                .frame(width: 26, height: 26)
+                                .background(badge.color.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .accessibilityHidden(true)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(attachment.fileName)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text("\(badge.label) · \(attachment.formattedByteSize)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: 185, alignment: .leading)
+
+                            Button {
+                                model.removeStagedCaptureAttachment(id: attachment.id)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .hoverEffect(.highlight)
+                            .disabled(busy)
+                            .accessibilityLabel("Remove \(attachment.fileName)")
+                        }
+                        .padding(.leading, 8)
+                        .padding(.trailing, 6)
+                        .padding(.vertical, 6)
+                        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(badge.color.opacity(0.32), lineWidth: 1)
+                        )
+                        .accessibilityIdentifier("capture.attachment.\(attachment.fileName)")
+                    }
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("capture.attachments.bar")
     }
 
     private var composerModeBar: some View {
@@ -469,10 +672,14 @@ struct CaptureView: View {
                 }
                 .accessibilityLabel("Add to conversation")
                 Divider().frame(height: 18).padding(.bottom, 15).padding(.trailing, 7)
-                TextField(model.captureComposerMode.placeholder, text: $model.captureDraft, axis: .vertical)
+                TextField(composerPlaceholder, text: $model.captureDraft, axis: .vertical)
                     .lineLimit(1...5).focused($editorFocused).padding(.vertical, 13)
                     .accessibilityIdentifier("capture.composer")
                     .meekerPaste()
+                    .onDrop(
+                        of: CaptureDropSupport.fileOnlyUTTypes,
+                        delegate: makeDropDelegate(targeted: $isFieldDropTargeted, acceptText: false)
+                    )
                 Button(action: record) {
                     Image(systemName: "mic.fill").font(.title3)
                         .frame(width: 44, height: 48).contentShape(Rectangle())
@@ -484,7 +691,7 @@ struct CaptureView: View {
             .modifier(ComposerSurface(isFocused: editorFocused))
             Button {
                 editorFocused = false
-                if draft.isEmpty {
+                if !canSendComposer {
                     showingLiveCompanion = true
                 } else {
                     let text = draft
@@ -492,14 +699,18 @@ struct CaptureView: View {
                     Task { await model.submitCaptureMessage(text) }
                 }
             } label: {
-                Image(systemName: draft.isEmpty ? "waveform" : "arrow.up")
+                Image(systemName: canSendComposer ? "arrow.up" : "waveform")
                     .font(.title3.weight(.semibold))
                     .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                     .frame(width: 48, height: 48)
                     .modifier(CaptureActionSurface())
             }
             .disabled(busy)
-            .accessibilityLabel(draft.isEmpty ? "Talk live" : "Send message")
+            .accessibilityLabel(
+                hasStagedAttachments
+                    ? "Create project from attachments"
+                    : (draft.isEmpty ? "Talk live" : "Send message")
+            )
             .accessibilityIdentifier("capture.send")
         }
         .modifier(ComposerControls())
@@ -788,10 +999,86 @@ struct CaptureView: View {
         case .options: showingOptions = true
         case .compose: editorFocused = true
         case .scanTutorial: showingQuickTutorialScan = true
+        case .attachFiles: showingAttachmentPicker = true
         case .source(let start):
             sourceStart = start
             importing = true
         case nil: break
+        }
+    }
+
+    private func makeDropDelegate(targeted: Binding<Bool>, acceptText: Bool) -> CaptureDropDelegate {
+        CaptureDropDelegate(
+            isTargeted: targeted,
+            isFileDrop: $isFileDropTargeted,
+            acceptText: acceptText,
+            onAttachments: { attachments, errors in
+                let added = model.stageCaptureAttachments(attachments, errors: errors)
+                if added > 0 {
+                    editorFocused = true
+                }
+            },
+            onText: { droppedStrings in
+                guard let merged = AppleDropPayload.merge(existingDraft: model.captureDraft, droppedStrings: droppedStrings) else {
+                    return
+                }
+                model.captureDraft = merged
+                editorFocused = true
+                MeekerHaptics.lightTap()
+            }
+        )
+    }
+
+    private func pasteFromClipboard(allowPlainText: Bool) {
+        let handled = CaptureDropSupport.pasteFromClipboard(
+            allowPlainText: allowPlainText,
+            onAttachments: { attachments, errors in
+                let added = model.stageCaptureAttachments(attachments, errors: errors)
+                if added > 0 {
+                    editorFocused = true
+                }
+            },
+            onText: { droppedStrings in
+                guard let merged = AppleDropPayload.merge(existingDraft: model.captureDraft, droppedStrings: droppedStrings) else {
+                    return
+                }
+                model.captureDraft = merged
+                editorFocused = true
+                MeekerHaptics.lightTap()
+            }
+        )
+        if !handled && !allowPlainText {
+            model.showToast("No PDF, file, or image found on clipboard.")
+        }
+    }
+
+    private func handlePickedAttachmentFiles(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            MeekerHaptics.warning()
+            model.showToast("Could not open file: \(error.localizedDescription)")
+        case .success(let urls):
+            guard !urls.isEmpty else { return }
+            let limitedURLs = Array(urls.prefix(CaptureStagedAttachment.maxAttachments + 2))
+            Task {
+                let outcome: (attachments: [CaptureStagedAttachment], errors: [String]) = await Task.detached(priority: .userInitiated) {
+                    var loaded: [CaptureStagedAttachment] = []
+                    var errors: [String] = []
+                    for url in limitedURLs {
+                        do {
+                            let attachment = try CaptureStagedAttachmentLoader.load(from: url)
+                            loaded.append(attachment)
+                        } catch {
+                            errors.append(error.localizedDescription)
+                        }
+                    }
+                    return (loaded, errors)
+                }.value
+                let added = model.stageCaptureAttachments(outcome.attachments, errors: outcome.errors)
+                if added > 0 {
+                    editorFocused = true
+                }
+            }
         }
     }
 
@@ -841,6 +1128,27 @@ struct CaptureView: View {
                     }
                     .disabled(busy)
                     .accessibilityIdentifier("capture.tool.scanTutorial")
+                    Button {
+                        choose(.attachFiles)
+                    } label: {
+                        Label("Attach PDF or file to message", systemImage: "doc.badge.plus")
+                    }
+                    .disabled(busy)
+                    .accessibilityIdentifier("capture.tool.attachFiles")
+                    PasteButton(supportedContentTypes: CaptureDropSupport.fileOnlyUTTypes) { providers in
+                        showingTools = false
+                        _ = CaptureDropSupport.handleDrop(
+                            providers: providers,
+                            acceptText: false,
+                            onAttachments: { attachments, errors in
+                                let added = model.stageCaptureAttachments(attachments, errors: errors)
+                                if added > 0 { editorFocused = true }
+                            },
+                            onText: { _ in }
+                        )
+                    }
+                    .disabled(busy)
+                    .accessibilityIdentifier("capture.tool.pasteFile")
                     Button {
                         choose(.source(.link))
                     } label: { Label("Attach a source", systemImage: "paperclip") }
@@ -1516,5 +1824,419 @@ private struct ScheduleProposal: View {
     private func save(_ value: ActionItem) {
         saving = true
         Task { await model.approveAction(value); dismiss() }
+    }
+}
+
+// MARK: - Capture Chat Drag-and-Drop (PDFs, Source Files & Plain Text)
+
+enum CaptureDropSupport {
+    private static let extraFileExtensions = ["pptx", "docx", "md", "m4a", "aac", "ogg", "flac", "webm"]
+
+    static let fileOnlyUTTypes: [UTType] = {
+        var types: [UTType] = [
+            .fileURL, .pdf, .image, .png, .jpeg, .heic, .webP, .audio, .mpeg4Audio, .mp3, .wav,
+        ]
+        func appendUnique(_ type: UTType?) {
+            guard let type, !types.contains(type) else { return }
+            types.append(type)
+        }
+        appendUnique(UTType("org.openxmlformats.presentationml.presentation"))
+        appendUnique(UTType("org.openxmlformats.wordprocessingml.document"))
+        for ext in extraFileExtensions {
+            appendUnique(UTType(filenameExtension: ext))
+        }
+        return types
+    }()
+
+    static let acceptedUTTypes: [UTType] = {
+        var types = fileOnlyUTTypes
+        for textType in [UTType.utf8PlainText, .plainText, .text] where !types.contains(textType) {
+            types.append(textType)
+        }
+        return types
+    }()
+
+    static let pickerUTTypes: [UTType] = {
+        var types: [UTType] = [
+            .pdf, .image, .audio, .mpeg4Audio, .mp3, .wav, .plainText, .utf8PlainText, .text,
+        ]
+        func appendUnique(_ type: UTType?) {
+            guard let type, !types.contains(type) else { return }
+            types.append(type)
+        }
+        appendUnique(UTType("org.openxmlformats.presentationml.presentation"))
+        appendUnique(UTType("org.openxmlformats.wordprocessingml.document"))
+        for ext in extraFileExtensions {
+            appendUnique(UTType(filenameExtension: ext))
+        }
+        return types
+    }()
+
+    private struct TypedFileCandidate: Sendable {
+        let utType: UTType
+        let fallbackExt: String
+    }
+
+    private static let typedFileCandidates: [TypedFileCandidate] = {
+        var list: [TypedFileCandidate] = [
+            TypedFileCandidate(utType: .pdf, fallbackExt: "pdf"),
+        ]
+        if let pptx = UTType("org.openxmlformats.presentationml.presentation") ?? UTType(filenameExtension: "pptx") {
+            list.append(TypedFileCandidate(utType: pptx, fallbackExt: "pptx"))
+        }
+        if let docx = UTType("org.openxmlformats.wordprocessingml.document") ?? UTType(filenameExtension: "docx") {
+            list.append(TypedFileCandidate(utType: docx, fallbackExt: "docx"))
+        }
+        list.append(contentsOf: [
+            TypedFileCandidate(utType: .mpeg4Audio, fallbackExt: "m4a"),
+            TypedFileCandidate(utType: .mp3, fallbackExt: "mp3"),
+            TypedFileCandidate(utType: .wav, fallbackExt: "wav"),
+            TypedFileCandidate(utType: .audio, fallbackExt: "m4a"),
+            TypedFileCandidate(utType: .png, fallbackExt: "png"),
+            TypedFileCandidate(utType: .jpeg, fallbackExt: "jpg"),
+            TypedFileCandidate(utType: .heic, fallbackExt: "heic"),
+            TypedFileCandidate(utType: .webP, fallbackExt: "webp"),
+            TypedFileCandidate(utType: .image, fallbackExt: "jpg"),
+        ])
+        if let md = UTType(filenameExtension: "md") {
+            list.append(TypedFileCandidate(utType: md, fallbackExt: "md"))
+        }
+        list.append(TypedFileCandidate(utType: .utf8PlainText, fallbackExt: "txt"))
+        list.append(TypedFileCandidate(utType: .plainText, fallbackExt: "txt"))
+        return list
+    }()
+
+    private static func isFileProvider(_ provider: NSItemProvider) -> Bool {
+        fileOnlyUTTypes.contains { provider.hasItemConformingToTypeIdentifier($0.identifier) }
+    }
+
+    private static func firstMatchingTypedCandidate(for provider: NSItemProvider) -> TypedFileCandidate? {
+        typedFileCandidates.first { provider.hasItemConformingToTypeIdentifier($0.utType.identifier) }
+    }
+
+    private static func isPlainTextProvider(_ provider: NSItemProvider) -> Bool {
+        provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
+            || provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
+            || provider.hasItemConformingToTypeIdentifier(UTType.text.identifier)
+    }
+
+    private nonisolated static func decodeDroppedFileURL(from item: NSSecureCoding?) -> URL? {
+        if let url = item as? URL {
+            return url
+        }
+        if let nsurl = item as? NSURL {
+            return nsurl as URL
+        }
+        if let data = item as? Data {
+            if let direct = URL(dataRepresentation: data, relativeTo: nil), direct.isFileURL {
+                return direct
+            }
+            if let str = String(data: data, encoding: .utf8)?
+                .replacingOccurrences(of: "\u{0000}", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               let parsed = URL(string: str) {
+                return parsed
+            }
+        }
+        if let str = item as? String {
+            return URL(string: str.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+
+    private nonisolated static func decodeDroppedText(from item: NSSecureCoding?) -> String? {
+        if let str = item as? String { return str }
+        if let nsstr = item as? NSString { return nsstr as String }
+        if let data = item as? Data { return String(data: data, encoding: .utf8) }
+        return nil
+    }
+
+    @MainActor
+    private final class AttachmentBatchCollector {
+        private var remaining: Int
+        private var loaded: [Int: CaptureStagedAttachment] = [:]
+        private var errors: [Int: String] = [:]
+        private var fallbacks: [Int: () -> Void] = [:]
+        private let onComplete: @MainActor ([CaptureStagedAttachment], [String]) -> Void
+
+        init(total: Int, onComplete: @escaping @MainActor ([CaptureStagedAttachment], [String]) -> Void) {
+            self.remaining = total
+            self.onComplete = onComplete
+        }
+
+        func registerFallback(index: Int, action: @escaping () -> Void) {
+            fallbacks[index] = action
+        }
+
+        func recordSuccess(index: Int, attachment: CaptureStagedAttachment) {
+            fallbacks.removeValue(forKey: index)
+            loaded[index] = attachment
+            finishOne()
+        }
+
+        func recordError(index: Int, message: String) {
+            fallbacks.removeValue(forKey: index)
+            errors[index] = message
+            finishOne()
+        }
+
+        func triggerFallbackOrError(index: Int, message: String) {
+            if let fallback = fallbacks.removeValue(forKey: index) {
+                fallback()
+            } else {
+                errors[index] = message
+                finishOne()
+            }
+        }
+
+        private func finishOne() {
+            remaining -= 1
+            guard remaining <= 0 else { return }
+            let orderedAttachments = loaded.keys.sorted().compactMap { loaded[$0] }
+            let orderedErrors = errors.keys.sorted().compactMap { errors[$0] }
+            onComplete(orderedAttachments, orderedErrors)
+        }
+    }
+
+    @MainActor
+    private final class TextBatchCollector {
+        private var remaining: Int
+        private var loaded: [Int: String] = [:]
+        private let onComplete: @MainActor ([String]) -> Void
+
+        init(total: Int, onComplete: @escaping @MainActor ([String]) -> Void) {
+            self.remaining = total
+            self.onComplete = onComplete
+        }
+
+        func record(index: Int, text: String?) {
+            if let text { loaded[index] = text }
+            remaining -= 1
+            guard remaining <= 0 else { return }
+            let ordered = loaded.keys.sorted().compactMap { loaded[$0] }
+            if !ordered.isEmpty {
+                onComplete(ordered)
+            }
+        }
+    }
+
+    @MainActor
+    private static func loadViaFileRepresentation(
+        provider: NSItemProvider,
+        candidate: TypedFileCandidate,
+        index: Int,
+        suggestedName: String?,
+        collector: AttachmentBatchCollector
+    ) {
+        let fallbackExt = candidate.fallbackExt
+        provider.loadFileRepresentation(forTypeIdentifier: candidate.utType.identifier) { tempURL, _ in
+            guard let tempURL else {
+                Task { @MainActor in
+                    let label = suggestedName ?? "dropped file"
+                    collector.recordError(index: index, message: "Could not read “\(label)”.")
+                }
+                return
+            }
+            do {
+                let attachment = try CaptureStagedAttachmentLoader.load(
+                    from: tempURL,
+                    preferredFileName: suggestedName,
+                    fallbackExtension: fallbackExt
+                )
+                Task { @MainActor in
+                    collector.recordSuccess(index: index, attachment: attachment)
+                }
+            } catch {
+                let msg = error.localizedDescription
+                Task { @MainActor in
+                    collector.recordError(index: index, message: msg)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    static func handleDrop(
+        providers: [NSItemProvider],
+        acceptText: Bool,
+        onAttachments: @escaping @MainActor ([CaptureStagedAttachment], [String]) -> Void,
+        onText: @escaping @MainActor ([String]) -> Void
+    ) -> Bool {
+        let fileProviders = Array(
+            providers
+                .filter(isFileProvider)
+                .prefix(CaptureStagedAttachment.maxAttachments + 2)
+        )
+
+        if !fileProviders.isEmpty {
+            let collector = AttachmentBatchCollector(total: fileProviders.count, onComplete: onAttachments)
+            for (index, provider) in fileProviders.enumerated() {
+                let suggestedName = provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanSuggestedName = (suggestedName?.isEmpty == false) ? suggestedName : nil
+                let matchedCandidate = firstMatchingTypedCandidate(for: provider)
+
+                if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                    if let candidate = matchedCandidate {
+                        collector.registerFallback(index: index) {
+                            loadViaFileRepresentation(
+                                provider: provider,
+                                candidate: candidate,
+                                index: index,
+                                suggestedName: cleanSuggestedName,
+                                collector: collector
+                            )
+                        }
+                    }
+                    let fallbackExt = matchedCandidate?.fallbackExt
+                    provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                        if let fileURL = decodeDroppedFileURL(from: item), fileURL.isFileURL {
+                            do {
+                                let attachment = try CaptureStagedAttachmentLoader.load(
+                                    from: fileURL,
+                                    preferredFileName: nil,
+                                    fallbackExtension: fallbackExt
+                                )
+                                Task { @MainActor in
+                                    collector.recordSuccess(index: index, attachment: attachment)
+                                }
+                                return
+                            } catch let validation as CaptureAttachmentValidationError {
+                                let msg = validation.localizedDescription
+                                if case .unreadableFile = validation {
+                                    Task { @MainActor in
+                                        collector.triggerFallbackOrError(index: index, message: msg)
+                                    }
+                                    return
+                                }
+                                Task { @MainActor in
+                                    collector.recordError(index: index, message: msg)
+                                }
+                                return
+                            } catch {
+                                let msg = error.localizedDescription
+                                Task { @MainActor in
+                                    collector.triggerFallbackOrError(index: index, message: msg)
+                                }
+                                return
+                            }
+                        }
+                        Task { @MainActor in
+                            collector.triggerFallbackOrError(index: index, message: "Could not read dropped file.")
+                        }
+                    }
+                } else if let candidate = matchedCandidate {
+                    loadViaFileRepresentation(
+                        provider: provider,
+                        candidate: candidate,
+                        index: index,
+                        suggestedName: cleanSuggestedName,
+                        collector: collector
+                    )
+                } else {
+                    collector.recordError(index: index, message: "Unsupported dropped file.")
+                }
+            }
+            return true
+        }
+
+        guard acceptText else { return false }
+        let textProviders = Array(providers.filter(isPlainTextProvider).prefix(8))
+        guard !textProviders.isEmpty else { return false }
+        let collector = TextBatchCollector(total: textProviders.count, onComplete: onText)
+        for (index, provider) in textProviders.enumerated() {
+            let typeId = provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
+                ? UTType.utf8PlainText.identifier
+                : provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
+                    ? UTType.plainText.identifier
+                    : UTType.text.identifier
+            provider.loadItem(forTypeIdentifier: typeId, options: nil) { item, _ in
+                let text = decodeDroppedText(from: item)
+                Task { @MainActor in
+                    collector.record(index: index, text: text)
+                }
+            }
+        }
+        return true
+    }
+
+    @MainActor
+    @discardableResult
+    static func pasteFromClipboard(
+        allowPlainText: Bool,
+        onAttachments: @escaping @MainActor ([CaptureStagedAttachment], [String]) -> Void,
+        onText: @escaping @MainActor ([String]) -> Void
+    ) -> Bool {
+        let providers = UIPasteboard.general.itemProviders
+        if !providers.isEmpty {
+            let handled = handleDrop(
+                providers: providers,
+                acceptText: allowPlainText,
+                onAttachments: onAttachments,
+                onText: onText
+            )
+            if handled { return true }
+        }
+        if let image = UIPasteboard.general.image, let jpeg = image.jpegData(compressionQuality: 0.85) {
+            do {
+                let attachment = try CaptureStagedAttachmentLoader.build(
+                    data: jpeg,
+                    fileName: "Pasted-Image.jpg",
+                    kind: .image,
+                    mimeType: "image/jpeg",
+                    isTextBased: false
+                )
+                onAttachments([attachment], [])
+                return true
+            } catch {
+                onAttachments([], [error.localizedDescription])
+                return true
+            }
+        }
+        if allowPlainText, let text = UIPasteboard.general.string, !text.isEmpty {
+            onText([text])
+            return true
+        }
+        return false
+    }
+}
+
+struct CaptureDropDelegate: DropDelegate {
+    @Binding var isTargeted: Bool
+    @Binding var isFileDrop: Bool
+    let acceptText: Bool
+    let onAttachments: @MainActor ([CaptureStagedAttachment], [String]) -> Void
+    let onText: @MainActor ([String]) -> Void
+
+    private var supportedTypes: [UTType] {
+        acceptText ? CaptureDropSupport.acceptedUTTypes : CaptureDropSupport.fileOnlyUTTypes
+    }
+
+    func validateDrop(info: DropInfo) -> Bool {
+        info.hasItemsConforming(to: supportedTypes)
+    }
+
+    func dropEntered(info: DropInfo) {
+        isFileDrop = info.hasItemsConforming(to: CaptureDropSupport.fileOnlyUTTypes)
+        isTargeted = true
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        isFileDrop = info.hasItemsConforming(to: CaptureDropSupport.fileOnlyUTTypes)
+        return DropProposal(operation: .copy)
+    }
+
+    func dropExited(info: DropInfo) {
+        isTargeted = false
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
+        let providers = info.itemProviders(for: supportedTypes)
+        return CaptureDropSupport.handleDrop(
+            providers: providers,
+            acceptText: acceptText,
+            onAttachments: onAttachments,
+            onText: onText
+        )
     }
 }

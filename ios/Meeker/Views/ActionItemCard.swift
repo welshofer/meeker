@@ -27,9 +27,26 @@ struct ActionItemCard: View {
     var onInspectResearch: ((ActionItem) -> Void)? = nil
     var onOpenWorkspace: ((ProjectWorkspaceInitialLaunch) -> Void)? = nil
 
-    private static let infographicIndigo = Color(red: 0.42, green: 0.30, blue: 0.84)
-    private static let studyDeckIndigo = Color(red: 0.39, green: 0.40, blue: 0.95)
-    private static let videoRose = Color(red: 0.78, green: 0.22, blue: 0.44)
+    private static let infographicIndigoRGB = (red: 0.42, green: 0.30, blue: 0.84)
+    private static let studyDeckIndigoRGB = (red: 0.39, green: 0.40, blue: 0.95)
+    private static let videoRoseRGB = (red: 0.78, green: 0.22, blue: 0.44)
+    private static let tutorialTealRGB = (red: 0.09, green: 0.43, blue: 0.45)
+
+    private static let infographicIndigo = Color(
+        red: infographicIndigoRGB.red,
+        green: infographicIndigoRGB.green,
+        blue: infographicIndigoRGB.blue
+    )
+    private static let studyDeckIndigo = Color(
+        red: studyDeckIndigoRGB.red,
+        green: studyDeckIndigoRGB.green,
+        blue: studyDeckIndigoRGB.blue
+    )
+    private static let videoRose = Color(
+        red: videoRoseRGB.red,
+        green: videoRoseRGB.green,
+        blue: videoRoseRGB.blue
+    )
     private static let parallaxStoryIndigo = Color(red: 0.44, green: 0.30, blue: 0.86)
 
     @Environment(MeekerAppModel.self) private var appModel: MeekerAppModel?
@@ -564,6 +581,24 @@ struct ActionItemCard: View {
         }
     }
 
+    private var primaryApproveForeground: Color {
+        guard item.kind == .searchQuery else { return MeekerTheme.onAccent }
+        switch effectiveRequestedArtifact {
+        case .slides, .sheet:
+            return MeekerTheme.onAccent
+        case .infographic:
+            return WCAGColorContrast.prefersDarkForeground(on: Self.infographicIndigoRGB) ? .black : .white
+        case .video:
+            return WCAGColorContrast.prefersDarkForeground(on: Self.videoRoseRGB) ? .black : .white
+        case .tutorial:
+            return WCAGColorContrast.prefersDarkForeground(on: Self.tutorialTealRGB) ? .black : .white
+        case .studyDeck:
+            return WCAGColorContrast.prefersDarkForeground(on: Self.studyDeckIndigoRGB) ? .black : .white
+        default:
+            return MeekerTheme.onAccent
+        }
+    }
+
     @ViewBuilder
     private var actionButtonsRow: some View {
         HStack(spacing: 8) {
@@ -571,14 +606,14 @@ struct ActionItemCard: View {
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.mini)
-                        .tint(.white)
+                        .tint(primaryApproveForeground)
                     Text(item.kind == .searchQuery ? "Starting…" : "Working…")
                 }
                 .font(.caption.weight(.semibold))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
-                .background(primaryApproveTint.opacity(0.85), in: Capsule())
-                .foregroundStyle(.white)
+                .background(primaryApproveTint, in: Capsule())
+                .foregroundStyle(primaryApproveForeground)
             } else if (item.status == .pending || item.status == .undone || item.status == .failed)
                 && !item.isAnyBackgroundJobActive {
                 Button(action: onApprove) {
@@ -587,7 +622,7 @@ struct ActionItemCard: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
                         .background(primaryApproveTint, in: Capsule())
-                        .foregroundStyle(.white)
+                        .foregroundStyle(primaryApproveForeground)
                 }
                 .buttonStyle(.plain)
             } else if item.status == .scheduled || item.status == .created {

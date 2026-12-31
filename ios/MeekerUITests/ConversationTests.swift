@@ -819,3 +819,50 @@ final class ConversationTests: XCTestCase {
         snapshot("Memory")
     }
 }
+
+@MainActor
+final class CaptureAttachmentUITests: XCTestCase {
+    func testCaptureStagedPDFChipsAndLiveArtifactBadge() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--capture-attachment-fixture"]
+        app.launch()
+
+        let attachmentsBar = app.descendants(matching: .any)["capture.attachments.bar"].firstMatch
+        XCTAssertTrue(attachmentsBar.waitForExistence(timeout: 10), app.debugDescription)
+
+        let chip1 = app.descendants(matching: .any)["capture.attachment.Quarterly-Outlook.pdf"].firstMatch
+        let chip2 = app.descendants(matching: .any)["capture.attachment.Appendix-Charts.pdf"].firstMatch
+        XCTAssertTrue(chip1.waitForExistence(timeout: 5))
+        XCTAssertTrue(chip2.waitForExistence(timeout: 5))
+
+        // Send button must be immediately ready to create a project even before typing.
+        let send = app.buttons["capture.send"]
+        XCTAssertTrue(send.waitForExistence(timeout: 5))
+        XCTAssertEqual(send.label, "Create project from attachments")
+
+        // Initial plan badge defaults to "New project".
+        XCTAssertTrue(app.staticTexts["New project"].waitForExistence(timeout: 5))
+
+        // Typing a slide deck prompt updates the live plan badge immediately.
+        let field = app.descendants(matching: .any)["capture.composer"].firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("create a 10-slide keynote deck based on these pdfs")
+        XCTAssertTrue(app.staticTexts["New project · 10-slide deck"].waitForExistence(timeout: 5), app.debugDescription)
+
+        // Removing a single PDF chip keeps the remaining PDF staged.
+        let removeAppendix = app.buttons["Remove Appendix-Charts.pdf"]
+        XCTAssertTrue(removeAppendix.waitForExistence(timeout: 5))
+        removeAppendix.tap()
+        XCTAssertTrue(chip2.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(chip1.exists)
+
+        // Clearing all staged attachments dismisses the attachment bar and restores composer mode chips.
+        let clear = app.buttons["capture.attachments.clear"]
+        XCTAssertTrue(clear.waitForExistence(timeout: 5))
+        clear.tap()
+        XCTAssertTrue(attachmentsBar.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["capture.mode.chat"].waitForExistence(timeout: 5))
+    }
+}

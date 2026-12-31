@@ -535,7 +535,7 @@ struct TutorialWeakSpotDrillSheet: View {
         _ difficulty: TutorialPracticeDifficulty,
         _ learnerName: String?,
         _ coachingMode: TutorialCoachingMode
-    ) async -> Void
+    ) async throws -> Void
 
     @State private var scope: TutorialWeakSpotDrillScope
     @State private var maxProblems: Int = 6
@@ -543,6 +543,7 @@ struct TutorialWeakSpotDrillSheet: View {
     @State private var learnerName: String
     @State private var coachingMode: TutorialCoachingMode
     @State private var isLaunching = false
+    @State private var errorMessage: String?
 
     init(
         subjectName: String,
@@ -555,7 +556,7 @@ struct TutorialWeakSpotDrillSheet: View {
             TutorialPracticeDifficulty,
             String?,
             TutorialCoachingMode
-        ) async -> Void
+        ) async throws -> Void
     ) {
         self.subjectName = subjectName
         self.pool = pool
@@ -652,20 +653,36 @@ struct TutorialWeakSpotDrillSheet: View {
                         .autocorrectionDisabled()
                 }
 
+                if let errorMessage, !errorMessage.isEmpty {
+                    Section {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(MeekerTheme.coral)
+                            .accessibilityIdentifier("weakSpotDrillError")
+                    }
+                }
+
                 Section {
                     Button {
+                        guard !isLaunching else { return }
+                        errorMessage = nil
                         isLaunching = true
                         let trimmed = learnerName.trimmingCharacters(in: .whitespacesAndNewlines)
                         Task {
-                            await onLaunch(
-                                scope,
-                                maxProblems,
-                                difficulty,
-                                trimmed.isEmpty ? nil : trimmed,
-                                coachingMode
-                            )
-                            isLaunching = false
-                            dismiss()
+                            defer { isLaunching = false }
+                            do {
+                                try await onLaunch(
+                                    scope,
+                                    maxProblems,
+                                    difficulty,
+                                    trimmed.isEmpty ? nil : trimmed,
+                                    coachingMode
+                                )
+                                dismiss()
+                            } catch {
+                                MeekerHaptics.warning()
+                                errorMessage = "Weak-spot drill failed: \(error.localizedDescription)"
+                            }
                         }
                     } label: {
                         HStack {
@@ -715,6 +732,7 @@ struct WorkspaceCourseMasteryCard: View {
     @State private var showDrillSheet = false
     @State private var liveTutorContext: LiveTutorialContext?
     @State private var isLaunchingCramSheet = false
+    @State private var cramSheetError: String?
 
     private var report: WhitePaperReport? {
         appModel?.whitePaperReports[reportId]
@@ -824,15 +842,30 @@ struct WorkspaceCourseMasteryCard: View {
                     .disabled(snap.weakSpotCount == 0)
 
                     Button {
+                        guard !isLaunchingCramSheet else { return }
                         MeekerHaptics.lightTap()
+                        cramSheetError = nil
                         isLaunchingCramSheet = true
                         Task {
                             defer { isLaunchingCramSheet = false }
-                            _ = try? await appModel?.generateTutorialExamCramSheet(
-                                reportId: reportId,
-                                scope: "project",
-                                learnerName: snap.learnerName
-                            )
+                            guard let appModel else {
+                                MeekerHaptics.warning()
+                                cramSheetError = "Cram sheet failed: App model unavailable."
+                                return
+                            }
+                            do {
+                                _ = try await appModel.generateTutorialExamCramSheet(
+                                    reportId: reportId,
+                                    scope: "project",
+                                    learnerName: snap.learnerName
+                                )
+                                MeekerHaptics.actionApproved()
+                            } catch {
+                                MeekerHaptics.warning()
+                                let message = "Cram sheet failed: \(error.localizedDescription)"
+                                cramSheetError = message
+                                appModel.showToast(message)
+                            }
                         }
                     } label: {
                         HStack(spacing: 4) {
@@ -876,6 +909,13 @@ struct WorkspaceCourseMasteryCard: View {
                     }
                     .buttonStyle(.plain)
                 }
+
+                if let cramSheetError, !cramSheetError.isEmpty {
+                    Label(cramSheetError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(MeekerTheme.coral)
+                        .accessibilityIdentifier("cramSheetError")
+                }
             }
             .padding(14)
             .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -897,7 +937,8 @@ struct WorkspaceCourseMasteryCard: View {
                     defaultLearnerName: snap.learnerName,
                     defaultCoachingMode: .tutor
                 ) { scope, maxProblems, difficulty, learner, coaching in
-                    _ = try? await appModel?.generateTutorialWeakSpotsDrill(
+                    guard let appModel else { throw URLError(.unknown) }
+                    _ = try await appModel.generateTutorialWeakSpotsDrill(
                         reportId: reportId,
                         variantId: snap.latestVariantId,
                         scope: scope,
@@ -906,6 +947,7 @@ struct WorkspaceCourseMasteryCard: View {
                         learnerName: learner,
                         coachingMode: coaching
                     )
+                    MeekerHaptics.actionApproved()
                 }
             }
             .fullScreenCover(item: Binding(

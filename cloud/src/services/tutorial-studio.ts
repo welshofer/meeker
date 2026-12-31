@@ -46,7 +46,7 @@ import type {
   WhitePaperTutorialStatus,
 } from "../types";
 import type { DataStore } from "./firebase";
-import { cleanJsonString, safeSeg } from "../utils/server-utils";
+import { cleanJsonString, createKeyedSingleflight, safeSeg } from "../utils/server-utils";
 import {
   registerStudioJob,
   STUDIO_RENDER_SEMAPHORE,
@@ -5817,18 +5817,37 @@ export async function renderStoredTutorialHtml(opts: {
   return { html: htmlBlob.data.toString("utf8"), variant };
 }
 
+export class TutorialWorksheetError extends Error {
+  readonly statusCode: number;
+
+  constructor(message: string, statusCode = 500) {
+    super(message);
+    this.name = "TutorialWorksheetError";
+    this.statusCode = statusCode;
+  }
+}
+
+const worksheetPdfSingleflight = createKeyedSingleflight<{
+  assetId: string;
+  pageCount?: number;
+  variant: TutorialVariant;
+  report: WhitePaperReport;
+}>();
+
 export async function ensureTutorialWorksheetPdf(opts: {
   store: DataStore;
   userId: string;
   reportId: string;
   variantId?: string;
   forceRegenerate?: boolean;
+  compileWorksheet?: typeof compileTutorialWorksheetToPdf;
 }): Promise<{ assetId: string; pageCount?: number; variant: TutorialVariant; report: WhitePaperReport }> {
   const { store, userId, reportId, variantId, forceRegenerate } = opts;
+  const compileFn = opts.compileWorksheet ?? compileTutorialWorksheetToPdf;
   const report = await store.getWhitePaperReport(userId, reportId);
-  if (!report) throw new Error("Research report not found");
+  if (!report) throw new TutorialWorksheetError("Research report not found", 404);
   const variant = getTutorialVariant(report, variantId);
-  if (!variant) throw new Error("Tutorial has not been generated for this project");
+  if (!variant) throw new TutorialWorksheetError("Tutorial has not been generated for this project", 404);
 
   if (!forceRegenerate && variant.worksheetPdfAssetId) {
     const existing = await store.openWhitePaperAssetStream(userId, reportId, variant.worksheetPdfAssetId);
@@ -5843,63 +5862,92 @@ export async function ensureTutorialWorksheetPdf(opts: {
   }
 
   if (!variant.jsonAssetId) {
-    throw new Error("Stored tutorial JSON is not available to compile a Student Worksheet.");
-  }
-  const jsonBlob = await store.getWhitePaperAssetBlob(userId, reportId, variant.jsonAssetId);
-  if (!jsonBlob || !jsonBlob.data.byteLength) {
-    throw new Error("Stored tutorial JSON asset could not be read");
-  }
-  const guide = JSON.parse(jsonBlob.data.toString("utf8")) as TutorialGuide;
-  const theme = getVisualThemeById(variant.visualThemeId);
-  const palette = resolveTutorialPalette(theme);
-  const worksheetTex = renderTutorialWorksheetToTex(guide, palette);
-  const compiled = await compileTutorialWorksheetToPdf(guide, palette);
-  if (!compiled) {
-    throw new Error("XeLaTeX is unavailable to compile the Student Worksheet PDF");
+    throw new TutorialWorksheetError(
+      "Student Worksheet is not available for this tutorial format (stored tutorial JSON is absent).",
+      404,
+    );
   }
 
-  const revTag = crypto.randomBytes(4).toString("hex");
-  const worksheetPdfAssetId = `tut-${variant.id}-ws-${revTag}-pdf`;
-  const worksheetTexAssetId = `tut-${variant.id}-ws-${revTag}-tex`;
-  const fileSlug = safeSeg(guide.title.toLowerCase().replace(/\s+/g, "-"), "tutorial").slice(0, 48);
+  const singleflightKey = `${userId}:${reportId}:${variant.id}`;
+  return worksheetPdfSingleflight(singleflightKey, async () => {
+    // Re-check latest report inside singleflight so callers arriving right after a finished compile reuse it
+    const latestBefore = (await store.getWhitePaperReport(userId, reportId)) || report;
+    const latestVariantBefore = getTutorialVariant(latestBefore, variant.id) || variant;
+    if (!forceRegenerate && latestVariantBefore.worksheetPdfAssetId) {
+      const existing = await store.openWhitePaperAssetStream(userId, reportId, latestVariantBefore.worksheetPdfAssetId);
+      if (existing && existing.byteSize > 0) {
+        return {
+          assetId: latestVariantBefore.worksheetPdfAssetId,
+          pageCount: latestVariantBefore.worksheetPageCount,
+          variant: latestVariantBefore,
+          report: latestBefore,
+        };
+      }
+    }
 
-  await Promise.all([
-    store.saveWhitePaperAssetBlob(userId, reportId, {
+    if (!latestVariantBefore.jsonAssetId) {
+      throw new TutorialWorksheetError(
+        "Student Worksheet is not available for this tutorial format (stored tutorial JSON is absent).",
+        404,
+      );
+    }
+    const jsonBlob = await store.getWhitePaperAssetBlob(userId, reportId, latestVariantBefore.jsonAssetId);
+    if (!jsonBlob || !jsonBlob.data.byteLength) {
+      throw new TutorialWorksheetError("Stored tutorial JSON asset could not be read", 404);
+    }
+    const guide = JSON.parse(jsonBlob.data.toString("utf8")) as TutorialGuide;
+    const theme = getVisualThemeById(latestVariantBefore.visualThemeId);
+    const palette = resolveTutorialPalette(theme);
+    const worksheetTex = renderTutorialWorksheetToTex(guide, palette);
+    const compiled = await compileFn(guide, palette);
+    if (!compiled) {
+      throw new TutorialWorksheetError("XeLaTeX is unavailable to compile the Student Worksheet PDF", 503);
+    }
+
+    const revTag = crypto.randomBytes(4).toString("hex");
+    const worksheetPdfAssetId = `tut-${latestVariantBefore.id}-ws-${revTag}-pdf`;
+    const worksheetTexAssetId = `tut-${latestVariantBefore.id}-ws-${revTag}-tex`;
+    const fileSlug = safeSeg(guide.title.toLowerCase().replace(/\s+/g, "-"), "tutorial").slice(0, 48);
+
+    await Promise.all([
+      store.saveWhitePaperAssetBlob(userId, reportId, {
+        assetId: worksheetPdfAssetId,
+        fileName: `${fileSlug}-worksheet.pdf`,
+        mimeType: "application/pdf",
+        data: compiled.pdfBuffer,
+      }),
+      store.saveWhitePaperAssetBlob(userId, reportId, {
+        assetId: worksheetTexAssetId,
+        fileName: `${fileSlug}-worksheet.tex`,
+        mimeType: "text/plain; charset=utf-8",
+        data: Buffer.from(worksheetTex, "utf8"),
+      }),
+    ]);
+
+    const latestAfter = (await store.getWhitePaperReport(userId, reportId)) || latestBefore;
+    const latestVariantAfter = getTutorialVariant(latestAfter, latestVariantBefore.id) || latestVariantBefore;
+    const updatedVariant: TutorialVariant = {
+      ...latestVariantAfter,
+      worksheetPdfAssetId,
+      worksheetTexAssetId,
+      worksheetPageCount: compiled.pageCount,
+    };
+    const nextVariants = (latestAfter.tutorialVariants || []).map(v =>
+      v.id === latestVariantBefore.id ? updatedVariant : v,
+    );
+    const updatedReport = await store.upsertWhitePaperReport({
+      ...latestAfter,
+      tutorialVariants: nextVariants,
+      updatedAt: new Date().toISOString(),
+    });
+    emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
+    return {
       assetId: worksheetPdfAssetId,
-      fileName: `${fileSlug}-worksheet.pdf`,
-      mimeType: "application/pdf",
-      data: compiled.pdfBuffer,
-    }),
-    store.saveWhitePaperAssetBlob(userId, reportId, {
-      assetId: worksheetTexAssetId,
-      fileName: `${fileSlug}-worksheet.tex`,
-      mimeType: "text/plain; charset=utf-8",
-      data: Buffer.from(worksheetTex, "utf8"),
-    }),
-  ]);
-
-  const updatedVariant: TutorialVariant = {
-    ...variant,
-    worksheetPdfAssetId,
-    worksheetTexAssetId,
-    worksheetPageCount: compiled.pageCount,
-  };
-  const latest = (await store.getWhitePaperReport(userId, reportId)) || report;
-  const nextVariants = (latest.tutorialVariants || []).map(v =>
-    v.id === variant.id ? updatedVariant : v,
-  );
-  const updatedReport = await store.upsertWhitePaperReport({
-    ...latest,
-    tutorialVariants: nextVariants,
-    updatedAt: new Date().toISOString(),
+      pageCount: compiled.pageCount,
+      variant: updatedVariant,
+      report: updatedReport,
+    };
   });
-  emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
-  return {
-    assetId: worksheetPdfAssetId,
-    pageCount: compiled.pageCount,
-    variant: updatedVariant,
-    report: updatedReport,
-  };
 }
 
 export interface TutorialGuideOutline {
@@ -6094,6 +6142,85 @@ export async function getTutorialGuideOutline(opts: {
   };
 }
 
+export const MAX_TUTORIAL_PROGRESS_ENTRIES = 100;
+
+const VALID_TUTORIAL_PROBLEM_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+function isForbiddenTutorialProgressKey(key: string): boolean {
+  return key === "__proto__" || key === "prototype" || key === "constructor" || key in Object.prototype;
+}
+
+export class TutorialProgressValidationError extends Error {
+  readonly statusCode: 400 | 404 | 409;
+
+  constructor(message: string, statusCode: 400 | 404 | 409 = 400) {
+    super(message);
+    this.name = "TutorialProgressValidationError";
+    this.statusCode = statusCode;
+  }
+}
+
+const tutorialProgressMutationChains = new Map<string, Promise<unknown>>();
+
+function serializeTutorialProgressMutation<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = tutorialProgressMutationChains.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  const tail = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  tutorialProgressMutationChains.set(key, tail);
+  void tail.finally(() => {
+    if (tutorialProgressMutationChains.get(key) === tail) {
+      tutorialProgressMutationChains.delete(key);
+    }
+  });
+  return next;
+}
+
+function validateTutorialProblemIdInput(rawProblemId: string): string {
+  const trimmed = String(rawProblemId ?? "").trim();
+  if (!VALID_TUTORIAL_PROBLEM_ID_RE.test(trimmed) || isForbiddenTutorialProgressKey(trimmed)) {
+    throw new TutorialProgressValidationError("Invalid problemId for tutorial progress.", 400);
+  }
+  return trimmed;
+}
+
+function copySafeProgressEntries(
+  raw: Record<string, TutorialProblemProgressEntry> | undefined,
+): Map<string, TutorialProblemProgressEntry> {
+  const out = new Map<string, TutorialProblemProgressEntry>();
+  if (!raw || typeof raw !== "object") return out;
+  for (const [k, v] of Object.entries(raw)) {
+    if (!VALID_TUTORIAL_PROBLEM_ID_RE.test(k) || isForbiddenTutorialProgressKey(k)) continue;
+    if (v && typeof v === "object") {
+      out.set(k, v);
+    }
+  }
+  return out;
+}
+
+export async function resolveTutorialProgressQuery(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId?: string;
+  requireCompletedReport?: boolean;
+}): Promise<{ variantId: string; progress: Record<string, TutorialProblemProgressEntry> }> {
+  const { store, userId, reportId, variantId, requireCompletedReport } = opts;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report || (requireCompletedReport && report.status !== "completed")) {
+    throw new TutorialProgressValidationError("Tutorial not found.", 404);
+  }
+  const cleanVariantId = typeof variantId === "string" && variantId.trim() ? variantId.trim() : undefined;
+  const variant = getTutorialVariant(report, cleanVariantId);
+  if (!variant || (cleanVariantId && variant.id !== cleanVariantId)) {
+    throw new TutorialProgressValidationError("Tutorial variant not found.", 404);
+  }
+  const safeProgress = Object.fromEntries(copySafeProgressEntries(variant.problemProgress));
+  return { variantId: variant.id, progress: safeProgress };
+}
+
 export async function updateTutorialProblemProgress(opts: {
   store: DataStore;
   userId: string;
@@ -6102,43 +6229,180 @@ export async function updateTutorialProblemProgress(opts: {
   problemId: string;
   status: TutorialProblemMasteryStatus;
   note?: string;
-}): Promise<{ report: WhitePaperReport; variant: TutorialVariant; problemProgress: Record<string, TutorialProblemProgressEntry> }> {
-  const { store, userId, reportId, variantId, problemId, status, note } = opts;
-  const report = await store.getWhitePaperReport(userId, reportId);
-  if (!report) throw new Error("Research report not found");
-  const variant = getTutorialVariant(report, variantId);
-  if (!variant) throw new Error("Tutorial has not been generated for this project");
-
-  const cleanProblemId = safeSeg(problemId, "p1");
-  const now = new Date().toISOString();
-  const nextProgress: Record<string, TutorialProblemProgressEntry> = {
-    ...(variant.problemProgress || {}),
-  };
+  requireKnownProblemId?: boolean;
+  requireCompletedReport?: boolean;
+}): Promise<{
+  report: WhitePaperReport;
+  variant: TutorialVariant;
+  problemId: string;
+  entry: TutorialProblemProgressEntry;
+  problemProgress: Record<string, TutorialProblemProgressEntry>;
+}> {
+  const {
+    store,
+    userId,
+    reportId,
+    variantId,
+    problemId,
+    status,
+    note,
+    requireKnownProblemId = false,
+    requireCompletedReport = false,
+  } = opts;
+  const cleanProblemId = validateTutorialProblemIdInput(problemId);
+  const cleanVariantId = typeof variantId === "string" && variantId.trim() ? variantId.trim() : undefined;
   const cleanNote = typeof note === "string" ? note.trim().slice(0, 400) : undefined;
-  if (status === "unreviewed" && !cleanNote) {
-    delete nextProgress[cleanProblemId];
-  } else {
-    nextProgress[cleanProblemId] = {
-      status,
-      ...(cleanNote ? { note: cleanNote } : {}),
-      updatedAt: now,
-    };
+
+  // Validate against stored guide JSON before entering any Firestore transaction (blob reads stay outside tx).
+  const initialReport = await store.getWhitePaperReport(userId, reportId);
+  if (!initialReport) {
+    throw new TutorialProgressValidationError("Research report not found", 404);
+  }
+  if (requireCompletedReport && initialReport.status !== "completed") {
+    throw new TutorialProgressValidationError("Shared tutorial is no longer available.", 404);
+  }
+  const initialVariant = getTutorialVariant(initialReport, cleanVariantId);
+  if (!initialVariant || (cleanVariantId && initialVariant.id !== cleanVariantId)) {
+    throw new TutorialProgressValidationError("Tutorial variant not found.", 404);
+  }
+  const targetVariantId = initialVariant.id;
+  const expectedJsonAssetId = initialVariant.jsonAssetId;
+
+  if (requireKnownProblemId || initialVariant.jsonAssetId) {
+    if (initialVariant.isCramSheet || !initialVariant.jsonAssetId) {
+      if (requireKnownProblemId) {
+        throw new TutorialProgressValidationError("This tutorial does not support problem check-ins.", 400);
+      }
+    } else {
+      const jsonBlob = await store.getWhitePaperAssetBlob(userId, reportId, initialVariant.jsonAssetId);
+      if (!jsonBlob || !jsonBlob.data.byteLength) {
+        if (requireKnownProblemId) {
+          throw new TutorialProgressValidationError("Tutorial guide problem definitions are unavailable.", 400);
+        }
+      } else {
+        let allowedProblemIds = new Set<string>();
+        try {
+          const guide = JSON.parse(jsonBlob.data.toString("utf8")) as TutorialGuide;
+          allowedProblemIds = new Set(
+            (Array.isArray(guide.problems) ? guide.problems : [])
+              .map(p => String(p?.id || "").trim())
+              .filter(id => VALID_TUTORIAL_PROBLEM_ID_RE.test(id) && !isForbiddenTutorialProgressKey(id)),
+          );
+        } catch {
+          if (requireKnownProblemId) {
+            throw new TutorialProgressValidationError("Tutorial guide problem definitions could not be verified.", 400);
+          }
+        }
+        if (requireKnownProblemId && allowedProblemIds.size === 0) {
+          throw new TutorialProgressValidationError("This tutorial does not have check-in problems.", 400);
+        }
+        if (allowedProblemIds.size > 0 && !allowedProblemIds.has(cleanProblemId)) {
+          throw new TutorialProgressValidationError(`Unknown problemId "${cleanProblemId}" for this tutorial.`, 400);
+        }
+      }
+    }
   }
 
-  const updatedVariant: TutorialVariant = {
-    ...variant,
-    problemProgress: nextProgress,
+  const applyProgressUpdate = (currentReport: WhitePaperReport): {
+    updatedReport: WhitePaperReport;
+    updatedVariant: TutorialVariant;
+    entry: TutorialProblemProgressEntry;
+    problemProgress: Record<string, TutorialProblemProgressEntry>;
+  } => {
+    if (requireCompletedReport && currentReport.status !== "completed") {
+      throw new TutorialProgressValidationError("Shared tutorial is no longer available.", 404);
+    }
+    const variants = [...(currentReport.tutorialVariants || [])];
+    const idx = variants.findIndex(v => v.id === targetVariantId);
+    if (idx < 0) {
+      throw new TutorialProgressValidationError("Tutorial variant not found.", 404);
+    }
+    const currentVariant = variants[idx];
+    if (
+      requireKnownProblemId
+      && (currentVariant.isCramSheet || !currentVariant.jsonAssetId || currentVariant.jsonAssetId !== expectedJsonAssetId)
+    ) {
+      throw new TutorialProgressValidationError("Tutorial guide changed; please reload and try again.", 409);
+    }
+    const now = new Date().toISOString();
+    const nextMap = copySafeProgressEntries(currentVariant.problemProgress);
+    let entry: TutorialProblemProgressEntry;
+
+    if (status === "unreviewed" && !cleanNote) {
+      nextMap.delete(cleanProblemId);
+      entry = { status: "unreviewed", updatedAt: now };
+    } else {
+      if (!nextMap.has(cleanProblemId) && nextMap.size >= MAX_TUTORIAL_PROGRESS_ENTRIES) {
+        throw new TutorialProgressValidationError(
+          `Tutorial progress limit (${MAX_TUTORIAL_PROGRESS_ENTRIES} entries) exceeded.`,
+          400,
+        );
+      }
+      entry = {
+        status,
+        ...(cleanNote ? { note: cleanNote } : {}),
+        updatedAt: now,
+      };
+      nextMap.set(cleanProblemId, entry);
+    }
+
+    const problemProgress = Object.fromEntries(nextMap);
+    const updatedVariant: TutorialVariant = {
+      ...currentVariant,
+      problemProgress,
+    };
+    variants[idx] = updatedVariant;
+    const userSourceCount = Array.isArray(currentReport.userSources)
+      ? currentReport.userSources.length
+      : typeof currentReport.userSourceCount === "number"
+        ? currentReport.userSourceCount
+        : 0;
+    const updatedReport: WhitePaperReport = {
+      ...currentReport,
+      userSourceCount,
+      tutorialVariants: variants,
+      updatedAt: now,
+    };
+    return { updatedReport, updatedVariant, entry, problemProgress };
   };
-  const nextVariants = (report.tutorialVariants || []).map(v =>
-    v.id === variant.id ? updatedVariant : v,
-  );
-  const updatedReport = await store.upsertWhitePaperReport({
-    ...report,
-    tutorialVariants: nextVariants,
-    updatedAt: now,
+
+  const lockKey = `${userId}:${reportId}`;
+  const committed = await serializeTutorialProgressMutation(lockKey, async () => {
+    const db = store.firestoreDb;
+    if (db && typeof db.runTransaction === "function") {
+      const ref = db
+        .collection("users")
+        .doc(safeSeg(userId, "default_user"))
+        .collection("researchReports")
+        .doc(safeSeg(reportId, "wp"));
+      return db.runTransaction(async tx => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) {
+          throw new TutorialProgressValidationError("Research report not found", 404);
+        }
+        const res = applyProgressUpdate(snap.data() as WhitePaperReport);
+        tx.set(ref, res.updatedReport);
+        return res;
+      });
+    }
+
+    const latest = await store.getWhitePaperReport(userId, reportId);
+    if (!latest) {
+      throw new TutorialProgressValidationError("Research report not found", 404);
+    }
+    const res = applyProgressUpdate(latest);
+    const persisted = await store.upsertWhitePaperReport(res.updatedReport);
+    return { ...res, updatedReport: persisted };
   });
-  emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
-  return { report: updatedReport, variant: updatedVariant, problemProgress: nextProgress };
+
+  emitUserSyncEvent(userId, { type: "report_update", report: committed.updatedReport });
+  return {
+    report: committed.updatedReport,
+    variant: committed.updatedVariant,
+    problemId: cleanProblemId,
+    entry: committed.entry,
+    problemProgress: committed.problemProgress,
+  };
 }
 
 export type TutorialCoachMode = "gentle_hint" | "deeper" | "alternate_method" | "check_work";
@@ -9253,6 +9517,417 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.ok(filmTex.includes("title={Film Dossier}") && filmTex.includes("Fritz Lang") && filmTex.includes("Mise-en-Sc\\`{e}ne"), "Film TeX must render Film Dossier and Shot Breakdown");
     assert.ok(filmTex.includes("Analytical Thesis \\& Cinematic Evidence") && filmTex.includes("Film \\& Scene Study Key"), "Film TeX must use film_media copy labels");
     assert.ok(filmHtml.includes("tut-film-dossier") && filmHtml.includes("Fritz Lang") && filmHtml.includes("tut-shotlog-table") && filmHtml.includes("tut-matrix-table"), "Film HTML must render Film Dossier, Shot Log, and Comparative Matrix");
+
+    // STAB-1: ensureTutorialWorksheetPdf singleflight coalescing + cram-sheet 404 classification
+    {
+      const { InMemoryStore } = await import("./firebase");
+      const sfStore = new InMemoryStore();
+      const savedAssetIds: string[] = [];
+      const origSaveBlob = sfStore.saveWhitePaperAssetBlob.bind(sfStore);
+      sfStore.saveWhitePaperAssetBlob = async (u, r, b) => {
+        savedAssetIds.push(b.assetId);
+        return origSaveBlob(u, r, b);
+      };
+
+      const nowIso = new Date().toISOString();
+      const sfUser = "u_stab1_ws";
+      const sfReportId = "wp_stab1_ws";
+      await sfStore.saveWhitePaperAssetBlob(sfUser, sfReportId, {
+        assetId: "tut-v1-json",
+        fileName: "guide.json",
+        mimeType: "application/json",
+        data: Buffer.from(JSON.stringify(filmGuide), "utf8"),
+      });
+      await sfStore.upsertWhitePaperReport({
+        id: sfReportId,
+        userId: sfUser,
+        actionItemId: "act_stab1",
+        query: "Film analysis",
+        title: "Film Analysis",
+        abstract: "Film analysis",
+        markdown: "# Film Analysis",
+        sources: [],
+        assets: [],
+        style: "editorial",
+        engine: "source-ingestion",
+        status: "completed",
+        stageLabel: "Completed",
+        progressPercent: 100,
+        wordCount: 100,
+        estimatedReadMinutes: 1,
+        tutorialActiveVariantId: "tut_v1",
+        tutorialVariants: [
+          {
+            id: "tut_v1",
+            title: "Worked Guide",
+            style: "editorial",
+            subject: "film_media",
+            coachingMode: "self_study",
+            visualThemeId: "editorial_ivory",
+            visualThemeName: "Editorial Ivory",
+            pdfEngine: "xelatex",
+            problemCount: 1,
+            plotCount: 0,
+            verifiedMath: false,
+            htmlAssetId: "tut-v1-html",
+            pdfAssetId: "tut-v1-pdf",
+            jsonAssetId: "tut-v1-json",
+            createdAt: nowIso,
+          },
+          {
+            id: "tut_cram",
+            title: "Exam Cram Sheet",
+            style: "editorial",
+            subject: "film_media",
+            coachingMode: "self_study",
+            visualThemeId: "editorial_ivory",
+            visualThemeName: "Editorial Ivory",
+            pdfEngine: "xelatex",
+            problemCount: 0,
+            plotCount: 0,
+            verifiedMath: false,
+            isCramSheet: true,
+            htmlAssetId: "tut-cram-html",
+            pdfAssetId: "tut-cram-pdf",
+            createdAt: nowIso,
+          },
+        ],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+
+      let compileCalls = 0;
+      const mockCompiler = async () => {
+        compileCalls++;
+        await new Promise(resolve => setTimeout(resolve, 25));
+        return {
+          pdfBuffer: Buffer.from("%PDF-1.4\n%stab1\n", "utf8"),
+          pageCount: 2,
+          engine: "xelatex" as const,
+          warnings: [],
+          usedFallbackSanitizer: false,
+        };
+      };
+
+      // 5 concurrent cold calls (mixing omitted variantId and explicit variantId) must coalesce to 1 compile
+      savedAssetIds.length = 0;
+      const results = await Promise.all([
+        ensureTutorialWorksheetPdf({ store: sfStore, userId: sfUser, reportId: sfReportId, compileWorksheet: mockCompiler }),
+        ensureTutorialWorksheetPdf({ store: sfStore, userId: sfUser, reportId: sfReportId, variantId: "tut_v1", compileWorksheet: mockCompiler }),
+        ensureTutorialWorksheetPdf({ store: sfStore, userId: sfUser, reportId: sfReportId, compileWorksheet: mockCompiler }),
+        ensureTutorialWorksheetPdf({ store: sfStore, userId: sfUser, reportId: sfReportId, variantId: "tut_v1", compileWorksheet: mockCompiler }),
+        ensureTutorialWorksheetPdf({ store: sfStore, userId: sfUser, reportId: sfReportId, compileWorksheet: mockCompiler }),
+      ]);
+      assert.equal(compileCalls, 1, "5 concurrent cold worksheet requests must invoke XeLaTeX exactly once");
+      const uniqueIds = new Set(results.map(r => r.assetId));
+      assert.equal(uniqueIds.size, 1, "All 5 callers must receive the exact same compiled worksheet assetId");
+      assert.equal(savedAssetIds.length, 2, "Must write exactly 1 PDF + 1 TeX blob with zero orphaned blobs");
+
+      // Subsequent non-refresh read hits cached worksheet PDF without recompiling
+      const cachedRes = await ensureTutorialWorksheetPdf({
+        store: sfStore,
+        userId: sfUser,
+        reportId: sfReportId,
+        compileWorksheet: mockCompiler,
+      });
+      assert.equal(compileCalls, 1, "Warm cache hit must not recompile");
+      assert.equal(cachedRes.assetId, results[0].assetId);
+
+      // Cram sheet lacking jsonAssetId must throw TutorialWorksheetError with statusCode 404 (not 500/503)
+      await assert.rejects(
+        () => ensureTutorialWorksheetPdf({
+          store: sfStore,
+          userId: sfUser,
+          reportId: sfReportId,
+          variantId: "tut_cram",
+          compileWorksheet: mockCompiler,
+        }),
+        (err: unknown) => err instanceof TutorialWorksheetError && err.statusCode === 404,
+        "Cram sheet without jsonAssetId must classify as HTTP 404 TutorialWorksheetError",
+      );
+
+      // Unavailable XeLaTeX must classify as HTTP 503 TutorialWorksheetError
+      await assert.rejects(
+        () => ensureTutorialWorksheetPdf({
+          store: sfStore,
+          userId: sfUser,
+          reportId: sfReportId,
+          variantId: "tut_v1",
+          forceRegenerate: true,
+          compileWorksheet: async () => null,
+        }),
+        (err: unknown) => err instanceof TutorialWorksheetError && err.statusCode === 503,
+        "Unavailable XeLaTeX must classify as HTTP 503 TutorialWorksheetError",
+      );
+    }
+
+    // SEC-1: Student Portal check-in validation, prototype-key rejection, concurrency & Firestore transaction safety, and ?variantId progress queries
+    {
+      const secStore = new InMemoryStore();
+      const secUser = "u_sec1";
+      const secReportId = "wp_sec1_checkin";
+      const secGuide: TutorialGuide = {
+        ...sampleGuide,
+        problems: [
+          { ...sampleGuide.problems[0], id: "p1", numberLabel: "Problem 1" },
+          { ...sampleGuide.problems[0], id: "p2", numberLabel: "Problem 2" },
+          { ...sampleGuide.problems[0], id: "p3", numberLabel: "Problem 3" },
+        ],
+      };
+      await secStore.saveWhitePaperAssetBlob(secUser, secReportId, {
+        assetId: "tut-sec1-v1-json",
+        fileName: "v1.json",
+        mimeType: "application/json",
+        data: Buffer.from(JSON.stringify(secGuide), "utf8"),
+      });
+      await secStore.saveWhitePaperAssetBlob(secUser, secReportId, {
+        assetId: "tut-sec1-v2-json",
+        fileName: "v2.json",
+        mimeType: "application/json",
+        data: Buffer.from(JSON.stringify(secGuide), "utf8"),
+      });
+      const nowSecIso = new Date().toISOString();
+      const secBaseVariant: TutorialVariant = {
+        id: "tut_sec1_v1",
+        title: "Worked Guide v1",
+        subject: "math",
+        coachingMode: "tutor",
+        style: "editorial",
+        visualThemeId: "editorial_ivory",
+        visualThemeName: "Editorial Ivory",
+        problemCount: 3,
+        plotCount: 0,
+        verifiedMath: true,
+        pdfEngine: "xelatex",
+        htmlAssetId: "tut-sec1-v1-html",
+        pdfAssetId: "tut-sec1-v1-pdf",
+        jsonAssetId: "tut-sec1-v1-json",
+        createdAt: nowSecIso,
+      };
+      const secTemplateReport: WhitePaperReport = {
+        id: secReportId,
+        userId: secUser,
+        actionItemId: "act_sec1",
+        query: "SEC-1 Check-in Hardening",
+        title: "SEC-1 Check-in Hardening",
+        abstract: "Check-in validation self-check fixture.",
+        markdown: "# SEC-1 Check-in Hardening",
+        sources: [],
+        assets: [],
+        style: "editorial",
+        engine: "source-ingestion",
+        status: "completed",
+        stageLabel: "Completed",
+        progressPercent: 100,
+        wordCount: 100,
+        estimatedReadMinutes: 1,
+        userSourceCount: 0,
+        tutorialActiveVariantId: "tut_sec1_v1",
+        tutorialVariants: [
+          secBaseVariant,
+          { ...secBaseVariant, id: "tut_sec1_v2", title: "Worked Guide v2", jsonAssetId: "tut-sec1-v2-json" },
+          { ...secBaseVariant, id: "tut_sec1_cram", title: "Exam Cram Sheet", isCramSheet: true, jsonAssetId: undefined },
+        ],
+        createdAt: nowSecIso,
+        updatedAt: nowSecIso,
+      };
+      await secStore.upsertWhitePaperReport(secTemplateReport);
+
+      // Unknown problemId & prototype keys must fail with HTTP 400 and leave problemProgress untouched
+      for (const badId of ["injected_999", "__proto__", "constructor", "toString", "prototype"]) {
+        await assert.rejects(
+          () =>
+            updateTutorialProblemProgress({
+              store: secStore,
+              userId: secUser,
+              reportId: secReportId,
+              variantId: "tut_sec1_v1",
+              problemId: badId,
+              status: "mastered",
+              requireKnownProblemId: true,
+              requireCompletedReport: true,
+            }),
+          (err: unknown) => err instanceof TutorialProgressValidationError && err.statusCode === 400,
+          `Bad problemId "${badId}" must be rejected with HTTP 400`,
+        );
+      }
+
+      // Cram sheet without structured guide problems must reject check-ins with HTTP 400
+      await assert.rejects(
+        () =>
+          updateTutorialProblemProgress({
+            store: secStore,
+            userId: secUser,
+            reportId: secReportId,
+            variantId: "tut_sec1_cram",
+            problemId: "p1",
+            status: "mastered",
+            requireKnownProblemId: true,
+            requireCompletedReport: true,
+          }),
+        (err: unknown) => err instanceof TutorialProgressValidationError && err.statusCode === 400,
+        "Cram sheet without structured guide must reject check-ins with HTTP 400",
+      );
+
+      // Concurrent check-ins (same variant AND cross-variant on the same report) must not drop any update
+      const delayedStore: DataStore = Object.assign(Object.create(Object.getPrototypeOf(secStore)), secStore, {
+        getWhitePaperReport: async (uid: string, rid: string) => {
+          await new Promise(r => setTimeout(r, 15));
+          return secStore.getWhitePaperReport(uid, rid);
+        },
+        upsertWhitePaperReport: async (r: WhitePaperReport) => {
+          await new Promise(r => setTimeout(r, 15));
+          return secStore.upsertWhitePaperReport(r);
+        },
+      });
+      await Promise.all([
+        updateTutorialProblemProgress({
+          store: delayedStore,
+          userId: secUser,
+          reportId: secReportId,
+          variantId: "tut_sec1_v1",
+          problemId: "p1",
+          status: "mastered",
+          note: "Nailed p1",
+          requireKnownProblemId: true,
+          requireCompletedReport: true,
+        }),
+        updateTutorialProblemProgress({
+          store: delayedStore,
+          userId: secUser,
+          reportId: secReportId,
+          variantId: "tut_sec1_v1",
+          problemId: "p2",
+          status: "stuck",
+          note: "Need help on p2",
+          requireKnownProblemId: true,
+          requireCompletedReport: true,
+        }),
+        updateTutorialProblemProgress({
+          store: delayedStore,
+          userId: secUser,
+          reportId: secReportId,
+          variantId: "tut_sec1_v2",
+          problemId: "p3",
+          status: "revisit",
+          note: "Review v2 p3",
+          requireKnownProblemId: true,
+          requireCompletedReport: true,
+        }),
+      ]);
+
+      const v1Progress = await resolveTutorialProgressQuery({
+        store: secStore,
+        userId: secUser,
+        reportId: secReportId,
+        variantId: "tut_sec1_v1",
+        requireCompletedReport: true,
+      });
+      assert.equal(v1Progress.variantId, "tut_sec1_v1", "Progress query must honor explicit ?variantId");
+      assert.equal(v1Progress.progress.p1?.status, "mastered", "Concurrent check-in for p1 must persist");
+      assert.equal(v1Progress.progress.p2?.status, "stuck", "Concurrent check-in for p2 must persist");
+      assert.equal(Object.keys(v1Progress.progress).length, 2, "Rejected keys must not pollute v1 problemProgress");
+
+      const v2Progress = await resolveTutorialProgressQuery({
+        store: secStore,
+        userId: secUser,
+        reportId: secReportId,
+        variantId: "tut_sec1_v2",
+        requireCompletedReport: true,
+      });
+      assert.equal(v2Progress.variantId, "tut_sec1_v2", "Progress query must return v2 when ?variantId=tut_sec1_v2");
+      assert.equal(v2Progress.progress.p3?.status, "revisit", "Cross-variant concurrent check-in for v2 p3 must persist");
+      assert.equal(Object.keys(v2Progress.progress).length, 1, "Variant v2 progress must stay isolated from v1");
+
+      // Explicit unknown ?variantId must return 404 instead of silently falling back
+      await assert.rejects(
+        () =>
+          resolveTutorialProgressQuery({
+            store: secStore,
+            userId: secUser,
+            reportId: secReportId,
+            variantId: "tut_nonexistent",
+            requireCompletedReport: true,
+          }),
+        (err: unknown) => err instanceof TutorialProgressValidationError && err.statusCode === 404,
+        "Unknown ?variantId must fail with HTTP 404",
+      );
+
+      // Firestore transaction path must invoke runTransaction and persist atomically
+      let txCount = 0;
+      let txDocPath = "";
+      const fakeFirestoreDb = {
+        collection: (c1: string) => ({
+          doc: (d1: string) => ({
+            collection: (c2: string) => ({
+              doc: (d2: string) => ({ path: `${c1}/${d1}/${c2}/${d2}` }),
+            }),
+          }),
+        }),
+        runTransaction: async <T>(fn: (tx: any) => Promise<T>): Promise<T> => {
+          txCount++;
+          return fn({
+            get: async (ref: { path: string }) => {
+              txDocPath = ref.path;
+              const current = await secStore.getWhitePaperReport(secUser, secReportId);
+              return { exists: Boolean(current), data: () => current };
+            },
+            set: (_ref: { path: string }, doc: WhitePaperReport) => {
+              void secStore.upsertWhitePaperReport(doc);
+            },
+          });
+        },
+      };
+      const txStore: DataStore = Object.assign(Object.create(Object.getPrototypeOf(secStore)), secStore, {
+        firestoreDb: fakeFirestoreDb as unknown as FirebaseFirestore.Firestore,
+      });
+      await updateTutorialProblemProgress({
+        store: txStore,
+        userId: secUser,
+        reportId: secReportId,
+        variantId: "tut_sec1_v1",
+        problemId: "p3",
+        status: "mastered",
+        requireKnownProblemId: true,
+        requireCompletedReport: true,
+      });
+      assert.equal(txCount, 1, "Firestore-backed store must persist check-in via db.runTransaction");
+      assert.equal(txDocPath, `users/${secUser}/researchReports/${secReportId}`, "Transaction ref must target researchReports doc");
+      const afterTx = await resolveTutorialProgressQuery({
+        store: secStore,
+        userId: secUser,
+        reportId: secReportId,
+        variantId: "tut_sec1_v1",
+        requireCompletedReport: true,
+      });
+      assert.equal(afterTx.progress.p3?.status, "mastered", "Transactional check-in for p3 must persist");
+
+      // Cardinality cap enforcement
+      const capReportId = "wp_sec1_cap";
+      const fullProgress: Record<string, TutorialProblemProgressEntry> = {};
+      for (let i = 0; i < MAX_TUTORIAL_PROGRESS_ENTRIES; i++) {
+        fullProgress[`legacy_${i}`] = { status: "mastered", updatedAt: new Date().toISOString() };
+      }
+      await secStore.upsertWhitePaperReport({
+        ...secTemplateReport,
+        id: capReportId,
+        tutorialActiveVariantId: "tut_sec1_cap",
+        tutorialVariants: [{ ...secBaseVariant, id: "tut_sec1_cap", jsonAssetId: undefined, problemProgress: fullProgress }],
+      });
+      await assert.rejects(
+        () =>
+          updateTutorialProblemProgress({
+            store: secStore,
+            userId: secUser,
+            reportId: capReportId,
+            variantId: "tut_sec1_cap",
+            problemId: "new_overflow_key",
+            status: "revisit",
+          }),
+        (err: unknown) => err instanceof TutorialProgressValidationError && err.statusCode === 400,
+        "Exceeding MAX_TUTORIAL_PROGRESS_ENTRIES must fail with HTTP 400",
+      );
+    }
 
     console.log("tutorial-studio self-check ✓");
   })().catch(err => {

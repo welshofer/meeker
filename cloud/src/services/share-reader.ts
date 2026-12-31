@@ -115,16 +115,28 @@ export async function createOrRefreshShareLink(opts: {
   if (!opts.regenerate) {
     const existing = await store.getActiveShareLinkForReport(userId, reportId);
     if (existing) {
-      const wantSync = opts.allowStudentSync !== undefined ? Boolean(opts.allowStudentSync) : Boolean(existing.allowStudentSync);
-      const wantStudyDeck = opts.includeStudyDeck !== undefined ? Boolean(opts.includeStudyDeck) : existing.includeStudyDeck !== false;
+      const wantSlidesLink = opts.includeSlidesLink !== undefined ? Boolean(opts.includeSlidesLink) : Boolean(existing.includeSlidesLink);
+      const wantAudio = opts.includeAudio !== undefined ? Boolean(opts.includeAudio) : Boolean(existing.includeAudio);
+      const wantVideo = opts.includeVideo !== undefined ? Boolean(opts.includeVideo) : existing.includeVideo !== false;
+      const wantParallaxStory = opts.includeParallaxStory !== undefined ? Boolean(opts.includeParallaxStory) : existing.includeParallaxStory !== false;
       const wantTutorial = opts.includeTutorial !== undefined ? Boolean(opts.includeTutorial) : existing.includeTutorial !== false;
+      const wantStudyDeck = opts.includeStudyDeck !== undefined ? Boolean(opts.includeStudyDeck) : existing.includeStudyDeck !== false;
+      const wantSync = opts.allowStudentSync !== undefined ? Boolean(opts.allowStudentSync) : Boolean(existing.allowStudentSync);
       const needsUpdate =
-        wantSync !== Boolean(existing.allowStudentSync) ||
+        wantSlidesLink !== Boolean(existing.includeSlidesLink) ||
+        wantAudio !== Boolean(existing.includeAudio) ||
+        wantVideo !== (existing.includeVideo !== false) ||
+        wantParallaxStory !== (existing.includeParallaxStory !== false) ||
+        wantTutorial !== (existing.includeTutorial !== false) ||
         wantStudyDeck !== (existing.includeStudyDeck !== false) ||
-        wantTutorial !== (existing.includeTutorial !== false);
+        wantSync !== Boolean(existing.allowStudentSync);
       if (needsUpdate) {
         const updatedLink = await store.saveReportShareLink({
           ...existing,
+          includeSlidesLink: wantSlidesLink,
+          includeAudio: wantAudio,
+          includeVideo: wantVideo,
+          includeParallaxStory: wantParallaxStory,
           includeTutorial: wantTutorial,
           includeStudyDeck: wantStudyDeck,
           allowStudentSync: wantSync,
@@ -962,5 +974,63 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(!htmlNoDeck.includes("SPACED-REPETITION STUDY DECK"), "Study Deck header must omit when includeStudyDeck is false");
   assert.ok(!htmlNoDeck.includes("<script"), "Zero <script tags when includeStudyDeck is false");
 
-  console.log("share-reader self-check ✓ (zero-JS CSP, study deck link, 2.5D story link, video player, WebVTT track, chapters, audiobook, slides, TOC verified)");
+  // FUNC-2: createOrRefreshShareLink with regenerate=false must persist updates to all 7 visibility/sync flags while keeping the token stable
+  (async () => {
+    const { InMemoryStore } = await import("./firebase");
+    const memStore = new InMemoryStore();
+    await memStore.upsertWhitePaperReport(sampleReport);
+    const created = await createOrRefreshShareLink({
+      store: memStore,
+      userId: sampleReport.userId,
+      reportId: sampleReport.id,
+      publicBaseUrl: "https://meeker.example",
+      includeSlidesLink: true,
+      includeAudio: true,
+      includeVideo: true,
+      includeParallaxStory: true,
+      includeTutorial: true,
+      includeStudyDeck: true,
+      allowStudentSync: false,
+    });
+    const stableToken = created.token;
+
+    const flagUpdates: Array<Partial<Parameters<typeof createOrRefreshShareLink>[0]> & { check: (l: ReportShareLink) => boolean; label: string }> = [
+      { includeSlidesLink: false, check: l => l.includeSlidesLink === false, label: "includeSlidesLink" },
+      { includeAudio: false, check: l => l.includeAudio === false, label: "includeAudio" },
+      { includeVideo: false, check: l => l.includeVideo === false, label: "includeVideo" },
+      { includeParallaxStory: false, check: l => l.includeParallaxStory === false, label: "includeParallaxStory" },
+      { includeTutorial: false, check: l => l.includeTutorial === false, label: "includeTutorial" },
+      { includeStudyDeck: false, check: l => l.includeStudyDeck === false, label: "includeStudyDeck" },
+      { allowStudentSync: true, check: l => l.allowStudentSync === true, label: "allowStudentSync" },
+    ];
+    for (const step of flagUpdates) {
+      const refreshed = await createOrRefreshShareLink({
+        store: memStore,
+        userId: sampleReport.userId,
+        reportId: sampleReport.id,
+        publicBaseUrl: "https://meeker.example",
+        regenerate: false,
+        ...step,
+      });
+      assert.equal(refreshed.token, stableToken, `Token must remain stable when toggling ${step.label}`);
+      const stored = await memStore.getReportShareLink(stableToken);
+      assert.ok(stored && step.check(stored), `Stored share link must persist ${step.label} update`);
+    }
+    const finalStored = await memStore.getReportShareLink(stableToken);
+    assert.ok(
+      finalStored &&
+        finalStored.includeSlidesLink === false &&
+        finalStored.includeAudio === false &&
+        finalStored.includeVideo === false &&
+        finalStored.includeParallaxStory === false &&
+        finalStored.includeTutorial === false &&
+        finalStored.includeStudyDeck === false &&
+        finalStored.allowStudentSync === true,
+      "All 7 visibility/sync flags must persist cumulatively across non-regenerating refreshes",
+    );
+    console.log("share-reader self-check ✓ (zero-JS CSP, all 7 visibility flags, study deck link, 2.5D story link, video player, WebVTT track, chapters, audiobook, slides, TOC verified)");
+  })().catch(err => {
+    console.error(err);
+    process.exit(1);
+  });
 }

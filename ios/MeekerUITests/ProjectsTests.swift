@@ -338,4 +338,98 @@ final class ProjectsTests: XCTestCase {
         allFormats.tap()
         XCTAssertTrue(app.staticTexts["Your work"].waitForExistence(timeout: 3))
     }
+
+    func testScanToTutorialSheetPresentsControlsAndCleanDismissal() {
+        app.tapMeekerTab("Projects")
+
+        let addButton = app.buttons["New project"].firstMatch
+        XCTAssertTrue(addButton.waitForExistence(timeout: 6), app.debugDescription)
+        addButton.tap()
+
+        let scanShortcut = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Scan Assignment")).firstMatch
+        XCTAssertTrue(scanShortcut.waitForExistence(timeout: 5), app.debugDescription)
+        scanShortcut.tap()
+
+        let scanNav = app.navigationBars["Scan to Tutorial"].firstMatch
+        XCTAssertTrue(scanNav.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.buttons["Choose Assignment Photos"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["Import Assignment PDF"].waitForExistence(timeout: 4))
+
+        let buildButton = app.buttons["Build Tutorial + Student Worksheet"].firstMatch
+        XCTAssertTrue(buildButton.waitForExistence(timeout: 4))
+        XCTAssertFalse(buildButton.isEnabled, "Build Tutorial CTA must remain disabled before an assignment is attached")
+
+        scanNav.buttons["Cancel"].tap()
+        XCTAssertTrue(scanNav.waitForNonExistence(timeout: 5))
+    }
+
+    func testMasteryHubAndShareSyncErrorsPreserveInputsAndRevertToggle() {
+        app.terminate()
+        app.launchArguments = ["--ui-testing", "--mastery-error-fixture"]
+        app.launch()
+
+        app.tapMeekerTab("Projects")
+        let row = app.buttons.matching(NSPredicate(
+            format: "label CONTAINS %@ AND NOT (label BEGINSWITH %@)", "Calculus Midterm Prep", "Actions for"
+        )).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 6), app.debugDescription)
+        row.tap()
+
+        // 1. Cram Sheet failure must surface inline error instead of silently resetting spinner
+        let cramButton = app.buttons["Cram Sheet"].firstMatch
+        XCTAssertTrue(cramButton.waitForExistence(timeout: 6), app.debugDescription)
+        cramButton.tap()
+        let cramError = app.staticTexts.matching(NSPredicate(
+            format: "label BEGINSWITH %@", "Cram sheet failed:"
+        )).firstMatch
+        XCTAssertTrue(cramError.waitForExistence(timeout: 5), "Cram Sheet failure must surface an error message.\n\(app.debugDescription)")
+
+        // 2. Weak-Spot Drill failure must keep sheet open with user's custom learner input intact
+        let drillButton = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Drill (")).firstMatch
+        XCTAssertTrue(drillButton.waitForExistence(timeout: 5), app.debugDescription)
+        drillButton.tap()
+
+        let drillNav = app.navigationBars["Drill Weak Spots"].firstMatch
+        XCTAssertTrue(drillNav.waitForExistence(timeout: 5), app.debugDescription)
+        let learnerField = app.textFields["Learner Name (optional)"].firstMatch
+        XCTAssertTrue(learnerField.waitForExistence(timeout: 4))
+        learnerField.tap()
+        learnerField.typeText(" Rivera")
+
+        let buildDrill = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Weak-Spot Drill")).firstMatch
+        XCTAssertTrue(buildDrill.waitForExistence(timeout: 4))
+        buildDrill.tap()
+
+        let drillError = app.staticTexts.matching(NSPredicate(
+            format: "label BEGINSWITH %@", "Weak-spot drill failed:"
+        )).firstMatch
+        XCTAssertTrue(drillError.waitForExistence(timeout: 5), "Weak-Spot Drill failure must render an inline error.\n\(app.debugDescription)")
+        XCTAssertTrue(drillNav.exists, "Weak-Spot Drill sheet must stay open on failure instead of dismissing")
+        let retainedLearner = (learnerField.value as? String) ?? ""
+        XCTAssertTrue(retainedLearner.contains("Rivera"), "Learner input must stay intact after drill launch failure, got '\(retainedLearner)'")
+
+        drillNav.buttons["Cancel"].tap()
+        XCTAssertTrue(drillNav.waitForNonExistence(timeout: 5))
+
+        // 3. Share sheet Student Check-in Sync failure must revert toggle back to ON and show inline error
+        let shareButton = app.buttons["Share Web Reader link"].firstMatch
+        XCTAssertTrue(shareButton.waitForExistence(timeout: 5), app.debugDescription)
+        shareButton.tap()
+
+        let shareNav = app.navigationBars["Share project"].firstMatch
+        XCTAssertTrue(shareNav.waitForExistence(timeout: 5), app.debugDescription)
+        let syncSwitch = app.switches.matching(NSPredicate(format: "label CONTAINS %@", "Sync student check-ins live")).firstMatch
+        XCTAssertTrue(syncSwitch.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(syncSwitch.value as? String, "1", "Student sync toggle should start ON in fixture")
+        syncSwitch.tap()
+
+        let syncError = app.staticTexts.matching(NSPredicate(
+            format: "label BEGINSWITH %@", "Could not update student check-in sync:"
+        )).firstMatch
+        XCTAssertTrue(syncError.waitForExistence(timeout: 5), "Student sync toggle failure must show inline error banner.\n\(app.debugDescription)")
+        XCTAssertEqual(syncSwitch.value as? String, "1", "Student sync toggle must revert back to ON when update fails")
+
+        shareNav.buttons["Done"].tap()
+        XCTAssertTrue(shareNav.waitForNonExistence(timeout: 5))
+    }
 }

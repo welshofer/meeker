@@ -79,8 +79,11 @@ import {
 } from "./workspace-tools";
 import {
   MAX_TRANSCRIPT_CHARS,
+  SlidingWindowRateLimiter,
   cleanJsonString,
   isAutoExecutable,
+  isOriginAllowed,
+  parseAllowedOrigins,
   rankPriorityTasks,
   resolvePublicBaseUrl,
   splitTiers,
@@ -308,6 +311,25 @@ const LIVE_WS_HEARTBEAT_MS = 30_000;   // Ping/pong interval to reap half-open m
 const LIVE_WS_SOFT_BACKPRESSURE_BYTES = 1 * 1024 * 1024; // Drop non-critical PCM audio above 1 MiB
 const LIVE_WS_HARD_BACKPRESSURE_BYTES = 4 * 1024 * 1024; // Close stalled clients above 4 MiB
 const LIVE_WS_MAX_CONCURRENT_PER_USER = 4;
+const LIVE_WS_UPGRADE_RATE_LIMIT_MAX = 30;
+const LIVE_WS_UPGRADE_RATE_LIMIT_WINDOW_MS = 60_000;
+
+/**
+ * Resolves the true client IP for `/ws/live` upgrade rate limiting, matching Express
+ * `app.set("trust proxy", 1)` on Cloud Run by reading the rightmost X-Forwarded-For hop
+ * appended by Google Front End rather than attacker-spoofable leftmost entries.
+ */
+export function resolveWsUpgradeClientIp(req: Pick<IncomingMessage, "headers" | "socket">): string {
+  const rawXff = req.headers["x-forwarded-for"];
+  const xffStr = Array.isArray(rawXff) ? rawXff.join(",") : String(rawXff || "");
+  if (xffStr.trim()) {
+    const hops = xffStr.split(",").map(s => s.trim()).filter(Boolean);
+    const rightmost = hops[hops.length - 1];
+    if (rightmost) return rightmost.replace(/^::ffff:/i, "");
+  }
+  const remote = req.socket?.remoteAddress || "unknown";
+  return remote.replace(/^::ffff:/i, "");
+}
 
 const activeLiveConnectionsByUser = new Map<string, number>();
 
@@ -350,6 +372,9 @@ export interface LiveCompanionWebSocketOptions {
   softBackpressureBytes?: number;
   hardBackpressureBytes?: number;
   maxConcurrentPerUser?: number;
+  allowedOrigins?: string[];
+  upgradeRateLimitMax?: number;
+  upgradeRateLimitWindowMs?: number;
   verifyAuth?: typeof verifyAuthHeaders;
   synthesizeMath?: typeof synthesizeMathFromLiveTurn;
   synthesizeImage?: typeof synthesizeLiveImageFromTurn;
@@ -5063,6 +5088,13 @@ export function attachLiveCompanionWebSocket(
     options.hardBackpressureBytes ?? LIVE_WS_HARD_BACKPRESSURE_BYTES,
   );
   const maxConcurrentPerUser = Math.max(1, options.maxConcurrentPerUser ?? LIVE_WS_MAX_CONCURRENT_PER_USER);
+  const allowedOrigins = options.allowedOrigins ?? parseAllowedOrigins(process.env.ALLOWED_ORIGINS);
+  const enforceOrigins = allowedOrigins.length > 0 && !allowedOrigins.includes("*");
+  const upgradeRateLimiter = new SlidingWindowRateLimiter(
+    Math.max(1, options.upgradeRateLimitMax ?? LIVE_WS_UPGRADE_RATE_LIMIT_MAX),
+    Math.max(1_000, options.upgradeRateLimitWindowMs ?? LIVE_WS_UPGRADE_RATE_LIMIT_WINDOW_MS),
+    2000,
+  );
   const verifyAuth = options.verifyAuth ?? verifyAuthHeaders;
   const synthesizeMath = options.synthesizeMath ?? synthesizeMathFromLiveTurn;
   const synthesizeImage = options.synthesizeImage ?? synthesizeLiveImageFromTurn;
@@ -5080,6 +5112,41 @@ export function attachLiveCompanionWebSocket(
     if (urlPath !== "/ws/live") {
       socket.destroy();
       return;
+    }
+
+    // SEC-4: Pre-auth per-IP sliding-window rate limit before invoking verifyAuth / Firebase Admin
+    const clientIp = resolveWsUpgradeClientIp(req);
+    const rateCheck = upgradeRateLimiter.consume(clientIp);
+    if (!rateCheck.allowed) {
+      console.warn(
+        `[live-companion] WS upgrade 429 rate-limited for ip=${clientIp} (retryAfter=${rateCheck.retryAfterSeconds}s)`,
+      );
+      socket.write(
+        `HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nRetry-After: ${rateCheck.retryAfterSeconds}\r\nConnection: close\r\n\r\nToo many Live Companion connection attempts. Please retry shortly.`,
+      );
+      socket.destroy();
+      return;
+    }
+
+    // SEC-4: Enforce ALLOWED_ORIGINS for browser WebSocket upgrades while allowing native iOS/Mac
+    // clients that omit the Origin header.
+    const rawOrigin = req.headers.origin;
+    if (enforceOrigins) {
+      const multipleOrigins = Array.isArray(rawOrigin) && rawOrigin.length > 1;
+      const originPresent = rawOrigin !== undefined;
+      const originHeader = Array.isArray(rawOrigin)
+        ? (rawOrigin[0] || "").trim()
+        : typeof rawOrigin === "string"
+          ? rawOrigin.trim()
+          : undefined;
+      if (multipleOrigins || (originPresent && (!originHeader || !isOriginAllowed(originHeader, allowedOrigins)))) {
+        console.warn(`[live-companion] WS upgrade 403 rejected for disallowed Origin=${String(rawOrigin ?? "")}`);
+        socket.write(
+          "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOrigin not allowed",
+        );
+        socket.destroy();
+        return;
+      }
     }
 
     void verifyAuth(req.headers).then(auth => {
@@ -8439,6 +8506,96 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         },
       });
       assert.ok(filmPrompt.includes("mise-en-scène") && filmPrompt.includes("Weimar Expressionism"));
+    }
+
+    // SEC-4: Pre-auth /ws/live per-IP sliding-window rate limit, rightmost XFF parsing, and Origin enforcement
+    {
+      assert.equal(
+        resolveWsUpgradeClientIp({
+          headers: { "x-forwarded-for": "10.0.0.1, 203.0.113.5" },
+          socket: { remoteAddress: "::ffff:127.0.0.1" } as IncomingMessage["socket"],
+        }),
+        "203.0.113.5",
+        "Must use rightmost X-Forwarded-For hop (GFE client IP), ignoring attacker-spoofable leftmost IP",
+      );
+      assert.equal(
+        resolveWsUpgradeClientIp({
+          headers: {},
+          socket: { remoteAddress: "::ffff:127.0.0.1" } as IncomingMessage["socket"],
+        }),
+        "127.0.0.1",
+      );
+
+      let sec4AuthCalls = 0;
+      const { createServer } = await import("node:http");
+      const sec4Server = createServer();
+      const sec4Wss = attachLiveCompanionWebSocket(sec4Server, new InMemoryStore(), () => {
+        throw new Error("Upstream Live client should not be called in upgrade test");
+      }, {
+        allowedOrigins: ["https://app.meeker.ai"],
+        upgradeRateLimitMax: 2,
+        upgradeRateLimitWindowMs: 60_000,
+        verifyAuth: async () => {
+          sec4AuthCalls++;
+          return { ok: true, userId: "u_sec4" };
+        },
+      });
+      await new Promise<void>(resolve => sec4Server.listen(0, "127.0.0.1", () => resolve()));
+      const sec4Port = (sec4Server.address() as { port: number }).port;
+      const sec4Url = `ws://127.0.0.1:${sec4Port}/ws/live`;
+
+      const attemptUpgrade = (headers: Record<string, string>) =>
+        new Promise<{ opened: boolean; status: number; retryAfter?: string }>((resolve, reject) => {
+          const ws = new WebSocket(sec4Url, { headers });
+          ws.once("open", () => {
+            ws.once("close", () => resolve({ opened: true, status: 101 }));
+            ws.close();
+          });
+          ws.once("unexpected-response", (_req, res) => {
+            resolve({
+              opened: false,
+              status: res.statusCode ?? 0,
+              retryAfter: typeof res.headers["retry-after"] === "string" ? res.headers["retry-after"] : undefined,
+            });
+          });
+          ws.once("error", err => {
+            if (!String(err.message || "").includes("Unexpected server response")) reject(err);
+          });
+        });
+
+      try {
+        // 1. Disallowed browser Origin rejected with 403 BEFORE verifyAuth runs
+        const badOrigin = await attemptUpgrade({
+          origin: "https://evil.example",
+          "x-forwarded-for": "198.51.100.10",
+        });
+        assert.equal(badOrigin.status, 403, "Disallowed browser Origin must reject with HTTP 403");
+        assert.equal(sec4AuthCalls, 0, "verifyAuth must not be called for disallowed Origin");
+
+        // 2. Native client without Origin succeeds
+        const nativeOk = await attemptUpgrade({ "x-forwarded-for": "198.51.100.20" });
+        assert.equal(nativeOk.opened, true, "Native client omitting Origin header must succeed");
+        assert.equal(sec4AuthCalls, 1);
+
+        // 3. Allowed browser Origin from same IP (even with spoofed leftmost XFF) succeeds (2nd/2 allowed)
+        const allowedOriginOk = await attemptUpgrade({
+          origin: "https://app.meeker.ai",
+          "x-forwarded-for": "10.9.9.9, 198.51.100.20",
+        });
+        assert.equal(allowedOriginOk.opened, true, "Allowed browser Origin must succeed");
+        assert.equal(sec4AuthCalls, 2);
+
+        // 4. 3rd upgrade from same true rightmost IP (even with rotated spoofed leftmost XFF) hits 429 BEFORE verifyAuth
+        const throttled = await attemptUpgrade({
+          "x-forwarded-for": "10.8.8.8, 198.51.100.20",
+        });
+        assert.equal(throttled.status, 429, "Bursting upgrades beyond per-IP limit must reject with HTTP 429");
+        assert.ok(Number(throttled.retryAfter) >= 1, "429 upgrade rejection must include Retry-After header");
+        assert.equal(sec4AuthCalls, 2, "verifyAuth must not run when per-IP upgrade rate limiter rejects");
+      } finally {
+        await new Promise<void>(resolve => sec4Wss.close(() => resolve()));
+        await new Promise<void>(resolve => sec4Server.close(() => resolve()));
+      }
     }
 
     console.log("live-companion.ts: all checks passed!");
