@@ -197,11 +197,14 @@ import {
 } from "./services/source-ingestion";
 import {
   collectDueStudyDecksSummary,
+  findCachedStudyDeckVariant,
   generateStudyDeckForReport,
   getStudyDeckVariant,
+  isStudyDeckJobInFlight,
   loadStudyDeckCards,
   recordStudyCardReview,
   renderStoredStudyDeckHtml,
+  restoreCompletedStudyDeckStatus,
 } from "./services/study-deck-studio";
 import { importCourseSyllabus } from "./services/syllabus-importer";
 import { listVisualThemeSummaries, normalizeVisualThemeId } from "./services/visual-themes";
@@ -3765,6 +3768,47 @@ api.post("/research/reports/:reportId/study-deck", aiRateLimit, asyncHandler(asy
       return;
     }
     const force = Boolean(data.force ?? data.forceRegenerate);
+    const requestedThemeId = data.visualThemeId || data.visualTheme;
+
+    if (isStudyDeckJobInFlight(userId, reportId)) {
+      res.status(202).json({
+        ok: true,
+        report: existing,
+        status: existing.studyDeckStatus || "queued",
+      });
+      return;
+    }
+
+    if (!force) {
+      const cachedVariant = await findCachedStudyDeckVariant({
+        store,
+        userId,
+        report: existing,
+        subject: data.subject,
+        cardCount: data.cardCount,
+        visualThemeId: requestedThemeId,
+        instructions: data.instructions,
+        protocolStandard: data.protocolStandard,
+        force: false,
+      });
+      if (cachedVariant) {
+        const restoredReport = (await restoreCompletedStudyDeckStatus({
+          store,
+          userId,
+          reportId,
+          variant: cachedVariant,
+        })) || existing;
+        res.status(200).json({
+          ok: true,
+          report: restoredReport,
+          variant: cachedVariant,
+          status: "completed",
+          cached: true,
+        });
+        return;
+      }
+    }
+
     const now = new Date().toISOString();
     const queuedReport = await store.upsertWhitePaperReport({
       ...existing,
@@ -3782,7 +3826,7 @@ api.post("/research/reports/:reportId/study-deck", aiRateLimit, asyncHandler(asy
       reportId,
       subject: data.subject,
       cardCount: data.cardCount,
-      visualThemeId: data.visualThemeId || data.visualTheme,
+      visualThemeId: requestedThemeId,
       instructions: data.instructions,
       protocolStandard: data.protocolStandard,
       force,

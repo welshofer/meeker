@@ -1575,6 +1575,109 @@ function sanitizeAuthoredCards(
   return cards;
 }
 
+export function isStudyDeckJobInFlight(userId: string, reportId: string): boolean {
+  return activeStudyDeckJobs.has(`${userId}:${reportId}`);
+}
+
+export async function findCachedStudyDeckVariant(params: {
+  store: DataStore;
+  userId: string;
+  report: WhitePaperReport;
+  subject?: string;
+  cardCount?: number;
+  visualThemeId?: string;
+  instructions?: string;
+  protocolStandard?: string;
+  force?: boolean;
+}): Promise<StudyDeckVariant | null> {
+  const { store, userId, report } = params;
+  const cleanInstructions = cleanMultiline(params.instructions, 1_200) || undefined;
+  if (params.force || cleanInstructions) return null;
+
+  const existingVariants = report.studyDeckVariants || [];
+  if (existingVariants.length === 0) return null;
+
+  const prefs = await store.getPreferences(userId).catch(() => null);
+  const style = normalizeReportStyle(report.tutorialStyle || report.style);
+  const theme = resolveVisualTheme(
+    normalizeVisualThemeId(params.visualThemeId || report.tutorialThemeId || prefs?.defaultTutorialThemeId),
+    style,
+  );
+  const requestedSubject = normalizeStudySubject(params.subject);
+  const targetCardCount = Math.max(
+    MIN_CARD_COUNT,
+    Math.min(MAX_CARD_COUNT, Math.round(Number(params.cardCount) || DEFAULT_CARD_COUNT)),
+  );
+  const cleanProtocolStandard = cleanLine(params.protocolStandard, 80) || undefined;
+
+  const matching = existingVariants.find(v => {
+    const subjectMatch = requestedSubject === "auto" || v.subject === requestedSubject;
+    const themeMatch = !params.visualThemeId || v.visualThemeId === theme.id;
+    const protoMatch = !cleanProtocolStandard || v.protocolStandard === cleanProtocolStandard;
+    const countMatch = !params.cardCount || v.cardCount === targetCardCount;
+    return subjectMatch && themeMatch && protoMatch && countMatch;
+  });
+  if (!matching) return null;
+
+  const existingBlob = await store
+    .getWhitePaperAssetBlob(userId, report.id, matching.cardsAssetId)
+    .catch(() => null);
+  return existingBlob && existingBlob.data.byteLength > 0 ? matching : null;
+}
+
+export async function restoreCompletedStudyDeckStatus(params: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variant: StudyDeckVariant;
+}): Promise<WhitePaperReport | null> {
+  const { store, userId, reportId, variant } = params;
+  const latest = await store.getWhitePaperReport(userId, reportId);
+  if (!latest) return null;
+
+  const existingVariants = latest.studyDeckVariants || [];
+  const hasVariant = existingVariants.some(v => v.id === variant.id);
+  const nextVariants = hasVariant
+    ? existingVariants
+    : [...existingVariants, variant].slice(-MAX_STUDY_DECK_VARIANTS);
+  const totals = aggregateStudyDeckVariantTotals(nextVariants);
+  const stageSummary = `${variant.cardCount} ${variant.cardCount === 1 ? "card" : "cards"} · ${variant.dueCount} due`;
+  const nowIso = new Date().toISOString();
+
+  const finalReport = await store.upsertWhitePaperReport({
+    ...latest,
+    studyDeckStatus: "completed",
+    studyDeckProgress: 100,
+    studyDeckStage: `Study deck ready (${stageSummary})`,
+    studyDeckTitle: variant.title,
+    studyDeckCardCount: totals.cardCount,
+    studyDeckDueCount: totals.dueCount,
+    studyDeckActiveVariantId: variant.id,
+    studyDeckError: undefined,
+    studyDeckVariants: nextVariants,
+    updatedAt: nowIso,
+  });
+
+  let updatedItem: ActionItemRecord | null = null;
+  if (finalReport.actionItemId) {
+    updatedItem = await store
+      .updateActionItem(userId, finalReport.actionItemId, {
+        studyDeckStatus: "completed",
+        studyDeckProgress: 100,
+        studyDeckCount: nextVariants.length,
+        studyDeckCardCount: totals.cardCount,
+        studyDeckDueCount: totals.dueCount,
+      })
+      .catch(() => null);
+  }
+
+  emitUserSyncEvent(userId, { type: "report_update", report: finalReport });
+  if (updatedItem) {
+    emitUserSyncEvent(userId, { type: "action_upsert", item: updatedItem });
+  }
+  return finalReport;
+}
+
 export async function generateStudyDeckForReport(
   params: GenerateStudyDeckOptions,
 ): Promise<StudyDeckVariant> {
@@ -1587,7 +1690,12 @@ export async function generateStudyDeckForReport(
   const jobKey = `${userId}:${reportId}`;
   const inFlight = activeStudyDeckJobs.get(jobKey);
   if (inFlight && !params.cardsOverride) {
-    return inFlight;
+    const joined = await inFlight;
+    const afterJoin = await store.getWhitePaperReport(userId, reportId);
+    if (afterJoin && (afterJoin.studyDeckStatus !== "completed" || afterJoin.studyDeckProgress !== 100)) {
+      await restoreCompletedStudyDeckStatus({ store, userId, reportId, variant: joined });
+    }
+    return joined;
   }
 
   const runPromise = (async (): Promise<StudyDeckVariant> => {
@@ -1605,23 +1713,23 @@ export async function generateStudyDeckForReport(
     const cleanInstructions = cleanMultiline(params.instructions, 1_200) || undefined;
     const cleanProtocolStandard = cleanLine(params.protocolStandard, 80) || undefined;
 
-    // Fast-path cache when matching deck exists and force is not set
-    if (!params.force && !params.cardsOverride && !cleanInstructions) {
-      const existingVariants = existing.studyDeckVariants || [];
-      const matching = existingVariants.find(v => {
-        const subjectMatch = requestedSubject === "auto" || v.subject === requestedSubject;
-        const themeMatch = !params.visualThemeId || v.visualThemeId === theme.id;
-        const protoMatch = !cleanProtocolStandard || v.protocolStandard === cleanProtocolStandard;
-        const countMatch = !params.cardCount || v.cardCount === targetCardCount;
-        return subjectMatch && themeMatch && protoMatch && countMatch;
+    // Fast-path cache when matching deck exists and force is not set; always restore
+    // completed status + emit report_update so callers that pre-wrote "queued" never strand it.
+    if (!params.cardsOverride) {
+      const matching = await findCachedStudyDeckVariant({
+        store,
+        userId,
+        report: existing,
+        subject: params.subject,
+        cardCount: params.cardCount,
+        visualThemeId: params.visualThemeId,
+        instructions: params.instructions,
+        protocolStandard: params.protocolStandard,
+        force: params.force,
       });
       if (matching) {
-        const existingBlob = await store
-          .getWhitePaperAssetBlob(userId, reportId, matching.cardsAssetId)
-          .catch(() => null);
-        if (existingBlob && existingBlob.data.byteLength > 0) {
-          return matching;
-        }
+        await restoreCompletedStudyDeckStatus({ store, userId, reportId, variant: matching });
+        return matching;
       }
     }
 
@@ -3515,6 +3623,69 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       assert.equal(afterMultiReview?.studyDeckDueCount, 3, "Reviewing non-active variant 2 must update aggregated dueCount across all variants");
       assert.equal(afterMultiItem?.studyDeckDueCount, 3);
       assert.equal(afterMultiReview?.studyDeckActiveVariantId, thirdVariant.id);
+
+      // REL-2: Cache hit after queued status write must restore completed (100%) and emit report_update
+      const beforeCacheHit = await memStore.getWhitePaperReport(uid, "wp_chem_1");
+      assert.ok(beforeCacheHit);
+      await memStore.upsertWhitePaperReport({
+        ...beforeCacheHit!,
+        studyDeckStatus: "queued",
+        studyDeckProgress: 8,
+        studyDeckStage: "Preparing spaced-repetition flashcards...",
+        studyDeckError: "stale error",
+      });
+      const eventsBeforeCacheHit = syncEvents.length;
+      const matchedBefore = await findCachedStudyDeckVariant({
+        store: memStore,
+        userId: uid,
+        report: (await memStore.getWhitePaperReport(uid, "wp_chem_1"))!,
+        subject: "chemistry",
+        force: false,
+      });
+      assert.ok(matchedBefore, "findCachedStudyDeckVariant must match existing completed deck with intact cardsAssetId");
+      assert.equal(
+        await findCachedStudyDeckVariant({
+          store: memStore,
+          userId: uid,
+          report: (await memStore.getWhitePaperReport(uid, "wp_chem_1"))!,
+          subject: "chemistry",
+          force: true,
+        }),
+        null,
+        "findCachedStudyDeckVariant must return null when force=true",
+      );
+      assert.equal(
+        await findCachedStudyDeckVariant({
+          store: memStore,
+          userId: uid,
+          report: (await memStore.getWhitePaperReport(uid, "wp_chem_1"))!,
+          subject: "chemistry",
+          instructions: "Focus only on acids",
+        }),
+        null,
+        "findCachedStudyDeckVariant must return null when custom instructions are provided",
+      );
+
+      const cachedHitVariant = await generateStudyDeckForReport({
+        store: memStore,
+        userId: uid,
+        reportId: "wp_chem_1",
+        subject: "chemistry",
+        force: false,
+      });
+      assert.equal(cachedHitVariant.id, matchedBefore!.id);
+      const afterCacheHitReport = await memStore.getWhitePaperReport(uid, "wp_chem_1");
+      const afterCacheHitItem = await memStore.getActionItem(uid, item.id);
+      assert.equal(afterCacheHitReport?.studyDeckStatus, "completed", "Cache hit must restore studyDeckStatus='completed'");
+      assert.equal(afterCacheHitReport?.studyDeckProgress, 100, "Cache hit must restore studyDeckProgress=100");
+      assert.equal(afterCacheHitReport?.studyDeckError, undefined, "Cache hit must clear studyDeckError");
+      assert.equal(afterCacheHitItem?.studyDeckStatus, "completed");
+      assert.equal(afterCacheHitItem?.studyDeckProgress, 100);
+      const newReportEvents = syncEvents.slice(eventsBeforeCacheHit).filter(e => e.type === "report_update");
+      assert.ok(
+        newReportEvents.some(e => e.type === "report_update" && e.report?.studyDeckStatus === "completed" && e.report?.studyDeckProgress === 100),
+        "Cache hit must emit report_update SSE event with completed status and progress 100",
+      );
     } finally {
       unsub();
     }
