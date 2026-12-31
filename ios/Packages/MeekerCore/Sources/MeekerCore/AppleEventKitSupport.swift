@@ -401,3 +401,52 @@ public final class OneShotGate: @unchecked Sendable {
         return true
     }
 }
+
+/// Pure merge policy governing updates to existing linked Apple Calendar events and Apple Reminders.
+/// Prevents routine Meeker title/schedule syncs from silently erasing native EventKit notes or
+/// non-Meeker recurrence rules (e.g., biweekly, yearly, or custom Nth-weekday rules) while still
+/// honoring explicit user clears and non-empty Meeker edits.
+public enum AppleEventKitUpdatePolicy: Sendable {
+    public enum RecurrenceUpdateAction: Equatable, Sendable {
+        case preserveExisting
+        case clearAll
+        case replaceWith(AppleRecurrenceSpec)
+    }
+
+    public static func resolvedNotes(
+        incoming: String,
+        existing: String?,
+        isExisting: Bool,
+        explicitlyCleared: Bool = false,
+        emptyFallback: String? = nil
+    ) -> String? {
+        if !incoming.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return incoming
+        }
+        if explicitlyCleared {
+            return nil
+        }
+        if isExisting {
+            return existing
+        }
+        return emptyFallback
+    }
+
+    public static func recurrenceAction(
+        incoming: RecurrenceRule?,
+        isExisting: Bool,
+        hasExistingRules: Bool,
+        explicitlyCleared: Bool = false
+    ) -> RecurrenceUpdateAction {
+        if let incoming {
+            return .replaceWith(AppleRecurrenceSpec(rule: incoming))
+        }
+        if explicitlyCleared {
+            return .clearAll
+        }
+        if isExisting && hasExistingRules {
+            return .preserveExisting
+        }
+        return .clearAll
+    }
+}

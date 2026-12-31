@@ -108,7 +108,9 @@ final class EventKitBridge: @unchecked Sendable {
 
     func createOrUpdateCalendarEvent(
         for item: ActionItem,
-        preferredCalendarId: String? = nil
+        preferredCalendarId: String? = nil,
+        explicitlyClearedNotes: Bool = false,
+        explicitlyClearedRecurrence: Bool = false
     ) async throws -> String {
         guard await ensureCalendarAccess() else {
             throw NSError(domain: "MeekerEventKit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Calendar permission not granted."])
@@ -119,14 +121,17 @@ final class EventKitBridge: @unchecked Sendable {
                 do {
                     let store = self.storeOnQueue()
                     let event: EKEvent
+                    let isExistingEvent: Bool
                     if let existingId = item.appleEventId, let found = store.event(withIdentifier: existingId) {
                         event = found
+                        isExistingEvent = true
                         if event.calendar?.allowsContentModifications != true,
                            let fallback = self.resolveWritableEventCalendarOnQueue(store: store, preferredId: targetCalId) {
                             event.calendar = fallback
                         }
                     } else {
                         event = EKEvent(eventStore: store)
+                        isExistingEvent = false
                         guard let writable = self.resolveWritableEventCalendarOnQueue(store: store, preferredId: targetCalId) else {
                             throw NSError(
                                 domain: "MeekerEventKit",
@@ -138,7 +143,13 @@ final class EventKitBridge: @unchecked Sendable {
                     }
 
                     event.title = item.title
-                    event.notes = item.notes.isEmpty ? "Captured with Meeker" : item.notes
+                    event.notes = AppleEventKitUpdatePolicy.resolvedNotes(
+                        incoming: item.notes,
+                        existing: event.notes,
+                        isExisting: isExistingEvent,
+                        explicitlyCleared: explicitlyClearedNotes,
+                        emptyFallback: "Captured with Meeker"
+                    )
                     let span = AppleEventKitDateSpan(
                         startRaw: item.start,
                         endRaw: item.end,
@@ -158,7 +169,12 @@ final class EventKitBridge: @unchecked Sendable {
                     ) {
                         event.addAlarm(EKAlarm(relativeOffset: offset))
                     }
-                    Self.applyRecurrence(item.recurrence, to: event)
+                    Self.applyRecurrence(
+                        item.recurrence,
+                        to: event,
+                        isExisting: isExistingEvent,
+                        explicitlyCleared: explicitlyClearedRecurrence
+                    )
 
                     try store.save(event, span: .thisEvent)
                     let identifier = event.eventIdentifier ?? event.calendarItemIdentifier
@@ -549,7 +565,9 @@ final class EventKitBridge: @unchecked Sendable {
     func createOrUpdateReminder(
         for item: ActionItem,
         preferredListId: String? = nil,
-        listName: String? = nil
+        listName: String? = nil,
+        explicitlyClearedNotes: Bool = false,
+        explicitlyClearedRecurrence: Bool = false
     ) async throws -> String {
         guard await ensureRemindersAccess() else {
             throw NSError(domain: "MeekerEventKit", code: 2, userInfo: [NSLocalizedDescriptionKey: "Reminders permission not granted."])
@@ -580,7 +598,13 @@ final class EventKitBridge: @unchecked Sendable {
                     }
 
                     reminder.title = item.title
-                    reminder.notes = item.notes.isEmpty ? nil : item.notes
+                    reminder.notes = AppleEventKitUpdatePolicy.resolvedNotes(
+                        incoming: item.notes,
+                        existing: reminder.notes,
+                        isExisting: isExistingReminder,
+                        explicitlyCleared: explicitlyClearedNotes,
+                        emptyFallback: nil
+                    )
                     reminder.isCompleted = item.status == .completed
                     reminder.priority = Self.ekPriority(from: item.effectivePriority)
                     let cal = Calendar.current
@@ -599,7 +623,12 @@ final class EventKitBridge: @unchecked Sendable {
                     if let deepLink = AppleEventKitLinks.deepLinkURL(forActionId: item.id) {
                         reminder.url = deepLink
                     }
-                    Self.applyRecurrence(item.recurrence, to: reminder)
+                    Self.applyRecurrence(
+                        item.recurrence,
+                        to: reminder,
+                        isExisting: isExistingReminder,
+                        explicitlyCleared: explicitlyClearedRecurrence
+                    )
 
                     try store.save(reminder, commit: true)
                     continuation.resume(returning: reminder.calendarItemIdentifier)
@@ -1321,32 +1350,52 @@ final class EventKitBridge: @unchecked Sendable {
         return calendars.first { $0.calendarIdentifier == selected.id }
     }
 
-    private static func applyRecurrence(_ rule: RecurrenceRule?, to item: EKCalendarItem) {
-        if let existing = item.recurrenceRules {
-            for old in existing { item.removeRecurrenceRule(old) }
-        }
-        guard let rule else { return }
-        let spec = AppleRecurrenceSpec(rule: rule)
-        let freq: EKRecurrenceFrequency = switch spec.frequency {
-        case .daily: .daily
-        case .weekly: .weekly
-        case .monthly: .monthly
-        }
-        let days: [EKRecurrenceDayOfWeek]? = spec.weekdays.isEmpty ? nil : spec.weekdays.compactMap { ordinal in
-            EKWeekday(rawValue: ordinal).map { EKRecurrenceDayOfWeek($0) }
-        }
-        let ekRule = EKRecurrenceRule(
-            recurrenceWith: freq,
-            interval: spec.interval,
-            daysOfTheWeek: days,
-            daysOfTheMonth: nil,
-            monthsOfTheYear: nil,
-            weeksOfTheYear: nil,
-            daysOfTheYear: nil,
-            setPositions: nil,
-            end: nil
+    private static func applyRecurrence(
+        _ rule: RecurrenceRule?,
+        to item: EKCalendarItem,
+        isExisting: Bool,
+        explicitlyCleared: Bool
+    ) {
+        let hasExistingRules = !(item.recurrenceRules?.isEmpty ?? true)
+        let action = AppleEventKitUpdatePolicy.recurrenceAction(
+            incoming: rule,
+            isExisting: isExisting,
+            hasExistingRules: hasExistingRules,
+            explicitlyCleared: explicitlyCleared
         )
-        item.addRecurrenceRule(ekRule)
+        switch action {
+        case .preserveExisting:
+            return
+        case .clearAll:
+            if let existing = item.recurrenceRules {
+                for old in existing { item.removeRecurrenceRule(old) }
+            }
+            return
+        case .replaceWith(let spec):
+            if let existing = item.recurrenceRules {
+                for old in existing { item.removeRecurrenceRule(old) }
+            }
+            let freq: EKRecurrenceFrequency = switch spec.frequency {
+            case .daily: .daily
+            case .weekly: .weekly
+            case .monthly: .monthly
+            }
+            let days: [EKRecurrenceDayOfWeek]? = spec.weekdays.isEmpty ? nil : spec.weekdays.compactMap { ordinal in
+                EKWeekday(rawValue: ordinal).map { EKRecurrenceDayOfWeek($0) }
+            }
+            let ekRule = EKRecurrenceRule(
+                recurrenceWith: freq,
+                interval: spec.interval,
+                daysOfTheWeek: days,
+                daysOfTheMonth: nil,
+                monthsOfTheYear: nil,
+                weeksOfTheYear: nil,
+                daysOfTheYear: nil,
+                setPositions: nil,
+                end: nil
+            )
+            item.addRecurrenceRule(ekRule)
+        }
     }
 
     private static func hexString(from cgColor: CGColor?) -> String? {

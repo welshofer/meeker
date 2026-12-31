@@ -252,4 +252,108 @@ struct AppleEventKitTests {
         #expect(!gate.claim())
         #expect(gate.isResolved)
     }
+
+    @Test func updatePolicyPreservesNativeNotesAndCustomRecurrenceUnlessExplicitlyCleared() {
+        // 1. Existing reminder/event with native notes & non-clearing empty Meeker notes -> preserve native notes
+        #expect(
+            AppleEventKitUpdatePolicy.resolvedNotes(
+                incoming: "",
+                existing: "Native Apple Reminders note",
+                isExisting: true,
+                explicitlyCleared: false,
+                emptyFallback: nil
+            ) == "Native Apple Reminders note"
+        )
+        #expect(
+            AppleEventKitUpdatePolicy.resolvedNotes(
+                incoming: "   \n ",
+                existing: "Zoom link: https://example.com",
+                isExisting: true,
+                explicitlyCleared: false,
+                emptyFallback: "Captured with Meeker"
+            ) == "Zoom link: https://example.com"
+        )
+
+        // 2. Explicit clear removes existing native notes
+        #expect(
+            AppleEventKitUpdatePolicy.resolvedNotes(
+                incoming: "",
+                existing: "Native Apple Reminders note",
+                isExisting: true,
+                explicitlyCleared: true,
+                emptyFallback: "Captured with Meeker"
+            ) == nil
+        )
+
+        // 3. Non-empty incoming notes overwrite existing notes
+        #expect(
+            AppleEventKitUpdatePolicy.resolvedNotes(
+                incoming: "Updated from Meeker",
+                existing: "Old native note",
+                isExisting: true,
+                explicitlyCleared: false,
+                emptyFallback: nil
+            ) == "Updated from Meeker"
+        )
+
+        // 4. Brand-new items use emptyFallback (nil for Reminders, "Captured with Meeker" for Calendar events)
+        #expect(
+            AppleEventKitUpdatePolicy.resolvedNotes(
+                incoming: "",
+                existing: nil,
+                isExisting: false,
+                explicitlyCleared: false,
+                emptyFallback: nil
+            ) == nil
+        )
+        #expect(
+            AppleEventKitUpdatePolicy.resolvedNotes(
+                incoming: "",
+                existing: nil,
+                isExisting: false,
+                explicitlyCleared: false,
+                emptyFallback: "Captured with Meeker"
+            ) == "Captured with Meeker"
+        )
+
+        // 5. Existing linked item with yearly/custom EKRecurrenceRule & nil Meeker recurrence -> preserve
+        #expect(
+            AppleEventKitUpdatePolicy.recurrenceAction(
+                incoming: nil,
+                isExisting: true,
+                hasExistingRules: true,
+                explicitlyCleared: false
+            ) == .preserveExisting
+        )
+
+        // 6. Explicit clear ("Repeat: Never") strips existing recurrence rules
+        #expect(
+            AppleEventKitUpdatePolicy.recurrenceAction(
+                incoming: nil,
+                isExisting: true,
+                hasExistingRules: true,
+                explicitlyCleared: true
+            ) == .clearAll
+        )
+
+        // 7. Explicit Meeker recurrence replaces rules with mapped AppleRecurrenceSpec
+        #expect(
+            AppleEventKitUpdatePolicy.recurrenceAction(
+                incoming: .weekdays,
+                isExisting: true,
+                hasExistingRules: true,
+                explicitlyCleared: false
+            ) == .replaceWith(AppleRecurrenceSpec(rule: .weekdays))
+        )
+
+        // 8. Brand-new item with nil recurrence starts with no recurrence rules
+        #expect(
+            AppleEventKitUpdatePolicy.recurrenceAction(
+                incoming: nil,
+                isExisting: false,
+                hasExistingRules: false,
+                explicitlyCleared: false
+            ) == .clearAll
+        )
+    }
 }
