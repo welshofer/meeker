@@ -2557,6 +2557,106 @@ public struct MeekerAPIClient: Sendable {
         return try await performDataGet(req, defaultErrorMessage: "Could not download practice exam thumbnail")
     }
 
+    // MARK: - Weighted Decision Matrix & Trade-Off Workbench Studio
+
+    public func generateDecisionMatrix(
+        reportId: String,
+        visualThemeId: String? = nil,
+        style: String? = nil,
+        instructions: String? = nil,
+        force: Bool = false
+    ) async throws -> WhitePaperReport {
+        struct Req: Encodable {
+            let visualThemeId: String?
+            let style: String?
+            let instructions: String?
+            let force: Bool
+        }
+        struct ReportEnvelope: Decodable {
+            let report: WhitePaperReport
+
+            private enum CodingKeys: String, CodingKey { case report }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                if container.contains(.report) {
+                    self.report = try container.decode(WhitePaperReport.self, forKey: .report)
+                } else {
+                    self.report = try WhitePaperReport(from: decoder)
+                }
+            }
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                visualThemeId: cleanOptionalString(visualThemeId),
+                style: cleanOptionalString(style),
+                instructions: cleanOptionalString(instructions),
+                force: force
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/decision-matrix",
+            method: "POST",
+            body: body,
+            timeout: 60
+        )
+        return try await perform(req, as: ReportEnvelope.self).report
+    }
+
+    public func fetchDecisionMatrixPayload(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> DecisionMatrixPayloadResponse {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/decision-matrix/spec"
+        if let cleanVariant = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(cleanVariant))"
+        }
+        let req = try makeRequest(path: path, timeout: 45)
+        return try await perform(req, as: DecisionMatrixPayloadResponse.self)
+    }
+
+    public func downloadDecisionMatrixMemoHTML(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> Data {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/decision-matrix/memo"
+        if let cleanVariant = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(cleanVariant))"
+        }
+        var req = try makeRequest(path: path, timeout: 45)
+        req.setValue("text/html, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not download decision memo")
+    }
+
+    public func commitDecisionMatrixActions(
+        reportId: String,
+        variantId: String,
+        selectedActions: [String]? = nil
+    ) async throws -> DecisionMatrixCommitResponse {
+        struct Req: Encodable { let selectedActions: [String]? }
+        let body = try JSONEncoder().encode(Req(selectedActions: selectedActions))
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/decision-matrix/\(encodePathSegment(variantId))/commit-actions",
+            method: "POST",
+            body: body,
+            timeout: 45
+        )
+        return try await perform(req, as: DecisionMatrixCommitResponse.self)
+    }
+
+    public func downloadDecisionMatrixThumbnail(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> Data {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/decision-matrix/thumbnail"
+        if let cleanVariant = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(cleanVariant))"
+        }
+        var req = try makeRequest(path: path, timeout: 30)
+        req.setValue("image/svg+xml, image/*, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not download decision matrix thumbnail")
+    }
+
     /// Records an SM-2 flashcard review (`again` / `hard` / `good` / `easy`) and returns the updated card and deck variant stats.
     public func recordStudyCardReview(
         reportId: String,
@@ -3726,6 +3826,7 @@ public struct MeekerAPIClient: Sendable {
         includeExplainer: Bool = true,
         includeKnowledgeMap: Bool = true,
         includePracticeExam: Bool = true,
+        includeDecisionMatrix: Bool = true,
         allowStudentSync: Bool? = nil,
         regenerate: Bool = false
     ) async throws -> ReportShareLinkInfo {
@@ -3739,6 +3840,7 @@ public struct MeekerAPIClient: Sendable {
             let includeExplainer: Bool
             let includeKnowledgeMap: Bool
             let includePracticeExam: Bool
+            let includeDecisionMatrix: Bool
             let allowStudentSync: Bool?
             let regenerate: Bool
         }
@@ -3754,6 +3856,7 @@ public struct MeekerAPIClient: Sendable {
                 includeExplainer: includeExplainer,
                 includeKnowledgeMap: includeKnowledgeMap,
                 includePracticeExam: includePracticeExam,
+                includeDecisionMatrix: includeDecisionMatrix,
                 allowStudentSync: allowStudentSync,
                 regenerate: regenerate
             )

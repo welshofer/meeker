@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import type {
   ActionItemRecord,
   WhitePaperAudioStatus,
+  WhitePaperDecisionMatrixStatus,
   WhitePaperExplainerStatus,
   WhitePaperInfographicStatus,
   WhitePaperJobStatus,
@@ -477,7 +478,8 @@ export type StudioJobKind =
   | "tutorial"
   | "interactive_explainer"
   | "knowledge_map"
-  | "practice_exam";
+  | "practice_exam"
+  | "decision_matrix";
 
 export interface RegisteredStudioJob {
   kind: StudioJobKind;
@@ -508,6 +510,7 @@ const ALL_STUDIO_JOB_KINDS: readonly StudioJobKind[] = [
   "interactive_explainer",
   "knowledge_map",
   "practice_exam",
+  "decision_matrix",
 ];
 
 const activeStudioJobs = new Map<string, RegisteredStudioJob>();
@@ -578,6 +581,7 @@ export function activeStudioJobSummary(): {
     interactive_explainer: 0,
     knowledge_map: 0,
     practice_exam: 0,
+    decision_matrix: 0,
   };
   for (const job of activeStudioJobs.values()) {
     byKind[job.kind]++;
@@ -655,6 +659,10 @@ function isActivePracticeExamStatus(s?: WhitePaperPracticeExamStatus): boolean {
   return s === "queued" || s === "authoring" || s === "rendering";
 }
 
+function isActiveDecisionMatrixStatus(s?: WhitePaperDecisionMatrixStatus): boolean {
+  return s === "queued" || s === "analyzing" || s === "rendering";
+}
+
 function isReportKindActive(report: WhitePaperReport, kind: StudioJobKind): boolean {
   switch (kind) {
     case "whitepaper":
@@ -683,6 +691,8 @@ function isReportKindActive(report: WhitePaperReport, kind: StudioJobKind): bool
       return isActiveKnowledgeMapStatus(report.knowledgeMapStatus);
     case "practice_exam":
       return isActivePracticeExamStatus(report.practiceExamStatus);
+    case "decision_matrix":
+      return isActiveDecisionMatrixStatus(report.decisionMatrixStatus);
   }
 }
 
@@ -714,6 +724,8 @@ function isReportKindCompleted(report: WhitePaperReport, kind: StudioJobKind): b
       return report.knowledgeMapStatus === "completed";
     case "practice_exam":
       return report.practiceExamStatus === "completed";
+    case "decision_matrix":
+      return report.decisionMatrixStatus === "completed";
   }
 }
 
@@ -744,6 +756,8 @@ function isItemKindActive(item: ActionItemRecord, kind: StudioJobKind): boolean 
       return isActiveKnowledgeMapStatus(item.knowledgeMapStatus);
     case "practice_exam":
       return isActivePracticeExamStatus(item.practiceExamStatus);
+    case "decision_matrix":
+      return isActiveDecisionMatrixStatus(item.decisionMatrixStatus);
   }
 }
 
@@ -859,6 +873,14 @@ function applyFailureToReport(
         practiceExamError: errorMessage,
         updatedAt: nowIso,
       };
+    case "decision_matrix":
+      return {
+        ...report,
+        decisionMatrixStatus: "failed",
+        decisionMatrixStage: stageLabel,
+        decisionMatrixError: errorMessage,
+        updatedAt: nowIso,
+      };
   }
 }
 
@@ -893,6 +915,8 @@ function buildActionItemFailurePatch(kind: StudioJobKind, errorMessage: string):
       return { knowledgeMapStatus: "failed" };
     case "practice_exam":
       return { practiceExamStatus: "failed" };
+    case "decision_matrix":
+      return { decisionMatrixStatus: "failed" };
   }
 }
 
@@ -955,6 +979,11 @@ function candidateReportIdsForItemKind(item: ActionItemRecord, kind: StudioJobKi
       break;
     case "practice_exam":
       ids.push(`wp_exam_${seg}`.slice(0, 64));
+      ids.push(`wp_src_${seg}`.slice(0, 64));
+      ids.push(`wp_${seg}`.slice(0, 64));
+      break;
+    case "decision_matrix":
+      ids.push(`wp_dec_${seg}`.slice(0, 64));
       ids.push(`wp_src_${seg}`.slice(0, 64));
       ids.push(`wp_${seg}`.slice(0, 64));
       break;

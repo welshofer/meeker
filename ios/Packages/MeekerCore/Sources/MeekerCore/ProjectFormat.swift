@@ -14,6 +14,7 @@ public struct ProjectFormat: Sendable {
         (.interactiveExplainer, ["explainer", "simulator", "simulation", "interactive", "model"]),
         (.knowledgeMap, ["map", "graph", "mindmap", "prerequisites", "conceptmap"]),
         (.practiceExam, ["exam", "midterm", "mock", "test", "assessment", "quiz"]),
+        (.decisionMatrix, ["decision", "matrix", "tradeoff", "tradeoffs", "rubric", "scorecard"]),
         (.tutorial, ["tutorial", "tutorials", "tutor", "walkthrough", "studyguide"])
     ]
 

@@ -3560,6 +3560,15 @@ export async function ingestUserSourceToNewResearch(opts: {
             visualTheme: visualThemeId,
             instructions: input.instructions,
           });
+        } else if (autoLaunchArtifact === "decision_matrix") {
+          const { startDecisionMatrixJob } = await import("./decision-matrix-studio");
+          await startDecisionMatrixJob({
+            store,
+            userId,
+            reportId: report.id,
+            visualTheme: visualThemeId,
+            instructions: input.instructions,
+          });
         } else if (autoLaunchArtifact === "audio") {
           const { startFullWhitePaperAudioJob } = await import("./whitepaper-extras");
           await startFullWhitePaperAudioJob({

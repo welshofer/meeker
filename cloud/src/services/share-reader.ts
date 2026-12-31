@@ -26,6 +26,7 @@ import { getStudyDeckVariant, studySubjectDisplayLabel } from "./study-deck-stud
 import { explainerDomainLabel, getExplainerVariant } from "./explainer-studio";
 import { getKnowledgeMapVariant } from "./knowledge-map-studio";
 import { getPracticeExamVariant, practiceExamModeLabel } from "./practice-exam-studio";
+import { getDecisionMatrixVariant } from "./decision-matrix-studio";
 
 const DEFAULT_SHARE_TTL_DAYS = 14;
 const MAX_SHARE_TTL_DAYS = 90;
@@ -109,6 +110,7 @@ export async function createOrRefreshShareLink(opts: {
   includeInfographic?: boolean;
   includeKnowledgeMap?: boolean;
   includePracticeExam?: boolean;
+  includeDecisionMatrix?: boolean;
   allowStudentSync?: boolean;
   regenerate?: boolean;
 }): Promise<ReportShareLink> {
@@ -133,6 +135,7 @@ export async function createOrRefreshShareLink(opts: {
       const wantInfographic = opts.includeInfographic !== undefined ? Boolean(opts.includeInfographic) : existing.includeInfographic !== false;
       const wantKnowledgeMap = opts.includeKnowledgeMap !== undefined ? Boolean(opts.includeKnowledgeMap) : existing.includeKnowledgeMap !== false;
       const wantPracticeExam = opts.includePracticeExam !== undefined ? Boolean(opts.includePracticeExam) : existing.includePracticeExam !== false;
+      const wantDecisionMatrix = opts.includeDecisionMatrix !== undefined ? Boolean(opts.includeDecisionMatrix) : existing.includeDecisionMatrix !== false;
       const wantSync = opts.allowStudentSync !== undefined ? Boolean(opts.allowStudentSync) : Boolean(existing.allowStudentSync);
       const needsUpdate =
         wantSlidesLink !== Boolean(existing.includeSlidesLink) ||
@@ -145,6 +148,7 @@ export async function createOrRefreshShareLink(opts: {
         wantInfographic !== (existing.includeInfographic !== false) ||
         wantKnowledgeMap !== (existing.includeKnowledgeMap !== false) ||
         wantPracticeExam !== (existing.includePracticeExam !== false) ||
+        wantDecisionMatrix !== (existing.includeDecisionMatrix !== false) ||
         wantSync !== Boolean(existing.allowStudentSync);
       if (needsUpdate) {
         const updatedLink = await store.saveReportShareLink({
@@ -159,6 +163,7 @@ export async function createOrRefreshShareLink(opts: {
           includeInfographic: wantInfographic,
           includeKnowledgeMap: wantKnowledgeMap,
           includePracticeExam: wantPracticeExam,
+          includeDecisionMatrix: wantDecisionMatrix,
           allowStudentSync: wantSync,
           shareUrl: `${cleanBase}/r/${existing.token}`,
         });
@@ -202,6 +207,7 @@ export async function createOrRefreshShareLink(opts: {
     includeInfographic: opts.includeInfographic !== false,
     includeKnowledgeMap: opts.includeKnowledgeMap !== false,
     includePracticeExam: opts.includePracticeExam !== false,
+    includeDecisionMatrix: opts.includeDecisionMatrix !== false,
     allowStudentSync,
     shareUrl,
   });
@@ -333,8 +339,28 @@ export function renderShareableReaderHTML(opts: {
   const activePracticeExam = shareLink.includePracticeExam !== false
     ? getPracticeExamVariant(report)
     : undefined;
+  const activeDecisionMatrix = shareLink.includeDecisionMatrix !== false
+    ? getDecisionMatrixVariant(report)
+    : undefined;
 
   const mediaBarParts: string[] = [];
+  if (activeDecisionMatrix) {
+    const decHref = `/r/${encodeURIComponent(shareLink.token)}/decision`;
+    const decMeta = [
+      `${activeDecisionMatrix.optionCount} options`,
+      `${activeDecisionMatrix.criterionCount} weighted criteria`,
+      activeDecisionMatrix.winnerName ? `Top pick: ${activeDecisionMatrix.winnerName}` : "",
+    ].filter(Boolean).join(" · ");
+    mediaBarParts.push(`
+      <div class="share-media-card share-story-row">
+        <div>
+          <div class="share-pill share-pill-story" style="background:#FFFBEB;color:#92400E;border-color:#FDE68A;">WEIGHTED DECISION MATRIX</div>
+          <div class="share-slides-title">${escapeHtml(activeDecisionMatrix.title || report.decisionMatrixTitle || report.title)}</div>
+          <div class="share-slides-sub">${escapeHtml(decMeta)}</div>
+        </div>
+        <a class="share-cta share-cta-story" style="background:#B45309;" href="${escapeHtml(decHref)}">Explore Trade-Offs →</a>
+      </div>`);
+  }
   if (activePracticeExam) {
     const examHref = `/r/${encodeURIComponent(shareLink.token)}/exam`;
     const examMeta = [

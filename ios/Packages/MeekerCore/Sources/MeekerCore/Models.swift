@@ -3138,6 +3138,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
     case interactiveExplainer = "interactive_explainer"
     case knowledgeMap = "knowledge_map"
     case practiceExam = "practice_exam"
+    case decisionMatrix = "decision_matrix"
     case video = "video"
     case parallaxStory = "parallax_story"
     case audio = "audio"
@@ -3156,6 +3157,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         case .interactiveExplainer: return "Interactive Explainer"
         case .knowledgeMap: return "Knowledge Map"
         case .practiceExam: return "Practice Exam"
+        case .decisionMatrix: return "Decision Matrix"
         case .video: return "Video"
         case .parallaxStory: return "2.5D Story"
         case .audio: return "Audio"
@@ -3174,6 +3176,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         case .interactiveExplainer: return "Explainer"
         case .knowledgeMap: return "Map"
         case .practiceExam: return "Exam"
+        case .decisionMatrix: return "Decision"
         case .video: return "Video"
         case .parallaxStory: return "2.5D Story"
         case .audio: return "Audio"
@@ -3192,6 +3195,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         case .interactiveExplainer: return "slider.horizontal.below.square.and.square.filled"
         case .knowledgeMap: return "point.3.connected.trianglepath.dotted"
         case .practiceExam: return "timer.square"
+        case .decisionMatrix: return "scale.3d"
         case .video: return "play.rectangle.fill"
         case .parallaxStory: return "square.3.layers.3d.top.filled"
         case .audio: return "headphones"
@@ -3210,6 +3214,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         case .interactiveExplainer: return "Live HTML model with sliders, switches & reactive SVG charts"
         case .knowledgeMap: return "Interactive concept graph, prerequisites & live mastery heatmap"
         case .practiceExam: return "Timed mock exam with auto-graded diagnostics & printable packet"
+        case .decisionMatrix: return "Weighted option scoring, sensitivity flip analysis & 1-page decision memo"
         case .video: return "Narrated explainer, 2.5D parallax, or Veo cinematic MP4"
         case .parallaxStory: return "Interactive multi-plane 2.5D scroll story"
         case .audio: return "Audiobook, two-host podcast or immersive show"
@@ -3601,6 +3606,159 @@ public struct PracticeExamRemediateResponse: Codable, Hashable, Sendable {
     public var weakTopics: [String]
 }
 
+public enum WhitePaperDecisionMatrixStatus: String, Codable, Sendable {
+    case queued
+    case analyzing
+    case rendering
+    case completed
+    case failed
+
+    public var isActive: Bool {
+        switch self {
+        case .queued, .analyzing, .rendering: return true
+        case .completed, .failed: return false
+        }
+    }
+}
+
+public struct DecisionMatrixVariant: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var title: String
+    public var subtitle: String?
+    public var decisionQuestion: String
+    public var style: String
+    public var visualThemeId: String
+    public var visualThemeName: String
+    public var optionCount: Int
+    public var criterionCount: Int
+    public var winnerName: String?
+    public var specAssetId: String
+    public var memoAssetId: String
+    public var htmlAssetId: String
+    public var thumbnailAssetId: String?
+    public var createdAt: String
+    public var updatedAt: String
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String? = nil,
+        decisionQuestion: String = "",
+        style: String = "consulting",
+        visualThemeId: String = "executive_summary",
+        visualThemeName: String = "Executive Summary",
+        optionCount: Int = 3,
+        criterionCount: Int = 4,
+        winnerName: String? = nil,
+        specAssetId: String = "",
+        memoAssetId: String = "",
+        htmlAssetId: String = "",
+        thumbnailAssetId: String? = nil,
+        createdAt: String = DateFormatting.isoString(),
+        updatedAt: String = DateFormatting.isoString()
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.decisionQuestion = decisionQuestion
+        self.style = style
+        self.visualThemeId = visualThemeId
+        self.visualThemeName = visualThemeName
+        self.optionCount = optionCount
+        self.criterionCount = criterionCount
+        self.winnerName = winnerName
+        self.specAssetId = specAssetId
+        self.memoAssetId = memoAssetId
+        self.htmlAssetId = htmlAssetId
+        self.thumbnailAssetId = thumbnailAssetId
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct DecisionOption: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var name: String
+    public var tagline: String
+    public var summary: String
+    public var pros: [String]
+    public var cons: [String]
+}
+
+public struct DecisionCriterion: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var name: String
+    public var weight: Double
+    public var direction: String
+    public var description: String?
+    public var isDealbreaker: Bool?
+}
+
+public struct DecisionCell: Codable, Hashable, Sendable {
+    public var optionId: String
+    public var criterionId: String
+    public var score: Double
+    public var displayValue: String
+    public var note: String
+    public var sourceRef: String?
+    public var confidence: String
+    public var passed: Bool?
+}
+
+public struct DecisionMatrixSpec: Codable, Hashable, Sendable {
+    public var title: String
+    public var subtitle: String
+    public var decisionQuestion: String
+    public var executiveSummary: String
+    public var options: [DecisionOption]
+    public var criteria: [DecisionCriterion]
+    public var cells: [DecisionCell]
+    public var dealbreakers: [String]
+    public var unknowns: [String]
+    public var recommendedActions: [String]
+}
+
+public struct RankedDecisionOption: Codable, Hashable, Sendable, Identifiable {
+    public var id: String { optionId }
+    public var optionId: String
+    public var name: String
+    public var rank: Int
+    public var weightedScore: Double
+    public var disqualified: Bool
+    public var disqualifiedBy: [String]
+}
+
+public struct DecisionSensitivityFlip: Codable, Hashable, Sendable {
+    public var criterionId: String
+    public var criterionName: String
+    public var currentWeightPct: Int
+    public var requiredWeightPct: Int
+    public var deltaPct: Int
+    public var challengerOptionId: String
+    public var challengerName: String
+    public var explanation: String
+}
+
+public struct DecisionMatrixEvaluation: Codable, Hashable, Sendable {
+    public var ranked: [RankedDecisionOption]
+    public var winnerId: String?
+    public var winnerName: String?
+    public var runnerUpMargin: Double
+    public var topFlip: DecisionSensitivityFlip?
+}
+
+public struct DecisionMatrixPayloadResponse: Codable, Hashable, Sendable {
+    public var variant: DecisionMatrixVariant
+    public var spec: DecisionMatrixSpec
+    public var evaluation: DecisionMatrixEvaluation
+}
+
+public struct DecisionMatrixCommitResponse: Codable, Hashable, Sendable {
+    public var ok: Bool
+    public var createdCount: Int
+    public var items: [ActionItem]
+}
+
 public struct UnifiedArtifactDescriptor: Codable, Identifiable, Sendable, Hashable {
     public let id: String
     public let reportId: String
@@ -3968,6 +4126,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
     case interactiveExplainer = "interactive_explainer"
     case knowledgeMap = "knowledge_map"
     case practiceExam = "practice_exam"
+    case decisionMatrix = "decision_matrix"
 
     public var id: String { rawValue }
 
@@ -3985,6 +4144,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .interactiveExplainer: return "Interactive Explainer"
         case .knowledgeMap: return "Knowledge Map"
         case .practiceExam: return "Practice Exam"
+        case .decisionMatrix: return "Decision Matrix"
         }
     }
 
@@ -4002,6 +4162,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .interactiveExplainer: return "Explainer"
         case .knowledgeMap: return "Map"
         case .practiceExam: return "Exam"
+        case .decisionMatrix: return "Decision"
         }
     }
 
@@ -4019,6 +4180,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .interactiveExplainer: return "slider.horizontal.below.square.and.square.filled"
         case .knowledgeMap: return "point.3.connected.trianglepath.dotted"
         case .practiceExam: return "timer.square"
+        case .decisionMatrix: return "scale.3d"
         }
     }
 }
@@ -5059,6 +5221,17 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         var practiceExamActiveVariantId: String?
         var practiceExamError: String?
         var practiceExamVariants: [PracticeExamVariant]?
+        var decisionMatrixStatus: String?
+        var decisionMatrixProgress: Int?
+        var decisionMatrixStage: String?
+        var decisionMatrixTitle: String?
+        var decisionMatrixThemeId: String?
+        var decisionMatrixOptionCount: Int?
+        var decisionMatrixWinnerName: String?
+        var decisionMatrixThumbnailAssetId: String?
+        var decisionMatrixActiveVariantId: String?
+        var decisionMatrixError: String?
+        var decisionMatrixVariants: [DecisionMatrixVariant]?
         var shareToken: String?
         var shareUrl: String?
         var shareExpiresAt: String?
@@ -5807,6 +5980,50 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         get { _box.value.practiceExamVariants }
         set { _fields.practiceExamVariants = newValue }
     }
+    public var decisionMatrixStatus: String? {
+        get { _box.value.decisionMatrixStatus }
+        set { _fields.decisionMatrixStatus = newValue }
+    }
+    public var decisionMatrixProgress: Int? {
+        get { _box.value.decisionMatrixProgress }
+        set { _fields.decisionMatrixProgress = newValue }
+    }
+    public var decisionMatrixStage: String? {
+        get { _box.value.decisionMatrixStage }
+        set { _fields.decisionMatrixStage = newValue }
+    }
+    public var decisionMatrixTitle: String? {
+        get { _box.value.decisionMatrixTitle }
+        set { _fields.decisionMatrixTitle = newValue }
+    }
+    public var decisionMatrixThemeId: String? {
+        get { _box.value.decisionMatrixThemeId }
+        set { _fields.decisionMatrixThemeId = newValue }
+    }
+    public var decisionMatrixOptionCount: Int? {
+        get { _box.value.decisionMatrixOptionCount }
+        set { _fields.decisionMatrixOptionCount = newValue }
+    }
+    public var decisionMatrixWinnerName: String? {
+        get { _box.value.decisionMatrixWinnerName }
+        set { _fields.decisionMatrixWinnerName = newValue }
+    }
+    public var decisionMatrixThumbnailAssetId: String? {
+        get { _box.value.decisionMatrixThumbnailAssetId }
+        set { _fields.decisionMatrixThumbnailAssetId = newValue }
+    }
+    public var decisionMatrixActiveVariantId: String? {
+        get { _box.value.decisionMatrixActiveVariantId }
+        set { _fields.decisionMatrixActiveVariantId = newValue }
+    }
+    public var decisionMatrixError: String? {
+        get { _box.value.decisionMatrixError }
+        set { _fields.decisionMatrixError = newValue }
+    }
+    public var decisionMatrixVariants: [DecisionMatrixVariant]? {
+        get { _box.value.decisionMatrixVariants }
+        set { _fields.decisionMatrixVariants = newValue }
+    }
     public var shareToken: String? {
         get { _box.value.shareToken }
         set { _fields.shareToken = newValue }
@@ -6111,6 +6328,17 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         practiceExamActiveVariantId: String? = nil,
         practiceExamError: String? = nil,
         practiceExamVariants: [PracticeExamVariant]? = nil,
+        decisionMatrixStatus: String? = nil,
+        decisionMatrixProgress: Int? = nil,
+        decisionMatrixStage: String? = nil,
+        decisionMatrixTitle: String? = nil,
+        decisionMatrixThemeId: String? = nil,
+        decisionMatrixOptionCount: Int? = nil,
+        decisionMatrixWinnerName: String? = nil,
+        decisionMatrixThumbnailAssetId: String? = nil,
+        decisionMatrixActiveVariantId: String? = nil,
+        decisionMatrixError: String? = nil,
+        decisionMatrixVariants: [DecisionMatrixVariant]? = nil,
         shareToken: String? = nil,
         shareUrl: String? = nil,
         shareExpiresAt: String? = nil,
@@ -6316,6 +6544,17 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
             practiceExamActiveVariantId: practiceExamActiveVariantId,
             practiceExamError: practiceExamError,
             practiceExamVariants: practiceExamVariants,
+            decisionMatrixStatus: decisionMatrixStatus,
+            decisionMatrixProgress: decisionMatrixProgress,
+            decisionMatrixStage: decisionMatrixStage,
+            decisionMatrixTitle: decisionMatrixTitle,
+            decisionMatrixThemeId: decisionMatrixThemeId,
+            decisionMatrixOptionCount: decisionMatrixOptionCount,
+            decisionMatrixWinnerName: decisionMatrixWinnerName,
+            decisionMatrixThumbnailAssetId: decisionMatrixThumbnailAssetId,
+            decisionMatrixActiveVariantId: decisionMatrixActiveVariantId,
+            decisionMatrixError: decisionMatrixError,
+            decisionMatrixVariants: decisionMatrixVariants,
             shareToken: shareToken,
             shareUrl: shareUrl,
             shareExpiresAt: shareExpiresAt,
@@ -6598,6 +6837,31 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         return parsed.isActive
     }
 
+    public var activeDecisionMatrixVariant: DecisionMatrixVariant? {
+        let variants = decisionMatrixVariants ?? []
+        guard !variants.isEmpty else { return nil }
+        if let activeId = decisionMatrixActiveVariantId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !activeId.isEmpty,
+           let matched = variants.first(where: { $0.id == activeId }) {
+            return matched
+        }
+        return variants.last
+    }
+
+    public var hasDecisionMatrix: Bool {
+        let variants = decisionMatrixVariants ?? []
+        if !variants.isEmpty { return true }
+        return decisionMatrixStatus == WhitePaperDecisionMatrixStatus.completed.rawValue
+    }
+
+    public var isDecisionMatrixRunning: Bool {
+        guard let raw = decisionMatrixStatus,
+              let parsed = WhitePaperDecisionMatrixStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
     public var resolvedVideoVariants: [VideoVariant] {
         if let variants = videoVariants, !variants.isEmpty {
             return variants
@@ -6816,13 +7080,14 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         case .interactiveExplainer: return 3
         case .knowledgeMap: return 4
         case .practiceExam: return 5
-        case .video: return 6
-        case .parallaxStory: return 7
-        case .audio: return 8
-        case .infographic: return 9
-        case .slides: return 10
-        case .googleDoc: return 11
-        case .googleSheet: return 12
+        case .decisionMatrix: return 6
+        case .video: return 7
+        case .parallaxStory: return 8
+        case .audio: return 9
+        case .infographic: return 10
+        case .slides: return 11
+        case .googleDoc: return 12
+        case .googleSheet: return 13
         }
     }
 
@@ -7074,6 +7339,32 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
                     actionItemId: actionItemId,
                     projectTitle: title,
                     kind: .practiceExam,
+                    variantId: v.id,
+                    title: resolvedTitle,
+                    subtitle: subtitle,
+                    badge: badge,
+                    visualThemeId: v.visualThemeId,
+                    thumbnailAssetId: v.thumbnailAssetId,
+                    externalURL: nil,
+                    createdAt: v.createdAt
+                )
+            )
+        }
+
+        // 1g. Decision Matrix variants
+        let matrices = decisionMatrixVariants ?? []
+        for v in matrices {
+            let trimmedTitle = v.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = trimmedTitle.isEmpty ? "\(title) Decision Matrix" : trimmedTitle
+            let badge = v.winnerName?.isEmpty == false ? "Top: \(v.winnerName!.prefix(14))" : "\(v.optionCount) options"
+            let subtitle = "\(v.optionCount) options · \(v.criterionCount) weighted criteria"
+            items.append(
+                UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .decisionMatrix, variantId: v.id),
+                    reportId: id,
+                    actionItemId: actionItemId,
+                    projectTitle: title,
+                    kind: .decisionMatrix,
                     variantId: v.id,
                     title: resolvedTitle,
                     subtitle: subtitle,
@@ -7739,6 +8030,10 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var practiceExamProgress: Int?
     public var practiceExamCount: Int?
     public var practiceExamQuestionCount: Int?
+    public var decisionMatrixStatus: String?
+    public var decisionMatrixProgress: Int?
+    public var decisionMatrixCount: Int?
+    public var decisionMatrixOptionCount: Int?
     public var userSourceCount: Int?
     public var requestedArtifact: RequestedArtifactKind?
     public var requestedSlideCount: Int?
@@ -7842,6 +8137,10 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         practiceExamProgress: Int? = nil,
         practiceExamCount: Int? = nil,
         practiceExamQuestionCount: Int? = nil,
+        decisionMatrixStatus: String? = nil,
+        decisionMatrixProgress: Int? = nil,
+        decisionMatrixCount: Int? = nil,
+        decisionMatrixOptionCount: Int? = nil,
         userSourceCount: Int? = nil,
         requestedArtifact: RequestedArtifactKind? = nil,
         requestedSlideCount: Int? = nil,
@@ -7944,6 +8243,10 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         self.practiceExamProgress = practiceExamProgress
         self.practiceExamCount = practiceExamCount
         self.practiceExamQuestionCount = practiceExamQuestionCount
+        self.decisionMatrixStatus = decisionMatrixStatus
+        self.decisionMatrixProgress = decisionMatrixProgress
+        self.decisionMatrixCount = decisionMatrixCount
+        self.decisionMatrixOptionCount = decisionMatrixOptionCount
         self.userSourceCount = userSourceCount
         self.requestedArtifact = requestedArtifact
         self.requestedSlideCount = requestedSlideCount
@@ -8035,6 +8338,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
             || isGeneratingInteractiveExplainer
             || isGeneratingKnowledgeMap
             || isGeneratingPracticeExam
+            || isGeneratingDecisionMatrix
             || isGeneratingFullAudio
     }
 
@@ -8139,6 +8443,21 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var isGeneratingPracticeExam: Bool {
         guard let raw = practiceExamStatus,
               let parsed = WhitePaperPracticeExamStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
+    public var hasCompletedDecisionMatrix: Bool {
+        if decisionMatrixStatus == WhitePaperDecisionMatrixStatus.completed.rawValue {
+            return true
+        }
+        return (decisionMatrixCount ?? 0) > 0
+    }
+
+    public var isGeneratingDecisionMatrix: Bool {
+        guard let raw = decisionMatrixStatus,
+              let parsed = WhitePaperDecisionMatrixStatus(rawValue: raw) else {
             return false
         }
         return parsed.isActive
@@ -8351,6 +8670,17 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         } else if report.hasPracticeExam && (self.practiceExamCount ?? 0) == 0 {
             self.practiceExamCount = 1
         }
+        if let dmStatus = report.decisionMatrixStatus {
+            self.decisionMatrixStatus = dmStatus
+            self.decisionMatrixProgress = report.decisionMatrixProgress
+        }
+        let dmVariants = report.decisionMatrixVariants ?? []
+        if !dmVariants.isEmpty {
+            self.decisionMatrixCount = dmVariants.count
+            self.decisionMatrixOptionCount = report.decisionMatrixOptionCount ?? dmVariants.last?.optionCount
+        } else if report.hasDecisionMatrix && (self.decisionMatrixCount ?? 0) == 0 {
+            self.decisionMatrixCount = 1
+        }
         if let srcCount = report.userSources?.count, srcCount > 0 {
             self.userSourceCount = srcCount
         }
@@ -8492,6 +8822,10 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     public var practiceExamProgress: Int?
     public var practiceExamCount: Int?
     public var practiceExamQuestionCount: Int?
+    public var decisionMatrixStatus: String?
+    public var decisionMatrixProgress: Int?
+    public var decisionMatrixCount: Int?
+    public var decisionMatrixOptionCount: Int?
     public var studyDeckReportId: String?
     public var googleDocUrl: String?
     public var googleDocVariantCount: Int?
@@ -8551,6 +8885,10 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         practiceExamProgress: Int? = nil,
         practiceExamCount: Int? = nil,
         practiceExamQuestionCount: Int? = nil,
+        decisionMatrixStatus: String? = nil,
+        decisionMatrixProgress: Int? = nil,
+        decisionMatrixCount: Int? = nil,
+        decisionMatrixOptionCount: Int? = nil,
         studyDeckReportId: String? = nil,
         googleDocUrl: String? = nil,
         googleDocVariantCount: Int? = nil,
@@ -8609,6 +8947,10 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         self.practiceExamProgress = practiceExamProgress
         self.practiceExamCount = practiceExamCount
         self.practiceExamQuestionCount = practiceExamQuestionCount
+        self.decisionMatrixStatus = decisionMatrixStatus
+        self.decisionMatrixProgress = decisionMatrixProgress
+        self.decisionMatrixCount = decisionMatrixCount
+        self.decisionMatrixOptionCount = decisionMatrixOptionCount
         self.studyDeckReportId = studyDeckReportId
         self.googleDocUrl = googleDocUrl
         self.googleDocVariantCount = googleDocVariantCount
@@ -8766,6 +9108,21 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     public var isGeneratingPracticeExam: Bool {
         guard let raw = practiceExamStatus,
               let parsed = WhitePaperPracticeExamStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
+    public var hasCompletedDecisionMatrix: Bool {
+        if decisionMatrixStatus == WhitePaperDecisionMatrixStatus.completed.rawValue {
+            return true
+        }
+        return (decisionMatrixCount ?? 0) > 0
+    }
+
+    public var isGeneratingDecisionMatrix: Bool {
+        guard let raw = decisionMatrixStatus,
+              let parsed = WhitePaperDecisionMatrixStatus(rawValue: raw) else {
             return false
         }
         return parsed.isActive
@@ -9451,6 +9808,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
     public var includeInfographic: Bool?
     public var includeKnowledgeMap: Bool?
     public var includePracticeExam: Bool?
+    public var includeDecisionMatrix: Bool?
     public var allowStudentSync: Bool?
     public var shareUrl: String?
 
@@ -9469,6 +9827,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         includeInfographic: Bool? = nil,
         includeKnowledgeMap: Bool? = nil,
         includePracticeExam: Bool? = nil,
+        includeDecisionMatrix: Bool? = nil,
         allowStudentSync: Bool? = nil,
         shareUrl: String? = nil
     ) {
@@ -9486,6 +9845,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         self.includeInfographic = includeInfographic
         self.includeKnowledgeMap = includeKnowledgeMap
         self.includePracticeExam = includePracticeExam
+        self.includeDecisionMatrix = includeDecisionMatrix
         self.allowStudentSync = allowStudentSync
         self.shareUrl = shareUrl
     }

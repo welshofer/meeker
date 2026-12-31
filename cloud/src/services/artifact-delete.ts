@@ -16,6 +16,7 @@ export type DeletableArtifactKind =
   | "interactive_explainer"
   | "knowledge_map"
   | "practice_exam"
+  | "decision_matrix"
   | "parallax_story"
   | "whitepaper"
   | "slides"
@@ -31,6 +32,7 @@ const DELETABLE_KINDS = new Set<string>([
   "interactive_explainer",
   "knowledge_map",
   "practice_exam",
+  "decision_matrix",
   "parallax_story",
   "whitepaper",
   "slides",
@@ -49,6 +51,7 @@ export function normalizeDeletableArtifactKind(raw: string): DeletableArtifactKi
   if (clean === "explainer" || clean === "interactiveexplainer") return "interactive_explainer";
   if (clean === "knowledgemap" || clean === "conceptmap" || clean === "map") return "knowledge_map";
   if (clean === "practiceexam" || clean === "exam" || clean === "test") return "practice_exam";
+  if (clean === "decisionmatrix" || clean === "decision" || clean === "tradeoff") return "decision_matrix";
   if (clean === "parallaxstory") return "parallax_story";
   if (clean === "googledoc") return "google_doc";
   if (clean === "googlesheet") return "google_sheet";
@@ -459,6 +462,63 @@ export async function deleteReportArtifact(opts: {
         actionPatch = {
           practiceExamCount: remaining.length,
           practiceExamQuestionCount: nextActive.questionCount,
+        };
+      }
+      break;
+    }
+
+    case "decision_matrix": {
+      const variants = Array.isArray(report.decisionMatrixVariants) ? report.decisionMatrixVariants : [];
+      const targetIdx = cleanVariantId
+        ? variants.findIndex(v => v.id === cleanVariantId)
+        : variants.length - 1;
+      if (targetIdx === -1) {
+        throw new Error("Decision matrix variant not found");
+      }
+      const target = variants[targetIdx];
+      await deleteBlobsBestEffort(store, userId, reportId, [
+        target.specAssetId,
+        target.memoAssetId,
+        target.htmlAssetId,
+        target.thumbnailAssetId,
+      ]);
+      const remaining = variants.filter((_, idx) => idx !== targetIdx);
+      if (remaining.length === 0) {
+        updatedReport = {
+          ...updatedReport,
+          decisionMatrixVariants: [],
+          decisionMatrixStatus: undefined,
+          decisionMatrixProgress: undefined,
+          decisionMatrixStage: undefined,
+          decisionMatrixTitle: undefined,
+          decisionMatrixThemeId: undefined,
+          decisionMatrixOptionCount: undefined,
+          decisionMatrixWinnerName: undefined,
+          decisionMatrixThumbnailAssetId: undefined,
+          decisionMatrixActiveVariantId: undefined,
+          decisionMatrixError: undefined,
+        };
+        actionPatch = {
+          decisionMatrixStatus: undefined,
+          decisionMatrixProgress: undefined,
+          decisionMatrixCount: 0,
+          decisionMatrixOptionCount: undefined,
+        };
+      } else {
+        const nextActive = remaining.find(v => v.id === report.decisionMatrixActiveVariantId) || remaining[remaining.length - 1];
+        updatedReport = {
+          ...updatedReport,
+          decisionMatrixVariants: remaining,
+          decisionMatrixActiveVariantId: nextActive.id,
+          decisionMatrixTitle: nextActive.title,
+          decisionMatrixThemeId: nextActive.visualThemeId,
+          decisionMatrixOptionCount: nextActive.optionCount,
+          decisionMatrixWinnerName: nextActive.winnerName,
+          decisionMatrixThumbnailAssetId: nextActive.thumbnailAssetId,
+        };
+        actionPatch = {
+          decisionMatrixCount: remaining.length,
+          decisionMatrixOptionCount: nextActive.optionCount,
         };
       }
       break;
