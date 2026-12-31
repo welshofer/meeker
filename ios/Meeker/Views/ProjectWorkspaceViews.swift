@@ -889,6 +889,9 @@ private enum WorkspaceReportResolver {
         hasher.combine(r.googleSheetProgress)
         hasher.combine(r.googleSheetStage)
         hasher.combine(r.googleSheetUrl)
+        let shVars = r.sheetVariants ?? []
+        hasher.combine(shVars.count)
+        hasher.combine(shVars.last?.id)
         let docVars = r.googleDocVariants ?? []
         hasher.combine(docVars.count)
         hasher.combine(r.googleDocUrl)
@@ -1645,6 +1648,19 @@ private enum WorkspaceReportResolver {
     }
 
     @inline(never)
+    static func resolveDataWorkbookPresentation(
+        for artifact: UnifiedArtifactDescriptor,
+        in model: MeekerAppModel
+    ) -> DataWorkbookPresentation? {
+        guard let report = model.whitePaperReports[artifact.reportId] else { return nil }
+        let variants = report.resolvedSheetVariants
+        let matched = variants.first(where: { $0.id == artifact.variantId || $0.sheetId == artifact.variantId })
+            ?? variants.last
+        guard let matched, matched.hasNativeWorkbook else { return nil }
+        return DataWorkbookPresentation(reportId: artifact.reportId, variant: matched)
+    }
+
+    @inline(never)
     static func resolveAudioPlayerMeta(
         for item: ActionItem,
         preferredReportId: String?,
@@ -1844,6 +1860,7 @@ struct ProjectWorkspaceSheet: View {
     @State private var practiceExamPresentation: PracticeExamPresentation?
     @State private var decisionMatrixPresentation: DecisionMatrixPresentation?
     @State private var nativeSlidesPresentation: NativeSlidesPresentation?
+    @State private var dataWorkbookPresentation: DataWorkbookPresentation?
     @State private var infographicLightboxPresentation: InfographicLightboxPresentation?
     @State private var audioPlayerPresentation: AudioPlayerPresentation?
     @State private var showImportSourceSheet = false
@@ -1905,6 +1922,7 @@ struct ProjectWorkspaceSheet: View {
             || practiceExamPresentation != nil
             || decisionMatrixPresentation != nil
             || nativeSlidesPresentation != nil
+            || dataWorkbookPresentation != nil
             || infographicLightboxPresentation != nil
             || pendingDeleteArtifact != nil
             || confirmWeb
@@ -2191,6 +2209,7 @@ struct ProjectWorkspaceSheet: View {
                     practiceExamPresentation: $practiceExamPresentation,
                     decisionMatrixPresentation: $decisionMatrixPresentation,
                     nativeSlidesPresentation: $nativeSlidesPresentation,
+                    dataWorkbookPresentation: $dataWorkbookPresentation,
                     parallaxPlayerShareURL: $parallaxPlayerShareURL,
                     infographicLightboxPresentation: $infographicLightboxPresentation,
                     onPresentCreator: { kind in presentArtifactCreator(initialKind: kind) },
@@ -2700,7 +2719,27 @@ struct ProjectWorkspaceSheet: View {
                 }
             }
 
-        case .googleDoc, .googleSheet:
+        case .googleSheet:
+            guard let appModel else { return }
+            if let native = WorkspaceReportResolver.resolveDataWorkbookPresentation(for: artifact, in: appModel) {
+                dataWorkbookPresentation = native
+            } else if let url = ExternalWebURL.validated(artifact.externalURL) {
+                openURL(url)
+            } else {
+                Task {
+                    await appModel.loadWhitePaperReport(for: liveItem)
+                    if let loaded = WorkspaceReportResolver.resolveDataWorkbookPresentation(for: artifact, in: appModel) {
+                        dataWorkbookPresentation = loaded
+                    } else if let url = ExternalWebURL.validated(artifact.externalURL) {
+                        openURL(url)
+                    } else {
+                        MeekerHaptics.warning()
+                        workspaceError = "Data workbook is still syncing — try again in a moment."
+                    }
+                }
+            }
+
+        case .googleDoc:
             if let url = ExternalWebURL.validated(artifact.externalURL) {
                 openURL(url)
             } else {
@@ -3139,6 +3178,7 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
     @Binding var practiceExamPresentation: PracticeExamPresentation?
     @Binding var decisionMatrixPresentation: DecisionMatrixPresentation?
     @Binding var nativeSlidesPresentation: NativeSlidesPresentation?
+    @Binding var dataWorkbookPresentation: DataWorkbookPresentation?
     @Binding var parallaxPlayerShareURL: URL?
     @Binding var infographicLightboxPresentation: InfographicLightboxPresentation?
     private enum InfographicFollowUp: Equatable, Sendable {
@@ -3284,6 +3324,18 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
                     .environment(appModel)
                 }
             }
+            .fullScreenCover(item: $dataWorkbookPresentation) { presentation in
+                if let appModel {
+                    DataWorkbookViewerSheet(
+                        reportId: presentation.reportId,
+                        variant: presentation.variant,
+                        onShareLink: {
+                            onShareParallaxStory(presentation.reportId)
+                        }
+                    )
+                    .environment(appModel)
+                }
+            }
             .fullScreenCover(item: $infographicLightboxPresentation, onDismiss: {
                 if pendingInfographicFollowUp.consume() == .renderAnotherStyle {
                     onPresentCreator(.infographic)
@@ -3350,7 +3402,7 @@ extension PeerArtifactKind {
         case .decisionMatrix: "Weighted trade-off matrix, sensitivity flips & 1-page decision memo"
         case .slides: "Native 16:9 deck, PowerPoint export & optional Google Slides sync"
         case .googleDoc: "Editable document in Google Docs"
-        case .googleSheet: "Workbook with formulas in Google Sheets"
+        case .googleSheet: "Native Excel (.xlsx), What-If model & Google Sheets"
         case .infographic: "High-resolution poster for sharing"
         case .audio: "Audiobook, two-host podcast or immersive podcast"
         case .video: "Narrated film with captions and chapters"

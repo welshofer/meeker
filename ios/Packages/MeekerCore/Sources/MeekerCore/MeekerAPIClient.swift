@@ -686,12 +686,14 @@ public struct MeekerAPIClient: Sendable {
     public func startWhitePaperGoogleSheet(
         reportId: String,
         style: ReportStyle? = nil,
+        visualTheme: String? = nil,
         freshDataQuery: String? = nil,
         force: Bool = false,
         fallbackReport: WhitePaperReport? = nil
     ) async throws -> WhitePaperReport {
         struct Req: Encodable {
             let style: String?
+            let visualTheme: String?
             let freshDataQuery: String?
             let accessToken: String?
             let force: Bool
@@ -703,6 +705,7 @@ public struct MeekerAPIClient: Sendable {
         let body = try JSONEncoder().encode(
             Req(
                 style: style?.rawValue,
+                visualTheme: visualTheme,
                 freshDataQuery: cleanFreshQuery,
                 accessToken: sanitizedGoogleAccessToken,
                 force: force,
@@ -719,6 +722,65 @@ public struct MeekerAPIClient: Sendable {
             timeout: 45
         )
         return try await perform(req, as: Res.self).report
+    }
+
+    public func fetchWorkbookSpec(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> WorkbookSpecResponse {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/google-sheet/spec"
+        if let cleanVariant = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(cleanVariant))"
+        }
+        let req = try makeRequest(
+            path: path,
+            method: "GET",
+            timeout: 30
+        )
+        return try await perform(req, as: WorkbookSpecResponse.self)
+    }
+
+    public func downloadWorkbookExport(
+        reportId: String,
+        format: String = "xlsx",
+        variantId: String? = nil,
+        tabIndex: Int = 0
+    ) async throws -> Data {
+        var query = [
+            "format=\(encodeQueryValue(format))",
+            "tab=\(max(0, tabIndex))",
+        ]
+        if let cleanVariant = cleanOptionalString(variantId) {
+            query.append("variantId=\(encodeQueryValue(cleanVariant))")
+        }
+        let path = "/api/research/reports/\(encodePathSegment(reportId))/google-sheet/export?\(query.joined(separator: "&"))"
+        var req = try makeRequest(
+            path: path,
+            method: "GET",
+            timeout: 45
+        )
+        req.setValue("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, text/csv, application/octet-stream, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not export data workbook")
+    }
+
+    public func syncWorkbookToGoogleSheets(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> WorkbookSyncResponse {
+        struct Req: Encodable {
+            let variantId: String?
+            let accessToken: String?
+        }
+        let body = try JSONEncoder().encode(
+            Req(variantId: variantId, accessToken: sanitizedGoogleAccessToken)
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/google-sheet/sync",
+            method: "POST",
+            body: body,
+            timeout: 60
+        )
+        return try await perform(req, as: WorkbookSyncResponse.self)
     }
 
     /// Starts a standalone grounded data-research + multi-tab Google Sheet job ("find me this data & make a sheet").

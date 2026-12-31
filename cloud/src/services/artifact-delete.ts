@@ -789,26 +789,112 @@ export async function deleteReportArtifact(opts: {
     }
 
     case "google_sheet": {
-      updatedReport = {
-        ...updatedReport,
-        googleSheetId: undefined,
-        googleSheetUrl: undefined,
-        googleSheetFolderUrl: undefined,
-        googleSheetTitle: undefined,
-        googleSheetTabCount: undefined,
-        googleSheetRowCount: undefined,
-        googleSheetStatus: undefined,
-        googleSheetProgress: undefined,
-        googleSheetStage: undefined,
-        googleSheetError: undefined,
-        exportedToSheetsAt: undefined,
-      };
-      actionPatch = {
-        googleSheetUrl: undefined,
-        googleSheetStatus: undefined,
-        googleSheetProgress: undefined,
-        googleSheetTabCount: undefined,
-      };
+      const variants = Array.isArray(report.sheetVariants) ? report.sheetVariants : [];
+      if (variants.length > 0) {
+        const targetIdx = cleanVariantId
+          ? variants.findIndex(v => v.id === cleanVariantId || v.sheetId === cleanVariantId)
+          : variants.length - 1;
+        if (targetIdx === -1) {
+          throw new Error("Data workbook variant not found");
+        }
+        const target = variants[targetIdx];
+        await deleteBlobsBestEffort(store, userId, reportId, [
+          target.specAssetId,
+          target.xlsxAssetId,
+          target.htmlAssetId,
+        ]);
+        const remaining = variants.filter((_, idx) => idx !== targetIdx);
+        if (remaining.length === 0) {
+          await deleteBlobsBestEffort(store, userId, reportId, [
+            "sheet-workbook-json",
+            report.googleSheetSpecAssetId,
+            report.googleSheetXlsxAssetId,
+            report.googleSheetHtmlAssetId,
+          ]);
+          updatedReport = {
+            ...updatedReport,
+            sheetVariants: [],
+            googleSheetId: undefined,
+            googleSheetUrl: undefined,
+            googleSheetFolderUrl: undefined,
+            googleSheetTitle: undefined,
+            googleSheetTabCount: undefined,
+            googleSheetRowCount: undefined,
+            googleSheetStatus: undefined,
+            googleSheetProgress: undefined,
+            googleSheetStage: undefined,
+            googleSheetError: undefined,
+            googleSheetThemeId: undefined,
+            googleSheetSpecAssetId: undefined,
+            googleSheetXlsxAssetId: undefined,
+            googleSheetHtmlAssetId: undefined,
+            exportedToSheetsAt: undefined,
+          };
+          actionPatch = {
+            googleSheetUrl: undefined,
+            googleSheetStatus: undefined,
+            googleSheetProgress: undefined,
+            googleSheetTabCount: undefined,
+            googleSheetVariantCount: 0,
+          };
+        } else {
+          const fallback = remaining[remaining.length - 1];
+          updatedReport = {
+            ...updatedReport,
+            sheetVariants: remaining,
+            googleSheetId: fallback.sheetId,
+            googleSheetUrl: fallback.sheetUrl,
+            googleSheetFolderUrl: fallback.folderUrl,
+            googleSheetTitle: fallback.title,
+            googleSheetTabCount: fallback.tabCount,
+            googleSheetRowCount: fallback.rowCount,
+            googleSheetThemeId: fallback.visualThemeId,
+            googleSheetSpecAssetId: fallback.specAssetId,
+            googleSheetXlsxAssetId: fallback.xlsxAssetId,
+            googleSheetHtmlAssetId: fallback.htmlAssetId,
+            googleSheetStatus: "completed",
+          };
+          actionPatch = {
+            googleSheetUrl: fallback.sheetUrl,
+            googleSheetStatus: "completed",
+            googleSheetTabCount: fallback.tabCount,
+            googleSheetVariantCount: remaining.length,
+          };
+        }
+      } else {
+        await deleteBlobsBestEffort(store, userId, reportId, [
+          "sheet-workbook-json",
+          report.googleSheetSpecAssetId,
+          report.googleSheetXlsxAssetId,
+          report.googleSheetHtmlAssetId,
+        ]);
+        updatedReport = {
+          ...updatedReport,
+          sheetVariants: [],
+          googleSheetId: undefined,
+          googleSheetUrl: undefined,
+          googleSheetFolderUrl: undefined,
+          googleSheetTitle: undefined,
+          googleSheetTabCount: undefined,
+          googleSheetRowCount: undefined,
+          googleSheetStatus: undefined,
+          googleSheetProgress: undefined,
+          googleSheetStage: undefined,
+          googleSheetError: undefined,
+          googleSheetThemeId: undefined,
+          googleSheetSpecAssetId: undefined,
+          googleSheetXlsxAssetId: undefined,
+          googleSheetHtmlAssetId: undefined,
+          exportedToSheetsAt: undefined,
+        };
+        actionPatch = {
+          googleSheetUrl: undefined,
+          googleSheetStatus: undefined,
+          googleSheetProgress: undefined,
+          googleSheetTabCount: undefined,
+          googleSheetVariantCount: 0,
+        };
+      }
       break;
     }
 

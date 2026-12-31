@@ -4626,6 +4626,256 @@ public struct SlidesVariant: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+public struct SheetVariant: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var sheetId: String?
+    public var sheetUrl: String?
+    public var folderUrl: String?
+    public var title: String
+    public var style: ReportStyle
+    public var visualThemeId: String?
+    public var visualThemeName: String?
+    public var tabCount: Int
+    public var rowCount: Int
+    public var specAssetId: String?
+    public var xlsxAssetId: String?
+    public var htmlAssetId: String?
+    public var syncedToGoogleSheets: Bool?
+    public var createdAt: String
+
+    public init(
+        id: String,
+        sheetId: String? = nil,
+        sheetUrl: String? = nil,
+        folderUrl: String? = nil,
+        title: String,
+        style: ReportStyle = .editorial,
+        visualThemeId: String? = nil,
+        visualThemeName: String? = nil,
+        tabCount: Int = 1,
+        rowCount: Int = 0,
+        specAssetId: String? = nil,
+        xlsxAssetId: String? = nil,
+        htmlAssetId: String? = nil,
+        syncedToGoogleSheets: Bool? = nil,
+        createdAt: String = DateFormatting.isoString()
+    ) {
+        self.id = id
+        self.sheetId = sheetId
+        self.sheetUrl = sheetUrl
+        self.folderUrl = folderUrl
+        self.title = title
+        self.style = style
+        self.visualThemeId = visualThemeId
+        self.visualThemeName = visualThemeName
+        self.tabCount = tabCount
+        self.rowCount = rowCount
+        self.specAssetId = specAssetId
+        self.xlsxAssetId = xlsxAssetId
+        self.htmlAssetId = htmlAssetId
+        self.syncedToGoogleSheets = syncedToGoogleSheets
+        self.createdAt = createdAt
+    }
+
+    public var isSyncedToGoogleSheets: Bool {
+        if syncedToGoogleSheets == true { return true }
+        if let u = sheetUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty { return true }
+        return false
+    }
+
+    public var hasNativeWorkbook: Bool {
+        if let spec = specAssetId?.trimmingCharacters(in: .whitespacesAndNewlines), !spec.isEmpty { return true }
+        if let xlsx = xlsxAssetId?.trimmingCharacters(in: .whitespacesAndNewlines), !xlsx.isEmpty { return true }
+        return false
+    }
+}
+
+public enum SheetColumnKind: String, Codable, Hashable, Sendable {
+    case text
+    case number
+    case currency
+    case percent
+    case date
+    case url
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self))?.lowercased() ?? "text"
+        self = SheetColumnKind(rawValue: raw) ?? .text
+    }
+
+    public var isNumeric: Bool {
+        self == .number || self == .currency || self == .percent
+    }
+}
+
+public struct SheetColumnSpec: Codable, Hashable, Sendable, Identifiable {
+    public var id: String { header }
+    public var header: String
+    public var kind: SheetColumnKind
+    public var widthPx: Int?
+    public var summaryOp: String?
+
+    public init(header: String, kind: SheetColumnKind = .text, widthPx: Int? = nil, summaryOp: String? = nil) {
+        self.header = header
+        self.kind = kind
+        self.widthPx = widthPx
+        self.summaryOp = summaryOp
+    }
+}
+
+public enum WorkbookCellValue: Codable, Hashable, Sendable {
+    case string(String)
+    case number(Double)
+    case bool(Bool)
+    case null
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() {
+            self = .null
+        } else if let b = try? c.decode(Bool.self) {
+            self = .bool(b)
+        } else if let n = try? c.decode(Double.self) {
+            self = .number(n)
+        } else if let s = try? c.decode(String.self) {
+            self = .string(s)
+        } else {
+            self = .null
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .string(let s): try c.encode(s)
+        case .number(let n): try c.encode(n)
+        case .bool(let b): try c.encode(b)
+        case .null: try c.encodeNil()
+        }
+    }
+
+    public var stringValue: String {
+        switch self {
+        case .string(let s): return s
+        case .number(let n): return n.truncatingRemainder(dividingBy: 1) == 0 ? String(Int64(n)) : String(n)
+        case .bool(let b): return b ? "Yes" : "No"
+        case .null: return ""
+        }
+    }
+
+    public func numericValue(for kind: SheetColumnKind) -> Double? {
+        switch self {
+        case .number(let n):
+            return n.isFinite ? n : nil
+        case .string(let s):
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            if kind == .percent, trimmed.hasSuffix("%") {
+                let raw = trimmed.dropLast().replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces)
+                if let n = Double(raw), n.isFinite { return n / 100.0 }
+            }
+            let cleaned = trimmed
+                .replacingOccurrences(of: "$", with: "")
+                .replacingOccurrences(of: ",", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            if let n = Double(cleaned), n.isFinite { return n }
+            return nil
+        case .bool, .null:
+            return nil
+        }
+    }
+}
+
+public struct SheetTabSpec: Codable, Hashable, Sendable, Identifiable {
+    public var id: String { title }
+    public var title: String
+    public var subtitle: String?
+    public var columns: [SheetColumnSpec]
+    public var rows: [[WorkbookCellValue]]
+
+    public init(title: String, subtitle: String? = nil, columns: [SheetColumnSpec], rows: [[WorkbookCellValue]]) {
+        self.title = title
+        self.subtitle = subtitle
+        self.columns = columns
+        self.rows = rows
+    }
+}
+
+public struct WorkbookAssumption: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var label: String
+    public var value: Double
+    public var unit: String?
+    public var min: Double
+    public var max: Double
+    public var step: Double
+    public var appliesToColumn: String?
+    public var description: String?
+
+    public init(
+        id: String,
+        label: String,
+        value: Double,
+        unit: String? = nil,
+        min: Double,
+        max: Double,
+        step: Double = 1,
+        appliesToColumn: String? = nil,
+        description: String? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.value = value
+        self.unit = unit
+        self.min = min
+        self.max = max
+        self.step = step
+        self.appliesToColumn = appliesToColumn
+        self.description = description
+    }
+}
+
+public struct WorkbookSpecPayload: Codable, Hashable, Sendable {
+    public var title: String
+    public var subtitle: String
+    public var keyTakeaways: [String]
+    public var assumptions: [WorkbookAssumption]?
+    public var tabs: [SheetTabSpec]
+    public var sources: [GroundingSource]
+
+    public init(
+        title: String,
+        subtitle: String = "",
+        keyTakeaways: [String] = [],
+        assumptions: [WorkbookAssumption]? = nil,
+        tabs: [SheetTabSpec] = [],
+        sources: [GroundingSource] = []
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.keyTakeaways = keyTakeaways
+        self.assumptions = assumptions
+        self.tabs = tabs
+        self.sources = sources
+    }
+}
+
+public struct WorkbookSpecResponse: Codable, Sendable {
+    public var ok: Bool
+    public var variant: SheetVariant
+    public var spec: WorkbookSpecPayload
+    public var variants: [SheetVariant]?
+}
+
+public struct WorkbookSyncResponse: Codable, Sendable {
+    public var ok: Bool
+    public var report: WhitePaperReport
+    public var variant: SheetVariant
+    public var googleSheetId: String
+    public var googleSheetUrl: String
+    public var googleSheetFolderUrl: String?
+}
+
 public struct GoogleDocVariant: Codable, Hashable, Sendable, Identifiable {
     public var id: String
     public var docId: String
@@ -5108,6 +5358,11 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         var googleSheetProgress: Int?
         var googleSheetStage: String?
         var googleSheetError: String?
+        var googleSheetThemeId: String?
+        var googleSheetSpecAssetId: String?
+        var googleSheetXlsxAssetId: String?
+        var googleSheetHtmlAssetId: String?
+        var sheetVariants: [SheetVariant]?
         var exportedToSheetAt: String?
         var infographicStatus: WhitePaperInfographicStatus?
         var infographicProgress: Int?
@@ -5527,6 +5782,26 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var googleSheetError: String? {
         get { _box.value.googleSheetError }
         set { _fields.googleSheetError = newValue }
+    }
+    public var googleSheetThemeId: String? {
+        get { _box.value.googleSheetThemeId }
+        set { _fields.googleSheetThemeId = newValue }
+    }
+    public var googleSheetSpecAssetId: String? {
+        get { _box.value.googleSheetSpecAssetId }
+        set { _fields.googleSheetSpecAssetId = newValue }
+    }
+    public var googleSheetXlsxAssetId: String? {
+        get { _box.value.googleSheetXlsxAssetId }
+        set { _fields.googleSheetXlsxAssetId = newValue }
+    }
+    public var googleSheetHtmlAssetId: String? {
+        get { _box.value.googleSheetHtmlAssetId }
+        set { _fields.googleSheetHtmlAssetId = newValue }
+    }
+    public var sheetVariants: [SheetVariant]? {
+        get { _box.value.sheetVariants }
+        set { _fields.sheetVariants = newValue }
     }
     public var exportedToSheetAt: String? {
         get { _box.value.exportedToSheetAt }
@@ -6215,6 +6490,11 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         googleSheetProgress: Int? = nil,
         googleSheetStage: String? = nil,
         googleSheetError: String? = nil,
+        googleSheetThemeId: String? = nil,
+        googleSheetSpecAssetId: String? = nil,
+        googleSheetXlsxAssetId: String? = nil,
+        googleSheetHtmlAssetId: String? = nil,
+        sheetVariants: [SheetVariant]? = nil,
         exportedToSheetAt: String? = nil,
         infographicStatus: WhitePaperInfographicStatus? = nil,
         infographicProgress: Int? = nil,
@@ -6431,6 +6711,11 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
             googleSheetProgress: googleSheetProgress,
             googleSheetStage: googleSheetStage,
             googleSheetError: googleSheetError,
+            googleSheetThemeId: googleSheetThemeId,
+            googleSheetSpecAssetId: googleSheetSpecAssetId,
+            googleSheetXlsxAssetId: googleSheetXlsxAssetId,
+            googleSheetHtmlAssetId: googleSheetHtmlAssetId,
+            sheetVariants: sheetVariants,
             exportedToSheetAt: exportedToSheetAt,
             infographicStatus: infographicStatus,
             infographicProgress: infographicProgress,
@@ -6653,9 +6938,40 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         googleSlidesStatus?.isInProgress == true
     }
 
+    public var resolvedSheetVariants: [SheetVariant] {
+        if let variants = sheetVariants, !variants.isEmpty {
+            return variants
+        }
+        guard googleSheetStatus == .completed || (googleSheetUrl?.isEmpty == false) else { return [] }
+        let cleanUrl = googleSheetUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSpec = googleSheetSpecAssetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (cleanUrl?.isEmpty == false) || (cleanSpec?.isEmpty == false) else { return [] }
+        let sid = googleSheetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return [
+            SheetVariant(
+                id: (sid?.isEmpty == false ? sid! : "sheet-main"),
+                sheetId: sid?.isEmpty == false ? sid : nil,
+                sheetUrl: cleanUrl?.isEmpty == false ? cleanUrl : nil,
+                folderUrl: googleSheetFolderUrl,
+                title: (googleSheetTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? googleSheetTitle! : title),
+                style: style,
+                visualThemeId: googleSheetThemeId,
+                tabCount: max(1, googleSheetTabCount ?? 1),
+                rowCount: max(0, googleSheetRowCount ?? 0),
+                specAssetId: cleanSpec?.isEmpty == false ? cleanSpec : nil,
+                xlsxAssetId: googleSheetXlsxAssetId,
+                htmlAssetId: googleSheetHtmlAssetId,
+                syncedToGoogleSheets: cleanUrl?.isEmpty == false,
+                createdAt: exportedToSheetAt ?? updatedAt
+            )
+        ]
+    }
+
     public var hasCompletedGoogleSheet: Bool {
         guard googleSheetStatus == .completed else { return false }
+        if !resolvedSheetVariants.isEmpty { return true }
         if let url = googleSheetUrl, !url.isEmpty { return true }
+        if let spec = googleSheetSpecAssetId, !spec.isEmpty { return true }
         return false
     }
 
@@ -7606,53 +7922,46 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
             )
         }
 
-        // 8. Google Sheet (when completed)
-        if googleSheetStatus == .completed,
-           let rawSheetUrl = googleSheetUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawSheetUrl.isEmpty {
-            let sheetVariantId: String
-            if let sid = googleSheetId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
-                sheetVariantId = sid
-            } else {
-                sheetVariantId = "sheet-main"
-            }
-            let sheetTitle: String
-            if let st = googleSheetTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !st.isEmpty {
-                sheetTitle = st
-            } else {
-                sheetTitle = title
-            }
-            var subtitleParts: [String] = []
-            var badge = PeerArtifactKind.googleSheet.shortLabel
-            if let tabs = googleSheetTabCount, tabs > 0 {
-                let tabLabel = tabs == 1 ? "1 tab" : "\(tabs) tabs"
-                subtitleParts.append(tabLabel)
-                badge = tabLabel
-            }
-            if let rows = googleSheetRowCount, rows > 0 {
-                subtitleParts.append("\(rows) rows")
-            }
-            let subtitleText = subtitleParts.isEmpty
-                ? "Google Sheets"
-                : subtitleParts.joined(separator: " · ")
+        // 8. Native Data Workbook / Google Sheet variants (when completed)
+        if googleSheetStatus == .completed {
+            for variant in resolvedSheetVariants {
+                var subtitleParts: [String] = []
+                var badge = PeerArtifactKind.googleSheet.shortLabel
+                if variant.tabCount > 0 {
+                    let tabLabel = variant.tabCount == 1 ? "1 tab" : "\(variant.tabCount) tabs"
+                    subtitleParts.append(tabLabel)
+                    badge = tabLabel
+                }
+                if variant.rowCount > 0 {
+                    subtitleParts.append("\(variant.rowCount) rows")
+                }
+                if variant.hasNativeWorkbook {
+                    subtitleParts.append(variant.isSyncedToGoogleSheets ? "Workbook + Sheets" : "Native .xlsx")
+                } else if variant.isSyncedToGoogleSheets {
+                    subtitleParts.append("Google Sheets")
+                }
+                let subtitleText = subtitleParts.isEmpty
+                    ? "Data Workbook"
+                    : subtitleParts.joined(separator: " · ")
 
-            items.append(
-                UnifiedArtifactDescriptor(
-                    id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .googleSheet, variantId: sheetVariantId),
-                    reportId: id,
-                    actionItemId: actionItemId,
-                    projectTitle: title,
-                    kind: .googleSheet,
-                    variantId: sheetVariantId,
-                    title: sheetTitle,
-                    subtitle: subtitleText,
-                    badge: badge,
-                    visualThemeId: nil,
-                    thumbnailAssetId: nil,
-                    externalURL: rawSheetUrl,
-                    createdAt: exportedToSheetAt ?? updatedAt
+                items.append(
+                    UnifiedArtifactDescriptor(
+                        id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .googleSheet, variantId: variant.id),
+                        reportId: id,
+                        actionItemId: actionItemId,
+                        projectTitle: title,
+                        kind: .googleSheet,
+                        variantId: variant.id,
+                        title: variant.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? title : variant.title,
+                        subtitle: subtitleText,
+                        badge: badge,
+                        visualThemeId: variant.visualThemeId,
+                        thumbnailAssetId: nil,
+                        externalURL: variant.sheetUrl,
+                        createdAt: variant.createdAt
+                    )
                 )
-            )
+            }
         }
 
         let keyed = items.map { descriptor in
@@ -8490,10 +8799,11 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     }
 
     public var hasCompletedGoogleSheet: Bool {
+        if googleSheetStatus == .completed { return true }
         guard let url = googleSheetUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty else {
             return false
         }
-        return googleSheetStatus == nil || googleSheetStatus == .completed
+        return googleSheetStatus == nil
     }
 
     public var isGeneratingGoogleSheet: Bool {
@@ -8973,10 +9283,11 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     }
 
     public var hasCompletedSheet: Bool {
+        if googleSheetStatus == .completed { return true }
         guard let url = googleSheetUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty else {
             return false
         }
-        return googleSheetStatus == nil || googleSheetStatus == .completed
+        return googleSheetStatus == nil
     }
 
     public var isGeneratingSheet: Bool {
@@ -9809,6 +10120,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
     public var includeKnowledgeMap: Bool?
     public var includePracticeExam: Bool?
     public var includeDecisionMatrix: Bool?
+    public var includeSheet: Bool?
     public var allowStudentSync: Bool?
     public var shareUrl: String?
 
@@ -9828,6 +10140,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         includeKnowledgeMap: Bool? = nil,
         includePracticeExam: Bool? = nil,
         includeDecisionMatrix: Bool? = nil,
+        includeSheet: Bool? = nil,
         allowStudentSync: Bool? = nil,
         shareUrl: String? = nil
     ) {
@@ -9846,6 +10159,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         self.includeKnowledgeMap = includeKnowledgeMap
         self.includePracticeExam = includePracticeExam
         self.includeDecisionMatrix = includeDecisionMatrix
+        self.includeSheet = includeSheet
         self.allowStudentSync = allowStudentSync
         self.shareUrl = shareUrl
     }

@@ -14,6 +14,7 @@
 		0D794A1090177471E01E7D5A /* WidgetEventKitBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB14CAF409944D17DA822781 /* WidgetEventKitBridge.swift */; };
 		0FEA8D5BD53E57CCEFCAC3EC /* MeekerWidgetsBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFD18030E1B3710A5EEC405A /* MeekerWidgetsBundle.swift */; };
 		10FA7ECE86BCC67A247ED2D8 /* MemoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 659258C61547A425C2710BAE /* MemoryView.swift */; };
+		11F5D3E8B4EF8C6374E064E8 /* DataWorkbookViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6147818651F51826A3F71215 /* DataWorkbookViews.swift */; };
 		13D400F8BC4D4970E4088D64 /* MeekerWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 2F88CAB5BFB25AF70182EA65 /* MeekerWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		1499AF799C03FA0AB8E126F4 /* LiveActivityManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7A9BC7D546810ED03917FB6 /* LiveActivityManager.swift */; };
 		1A8FB9AF5024B49CDFAEAFAF /* ReportStylePickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CCA7FCE9F16D2D20B518297 /* ReportStylePickerView.swift */; };
@@ -135,6 +136,7 @@
 		4F6A103A49393CA42B52A6F4 /* MeekerMediaCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeekerMediaCache.swift; sourceTree = "<group>"; };
 		604B9C87FF5B0C387F10B6A6 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		60AB1569B53329DC06C723D0 /* AppleHapticsEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleHapticsEngine.swift; sourceTree = "<group>"; };
+		6147818651F51826A3F71215 /* DataWorkbookViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DataWorkbookViews.swift; sourceTree = "<group>"; };
 		624F4C1288BC215B299EE444 /* BiometricLockManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BiometricLockManager.swift; sourceTree = "<group>"; };
 		6341DD4EAD3429F1C22ED0EE /* EditActionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditActionSheet.swift; sourceTree = "<group>"; };
 		659258C61547A425C2710BAE /* MemoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryView.swift; sourceTree = "<group>"; };
@@ -322,6 +324,7 @@
 				FF58F01EBFBDA8DD19481D60 /* ActionItemCard.swift */,
 				743BC4C81FF5C9877E94BFCF /* ArtifactCreatorSheet.swift */,
 				9740778130EE6F7F418119B4 /* CaptureView.swift */,
+				6147818651F51826A3F71215 /* DataWorkbookViews.swift */,
 				93AC17829A9A4638CF04C19A /* DayScheduleViews.swift */,
 				4F13E364997398D23592CA65 /* DecisionMatrixViews.swift */,
 				B4C38540421E8A9401D88156 /* DuoAdaptiveLayout.swift */,
@@ -555,6 +558,7 @@
 				9762E105113D92DB6875ACCA /* AudioBriefPlayer.swift in Sources */,
 				E670F8A78421E21BC6591100 /* BiometricLockManager.swift in Sources */,
 				DD0FA97031BEB3C86F67DEFE /* CaptureView.swift in Sources */,
+				11F5D3E8B4EF8C6374E064E8 /* DataWorkbookViews.swift in Sources */,
 				85A2CE5F3D013D3FC4D34168 /* DayScheduleViews.swift in Sources */,
 				E26C16F941808F8C3F422F28 /* DecisionMatrixViews.swift in Sources */,
 				B0F790293B50975A967B0691 /* DuoAdaptiveLayout.swift in Sources */,
