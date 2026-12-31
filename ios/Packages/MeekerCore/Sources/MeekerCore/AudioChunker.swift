@@ -354,3 +354,84 @@ public enum AudioChunker {
         data.append(UInt8((value >> 24) & 0xFF))
     }
 }
+
+/// Result of attempting to upload a live meeting audio chunk with bounded backoff retries.
+public enum MeetingChunkUploadOutcome: Equatable, Sendable {
+    case succeeded
+    case cancelled
+    case failedRetriable(String)
+}
+
+/// File disposition for a completed meeting audio chunk WAV after an upload attempt finishes.
+public enum MeetingChunkPostUploadDisposition: Equatable, Sendable {
+    case deleteTempFile
+    case retainForRetry
+}
+
+/// Pure, cancellation-aware retry and file-retention policy for rolling live meeting WAV chunks.
+public enum MeetingChunkRetryPolicy {
+    public static let defaultBackoffNanoseconds: [UInt64] = [
+        1_000_000_000,
+        2_500_000_000,
+        5_000_000_000,
+    ]
+
+    public static func disposition(
+        for outcome: MeetingChunkUploadOutcome,
+        isTaskCancelled: Bool,
+        isSessionActive: Bool
+    ) -> MeetingChunkPostUploadDisposition {
+        if isTaskCancelled || !isSessionActive {
+            return .deleteTempFile
+        }
+        switch outcome {
+        case .succeeded, .cancelled:
+            return .deleteTempFile
+        case .failedRetriable:
+            return .retainForRetry
+        }
+    }
+
+    public static func runWithRetries(
+        isolation: isolated (any Actor)? = #isolation,
+        maxAttempts: Int,
+        backoffNanoseconds: [UInt64] = defaultBackoffNanoseconds,
+        isCancelled: () -> Bool = { Task.isCancelled },
+        sleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
+        attempt: () async throws -> Void
+    ) async -> MeetingChunkUploadOutcome {
+        let totalAttempts = max(1, maxAttempts)
+        var lastErrorMessage = "Upload failed"
+        for idx in 0..<totalAttempts {
+            if isCancelled() {
+                return .cancelled
+            }
+            do {
+                try await attempt()
+                return isCancelled() ? .cancelled : .succeeded
+            } catch is CancellationError {
+                return .cancelled
+            } catch {
+                if isCancelled() {
+                    return .cancelled
+                }
+                lastErrorMessage = error.localizedDescription
+                if idx + 1 < totalAttempts {
+                    let wait = backoffNanoseconds.isEmpty
+                        ? 0
+                        : backoffNanoseconds[min(idx, backoffNanoseconds.count - 1)]
+                    do {
+                        try await sleep(wait)
+                    } catch {
+                        return .cancelled
+                    }
+                    if isCancelled() {
+                        return .cancelled
+                    }
+                    continue
+                }
+            }
+        }
+        return isCancelled() ? .cancelled : .failedRetriable(lastErrorMessage)
+    }
+}

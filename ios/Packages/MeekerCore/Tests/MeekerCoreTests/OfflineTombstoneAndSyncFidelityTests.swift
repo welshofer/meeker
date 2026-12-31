@@ -399,4 +399,148 @@ struct OfflineTombstoneAndSyncFidelityTests {
         #expect(!voiceOnly.hapticsChanged)
         #expect(voiceOnly.preferences.voiceName == "Puck")
     }
+
+    // MARK: - REL-5: Meeting chunk retry cancellation & temp WAV cleanup
+
+    @Test("Cancelled meeting chunk retry aborts during backoff and deletes temp WAV instead of retaining")
+    func cancelledChunkRetryAbortsBackoffAndDeletesTempFile() async {
+        struct TransientNetworkError: Error, LocalizedError {
+            var errorDescription: String? { "The Internet connection appears to be offline." }
+        }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meeker_rel5_cancel_\(UUID().uuidString).wav")
+        try? Data(repeating: 0x11, count: 2048).write(to: tempURL)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _attempts = 0
+            private var _sleeps = 0
+            private var _enteredSleep: CheckedContinuation<Void, Never>?
+
+            var attempts: Int { lock.withLock { _attempts } }
+            var sleeps: Int { lock.withLock { _sleeps } }
+
+            func recordAttempt() { lock.withLock { _attempts += 1 } }
+            func recordSleepEntered() {
+                let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+                    _sleeps += 1
+                    let c = _enteredSleep
+                    _enteredSleep = nil
+                    return c
+                }
+                cont?.resume()
+            }
+            func waitForSleep() async {
+                await withCheckedContinuation { cont in
+                    let alreadyEntered: Bool = lock.withLock {
+                        if _sleeps > 0 { return true }
+                        _enteredSleep = cont
+                        return false
+                    }
+                    if alreadyEntered { cont.resume() }
+                }
+            }
+        }
+        let counter = Counter()
+
+        let worker = Task<MeetingChunkUploadOutcome, Never> {
+            await MeetingChunkRetryPolicy.runWithRetries(
+                maxAttempts: 3,
+                backoffNanoseconds: [5_000_000_000, 5_000_000_000],
+                sleep: { ns in
+                    counter.recordSleepEntered()
+                    try await Task.sleep(nanoseconds: ns)
+                }
+            ) {
+                counter.recordAttempt()
+                throw TransientNetworkError()
+            }
+        }
+
+        await counter.waitForSleep()
+        worker.cancel()
+        let outcome = await worker.value
+
+        #expect(outcome == .cancelled)
+        #expect(counter.attempts == 1, "Cancellation during backoff must prevent retry attempts 2 and 3")
+        #expect(counter.sleeps == 1)
+
+        let disposition = MeetingChunkRetryPolicy.disposition(
+            for: outcome,
+            isTaskCancelled: true,
+            isSessionActive: false
+        )
+        #expect(disposition == .deleteTempFile)
+        if disposition == .deleteTempFile {
+            try? FileManager.default.removeItem(at: tempURL)
+        }
+        #expect(!FileManager.default.fileExists(atPath: tempURL.path))
+    }
+
+    @Test("Active meeting transient chunk failure exhausts retries and retains temp WAV")
+    func activeMeetingTransientFailureRetainsChunkForRetry() async {
+        struct TransientNetworkError: Error, LocalizedError {
+            var errorDescription: String? { "Timed out" }
+        }
+
+        var attempts = 0
+        var sleepWaits: [UInt64] = []
+        let outcome = await MeetingChunkRetryPolicy.runWithRetries(
+            maxAttempts: 3,
+            backoffNanoseconds: [100, 250, 500],
+            sleep: { wait in sleepWaits.append(wait) }
+        ) {
+            attempts += 1
+            throw TransientNetworkError()
+        }
+
+        #expect(attempts == 3)
+        #expect(sleepWaits == [100, 250])
+        #expect(outcome == .failedRetriable("Timed out"))
+        #expect(
+            MeetingChunkRetryPolicy.disposition(for: outcome, isTaskCancelled: false, isSessionActive: true)
+                == .retainForRetry
+        )
+        // Stale session generation (after cancelAndCleanup) must still delete temp file instead of retaining.
+        #expect(
+            MeetingChunkRetryPolicy.disposition(for: outcome, isTaskCancelled: false, isSessionActive: false)
+                == .deleteTempFile
+        )
+    }
+
+    @Test("Retry loop exits immediately on CancellationError and succeeds on transient recovery")
+    func retryLoopHandlesCancellationErrorAndTransientRecovery() async {
+        var cancelAttempts = 0
+        var cancelSleeps = 0
+        let cancelOutcome = await MeetingChunkRetryPolicy.runWithRetries(
+            maxAttempts: 3,
+            backoffNanoseconds: [100, 250],
+            sleep: { _ in cancelSleeps += 1 }
+        ) {
+            cancelAttempts += 1
+            throw CancellationError()
+        }
+        #expect(cancelOutcome == .cancelled)
+        #expect(cancelAttempts == 1)
+        #expect(cancelSleeps == 0)
+
+        struct FlakyError: Error {}
+        var recoveryAttempts = 0
+        let recoveryOutcome = await MeetingChunkRetryPolicy.runWithRetries(
+            maxAttempts: 3,
+            backoffNanoseconds: [100, 250],
+            sleep: { _ in }
+        ) {
+            recoveryAttempts += 1
+            if recoveryAttempts < 2 { throw FlakyError() }
+        }
+        #expect(recoveryOutcome == .succeeded)
+        #expect(recoveryAttempts == 2)
+        #expect(
+            MeetingChunkRetryPolicy.disposition(for: recoveryOutcome, isTaskCancelled: false, isSessionActive: true)
+                == .deleteTempFile
+        )
+    }
 }

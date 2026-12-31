@@ -237,6 +237,7 @@ final class MeetingCaptureEngine {
     @ObservationIgnored private var elapsedTimer: Timer?
     @ObservationIgnored private var pendingUploadQueue: [(chunk: MeetingRollingTapWriter.CompletedChunk, meetingId: String, model: MeekerAppModel)] = []
     @ObservationIgnored private var uploadWorkerTask: Task<Void, Never>?
+    @ObservationIgnored private var uploadSessionGeneration: UInt64 = 0
     @ObservationIgnored private var failedChunks: [MeetingRollingTapWriter.CompletedChunk] = []
     @ObservationIgnored private var activeModel: MeekerAppModel?
     @ObservationIgnored private var activeMeetingId: String?
@@ -431,6 +432,7 @@ final class MeetingCaptureEngine {
 
     func retryFailedChunks(model: MeekerAppModel) async {
         guard let mtgId = meeting?.id ?? activeMeetingId, !failedChunks.isEmpty, !isRetryingFailedChunks else { return }
+        let generation = uploadSessionGeneration
         isRetryingFailedChunks = true
         defer { isRetryingFailedChunks = false }
 
@@ -439,19 +441,36 @@ final class MeetingCaptureEngine {
         failedChunksCount = 0
 
         for chunk in queued {
-            let ok = await uploadChunkWithRetries(chunk, meetingId: mtgId, model: model, maxAttempts: 2)
-            if ok {
+            if Task.isCancelled || uploadSessionGeneration != generation {
                 try? FileManager.default.removeItem(at: chunk.fileURL)
-            } else {
+                continue
+            }
+            let outcome = await uploadChunkWithRetries(
+                chunk,
+                meetingId: mtgId,
+                model: model,
+                maxAttempts: 2,
+                sessionGeneration: generation
+            )
+            let disposition = MeetingChunkRetryPolicy.disposition(
+                for: outcome,
+                isTaskCancelled: Task.isCancelled,
+                isSessionActive: uploadSessionGeneration == generation
+            )
+            switch disposition {
+            case .deleteTempFile:
+                try? FileManager.default.removeItem(at: chunk.fileURL)
+            case .retainForRetry:
                 retainFailedChunk(chunk)
             }
         }
-        if failedChunks.isEmpty {
+        if uploadSessionGeneration == generation && failedChunks.isEmpty {
             lastError = nil
         }
     }
 
     func cancelAndCleanup() {
+        uploadSessionGeneration &+= 1
         stopTimer()
         removeAudioSessionObservers()
         _ = tapWriter?.flushFinal().map { try? FileManager.default.removeItem(at: $0.fileURL) }
@@ -535,7 +554,7 @@ final class MeetingCaptureEngine {
             },
             onChunkReady: { [weak self] chunk in
                 Task { @MainActor [weak self] in
-                    guard let self else {
+                    guard let self, self.activeMeetingId == meetingId else {
                         try? FileManager.default.removeItem(at: chunk.fileURL)
                         return
                     }
@@ -566,6 +585,7 @@ final class MeetingCaptureEngine {
         meetingId: String,
         model: MeekerAppModel
     ) {
+        let generation = uploadSessionGeneration
         pendingUploadQueue.append((chunk, meetingId, model))
         uploadingChunksCount = pendingUploadQueue.count + (uploadWorkerTask != nil ? 1 : 0)
         guard uploadWorkerTask == nil else { return }
@@ -573,22 +593,33 @@ final class MeetingCaptureEngine {
         uploadWorkerTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.uploadWorkerTask = nil
-                self.uploadingChunksCount = self.pendingUploadQueue.count
+                if self.uploadSessionGeneration == generation {
+                    self.uploadWorkerTask = nil
+                    self.uploadingChunksCount = self.pendingUploadQueue.count
+                }
             }
-            while !Task.isCancelled && !self.pendingUploadQueue.isEmpty {
+            while !Task.isCancelled && self.uploadSessionGeneration == generation && !self.pendingUploadQueue.isEmpty {
                 let next = self.pendingUploadQueue.removeFirst()
                 self.uploadingChunksCount = self.pendingUploadQueue.count + 1
-                let succeeded = await self.uploadChunkWithRetries(
+                let outcome = await self.uploadChunkWithRetries(
                     next.chunk,
                     meetingId: next.meetingId,
                     model: next.model,
-                    maxAttempts: 3
+                    maxAttempts: 3,
+                    sessionGeneration: generation
                 )
-                if succeeded {
+                let disposition = MeetingChunkRetryPolicy.disposition(
+                    for: outcome,
+                    isTaskCancelled: Task.isCancelled,
+                    isSessionActive: self.uploadSessionGeneration == generation
+                )
+                switch disposition {
+                case .deleteTempFile:
                     try? FileManager.default.removeItem(at: next.chunk.fileURL)
-                    self.updateMeetingLiveActivity(audioLevel: self.waveformSamples.last ?? 0.2)
-                } else {
+                    if outcome == .succeeded && self.uploadSessionGeneration == generation {
+                        self.updateMeetingLiveActivity(audioLevel: self.waveformSamples.last ?? 0.2)
+                    }
+                case .retainForRetry:
                     // Keep WAV safely on disk (bounded queue) so temporary Wi-Fi drops never lose spoken content
                     self.retainFailedChunk(next.chunk)
                 }
@@ -600,45 +631,52 @@ final class MeetingCaptureEngine {
         _ chunk: MeetingRollingTapWriter.CompletedChunk,
         meetingId: String,
         model: MeekerAppModel,
-        maxAttempts: Int
-    ) async -> Bool {
+        maxAttempts: Int,
+        sessionGeneration: UInt64
+    ) async -> MeetingChunkUploadOutcome {
+        guard !Task.isCancelled, uploadSessionGeneration == sessionGeneration else {
+            return .cancelled
+        }
         let fileURL = chunk.fileURL
         let rawData: Data? = await Task.detached(priority: .utility) {
             try? Data(contentsOf: fileURL)
         }.value
+        guard !Task.isCancelled, uploadSessionGeneration == sessionGeneration else {
+            return .cancelled
+        }
         guard let rawData, rawData.count > 1200 else {
-            return true
+            return .succeeded
         }
         let maxSpeakers = max(2, model.preferences.maxSpeakers)
-        let backoffNs: [UInt64] = [1_000_000_000, 2_500_000_000, 5_000_000_000]
-        for attempt in 0..<max(1, maxAttempts) {
-            do {
-                let resp = try await model.uploadCloudMeetingChunk(
-                    meetingId: meetingId,
-                    chunkIndex: chunk.chunkIndex,
-                    startSeconds: chunk.startSeconds,
-                    durationSeconds: chunk.durationSeconds,
-                    audioData: rawData,
-                    maxSpeakers: maxSpeakers
-                )
-                self.meeting = resp.meeting
-                if !resp.newActionItems.isEmpty {
-                    for item in resp.newActionItems where !self.extractedActions.contains(where: { $0.id == item.id }) {
-                        self.extractedActions.append(item)
-                    }
-                }
-                self.lastError = nil
-                return true
-            } catch {
-                if attempt + 1 < maxAttempts {
-                    let wait = backoffNs[min(attempt, backoffNs.count - 1)]
-                    try? await Task.sleep(nanoseconds: wait)
-                    continue
-                }
-                self.lastError = "Segment #\(chunk.chunkIndex + 1) queued for retry: \(error.localizedDescription)"
+        let outcome = await MeetingChunkRetryPolicy.runWithRetries(
+            maxAttempts: maxAttempts,
+            isCancelled: { Task.isCancelled || self.uploadSessionGeneration != sessionGeneration }
+        ) {
+            let resp = try await model.uploadCloudMeetingChunk(
+                meetingId: meetingId,
+                chunkIndex: chunk.chunkIndex,
+                startSeconds: chunk.startSeconds,
+                durationSeconds: chunk.durationSeconds,
+                audioData: rawData,
+                maxSpeakers: maxSpeakers
+            )
+            guard !Task.isCancelled, self.uploadSessionGeneration == sessionGeneration else {
+                throw CancellationError()
             }
+            self.meeting = resp.meeting
+            if !resp.newActionItems.isEmpty {
+                for item in resp.newActionItems where !self.extractedActions.contains(where: { $0.id == item.id }) {
+                    self.extractedActions.append(item)
+                }
+            }
+            self.lastError = nil
         }
-        return false
+        if case .failedRetriable(let reason) = outcome,
+           !Task.isCancelled,
+           uploadSessionGeneration == sessionGeneration {
+            self.lastError = "Segment #\(chunk.chunkIndex + 1) queued for retry: \(reason)"
+        }
+        return outcome
     }
 
     private func retainFailedChunk(_ chunk: MeetingRollingTapWriter.CompletedChunk) {
