@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import type {
   ActionItemRecord,
   WhitePaperAudioStatus,
+  WhitePaperExplainerStatus,
   WhitePaperInfographicStatus,
   WhitePaperJobStatus,
   WhitePaperParallaxStoryStatus,
@@ -471,7 +472,8 @@ export type StudioJobKind =
   | "video"
   | "audio"
   | "parallax_story"
-  | "tutorial";
+  | "tutorial"
+  | "interactive_explainer";
 
 export interface RegisteredStudioJob {
   kind: StudioJobKind;
@@ -499,6 +501,7 @@ const ALL_STUDIO_JOB_KINDS: readonly StudioJobKind[] = [
   "audio",
   "parallax_story",
   "tutorial",
+  "interactive_explainer",
 ];
 
 const activeStudioJobs = new Map<string, RegisteredStudioJob>();
@@ -566,6 +569,7 @@ export function activeStudioJobSummary(): {
     audio: 0,
     parallax_story: 0,
     tutorial: 0,
+    interactive_explainer: 0,
   };
   for (const job of activeStudioJobs.values()) {
     byKind[job.kind]++;
@@ -631,6 +635,10 @@ function isActiveTutorialStatus(s?: WhitePaperTutorialStatus): boolean {
   return s === "queued" || s === "analyzing" || s === "verifying" || s === "authoring" || s === "rendering";
 }
 
+function isActiveExplainerStatus(s?: WhitePaperExplainerStatus): boolean {
+  return s === "queued" || s === "planning" || s === "verifying" || s === "rendering";
+}
+
 function isReportKindActive(report: WhitePaperReport, kind: StudioJobKind): boolean {
   switch (kind) {
     case "whitepaper":
@@ -653,6 +661,8 @@ function isReportKindActive(report: WhitePaperReport, kind: StudioJobKind): bool
       return isActiveParallaxStoryStatus(report.parallaxStoryStatus);
     case "tutorial":
       return isActiveTutorialStatus(report.tutorialStatus);
+    case "interactive_explainer":
+      return isActiveExplainerStatus(report.explainerStatus);
   }
 }
 
@@ -678,6 +688,8 @@ function isReportKindCompleted(report: WhitePaperReport, kind: StudioJobKind): b
       return report.parallaxStoryStatus === "completed";
     case "tutorial":
       return report.tutorialStatus === "completed";
+    case "interactive_explainer":
+      return report.explainerStatus === "completed";
   }
 }
 
@@ -702,6 +714,8 @@ function isItemKindActive(item: ActionItemRecord, kind: StudioJobKind): boolean 
       return isActiveParallaxStoryStatus(item.parallaxStoryStatus);
     case "tutorial":
       return isActiveTutorialStatus(item.tutorialStatus);
+    case "interactive_explainer":
+      return isActiveExplainerStatus(item.explainerStatus);
   }
 }
 
@@ -793,6 +807,14 @@ function applyFailureToReport(
         tutorialError: errorMessage,
         updatedAt: nowIso,
       };
+    case "interactive_explainer":
+      return {
+        ...report,
+        explainerStatus: "failed",
+        explainerStage: stageLabel,
+        explainerError: errorMessage,
+        updatedAt: nowIso,
+      };
   }
 }
 
@@ -821,6 +843,8 @@ function buildActionItemFailurePatch(kind: StudioJobKind, errorMessage: string):
       return { parallaxStoryStatus: "failed" };
     case "tutorial":
       return { tutorialStatus: "failed" };
+    case "interactive_explainer":
+      return { explainerStatus: "failed" };
   }
 }
 
@@ -868,6 +892,11 @@ function candidateReportIdsForItemKind(item: ActionItemRecord, kind: StudioJobKi
       break;
     case "tutorial":
       ids.push(`wp_tut_${seg}`.slice(0, 64));
+      ids.push(`wp_src_${seg}`.slice(0, 64));
+      ids.push(`wp_${seg}`.slice(0, 64));
+      break;
+    case "interactive_explainer":
+      ids.push(`wp_exp_${seg}`.slice(0, 64));
       ids.push(`wp_src_${seg}`.slice(0, 64));
       ids.push(`wp_${seg}`.slice(0, 64));
       break;

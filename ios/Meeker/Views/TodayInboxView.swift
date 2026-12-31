@@ -2646,6 +2646,8 @@ struct ProjectsView: View {
                 return [Color(red: 0.13, green: 0.22, blue: 0.26), Color(red: 0.09, green: 0.43, blue: 0.45)]
             case .studyDeck:
                 return [Color(red: 0.14, green: 0.13, blue: 0.34), Color(red: 0.39, green: 0.40, blue: 0.95)]
+            case .interactiveExplainer:
+                return [Color(red: 0.05, green: 0.22, blue: 0.20), Color(red: 0.06, green: 0.54, blue: 0.44)]
             case .video:
                 return [Color(red: 0.24, green: 0.08, blue: 0.14), Color(red: 0.60, green: 0.16, blue: 0.27)]
             case .parallaxStory:

@@ -193,6 +193,7 @@ enum ResearchJobBannerKind: Sendable, Equatable {
     case parallaxStory
     case tutorial
     case studyDeck
+    case interactiveExplainer
     case audio
 }
 
@@ -395,6 +396,7 @@ final class MeekerAppModel {
     @ObservationIgnored private var parallaxStoryPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var tutorialPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var studyDeckPollTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var explainerPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var whitePaperVariantPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var enrichResearchPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var pollTokens: [String: UUID] = [:]
@@ -906,6 +908,7 @@ final class MeekerAppModel {
         protected.formUnion(parallaxStoryPollTasks.keys)
         protected.formUnion(tutorialPollTasks.keys)
         protected.formUnion(studyDeckPollTasks.keys)
+        protected.formUnion(explainerPollTasks.keys)
         if let visibleItemId = MeekerNotificationManager.shared.activeVisibleResearchItemId {
             protected.insert(Self.briefSlidesReportId(for: visibleItemId))
             protected.insert(Self.briefSheetReportId(for: visibleItemId))
@@ -928,6 +931,7 @@ final class MeekerAppModel {
             || report.isParallaxStoryRunning
             || report.isTutorialRunning
             || report.isStudyDeckRunning
+            || report.isInteractiveExplainerRunning
             || report.isWhitePaperVariantRunning
             || report.isEnrichingResearch {
             protected.insert(reportId)
@@ -3051,6 +3055,19 @@ final class MeekerAppModel {
             )
             if deckReport == nil {
                 let errMsg = whitePaperReports[report.id]?.studyDeckError ?? "Study Deck could not be started."
+                throw MeekerAPIError.httpError(500, errMsg)
+            }
+        case .interactiveExplainer:
+            let expReport = await generateInteractiveExplainer(
+                for: report.id,
+                domain: .auto,
+                visualThemeId: nil,
+                instructions: plan.instructions,
+                sourceVariantId: nil,
+                force: false
+            )
+            if expReport == nil {
+                let errMsg = whitePaperReports[report.id]?.explainerError ?? "Interactive Explainer could not be started."
                 throw MeekerAPIError.httpError(500, errMsg)
             }
         case .video:
@@ -8238,6 +8255,7 @@ final class MeekerAppModel {
             || reportId == briefSheetReportId(for: itemId)
             || reportId == briefTutorialReportId(for: itemId)
             || reportId == briefStudyDeckReportId(for: itemId)
+            || reportId == briefExplainerReportId(for: itemId)
             || reportId.hasPrefix("wp_vid_")
             || reportId.hasPrefix("wp_info_")
             || reportId.hasPrefix("wp_tut_")
@@ -8520,6 +8538,13 @@ final class MeekerAppModel {
                     linked.studyDeckProgress = updated.studyDeckProgress
                     linked.studyDeckCardCount = updated.studyDeckCardCount
                     linked.studyDeckDueCount = updated.studyDeckDueCount
+                case .interactiveExplainer:
+                    let count = updated.explainerVariants?.count ?? 0
+                    linked.explainerCount = count == 0 ? nil : count
+                    linked.explainerStatus = updated.explainerStatus
+                    linked.explainerProgress = updated.explainerProgress
+                    linked.explainerControlCount = updated.explainerControlCount
+                    linked.explainerVisualCount = updated.explainerVisualCount
                 case .parallaxStory:
                     let count = updated.parallaxStoryVariants?.count ?? 0
                     linked.parallaxStoryCount = count == 0 ? nil : count
@@ -8660,6 +8685,7 @@ final class MeekerAppModel {
             || report.isParallaxStoryRunning
             || report.isTutorialRunning
             || report.isStudyDeckRunning
+            || report.isInteractiveExplainerRunning
             || report.isGeneratingFullAudio
     }
 
@@ -9902,6 +9928,191 @@ final class MeekerAppModel {
         let safe = actionItemId.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "", options: .regularExpression)
         let seg = safe.isEmpty ? "item" : String(safe.prefix(48))
         return String("wp_deck_\(seg)".prefix(64))
+    }
+
+    nonisolated static func briefExplainerReportId(for actionItemId: String) -> String {
+        let safe = actionItemId.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "", options: .regularExpression)
+        let seg = safe.isEmpty ? "item" : String(safe.prefix(48))
+        return String("wp_exp_\(seg)".prefix(64))
+    }
+
+    @inline(never)
+    private func applyExplainerReport(_ report: WhitePaperReport, itemId: String?, isStandaloneBrief: Bool) {
+        whitePaperReports[report.id] = report
+        wpCache.saveReport(report)
+        let targetItemId = itemId ?? actionItem(forReportId: report.id, fallbackActionItemId: report.actionItemId)?.id
+        guard let targetItemId,
+              let idx = actionItems.firstIndex(where: { $0.id == targetItemId }) else {
+            return
+        }
+        var updated = actionItems[idx]
+        updated.applyArtifactMetadata(from: report, isStandaloneBrief: isStandaloneBrief)
+        replaceItem(updated)
+    }
+
+    @discardableResult
+    func generateInteractiveExplainer(
+        for reportId: String,
+        domain: ExplainerDomainKind = .auto,
+        visualThemeId: String? = nil,
+        style: String? = nil,
+        instructions: String? = nil,
+        sourceVariantId: String? = nil,
+        force: Bool = false
+    ) async -> WhitePaperReport? {
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+
+        let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
+        let isStandaloneBrief = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+
+        if var existing = whitePaperReports[reportId] {
+            existing.explainerStatus = WhitePaperExplainerStatus.queued.rawValue
+            existing.explainerProgress = 5
+            existing.explainerStage = "Designing interactive levers & live visuals..."
+            existing.explainerError = nil
+            whitePaperReports[reportId] = existing
+        }
+        if let matchedItemId, let idx = actionItems.firstIndex(where: { $0.id == matchedItemId }) {
+            var optItem = actionItems[idx]
+            optItem.explainerStatus = WhitePaperExplainerStatus.queued.rawValue
+            optItem.explainerProgress = 5
+            replaceItem(optItem)
+        }
+
+        do {
+            let report = try await performAuthedCloudCall {
+                try await self.api.generateInteractiveExplainer(
+                    reportId: reportId,
+                    domain: domain,
+                    visualThemeId: visualThemeId,
+                    style: style,
+                    instructions: instructions,
+                    sourceVariantId: sourceVariantId,
+                    force: force
+                )
+            }
+            applyExplainerReport(report, itemId: matchedItemId, isStandaloneBrief: isStandaloneBrief)
+            if report.isInteractiveExplainerRunning {
+                startPollingExplainer(reportId: report.id, itemId: matchedItemId, isStandaloneBrief: isStandaloneBrief)
+                showToast("Building Interactive Explainer...")
+            } else if report.hasInteractiveExplainer {
+                MeekerHaptics.actionApproved()
+                showToast("Interactive Explainer ready!")
+            } else if report.explainerStatus == WhitePaperExplainerStatus.failed.rawValue {
+                MeekerHaptics.warning()
+                showToast("Interactive Explainer failed: \(report.explainerError ?? "Unknown error")")
+            }
+            return report
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Could not start Interactive Explainer: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private func startPollingExplainer(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
+        let bgKey = "meeker-explainer-\(reportId)"
+        let token = UUID()
+        explainerPollTasks[reportId]?.cancel()
+        pollTokens[bgKey] = token
+        beginManagedBackgroundTask(key: bgKey)
+        explainerPollTasks[reportId] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.pollTokens[bgKey] == token {
+                    self.pollTokens.removeValue(forKey: bgKey)
+                    self.explainerPollTasks.removeValue(forKey: reportId)
+                    self.endManagedBackgroundTask(key: bgKey)
+                }
+            }
+            let deadline = Date().addingTimeInterval(900)
+            while Date() < deadline {
+                if Task.isCancelled || self.pollTokens[bgKey] != token { return }
+                if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
+                if Task.isCancelled || self.pollTokens[bgKey] != token { return }
+                if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                do {
+                    let remote = try await self.performAuthedCloudCall {
+                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    }
+                    if Task.isCancelled || self.pollTokens[bgKey] != token { return }
+                    if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    self.applyExplainerReport(remote, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+
+                    if remote.explainerStatus == WhitePaperExplainerStatus.completed.rawValue && !remote.isInteractiveExplainerRunning {
+                        MeekerHaptics.actionApproved()
+                        self.showToast("Interactive Explainer ready!")
+                        return
+                    }
+                    if remote.explainerStatus == WhitePaperExplainerStatus.failed.rawValue {
+                        MeekerHaptics.warning()
+                        self.showToast("Interactive Explainer failed: \(remote.explainerError ?? "Unknown error")")
+                        return
+                    }
+                    if !remote.isInteractiveExplainerRunning && remote.hasInteractiveExplainer {
+                        return
+                    }
+                } catch {
+                    // Retry through transient hiccups
+                }
+            }
+        }
+    }
+
+    func downloadInteractiveExplainerHTML(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> Data {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.downloadInteractiveExplainerHTML(reportId: reportId, variantId: variantId)
+        }
+    }
+
+    func loadInteractiveExplainerThumbnail(
+        reportId: String,
+        variantId: String? = nil,
+        assetId: String? = nil
+    ) async -> UIImage? {
+        let resolvedVariantId: String? = {
+            if let vid = variantId?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+                return vid
+            }
+            if let aid = assetId?.trimmingCharacters(in: .whitespacesAndNewlines), !aid.isEmpty,
+               let report = whitePaperReports[reportId],
+               let matched = report.explainerVariants?.first(where: { $0.thumbnailAssetId == aid || $0.id == aid }) {
+                return matched.id
+            }
+            return whitePaperReports[reportId]?.explainerActiveVariantId
+                ?? whitePaperReports[reportId]?.explainerVariants?.last?.id
+        }()
+        let cacheKey = "exp::\(reportId)::\(resolvedVariantId ?? assetId ?? "active")"
+        let maxPx = ThumbnailDecodePolicy.shelfCardMaxPixelDimension
+        if let cached = studyDeckThumbnailCache.data(forKey: cacheKey), !cached.isEmpty {
+            return await DecodedImageCache.shared.image(
+                namespace: "explainer-thumb",
+                id: cacheKey,
+                data: cached,
+                maxPixelDimension: maxPx
+            )
+        }
+        await ensureFirebaseAuthSession()
+        guard let data = try? await performAuthedCloudCall({
+            try await self.api.downloadInteractiveExplainerThumbnail(reportId: reportId, variantId: resolvedVariantId)
+        }), !data.isEmpty else {
+            return nil
+        }
+        studyDeckThumbnailCache.setData(data, forKey: cacheKey)
+        return await DecodedImageCache.shared.image(
+            namespace: "explainer-thumb",
+            id: cacheKey,
+            data: data,
+            maxPixelDimension: maxPx
+        )
     }
 
     @inline(never)
@@ -11428,6 +11639,9 @@ final class MeekerAppModel {
 
         case .studyDeck:
             return await loadStudyDeckThumbnail(reportId: reportId, assetId: trimmedAssetId.isEmpty ? nil : trimmedAssetId)
+
+        case .interactiveExplainer:
+            return await loadInteractiveExplainerThumbnail(reportId: reportId, assetId: trimmedAssetId.isEmpty ? nil : trimmedAssetId)
 
         case .video:
             guard let data = try? await loadVideoThumbnailData(

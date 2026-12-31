@@ -7,6 +7,7 @@ private extension PeerArtifactKind {
     var creatorAccent: Color {
         switch self {
         case .studyDeck: return TutorialStudioPalette.teal
+        case .interactiveExplainer: return InteractiveExplainerPalette.accent
         default: return MeekerTheme.amber
         }
     }
@@ -16,6 +17,7 @@ private extension PeerArtifactKind {
         case .whitePaper: return "White Paper Visual Theme"
         case .tutorial: return "Tutorial Visual Theme"
         case .studyDeck: return "Study Deck Visual Theme"
+        case .interactiveExplainer: return "Interactive Explainer Visual Theme"
         case .video: return "Video Visual Theme"
         case .parallaxStory: return "2.5D Story Visual Theme"
         case .infographic: return "4K Poster Visual Theme"
@@ -33,6 +35,8 @@ private extension PeerArtifactKind {
             return "Choose the paper accent palette for your step-by-step Tutorial PDF and interactive reader."
         case .studyDeck:
             return "Choose the accent palette & typography mood for your interactive Study Deck and shared student flashcards."
+        case .interactiveExplainer:
+            return "Choose the palette & typography mood for your interactive sliders, live SVG charts, and system diagrams."
         case .video:
             return "Choose from 21 curated art directions for your narrated video overview."
         case .parallaxStory:
@@ -190,6 +194,7 @@ private struct ArtifactCreatorSnapshot: Sendable {
             .whitePaper: wpThemeId,
             .tutorial: tutorialThemeId,
             .studyDeck: studyDeckThemeId,
+            .interactiveExplainer: resolveThemeId(report.explainerThemeId ?? defaultInfographicThemeId, fallbackStyle: fallbackStyle),
             .video: videoThemeId,
             .parallaxStory: parallaxThemeId,
             .infographic: infoThemeId,
@@ -281,6 +286,7 @@ private struct CreatorSubmissionPayload: Sendable {
     let studyDeckSubject: TutorialSubject
     let studyDeckCardCount: Int
     let studyDeckProtocolStandard: String?
+    let explainerDomain: ExplainerDomainKind
     let instructions: String?
 }
 
@@ -328,6 +334,7 @@ struct ArtifactCreatorSheet: View {
     @State private var studyDeckSubject: TutorialSubject = .auto
     @State private var studyDeckCardCount: Int = 18
     @State private var studyDeckProtocolStandard: String = ""
+    @State private var explainerDomain: ExplainerDomainKind = .auto
 
     @State private var customInstructions: String = ""
 
@@ -468,6 +475,7 @@ struct ArtifactCreatorSheet: View {
                                 studyDeckSubject: $studyDeckSubject,
                                 studyDeckCardCount: $studyDeckCardCount,
                                 studyDeckProtocolStandard: $studyDeckProtocolStandard,
+                                explainerDomain: $explainerDomain,
                                 customInstructions: $customInstructions,
                                 onOpenThemePicker: {
                                     showThemePicker = true
@@ -659,6 +667,7 @@ struct ArtifactCreatorSheet: View {
             studyDeckSubject: studyDeckSubject,
             studyDeckCardCount: studyDeckCardCount,
             studyDeckProtocolStandard: effectiveProtocol,
+            explainerDomain: explainerDomain,
             instructions: effectiveInstructions
         )
 
@@ -817,6 +826,17 @@ struct ArtifactCreatorSheet: View {
                     force: true
                 )
 
+            case .interactiveExplainer:
+                _ = await model.generateInteractiveExplainer(
+                    for: report.id,
+                    domain: payload.explainerDomain,
+                    visualThemeId: payload.themeId,
+                    style: resolvedTheme.baseStyle.rawValue,
+                    instructions: payload.instructions,
+                    sourceVariantId: nil,
+                    force: true
+                )
+
             case .video:
                 let item = resolveActionItem(for: report, in: model)
                 _ = try await model.startVideo(
@@ -938,6 +958,7 @@ private struct CreatorOptionsRouterView: View {
     @Binding var studyDeckSubject: TutorialSubject
     @Binding var studyDeckCardCount: Int
     @Binding var studyDeckProtocolStandard: String
+    @Binding var explainerDomain: ExplainerDomainKind
     @Binding var customInstructions: String
 
     let onOpenThemePicker: () -> Void
@@ -967,6 +988,13 @@ private struct CreatorOptionsRouterView: View {
                 selectedSubject: $studyDeckSubject,
                 cardCount: $studyDeckCardCount,
                 protocolStandard: $studyDeckProtocolStandard,
+                instructions: $customInstructions,
+                activeTheme: activeTheme,
+                onOpenThemePicker: onOpenThemePicker
+            )
+        case .interactiveExplainer:
+            InteractiveExplainerCreatorOptionsView(
+                selectedDomain: $explainerDomain,
                 instructions: $customInstructions,
                 activeTheme: activeTheme,
                 onOpenThemePicker: onOpenThemePicker
@@ -2396,6 +2424,71 @@ private struct CreatorInstructionsCard: View {
         .padding(13)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+}
+
+// MARK: - Interactive Explainer Options
+
+private struct InteractiveExplainerCreatorOptionsView: View {
+    @Binding var selectedDomain: ExplainerDomainKind
+    @Binding var instructions: String
+    let activeTheme: VisualThemePreset
+    let onOpenThemePicker: () -> Void
+
+    private var accent: Color { InteractiveExplainerPalette.accent }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Model Domain")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(selectedDomain.displayName)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(accent)
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(ExplainerDomainKind.allCases) { domain in
+                            let selected = selectedDomain == domain
+                            Button {
+                                MeekerHaptics.lightTap()
+                                selectedDomain = domain
+                            } label: {
+                                Text(domain.shortName)
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 7)
+                                    .background(selected ? accent : MeekerTheme.groupedBackground, in: Capsule())
+                                    .foregroundStyle(selected ? .white : .primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                Text("Generates interactive sliders, toggle switches, scenario presets, live SVG charts, system flow diagrams, and sensitivity tornados.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+
+            CreatorThemePickerCard(
+                theme: activeTheme,
+                accent: accent,
+                onOpenThemePicker: onOpenThemePicker
+            )
+
+            CreatorInstructionsCard(
+                title: "Custom Levers & Scenarios (Optional)",
+                placeholder: "e.g. Add sliders for carbon price & renewable speed, a methane toggle, and 1.5°C vs Baseline presets",
+                text: $instructions,
+                accent: accent
+            )
+        }
     }
 }
 
