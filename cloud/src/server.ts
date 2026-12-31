@@ -166,6 +166,7 @@ import {
   renderParallaxStoryHTML,
 } from "./services/parallax-studio";
 import {
+  TutorialWorksheetError,
   briefTutorialReportIdForItem,
   cleanLearnerName,
   coachTutorialProblem,
@@ -1130,6 +1131,11 @@ app.get("/r/:token/tutorial-worksheet.pdf", shareReaderRateLimit, asyncHandler(a
       res.status(404).end();
       return;
     }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    if (!report || report.status !== "completed") {
+      res.status(404).end();
+      return;
+    }
     const ensured = await ensureTutorialWorksheetPdf({
       store,
       userId: shareLink.userId,
@@ -1151,6 +1157,14 @@ app.get("/r/:token/tutorial-worksheet.pdf", shareReaderRateLimit, asyncHandler(a
       },
     });
   } catch (err: any) {
+    if (err instanceof TutorialWorksheetError && err.statusCode === 404) {
+      res.status(404).end();
+      return;
+    }
+    if (err instanceof TutorialWorksheetError && err.statusCode === 503) {
+      res.status(503).end();
+      return;
+    }
     console.warn("[share-reader] Tutorial worksheet PDF stream failed:", err?.message || err);
     res.status(500).end();
   }
@@ -3306,13 +3320,26 @@ const ExportTutorialDriveSchema = z.object({
   accessToken: z.string().min(10).optional(),
 });
 
-api.get("/research/reports/:reportId/tutorial/worksheet/pdf", asyncHandler(async (req, res) => {
+function isTruthyRefreshQuery(raw: unknown): boolean {
+  if (Array.isArray(raw)) return raw.some(isTruthyRefreshQuery);
+  return raw === "1" || raw === "true";
+}
+
+const worksheetRefreshRateLimit: express.RequestHandler = (req, res, next) => {
+  if (isTruthyRefreshQuery(req.query.refresh)) {
+    aiRateLimit(req, res, next);
+    return;
+  }
+  next();
+};
+
+api.get("/research/reports/:reportId/tutorial/worksheet/pdf", worksheetRefreshRateLimit, asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const reportId = safeSeg(req.params.reportId, "wp");
   const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
     ? req.query.variantId.trim()
     : undefined;
-  const forceRegenerate = req.query.refresh === "1" || req.query.refresh === "true";
+  const forceRegenerate = isTruthyRefreshQuery(req.query.refresh);
   try {
     const ensured = await ensureTutorialWorksheetPdf({
       store,
@@ -3335,7 +3362,13 @@ api.get("/research/reports/:reportId/tutorial/worksheet/pdf", asyncHandler(async
     });
   } catch (error: any) {
     const msg = String(error?.message || "Could not compile Student Worksheet PDF");
-    const status = /not found|not been generated/i.test(msg) ? 404 : /not available|unavailable/i.test(msg) ? 503 : 500;
+    const status = error instanceof TutorialWorksheetError
+      ? error.statusCode
+      : /not found|not been generated/i.test(msg)
+        ? 404
+        : /unavailable/i.test(msg)
+          ? 503
+          : 500;
     res.status(status).json({ error: msg });
   }
 }));

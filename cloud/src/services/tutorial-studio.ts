@@ -46,7 +46,7 @@ import type {
   WhitePaperTutorialStatus,
 } from "../types";
 import type { DataStore } from "./firebase";
-import { cleanJsonString, safeSeg } from "../utils/server-utils";
+import { cleanJsonString, createKeyedSingleflight, safeSeg } from "../utils/server-utils";
 import {
   registerStudioJob,
   STUDIO_RENDER_SEMAPHORE,
@@ -5817,18 +5817,37 @@ export async function renderStoredTutorialHtml(opts: {
   return { html: htmlBlob.data.toString("utf8"), variant };
 }
 
+export class TutorialWorksheetError extends Error {
+  readonly statusCode: number;
+
+  constructor(message: string, statusCode = 500) {
+    super(message);
+    this.name = "TutorialWorksheetError";
+    this.statusCode = statusCode;
+  }
+}
+
+const worksheetPdfSingleflight = createKeyedSingleflight<{
+  assetId: string;
+  pageCount?: number;
+  variant: TutorialVariant;
+  report: WhitePaperReport;
+}>();
+
 export async function ensureTutorialWorksheetPdf(opts: {
   store: DataStore;
   userId: string;
   reportId: string;
   variantId?: string;
   forceRegenerate?: boolean;
+  compileWorksheet?: typeof compileTutorialWorksheetToPdf;
 }): Promise<{ assetId: string; pageCount?: number; variant: TutorialVariant; report: WhitePaperReport }> {
   const { store, userId, reportId, variantId, forceRegenerate } = opts;
+  const compileFn = opts.compileWorksheet ?? compileTutorialWorksheetToPdf;
   const report = await store.getWhitePaperReport(userId, reportId);
-  if (!report) throw new Error("Research report not found");
+  if (!report) throw new TutorialWorksheetError("Research report not found", 404);
   const variant = getTutorialVariant(report, variantId);
-  if (!variant) throw new Error("Tutorial has not been generated for this project");
+  if (!variant) throw new TutorialWorksheetError("Tutorial has not been generated for this project", 404);
 
   if (!forceRegenerate && variant.worksheetPdfAssetId) {
     const existing = await store.openWhitePaperAssetStream(userId, reportId, variant.worksheetPdfAssetId);
@@ -5843,63 +5862,92 @@ export async function ensureTutorialWorksheetPdf(opts: {
   }
 
   if (!variant.jsonAssetId) {
-    throw new Error("Stored tutorial JSON is not available to compile a Student Worksheet.");
-  }
-  const jsonBlob = await store.getWhitePaperAssetBlob(userId, reportId, variant.jsonAssetId);
-  if (!jsonBlob || !jsonBlob.data.byteLength) {
-    throw new Error("Stored tutorial JSON asset could not be read");
-  }
-  const guide = JSON.parse(jsonBlob.data.toString("utf8")) as TutorialGuide;
-  const theme = getVisualThemeById(variant.visualThemeId);
-  const palette = resolveTutorialPalette(theme);
-  const worksheetTex = renderTutorialWorksheetToTex(guide, palette);
-  const compiled = await compileTutorialWorksheetToPdf(guide, palette);
-  if (!compiled) {
-    throw new Error("XeLaTeX is unavailable to compile the Student Worksheet PDF");
+    throw new TutorialWorksheetError(
+      "Student Worksheet is not available for this tutorial format (stored tutorial JSON is absent).",
+      404,
+    );
   }
 
-  const revTag = crypto.randomBytes(4).toString("hex");
-  const worksheetPdfAssetId = `tut-${variant.id}-ws-${revTag}-pdf`;
-  const worksheetTexAssetId = `tut-${variant.id}-ws-${revTag}-tex`;
-  const fileSlug = safeSeg(guide.title.toLowerCase().replace(/\s+/g, "-"), "tutorial").slice(0, 48);
+  const singleflightKey = `${userId}:${reportId}:${variant.id}`;
+  return worksheetPdfSingleflight(singleflightKey, async () => {
+    // Re-check latest report inside singleflight so callers arriving right after a finished compile reuse it
+    const latestBefore = (await store.getWhitePaperReport(userId, reportId)) || report;
+    const latestVariantBefore = getTutorialVariant(latestBefore, variant.id) || variant;
+    if (!forceRegenerate && latestVariantBefore.worksheetPdfAssetId) {
+      const existing = await store.openWhitePaperAssetStream(userId, reportId, latestVariantBefore.worksheetPdfAssetId);
+      if (existing && existing.byteSize > 0) {
+        return {
+          assetId: latestVariantBefore.worksheetPdfAssetId,
+          pageCount: latestVariantBefore.worksheetPageCount,
+          variant: latestVariantBefore,
+          report: latestBefore,
+        };
+      }
+    }
 
-  await Promise.all([
-    store.saveWhitePaperAssetBlob(userId, reportId, {
+    if (!latestVariantBefore.jsonAssetId) {
+      throw new TutorialWorksheetError(
+        "Student Worksheet is not available for this tutorial format (stored tutorial JSON is absent).",
+        404,
+      );
+    }
+    const jsonBlob = await store.getWhitePaperAssetBlob(userId, reportId, latestVariantBefore.jsonAssetId);
+    if (!jsonBlob || !jsonBlob.data.byteLength) {
+      throw new TutorialWorksheetError("Stored tutorial JSON asset could not be read", 404);
+    }
+    const guide = JSON.parse(jsonBlob.data.toString("utf8")) as TutorialGuide;
+    const theme = getVisualThemeById(latestVariantBefore.visualThemeId);
+    const palette = resolveTutorialPalette(theme);
+    const worksheetTex = renderTutorialWorksheetToTex(guide, palette);
+    const compiled = await compileFn(guide, palette);
+    if (!compiled) {
+      throw new TutorialWorksheetError("XeLaTeX is unavailable to compile the Student Worksheet PDF", 503);
+    }
+
+    const revTag = crypto.randomBytes(4).toString("hex");
+    const worksheetPdfAssetId = `tut-${latestVariantBefore.id}-ws-${revTag}-pdf`;
+    const worksheetTexAssetId = `tut-${latestVariantBefore.id}-ws-${revTag}-tex`;
+    const fileSlug = safeSeg(guide.title.toLowerCase().replace(/\s+/g, "-"), "tutorial").slice(0, 48);
+
+    await Promise.all([
+      store.saveWhitePaperAssetBlob(userId, reportId, {
+        assetId: worksheetPdfAssetId,
+        fileName: `${fileSlug}-worksheet.pdf`,
+        mimeType: "application/pdf",
+        data: compiled.pdfBuffer,
+      }),
+      store.saveWhitePaperAssetBlob(userId, reportId, {
+        assetId: worksheetTexAssetId,
+        fileName: `${fileSlug}-worksheet.tex`,
+        mimeType: "text/plain; charset=utf-8",
+        data: Buffer.from(worksheetTex, "utf8"),
+      }),
+    ]);
+
+    const latestAfter = (await store.getWhitePaperReport(userId, reportId)) || latestBefore;
+    const latestVariantAfter = getTutorialVariant(latestAfter, latestVariantBefore.id) || latestVariantBefore;
+    const updatedVariant: TutorialVariant = {
+      ...latestVariantAfter,
+      worksheetPdfAssetId,
+      worksheetTexAssetId,
+      worksheetPageCount: compiled.pageCount,
+    };
+    const nextVariants = (latestAfter.tutorialVariants || []).map(v =>
+      v.id === latestVariantBefore.id ? updatedVariant : v,
+    );
+    const updatedReport = await store.upsertWhitePaperReport({
+      ...latestAfter,
+      tutorialVariants: nextVariants,
+      updatedAt: new Date().toISOString(),
+    });
+    emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
+    return {
       assetId: worksheetPdfAssetId,
-      fileName: `${fileSlug}-worksheet.pdf`,
-      mimeType: "application/pdf",
-      data: compiled.pdfBuffer,
-    }),
-    store.saveWhitePaperAssetBlob(userId, reportId, {
-      assetId: worksheetTexAssetId,
-      fileName: `${fileSlug}-worksheet.tex`,
-      mimeType: "text/plain; charset=utf-8",
-      data: Buffer.from(worksheetTex, "utf8"),
-    }),
-  ]);
-
-  const updatedVariant: TutorialVariant = {
-    ...variant,
-    worksheetPdfAssetId,
-    worksheetTexAssetId,
-    worksheetPageCount: compiled.pageCount,
-  };
-  const latest = (await store.getWhitePaperReport(userId, reportId)) || report;
-  const nextVariants = (latest.tutorialVariants || []).map(v =>
-    v.id === variant.id ? updatedVariant : v,
-  );
-  const updatedReport = await store.upsertWhitePaperReport({
-    ...latest,
-    tutorialVariants: nextVariants,
-    updatedAt: new Date().toISOString(),
+      pageCount: compiled.pageCount,
+      variant: updatedVariant,
+      report: updatedReport,
+    };
   });
-  emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
-  return {
-    assetId: worksheetPdfAssetId,
-    pageCount: compiled.pageCount,
-    variant: updatedVariant,
-    report: updatedReport,
-  };
 }
 
 export interface TutorialGuideOutline {
@@ -9253,6 +9301,149 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.ok(filmTex.includes("title={Film Dossier}") && filmTex.includes("Fritz Lang") && filmTex.includes("Mise-en-Sc\\`{e}ne"), "Film TeX must render Film Dossier and Shot Breakdown");
     assert.ok(filmTex.includes("Analytical Thesis \\& Cinematic Evidence") && filmTex.includes("Film \\& Scene Study Key"), "Film TeX must use film_media copy labels");
     assert.ok(filmHtml.includes("tut-film-dossier") && filmHtml.includes("Fritz Lang") && filmHtml.includes("tut-shotlog-table") && filmHtml.includes("tut-matrix-table"), "Film HTML must render Film Dossier, Shot Log, and Comparative Matrix");
+
+    // STAB-1: ensureTutorialWorksheetPdf singleflight coalescing + cram-sheet 404 classification
+    {
+      const { InMemoryStore } = await import("./firebase");
+      const sfStore = new InMemoryStore();
+      const savedAssetIds: string[] = [];
+      const origSaveBlob = sfStore.saveWhitePaperAssetBlob.bind(sfStore);
+      sfStore.saveWhitePaperAssetBlob = async (u, r, b) => {
+        savedAssetIds.push(b.assetId);
+        return origSaveBlob(u, r, b);
+      };
+
+      const nowIso = new Date().toISOString();
+      const sfUser = "u_stab1_ws";
+      const sfReportId = "wp_stab1_ws";
+      await sfStore.saveWhitePaperAssetBlob(sfUser, sfReportId, {
+        assetId: "tut-v1-json",
+        fileName: "guide.json",
+        mimeType: "application/json",
+        data: Buffer.from(JSON.stringify(filmGuide), "utf8"),
+      });
+      await sfStore.upsertWhitePaperReport({
+        id: sfReportId,
+        userId: sfUser,
+        actionItemId: "act_stab1",
+        query: "Film analysis",
+        title: "Film Analysis",
+        abstract: "Film analysis",
+        markdown: "# Film Analysis",
+        sources: [],
+        assets: [],
+        style: "editorial",
+        engine: "source-ingestion",
+        status: "completed",
+        stageLabel: "Completed",
+        progressPercent: 100,
+        wordCount: 100,
+        estimatedReadMinutes: 1,
+        tutorialActiveVariantId: "tut_v1",
+        tutorialVariants: [
+          {
+            id: "tut_v1",
+            title: "Worked Guide",
+            style: "editorial",
+            subject: "film_media",
+            coachingMode: "self_study",
+            visualThemeId: "editorial_ivory",
+            visualThemeName: "Editorial Ivory",
+            pdfEngine: "xelatex",
+            problemCount: 1,
+            plotCount: 0,
+            verifiedMath: false,
+            htmlAssetId: "tut-v1-html",
+            pdfAssetId: "tut-v1-pdf",
+            jsonAssetId: "tut-v1-json",
+            createdAt: nowIso,
+          },
+          {
+            id: "tut_cram",
+            title: "Exam Cram Sheet",
+            style: "editorial",
+            subject: "film_media",
+            coachingMode: "self_study",
+            visualThemeId: "editorial_ivory",
+            visualThemeName: "Editorial Ivory",
+            pdfEngine: "xelatex",
+            problemCount: 0,
+            plotCount: 0,
+            verifiedMath: false,
+            isCramSheet: true,
+            htmlAssetId: "tut-cram-html",
+            pdfAssetId: "tut-cram-pdf",
+            createdAt: nowIso,
+          },
+        ],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+
+      let compileCalls = 0;
+      const mockCompiler = async () => {
+        compileCalls++;
+        await new Promise(resolve => setTimeout(resolve, 25));
+        return {
+          pdfBuffer: Buffer.from("%PDF-1.4\n%stab1\n", "utf8"),
+          pageCount: 2,
+          engine: "xelatex" as const,
+          warnings: [],
+          usedFallbackSanitizer: false,
+        };
+      };
+
+      // 5 concurrent cold calls (mixing omitted variantId and explicit variantId) must coalesce to 1 compile
+      savedAssetIds.length = 0;
+      const results = await Promise.all([
+        ensureTutorialWorksheetPdf({ store: sfStore, userId: sfUser, reportId: sfReportId, compileWorksheet: mockCompiler }),
+        ensureTutorialWorksheetPdf({ store: sfStore, userId: sfUser, reportId: sfReportId, variantId: "tut_v1", compileWorksheet: mockCompiler }),
+        ensureTutorialWorksheetPdf({ store: sfStore, userId: sfUser, reportId: sfReportId, compileWorksheet: mockCompiler }),
+        ensureTutorialWorksheetPdf({ store: sfStore, userId: sfUser, reportId: sfReportId, variantId: "tut_v1", compileWorksheet: mockCompiler }),
+        ensureTutorialWorksheetPdf({ store: sfStore, userId: sfUser, reportId: sfReportId, compileWorksheet: mockCompiler }),
+      ]);
+      assert.equal(compileCalls, 1, "5 concurrent cold worksheet requests must invoke XeLaTeX exactly once");
+      const uniqueIds = new Set(results.map(r => r.assetId));
+      assert.equal(uniqueIds.size, 1, "All 5 callers must receive the exact same compiled worksheet assetId");
+      assert.equal(savedAssetIds.length, 2, "Must write exactly 1 PDF + 1 TeX blob with zero orphaned blobs");
+
+      // Subsequent non-refresh read hits cached worksheet PDF without recompiling
+      const cachedRes = await ensureTutorialWorksheetPdf({
+        store: sfStore,
+        userId: sfUser,
+        reportId: sfReportId,
+        compileWorksheet: mockCompiler,
+      });
+      assert.equal(compileCalls, 1, "Warm cache hit must not recompile");
+      assert.equal(cachedRes.assetId, results[0].assetId);
+
+      // Cram sheet lacking jsonAssetId must throw TutorialWorksheetError with statusCode 404 (not 500/503)
+      await assert.rejects(
+        () => ensureTutorialWorksheetPdf({
+          store: sfStore,
+          userId: sfUser,
+          reportId: sfReportId,
+          variantId: "tut_cram",
+          compileWorksheet: mockCompiler,
+        }),
+        (err: unknown) => err instanceof TutorialWorksheetError && err.statusCode === 404,
+        "Cram sheet without jsonAssetId must classify as HTTP 404 TutorialWorksheetError",
+      );
+
+      // Unavailable XeLaTeX must classify as HTTP 503 TutorialWorksheetError
+      await assert.rejects(
+        () => ensureTutorialWorksheetPdf({
+          store: sfStore,
+          userId: sfUser,
+          reportId: sfReportId,
+          variantId: "tut_v1",
+          forceRegenerate: true,
+          compileWorksheet: async () => null,
+        }),
+        (err: unknown) => err instanceof TutorialWorksheetError && err.statusCode === 503,
+        "Unavailable XeLaTeX must classify as HTTP 503 TutorialWorksheetError",
+      );
+    }
 
     console.log("tutorial-studio self-check ✓");
   })().catch(err => {
