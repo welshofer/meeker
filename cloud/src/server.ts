@@ -166,6 +166,7 @@ import {
   renderParallaxStoryHTML,
 } from "./services/parallax-studio";
 import {
+  TutorialProgressValidationError,
   TutorialWorksheetError,
   briefTutorialReportIdForItem,
   cleanLearnerName,
@@ -182,6 +183,7 @@ import {
   getTutorialVariant,
   regenerateTutorialDiagram,
   renderStoredTutorialHtml,
+  resolveTutorialProgressQuery,
   retypesetTutorialVariant,
   updateTutorialProblemProgress,
 } from "./services/tutorial-studio";
@@ -909,48 +911,29 @@ app.post("/r/:token/tutorial/checkin", shareReaderRateLimit, asyncHandler(async 
       res.status(403).json({ error: "Student check-in sync is not enabled for this link." });
       return;
     }
-    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
-    if (!report || report.status !== "completed") {
-      res.status(404).json({ error: "Shared tutorial is no longer available." });
-      return;
-    }
-    const variants = [...(report.tutorialVariants || [])];
-    const targetVariant = getTutorialVariant(report, data.variantId);
-    if (!targetVariant) {
-      res.status(404).json({ error: "Tutorial variant not found." });
-      return;
-    }
-    const idx = variants.findIndex(v => v.id === targetVariant.id);
-    if (idx < 0) {
-      res.status(404).json({ error: "Tutorial variant not found." });
-      return;
-    }
-    const now = new Date().toISOString();
-    const nextProgress = { ...(targetVariant.problemProgress || {}) };
-    const cleanNote = data.note?.trim();
-    if (data.status === "unreviewed" && !cleanNote) {
-      delete nextProgress[data.problemId];
-    } else {
-      nextProgress[data.problemId] = {
-        status: data.status,
-        ...(cleanNote ? { note: cleanNote } : {}),
-        updatedAt: now,
-      };
-    }
-    variants[idx] = { ...targetVariant, problemProgress: nextProgress };
-    const updated = await store.upsertWhitePaperReport({
-      ...report,
-      tutorialVariants: variants,
-      updatedAt: now,
+    const out = await updateTutorialProblemProgress({
+      store,
+      userId: shareLink.userId,
+      reportId: shareLink.reportId,
+      variantId: data.variantId,
+      problemId: data.problemId,
+      status: data.status,
+      note: data.note,
+      requireKnownProblemId: true,
+      requireCompletedReport: true,
     });
-    emitUserSyncEvent(shareLink.userId, { type: "report_update", report: updated });
     res.setHeader("Cache-Control", "private, no-store");
     res.status(200).json({
       ok: true,
-      problemId: data.problemId,
-      entry: nextProgress[data.problemId] || { status: "unreviewed", updatedAt: now },
+      variantId: out.variant.id,
+      problemId: out.problemId,
+      entry: out.entry,
     });
   } catch (err: any) {
+    if (err instanceof TutorialProgressValidationError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
     console.warn("[share-reader] Student check-in failed:", err?.message || err);
     res.status(500).json({ error: "Could not save check-in." });
   }
@@ -962,26 +945,38 @@ app.get("/r/:token/tutorial/progress", shareReaderRateLimit, asyncHandler(async 
     res.status(404).json({ error: "Shared tutorial not found." });
     return;
   }
+  if (req.query.variantId !== undefined && typeof req.query.variantId !== "string") {
+    res.status(400).json({ error: "Invalid variantId." });
+    return;
+  }
   try {
     const shareLink = await store.getReportShareLink(token);
     if (!shareLink || shareLink.includeTutorial === false || shareLink.allowStudentSync !== true) {
       res.status(404).json({ error: "Progress sync is not enabled for this link." });
       return;
     }
-    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
-    const variant = report ? getTutorialVariant(report) : null;
-    if (!variant) {
-      res.status(404).json({ error: "Tutorial not found." });
-      return;
-    }
+    const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+      ? req.query.variantId.trim()
+      : undefined;
+    const resolved = await resolveTutorialProgressQuery({
+      store,
+      userId: shareLink.userId,
+      reportId: shareLink.reportId,
+      variantId,
+      requireCompletedReport: true,
+    });
     res.setHeader("Cache-Control", "private, no-store");
     res.json({
       ok: true,
-      variantId: variant.id,
+      variantId: resolved.variantId,
       allowStudentSync: true,
-      progress: variant.problemProgress || {},
+      progress: resolved.progress,
     });
   } catch (err: any) {
+    if (err instanceof TutorialProgressValidationError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
     res.status(500).json({ error: "Could not load progress." });
   }
 }));
@@ -3421,6 +3416,10 @@ api.patch("/research/reports/:reportId/tutorial/progress", asyncHandler(async (r
       problemProgress: out.problemProgress,
     });
   } catch (error: any) {
+    if (error instanceof TutorialProgressValidationError) {
+      res.status(error.statusCode).json({ error: error.message });
+      return;
+    }
     const msg = String(error?.message || "Could not update problem progress");
     const status = /not found|not been generated/i.test(msg) ? 404 : 500;
     res.status(status).json({ error: msg });
