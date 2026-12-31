@@ -208,7 +208,10 @@ import {
   ingestUserSourceToNewResearch,
 } from "./services/source-ingestion";
 import {
+  collectCourseStudyQueue,
   collectDueStudyDecksSummary,
+  exportStudyDeckApkg,
+  exportStudyDeckCsv,
   findCachedStudyDeckVariant,
   generateStudyDeckForReport,
   getStudyDeckVariant,
@@ -4960,6 +4963,51 @@ api.get("/study-decks/due-summary", asyncHandler(async (req, res) => {
   } catch (error: any) {
     res.status(500).json({ error: String(error?.message || "Could not compute due study decks") });
   }
+}));
+
+api.get("/courses/:collectionName/study-deck/queue", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const collectionName = decodeURIComponent(String(req.params.collectionName || "")).trim().slice(0, 120);
+  if (!collectionName) {
+    res.status(400).json({ error: "Course collectionName is required" });
+    return;
+  }
+  const limitRaw = Number(req.query.limit);
+  const limit = Number.isFinite(limitRaw) ? limitRaw : 60;
+  try {
+    const queue = await collectCourseStudyQueue({ store, userId, collectionName, limit });
+    res.setHeader("Cache-Control", "private, no-store");
+    res.status(200).json(queue);
+  } catch (error: any) {
+    res.status(500).json({ error: String(error?.message || "Could not build course study queue") });
+  }
+}));
+
+api.get("/research/reports/:reportId/study-deck/export", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const format = String(req.query.format || "csv").trim().toLowerCase();
+  const loaded = await loadStudyDeckCards({ store, userId, reportId, variantId });
+  if (!loaded) {
+    res.status(404).json({ error: "Study deck not found for this report" });
+    return;
+  }
+  const slug = safeSeg(loaded.variant.title.toLowerCase().replace(/\s+/g, "-"), "study-deck").slice(0, 48);
+  res.setHeader("Cache-Control", "private, no-store");
+  if (format === "apkg") {
+    const zip = exportStudyDeckApkg(loaded.variant, loaded.cards);
+    res.setHeader("Content-Type", "application/octet-stream");
+    res.setHeader("Content-Disposition", `attachment; filename="${slug}.apkg"`);
+    res.status(200).send(zip);
+    return;
+  }
+  const csv = exportStudyDeckCsv(loaded.cards);
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="${slug}.csv"`);
+  res.status(200).send(csv);
 }));
 
 // ---- Week-1 Course Syllabus Auto-Importer ---------------------------------
