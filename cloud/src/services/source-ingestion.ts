@@ -3550,6 +3550,16 @@ export async function ingestUserSourceToNewResearch(opts: {
             visualTheme: visualThemeId,
             instructions: input.instructions,
           });
+        } else if (autoLaunchArtifact === "practice_exam") {
+          const { startPracticeExamJob } = await import("./practice-exam-studio");
+          await startPracticeExamJob({
+            store,
+            userId,
+            reportId: report.id,
+            subject: input.tutorialSubject,
+            visualTheme: visualThemeId,
+            instructions: input.instructions,
+          });
         } else if (autoLaunchArtifact === "audio") {
           const { startFullWhitePaperAudioJob } = await import("./whitepaper-extras");
           await startFullWhitePaperAudioJob({

@@ -195,6 +195,7 @@ enum ResearchJobBannerKind: Sendable, Equatable {
     case studyDeck
     case interactiveExplainer
     case knowledgeMap
+    case practiceExam
     case audio
 }
 
@@ -399,6 +400,7 @@ final class MeekerAppModel {
     @ObservationIgnored private var studyDeckPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var explainerPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var knowledgeMapPollTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var practiceExamPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var whitePaperVariantPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var enrichResearchPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var pollTokens: [String: UUID] = [:]
@@ -912,6 +914,7 @@ final class MeekerAppModel {
         protected.formUnion(studyDeckPollTasks.keys)
         protected.formUnion(explainerPollTasks.keys)
         protected.formUnion(knowledgeMapPollTasks.keys)
+        protected.formUnion(practiceExamPollTasks.keys)
         if let visibleItemId = MeekerNotificationManager.shared.activeVisibleResearchItemId {
             protected.insert(Self.briefSlidesReportId(for: visibleItemId))
             protected.insert(Self.briefSheetReportId(for: visibleItemId))
@@ -936,6 +939,7 @@ final class MeekerAppModel {
             || report.isStudyDeckRunning
             || report.isInteractiveExplainerRunning
             || report.isKnowledgeMapRunning
+            || report.isPracticeExamRunning
             || report.isWhitePaperVariantRunning
             || report.isEnrichingResearch {
             protected.insert(reportId)
@@ -3084,6 +3088,18 @@ final class MeekerAppModel {
             )
             if kmReport == nil {
                 let errMsg = whitePaperReports[report.id]?.knowledgeMapError ?? "Knowledge Map could not be started."
+                throw MeekerAPIError.httpError(500, errMsg)
+            }
+        case .practiceExam:
+            let examReport = await generatePracticeExam(
+                for: report.id,
+                mode: .midterm,
+                subject: .auto,
+                instructions: plan.instructions,
+                force: false
+            )
+            if examReport == nil {
+                let errMsg = whitePaperReports[report.id]?.practiceExamError ?? "Practice Exam could not be started."
                 throw MeekerAPIError.httpError(500, errMsg)
             }
         case .video:
@@ -8621,6 +8637,12 @@ final class MeekerAppModel {
                     linked.knowledgeMapStatus = updated.knowledgeMapStatus
                     linked.knowledgeMapProgress = updated.knowledgeMapProgress
                     linked.knowledgeMapNodeCount = updated.knowledgeMapNodeCount
+                case .practiceExam:
+                    let count = updated.practiceExamVariants?.count ?? 0
+                    linked.practiceExamCount = count == 0 ? nil : count
+                    linked.practiceExamStatus = updated.practiceExamStatus
+                    linked.practiceExamProgress = updated.practiceExamProgress
+                    linked.practiceExamQuestionCount = updated.practiceExamQuestionCount
                 case .parallaxStory:
                     let count = updated.parallaxStoryVariants?.count ?? 0
                     linked.parallaxStoryCount = count == 0 ? nil : count
@@ -8763,6 +8785,7 @@ final class MeekerAppModel {
             || report.isStudyDeckRunning
             || report.isInteractiveExplainerRunning
             || report.isKnowledgeMapRunning
+            || report.isPracticeExamRunning
             || report.isGeneratingFullAudio
     }
 
@@ -10332,6 +10355,236 @@ final class MeekerAppModel {
         studyDeckThumbnailCache.setData(data, forKey: cacheKey)
         return await DecodedImageCache.shared.image(
             namespace: "kmap-thumb",
+            id: cacheKey,
+            data: data,
+            maxPixelDimension: maxPx
+        )
+    }
+
+    // MARK: - Timed Practice Exam & Auto-Graded Diagnostics Studio
+
+    private func applyPracticeExamReport(_ report: WhitePaperReport, itemId: String?, isStandaloneBrief: Bool) {
+        whitePaperReports[report.id] = report
+        guard let itemId, let idx = actionItems.firstIndex(where: { $0.id == itemId }) else { return }
+        var updated = actionItems[idx]
+        updated.applyArtifactMetadata(from: report, isStandaloneBrief: isStandaloneBrief)
+        replaceItem(updated)
+    }
+
+    @discardableResult
+    func generatePracticeExam(
+        for reportId: String,
+        mode: PracticeExamMode = .midterm,
+        subject: TutorialSubject = .auto,
+        questionCount: Int? = nil,
+        timeLimitMinutes: Int? = nil,
+        visualThemeId: String? = nil,
+        style: String? = nil,
+        instructions: String? = nil,
+        force: Bool = false
+    ) async -> WhitePaperReport? {
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+
+        let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
+        let isStandaloneBrief = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+
+        if var existing = whitePaperReports[reportId] {
+            existing.practiceExamStatus = WhitePaperPracticeExamStatus.queued.rawValue
+            existing.practiceExamProgress = 6
+            existing.practiceExamStage = "Authoring \(mode.displayName) questions & grading rubrics..."
+            existing.practiceExamError = nil
+            whitePaperReports[reportId] = existing
+        }
+        if let matchedItemId, let idx = actionItems.firstIndex(where: { $0.id == matchedItemId }) {
+            var optItem = actionItems[idx]
+            optItem.practiceExamStatus = WhitePaperPracticeExamStatus.queued.rawValue
+            optItem.practiceExamProgress = 6
+            replaceItem(optItem)
+        }
+
+        do {
+            let report = try await performAuthedCloudCall {
+                try await self.api.generatePracticeExam(
+                    reportId: reportId,
+                    mode: mode,
+                    subject: subject,
+                    questionCount: questionCount,
+                    timeLimitMinutes: timeLimitMinutes,
+                    visualThemeId: visualThemeId,
+                    style: style,
+                    instructions: instructions,
+                    force: force
+                )
+            }
+            applyPracticeExamReport(report, itemId: matchedItemId, isStandaloneBrief: isStandaloneBrief)
+            if report.isPracticeExamRunning {
+                startPollingPracticeExam(reportId: report.id, itemId: matchedItemId, isStandaloneBrief: isStandaloneBrief)
+                showToast("Building \(mode.displayName)...")
+            } else if report.hasPracticeExam {
+                MeekerHaptics.actionApproved()
+                showToast("Practice Exam ready!")
+            } else if report.practiceExamStatus == WhitePaperPracticeExamStatus.failed.rawValue {
+                MeekerHaptics.warning()
+                showToast("Practice Exam failed: \(report.practiceExamError ?? "Unknown error")")
+            }
+            return report
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Could not start Practice Exam: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private func startPollingPracticeExam(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
+        let bgKey = "meeker-exam-\(reportId)"
+        let token = UUID()
+        practiceExamPollTasks[reportId]?.cancel()
+        pollTokens[bgKey] = token
+        beginManagedBackgroundTask(key: bgKey)
+        practiceExamPollTasks[reportId] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.pollTokens[bgKey] == token {
+                    self.pollTokens.removeValue(forKey: bgKey)
+                    self.practiceExamPollTasks.removeValue(forKey: reportId)
+                    self.endManagedBackgroundTask(key: bgKey)
+                }
+            }
+            let deadline = Date().addingTimeInterval(900)
+            while Date() < deadline {
+                if Task.isCancelled || self.pollTokens[bgKey] != token { return }
+                if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
+                if Task.isCancelled || self.pollTokens[bgKey] != token { return }
+                if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                do {
+                    let remote = try await self.performAuthedCloudCall {
+                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    }
+                    if Task.isCancelled || self.pollTokens[bgKey] != token { return }
+                    if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    self.applyPracticeExamReport(remote, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+
+                    if remote.practiceExamStatus == WhitePaperPracticeExamStatus.completed.rawValue && !remote.isPracticeExamRunning {
+                        MeekerHaptics.actionApproved()
+                        self.showToast("Practice Exam ready!")
+                        return
+                    }
+                    if remote.practiceExamStatus == WhitePaperPracticeExamStatus.failed.rawValue {
+                        MeekerHaptics.warning()
+                        self.showToast("Practice Exam failed: \(remote.practiceExamError ?? "Unknown error")")
+                        return
+                    }
+                    if !remote.isPracticeExamRunning && remote.hasPracticeExam {
+                        return
+                    }
+                } catch {}
+            }
+        }
+    }
+
+    func fetchPracticeExamPayload(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> PracticeExamPayloadResponse {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.fetchPracticeExamPayload(reportId: reportId, variantId: variantId)
+        }
+    }
+
+    func submitPracticeExamAttempt(
+        reportId: String,
+        variantId: String,
+        answers: [PracticeExamAttemptAnswer],
+        elapsedSeconds: Int
+    ) async throws -> PracticeExamSubmitResponse {
+        await ensureFirebaseAuthSession()
+        let res = try await performAuthedCloudCall {
+            try await self.api.submitPracticeExamAttempt(
+                reportId: reportId,
+                variantId: variantId,
+                answers: answers,
+                elapsedSeconds: elapsedSeconds
+            )
+        }
+        if let updated = res.report {
+            let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
+            applyPracticeExamReport(updated, itemId: matchedItemId, isStandaloneBrief: false)
+        }
+        return res
+    }
+
+    func remediatePracticeExam(
+        reportId: String,
+        variantId: String,
+        target: String
+    ) async throws -> PracticeExamRemediateResponse {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.remediatePracticeExam(reportId: reportId, variantId: variantId, target: target)
+        }
+    }
+
+    func downloadPracticeExamPacketHTML(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> Data {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.downloadPracticeExamPacketHTML(reportId: reportId, variantId: variantId)
+        }
+    }
+
+    func downloadPracticeExamAnswerKeyHTML(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> Data {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.downloadPracticeExamAnswerKeyHTML(reportId: reportId, variantId: variantId)
+        }
+    }
+
+    func loadPracticeExamThumbnail(
+        reportId: String,
+        variantId: String? = nil,
+        assetId: String? = nil
+    ) async -> UIImage? {
+        let resolvedVariantId: String? = {
+            if let vid = variantId?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+                return vid
+            }
+            if let aid = assetId?.trimmingCharacters(in: .whitespacesAndNewlines), !aid.isEmpty,
+               let report = whitePaperReports[reportId],
+               let matched = report.practiceExamVariants?.first(where: { $0.thumbnailAssetId == aid || $0.id == aid }) {
+                return matched.id
+            }
+            return whitePaperReports[reportId]?.practiceExamActiveVariantId
+                ?? whitePaperReports[reportId]?.practiceExamVariants?.last?.id
+        }()
+        let cacheKey = "exam::\(reportId)::\(resolvedVariantId ?? assetId ?? "active")"
+        let maxPx = ThumbnailDecodePolicy.shelfCardMaxPixelDimension
+        if let cached = studyDeckThumbnailCache.data(forKey: cacheKey), !cached.isEmpty {
+            return await DecodedImageCache.shared.image(
+                namespace: "exam-thumb",
+                id: cacheKey,
+                data: cached,
+                maxPixelDimension: maxPx
+            )
+        }
+        await ensureFirebaseAuthSession()
+        guard let data = try? await performAuthedCloudCall({
+            try await self.api.downloadPracticeExamThumbnail(reportId: reportId, variantId: resolvedVariantId)
+        }), !data.isEmpty else {
+            return nil
+        }
+        studyDeckThumbnailCache.setData(data, forKey: cacheKey)
+        return await DecodedImageCache.shared.image(
+            namespace: "exam-thumb",
             id: cacheKey,
             data: data,
             maxPixelDimension: maxPx
@@ -11910,6 +12163,9 @@ final class MeekerAppModel {
 
         case .knowledgeMap:
             return await loadKnowledgeMapThumbnail(reportId: reportId, assetId: trimmedAssetId.isEmpty ? nil : trimmedAssetId)
+
+        case .practiceExam:
+            return await loadPracticeExamThumbnail(reportId: reportId, assetId: trimmedAssetId.isEmpty ? nil : trimmedAssetId)
 
         case .video:
             guard let data = try? await loadVideoThumbnailData(

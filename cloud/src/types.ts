@@ -16,8 +16,12 @@ export type RequestedArtifactKind =
   | "tutorial"
   | "study_deck"
   | "interactive_explainer"
-  | "knowledge_map";
+  | "knowledge_map"
+  | "practice_exam";
 export type KnowledgeMapMode = "concept_prerequisite" | "causal_argument";
+export type PracticeExamMode = "quiz" | "midterm" | "final" | "clinical_practical";
+export type PracticeExamQuestionKind = "mcq" | "numeric_symbolic" | "short_answer" | "free_response_ink" | "clinical_vignette";
+export type PracticeExamErrorCategory = "conceptual" | "calculation" | "sig_fig" | "misread";
 export type ExplainerDomainKind =
   | "auto"
   | "climate"
@@ -84,6 +88,7 @@ export interface ReportShareLink {
   includeExplainer?: boolean;
   includeInfographic?: boolean;
   includeKnowledgeMap?: boolean;
+  includePracticeExam?: boolean;
   allowStudentSync?: boolean;
   shareUrl?: string;
 }
@@ -353,6 +358,39 @@ export interface KnowledgeMapVariant {
   svgAssetId: string;
   htmlAssetId: string;
   thumbnailAssetId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type WhitePaperPracticeExamStatus =
+  | "queued"
+  | "authoring"
+  | "rendering"
+  | "completed"
+  | "failed";
+
+export interface PracticeExamVariant {
+  id: string;
+  title: string;
+  subtitle?: string;
+  mode: PracticeExamMode;
+  subject: Exclude<TutorialSubject, "auto">;
+  style: ReportStyle;
+  visualThemeId: string;
+  visualThemeName: string;
+  questionCount: number;
+  timeLimitMinutes: number;
+  totalPoints: number;
+  passingPercent: number;
+  attemptCount: number;
+  lastScorePercent?: number;
+  bestScorePercent?: number;
+  specAssetId: string;
+  packetAssetId: string;
+  answerKeyAssetId: string;
+  htmlAssetId: string;
+  thumbnailAssetId?: string;
+  attemptsAssetId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -853,6 +891,18 @@ export interface WhitePaperReport {
   knowledgeMapActiveVariantId?: string;
   knowledgeMapError?: string;
   knowledgeMapVariants?: KnowledgeMapVariant[];
+  practiceExamStatus?: WhitePaperPracticeExamStatus;
+  practiceExamProgress?: number;
+  practiceExamStage?: string;
+  practiceExamTitle?: string;
+  practiceExamMode?: PracticeExamMode;
+  practiceExamThemeId?: string;
+  practiceExamQuestionCount?: number;
+  practiceExamLastScorePercent?: number;
+  practiceExamThumbnailAssetId?: string;
+  practiceExamActiveVariantId?: string;
+  practiceExamError?: string;
+  practiceExamVariants?: PracticeExamVariant[];
   shareToken?: string;
   shareUrl?: string;
   shareExpiresAt?: string;
@@ -1060,6 +1110,10 @@ export interface ActionItemRecord {
   knowledgeMapProgress?: number;
   knowledgeMapCount?: number;
   knowledgeMapNodeCount?: number;
+  practiceExamStatus?: WhitePaperPracticeExamStatus;
+  practiceExamProgress?: number;
+  practiceExamCount?: number;
+  practiceExamQuestionCount?: number;
   userSourceCount?: number;
   requestedArtifact?: RequestedArtifactKind;
   requestedSlideCount?: number;

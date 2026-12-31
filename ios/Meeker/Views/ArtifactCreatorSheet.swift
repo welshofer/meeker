@@ -9,6 +9,7 @@ private extension PeerArtifactKind {
         case .studyDeck: return TutorialStudioPalette.teal
         case .interactiveExplainer: return InteractiveExplainerPalette.accent
         case .knowledgeMap: return KnowledgeMapPalette.accent
+        case .practiceExam: return PracticeExamPalette.accent
         default: return MeekerTheme.amber
         }
     }
@@ -20,6 +21,7 @@ private extension PeerArtifactKind {
         case .studyDeck: return "Study Deck Visual Theme"
         case .interactiveExplainer: return "Interactive Explainer Visual Theme"
         case .knowledgeMap: return "Knowledge Map Visual Theme"
+        case .practiceExam: return "Practice Exam Visual Theme"
         case .video: return "Video Visual Theme"
         case .parallaxStory: return "2.5D Story Visual Theme"
         case .infographic: return "4K Poster Visual Theme"
@@ -41,6 +43,8 @@ private extension PeerArtifactKind {
             return "Choose the palette & typography mood for your interactive sliders, live SVG charts, and system diagrams."
         case .knowledgeMap:
             return "Choose the color & typography direction for your interactive node graph and vector SVG export."
+        case .practiceExam:
+            return "Choose the accent palette for your printable exam packet, answer key, and web exam portal."
         case .video:
             return "Choose from 21 curated art directions for your narrated video overview."
         case .parallaxStory:
@@ -200,6 +204,7 @@ private struct ArtifactCreatorSnapshot: Sendable {
             .studyDeck: studyDeckThemeId,
             .interactiveExplainer: resolveThemeId(report.explainerThemeId ?? defaultInfographicThemeId, fallbackStyle: fallbackStyle),
             .knowledgeMap: resolveThemeId(report.knowledgeMapThemeId ?? defaultTutorialThemeId, fallbackStyle: fallbackStyle),
+            .practiceExam: resolveThemeId(report.practiceExamThemeId ?? defaultTutorialThemeId, fallbackStyle: .academic),
             .video: videoThemeId,
             .parallaxStory: parallaxThemeId,
             .infographic: infoThemeId,
@@ -295,6 +300,10 @@ private struct CreatorSubmissionPayload: Sendable {
     let studyDeckProtocolStandard: String?
     let explainerDomain: ExplainerDomainKind
     let knowledgeMapMode: KnowledgeMapMode
+    let practiceExamMode: PracticeExamMode
+    let practiceExamSubject: TutorialSubject
+    let practiceExamQuestionCount: Int
+    let practiceExamTimeLimitMinutes: Int
     let instructions: String?
 }
 
@@ -345,6 +354,10 @@ struct ArtifactCreatorSheet: View {
     @State private var studyDeckProtocolStandard: String = ""
     @State private var explainerDomain: ExplainerDomainKind = .auto
     @State private var knowledgeMapMode: KnowledgeMapMode = .conceptPrerequisite
+    @State private var practiceExamMode: PracticeExamMode = .midterm
+    @State private var practiceExamSubject: TutorialSubject = .auto
+    @State private var practiceExamQuestionCount: Int = 12
+    @State private var practiceExamTimeLimitMinutes: Int = 45
 
     @State private var customInstructions: String = ""
 
@@ -489,6 +502,10 @@ struct ArtifactCreatorSheet: View {
                                 studyDeckProtocolStandard: $studyDeckProtocolStandard,
                                 explainerDomain: $explainerDomain,
                                 knowledgeMapMode: $knowledgeMapMode,
+                                practiceExamMode: $practiceExamMode,
+                                practiceExamSubject: $practiceExamSubject,
+                                practiceExamQuestionCount: $practiceExamQuestionCount,
+                                practiceExamTimeLimitMinutes: $practiceExamTimeLimitMinutes,
                                 customInstructions: $customInstructions,
                                 onOpenThemePicker: {
                                     showThemePicker = true
@@ -674,6 +691,10 @@ struct ArtifactCreatorSheet: View {
             studyDeckProtocolStandard: effectiveProtocol,
             explainerDomain: explainerDomain,
             knowledgeMapMode: knowledgeMapMode,
+            practiceExamMode: practiceExamMode,
+            practiceExamSubject: practiceExamSubject,
+            practiceExamQuestionCount: practiceExamQuestionCount,
+            practiceExamTimeLimitMinutes: practiceExamTimeLimitMinutes,
             instructions: effectiveInstructions
         )
 
@@ -853,6 +874,19 @@ struct ArtifactCreatorSheet: View {
                     force: true
                 )
 
+            case .practiceExam:
+                _ = await model.generatePracticeExam(
+                    for: report.id,
+                    mode: payload.practiceExamMode,
+                    subject: payload.practiceExamSubject,
+                    questionCount: payload.practiceExamQuestionCount,
+                    timeLimitMinutes: payload.practiceExamTimeLimitMinutes,
+                    visualThemeId: payload.themeId,
+                    style: resolvedTheme.baseStyle.rawValue,
+                    instructions: payload.instructions,
+                    force: true
+                )
+
             case .video:
                 let item = resolveActionItem(for: report, in: model)
                 _ = try await model.startVideo(
@@ -980,6 +1014,10 @@ private struct CreatorOptionsRouterView: View {
     @Binding var studyDeckProtocolStandard: String
     @Binding var explainerDomain: ExplainerDomainKind
     @Binding var knowledgeMapMode: KnowledgeMapMode
+    @Binding var practiceExamMode: PracticeExamMode
+    @Binding var practiceExamSubject: TutorialSubject
+    @Binding var practiceExamQuestionCount: Int
+    @Binding var practiceExamTimeLimitMinutes: Int
     @Binding var customInstructions: String
 
     let onOpenThemePicker: () -> Void
@@ -1023,6 +1061,16 @@ private struct CreatorOptionsRouterView: View {
         case .knowledgeMap:
             KnowledgeMapCreatorOptionsView(
                 selectedMode: $knowledgeMapMode,
+                instructions: $customInstructions,
+                activeTheme: activeTheme,
+                onOpenThemePicker: onOpenThemePicker
+            )
+        case .practiceExam:
+            PracticeExamCreatorOptionsView(
+                selectedMode: $practiceExamMode,
+                selectedSubject: $practiceExamSubject,
+                questionCount: $practiceExamQuestionCount,
+                timeLimitMinutes: $practiceExamTimeLimitMinutes,
                 instructions: $customInstructions,
                 activeTheme: activeTheme,
                 onOpenThemePicker: onOpenThemePicker
@@ -2634,6 +2682,76 @@ private struct KnowledgeMapCreatorOptionsView: View {
             CreatorInstructionsCard(
                 title: "Focus Concepts or Chapters (Optional)",
                 placeholder: "e.g. Map Chapters 4–6 reaction mechanisms and highlight exam prerequisites",
+                text: $instructions,
+                accent: accent
+            )
+        }
+    }
+}
+
+// MARK: - Practice Exam Options
+
+private struct PracticeExamCreatorOptionsView: View {
+    @Binding var selectedMode: PracticeExamMode
+    @Binding var selectedSubject: TutorialSubject
+    @Binding var questionCount: Int
+    @Binding var timeLimitMinutes: Int
+    @Binding var instructions: String
+    let activeTheme: VisualThemePreset
+    let onOpenThemePicker: () -> Void
+
+    private var accent: Color { PracticeExamPalette.accent }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Exam Format")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(questionCount) questions · \(timeLimitMinutes) min")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(accent)
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(PracticeExamMode.allCases) { mode in
+                            let selected = selectedMode == mode
+                            Button {
+                                MeekerHaptics.lightTap()
+                                selectedMode = mode
+                                questionCount = mode.defaultQuestionCount
+                                timeLimitMinutes = mode.defaultMinutes
+                            } label: {
+                                Text(mode.displayName)
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(selected ? accent : MeekerTheme.groupedBackground, in: Capsule())
+                                    .foregroundStyle(selected ? .white : .primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                Stepper("Questions: \(questionCount)", value: $questionCount, in: 4...25)
+                    .font(.caption.weight(.semibold))
+                Stepper("Time limit: \(timeLimitMinutes) min", value: $timeLimitMinutes, in: 5...180, step: 5)
+                    .font(.caption.weight(.semibold))
+            }
+            .padding(13)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+
+            CreatorThemePickerCard(
+                theme: activeTheme,
+                accent: accent,
+                onOpenThemePicker: onOpenThemePicker
+            )
+
+            CreatorInstructionsCard(
+                title: "Exam Scope & Focus (Optional)",
+                placeholder: "e.g. Emphasize stoichiometry, significant figures, and 2 multi-step derivations",
                 text: $instructions,
                 accent: accent
             )

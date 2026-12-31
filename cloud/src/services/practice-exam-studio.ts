@@ -1,0 +1,1465 @@
+// Timed Practice Exam & Auto-Graded Diagnostics Studio (`practice_exam`)
+//   - Generates exam-grade assessments from project sources (MCQ, Numeric/Symbolic, Short Answer,
+//     Free-Response Ink, Clinical/Lab Vignettes)
+//   - Deterministic + numeric tolerance/sig-fig + optional Gemini multimodal ink/rubric auto-grader
+//   - Topic & error-taxonomy diagnostics (conceptual | calculation | sig_fig | misread)
+//   - Printable US-Letter Exam Packet + Separate Answer Key HTML, nonce-CSP Web Exam Runner,
+//     and 1-tap weak-spot remediation into Study Deck or Tutorial Drill
+// Self-check: npx tsx src/services/practice-exam-studio.ts
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { ThinkingLevel } from "@google/genai";
+import type {
+  ActionItemRecord,
+  PracticeExamErrorCategory,
+  PracticeExamMode,
+  PracticeExamQuestionKind,
+  PracticeExamVariant,
+  ReportStyle,
+  TutorialSubject,
+  WhitePaperPracticeExamStatus,
+  WhitePaperReport,
+} from "../types";
+import { cleanJsonString, safeSeg } from "../utils/server-utils";
+import { registerStudioJob } from "../utils/resilience";
+import { InMemoryStore, type DataStore } from "./firebase";
+import { normalizeReportStyle } from "./report-html";
+import { resolveVisualTheme, type VisualThemeDefinition } from "./visual-themes";
+import {
+  WHITEPAPER_AUTHOR_MODEL,
+  WHITEPAPER_FAST_MODEL,
+  buildProjectKnowledgeContext,
+  createGenAIClient,
+  slugifyTitle,
+} from "./whitepaper";
+import {
+  generateStudyDeckForReport,
+  normalizeStudySubject,
+  renderStudyLatexToMathML,
+  renderStudyMathProseToHtml,
+} from "./study-deck-studio";
+import { generateTutorialForReport } from "./tutorial-studio";
+import { notifyUserJobCompletePush } from "./push-notifications";
+import { emitUserSyncEvent } from "./sync-events";
+
+export const MAX_PRACTICE_EXAM_VARIANTS = 6;
+export const EXAM_CSP_NONCE_TOKEN = "__MEEKER_EXAM_NONCE__";
+
+export interface PracticeExamQuestion {
+  id: string;
+  number: number;
+  kind: PracticeExamQuestionKind;
+  topic: string;
+  points: number;
+  prompt: string;
+  promptLatex?: string;
+  choices?: string[];
+  correctChoiceIndex?: number;
+  expectedNumeric?: number;
+  tolerance?: number;
+  requiredSigFigs?: number;
+  unit?: string;
+  rubricKeywords?: string[];
+  modelAnswer: string;
+  explanation: string;
+  commonTrap?: string;
+  sourceRef?: string;
+}
+
+export interface PracticeExamSpec {
+  title: string;
+  subtitle: string;
+  mode: PracticeExamMode;
+  subject: Exclude<TutorialSubject, "auto">;
+  timeLimitMinutes: number;
+  totalPoints: number;
+  passingPercent: number;
+  instructions: string;
+  questions: PracticeExamQuestion[];
+}
+
+export interface PracticeExamAttemptAnswer {
+  questionId: string;
+  selectedChoiceIndex?: number;
+  textAnswer?: string;
+  inkImageBase64?: string;
+  flagged?: boolean;
+  secondsSpent?: number;
+}
+
+export interface PracticeExamQuestionGrade {
+  questionId: string;
+  number: number;
+  topic: string;
+  kind: PracticeExamQuestionKind;
+  pointsEarned: number;
+  pointsPossible: number;
+  correct: boolean;
+  errorCategory?: PracticeExamErrorCategory;
+  feedback: string;
+  modelAnswer: string;
+  explanation: string;
+}
+
+export interface PracticeExamTopicBreakdown {
+  topic: string;
+  earned: number;
+  possible: number;
+  percent: number;
+}
+
+export interface PracticeExamAttemptResult {
+  attemptId: string;
+  variantId: string;
+  submittedAt: string;
+  elapsedSeconds: number;
+  scorePoints: number;
+  totalPoints: number;
+  scorePercent: number;
+  passed: boolean;
+  questionGrades: PracticeExamQuestionGrade[];
+  topicBreakdown: PracticeExamTopicBreakdown[];
+  errorBreakdown: Record<PracticeExamErrorCategory, number>;
+  weakTopics: string[];
+  summaryFeedback: string;
+}
+
+const activePracticeExamJobs = new Map<string, Promise<void>>();
+
+function escapeHtml(s: unknown): string {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export function briefPracticeExamReportIdForItem(actionItemId: string): string {
+  return `wp_exam_${safeSeg(actionItemId, "item")}`.slice(0, 64);
+}
+
+export function isPracticeExamJobInFlight(userId: string, reportId: string): boolean {
+  return activePracticeExamJobs.has(`${userId}::${reportId}::practice_exam`);
+}
+
+export function normalizePracticeExamMode(raw?: string | null): PracticeExamMode {
+  const c = String(raw || "").trim().toLowerCase();
+  if (c === "quiz" || c === "midterm" || c === "final" || c === "clinical_practical") return c;
+  if (c === "practical" || c === "clinical" || c === "checkoff") return "clinical_practical";
+  if (c === "comprehensive") return "final";
+  return "midterm";
+}
+
+export function defaultTimeLimitForMode(mode: PracticeExamMode): number {
+  switch (mode) {
+    case "quiz": return 15;
+    case "midterm": return 45;
+    case "final": return 90;
+    case "clinical_practical": return 30;
+  }
+}
+
+export function defaultQuestionCountForMode(mode: PracticeExamMode): number {
+  switch (mode) {
+    case "quiz": return 8;
+    case "midterm": return 12;
+    case "final": return 18;
+    case "clinical_practical": return 10;
+  }
+}
+
+export function practiceExamModeLabel(mode: PracticeExamMode): string {
+  switch (mode) {
+    case "quiz": return "Timed Quiz";
+    case "midterm": return "Midterm Exam";
+    case "final": return "Final Exam";
+    case "clinical_practical": return "Clinical Practical";
+  }
+}
+
+export function getPracticeExamVariant(
+  report: WhitePaperReport,
+  requestedVariantId?: string,
+): PracticeExamVariant | undefined {
+  const variants = Array.isArray(report.practiceExamVariants) ? report.practiceExamVariants : [];
+  if (variants.length === 0) return undefined;
+  const clean = String(requestedVariantId || "").trim();
+  if (clean) {
+    const hit = variants.find(v => v.id === clean);
+    if (hit) return hit;
+  }
+  if (report.practiceExamActiveVariantId) {
+    const active = variants.find(v => v.id === report.practiceExamActiveVariantId);
+    if (active) return active;
+  }
+  return variants[variants.length - 1];
+}
+
+export function injectPracticeExamNonce(html: string, nonce: string): string {
+  return html.split(EXAM_CSP_NONCE_TOKEN).join(nonce);
+}
+
+// ---- 1. Deterministic Numeric & Significant-Figure Utilities ---------------
+
+export function parseNumericResponse(raw: string): { value: number; numericToken: string } | null {
+  const clean = String(raw || "").trim().replace(/,/g, "");
+  if (!clean) return null;
+  // Support simple fraction e.g. "3/4" or "-5 / 8"
+  const fracMatch = clean.match(/^([+-]?\d+(?:\.\d+)?)\s*\/\s*([+-]?\d+(?:\.\d+)?)/);
+  if (fracMatch) {
+    const num = Number(fracMatch[1]);
+    const den = Number(fracMatch[2]);
+    if (Number.isFinite(num) && Number.isFinite(den) && den !== 0) {
+      return { value: num / den, numericToken: fracMatch[1] };
+    }
+  }
+  const sciMatch = clean.match(/([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)/);
+  if (!sciMatch) return null;
+  const val = Number(sciMatch[1]);
+  if (!Number.isFinite(val)) return null;
+  return { value: val, numericToken: sciMatch[1] };
+}
+
+export function countSignificantFigures(token: string): number {
+  const clean = String(token || "").trim().replace(/^[+-]/, "");
+  const mantissa = clean.split(/[eE]/)[0] || "";
+  if (!mantissa) return 0;
+  if (mantissa.includes(".")) {
+    const digits = mantissa.replace(".", "").replace(/^0+/, "");
+    return Math.max(1, digits.length);
+  }
+  const stripped = mantissa.replace(/^0+/, "").replace(/0+$/, "");
+  return Math.max(1, stripped.length);
+}
+
+// ---- 2. Fallback & Normalization -------------------------------------------
+
+export function buildFallbackPracticeExamSpec(
+  report: Pick<WhitePaperReport, "title" | "subtitle" | "abstract" | "markdown" | "sources">,
+  mode: PracticeExamMode,
+  subject: Exclude<TutorialSubject, "auto"> = "stem",
+  timeLimitMinutes?: number,
+): PracticeExamSpec {
+  const sections = (report.markdown || "")
+    .replace(/\r\n/g, "\n")
+    .split(/^##\s+/m)
+    .slice(1)
+    .map(chunk => {
+      const lines = chunk.split("\n");
+      const heading = (lines[0] || "Core Concepts").trim().slice(0, 60);
+      const body = lines.slice(1).join(" ").replace(/\s+/g, " ").trim();
+      return { heading, body };
+    })
+    .filter(s => s.heading.length > 0);
+
+  const topics = sections.length > 0
+    ? sections.slice(0, 6)
+    : [{ heading: report.title || "Core Principles", body: report.abstract || "Core principles and quantitative relationships from project sources." }];
+
+  const questions: PracticeExamQuestion[] = [];
+  let qNum = 1;
+  for (const sec of topics) {
+    const snippet = sec.body.slice(0, 180) || report.abstract.slice(0, 180);
+    questions.push({
+      id: `q_${qNum}`,
+      number: qNum,
+      kind: mode === "clinical_practical" ? "clinical_vignette" : "mcq",
+      topic: sec.heading,
+      points: 10,
+      prompt: `According to the material on ${sec.heading}, which statement accurately summarizes the core relationship?`,
+      choices: [
+        snippet.slice(0, 110) || `${sec.heading} establishes the primary governing mechanism.`,
+        `${sec.heading} has no measurable dependency on prior assumptions.`,
+        `${sec.heading} contradicts all empirical findings in the source brief.`,
+        `${sec.heading} applies only when all boundary constraints are ignored.`,
+      ],
+      correctChoiceIndex: 0,
+      modelAnswer: snippet.slice(0, 110) || `${sec.heading} establishes the primary governing mechanism.`,
+      explanation: `Grounded directly in the "${sec.heading}" section of ${report.title}.`,
+      commonTrap: "Watch for distractors that overgeneralize or invert the causal condition.",
+      sourceRef: report.sources?.[0]?.title,
+    });
+    qNum++;
+  }
+
+  questions.push({
+    id: `q_${qNum}`,
+    number: qNum,
+    kind: "short_answer",
+    topic: topics[0].heading,
+    points: 15,
+    prompt: `Explain the practical implication of ${topics[0].heading} and identify one failure mode or boundary condition to watch for.`,
+    rubricKeywords: topics[0].heading
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(w => w.length >= 4)
+      .slice(0, 5),
+    modelAnswer: `${topics[0].heading}: ${topics[0].body.slice(0, 220) || report.abstract.slice(0, 220)}`,
+    explanation: "Full credit requires identifying the core mechanism and citing a concrete constraint.",
+  });
+  qNum++;
+
+  questions.push({
+    id: `q_${qNum}`,
+    number: qNum,
+    kind: "free_response_ink",
+    topic: topics[Math.min(1, topics.length - 1)].heading,
+    points: 20,
+    prompt: `Sketch or derive the step-by-step relationship governing ${topics[Math.min(1, topics.length - 1)].heading}, clearly labeling assumptions and final conclusions.`,
+    rubricKeywords: [
+      ...topics[Math.min(1, topics.length - 1)].heading
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter(w => w.length >= 4)
+        .slice(0, 4),
+    ],
+    modelAnswer: `Step 1: State governing principle for ${topics[Math.min(1, topics.length - 1)].heading}. Step 2: Apply constraints from source notes. Step 3: Verify result consistency.`,
+    explanation: "Free-response problems evaluate logical sequence, assumptions, and final synthesis.",
+  });
+
+  const totalPoints = questions.reduce((sum, q) => sum + q.points, 0);
+  return {
+    title: `${report.title || "Project"} — ${practiceExamModeLabel(mode)}`,
+    subtitle: report.subtitle || `Timed diagnostic assessment (${questions.length} items)`,
+    mode,
+    subject,
+    timeLimitMinutes: timeLimitMinutes ?? defaultTimeLimitForMode(mode),
+    totalPoints,
+    passingPercent: 75,
+    instructions: "Complete all questions before time expires. Flag uncertain items to revisit, and show your reasoning clearly on free-response questions.",
+    questions,
+  };
+}
+
+export function normalizePracticeExamSpec(raw: unknown, fallback: PracticeExamSpec): PracticeExamSpec {
+  if (!raw || typeof raw !== "object") return fallback;
+  const obj = raw as Record<string, any>;
+  const validKinds = new Set<PracticeExamQuestionKind>([
+    "mcq",
+    "numeric_symbolic",
+    "short_answer",
+    "free_response_ink",
+    "clinical_vignette",
+  ]);
+  const rawQuestions = Array.isArray(obj.questions) ? obj.questions : [];
+  const questions: PracticeExamQuestion[] = [];
+
+  for (let i = 0; i < rawQuestions.length && questions.length < 30; i++) {
+    const q = rawQuestions[i];
+    if (!q || typeof q !== "object") continue;
+    const prompt = String(q.prompt || "").trim();
+    if (!prompt) continue;
+    const rawKind = String(q.kind || "mcq").trim().toLowerCase() as PracticeExamQuestionKind;
+    const kind: PracticeExamQuestionKind = validKinds.has(rawKind) ? rawKind : "mcq";
+    const points = Math.max(1, Math.min(50, Math.round(Number(q.points) || (kind === "free_response_ink" ? 20 : kind === "short_answer" ? 15 : 10))));
+    const choices = Array.isArray(q.choices)
+      ? q.choices.map((c: unknown) => String(c || "").trim()).filter(Boolean).slice(0, 6)
+      : undefined;
+    let correctChoiceIndex = typeof q.correctChoiceIndex === "number" && Number.isInteger(q.correctChoiceIndex)
+      ? q.correctChoiceIndex
+      : undefined;
+    if ((kind === "mcq" || kind === "clinical_vignette") && (!choices || choices.length < 2)) {
+      continue;
+    }
+    if (choices && choices.length >= 2) {
+      if (correctChoiceIndex === undefined || correctChoiceIndex < 0 || correctChoiceIndex >= choices.length) {
+        correctChoiceIndex = 0;
+      }
+    }
+    const expectedNumeric = typeof q.expectedNumeric === "number" && Number.isFinite(q.expectedNumeric)
+      ? q.expectedNumeric
+      : undefined;
+    const tolerance = typeof q.tolerance === "number" && Number.isFinite(q.tolerance) && q.tolerance >= 0
+      ? q.tolerance
+      : expectedNumeric !== undefined
+        ? Math.max(Math.abs(expectedNumeric) * 0.02, 0.01)
+        : undefined;
+    const requiredSigFigs = typeof q.requiredSigFigs === "number" && Number.isInteger(q.requiredSigFigs) && q.requiredSigFigs >= 1 && q.requiredSigFigs <= 8
+      ? q.requiredSigFigs
+      : undefined;
+
+    const num = questions.length + 1;
+    questions.push({
+      id: String(q.id || `q_${num}`).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 24) || `q_${num}`,
+      number: num,
+      kind,
+      topic: String(q.topic || "Core Concepts").trim().slice(0, 64) || "Core Concepts",
+      points,
+      prompt: prompt.slice(0, 1200),
+      promptLatex: typeof q.promptLatex === "string" && q.promptLatex.trim() ? q.promptLatex.trim().slice(0, 400) : undefined,
+      choices,
+      correctChoiceIndex,
+      expectedNumeric,
+      tolerance,
+      requiredSigFigs,
+      unit: typeof q.unit === "string" && q.unit.trim() ? q.unit.trim().slice(0, 32) : undefined,
+      rubricKeywords: Array.isArray(q.rubricKeywords)
+        ? q.rubricKeywords.map((k: unknown) => String(k || "").trim().toLowerCase()).filter(Boolean).slice(0, 10)
+        : undefined,
+      modelAnswer: String(q.modelAnswer || (choices && correctChoiceIndex !== undefined ? choices[correctChoiceIndex] : "") || "See explanation.").trim().slice(0, 800),
+      explanation: String(q.explanation || "Verified against project sources.").trim().slice(0, 1000),
+      commonTrap: typeof q.commonTrap === "string" && q.commonTrap.trim() ? q.commonTrap.trim().slice(0, 300) : undefined,
+      sourceRef: typeof q.sourceRef === "string" && q.sourceRef.trim() ? q.sourceRef.trim().slice(0, 120) : undefined,
+    });
+  }
+
+  if (questions.length < 3) return fallback;
+  const totalPoints = questions.reduce((sum, q) => sum + q.points, 0);
+  const timeLimitMinutes = Math.max(5, Math.min(240, Math.round(Number(obj.timeLimitMinutes) || fallback.timeLimitMinutes)));
+  const passingPercent = Math.max(50, Math.min(95, Math.round(Number(obj.passingPercent) || fallback.passingPercent)));
+
+  return {
+    title: String(obj.title || fallback.title).trim().slice(0, 110) || fallback.title,
+    subtitle: String(obj.subtitle || fallback.subtitle).trim().slice(0, 180) || fallback.subtitle,
+    mode: fallback.mode,
+    subject: fallback.subject,
+    timeLimitMinutes,
+    totalPoints,
+    passingPercent,
+    instructions: String(obj.instructions || fallback.instructions).trim().slice(0, 420) || fallback.instructions,
+    questions,
+  };
+}
+
+// ---- 3. Auto-Grader & Diagnostic Engine ------------------------------------
+
+async function gradeFreeResponseWithGemini(
+  q: PracticeExamQuestion,
+  textAnswer: string,
+  inkImageBase64?: string,
+): Promise<{ earnedRatio: number; errorCategory?: PracticeExamErrorCategory; feedback: string } | null> {
+  if (!textAnswer.trim() && !inkImageBase64) return null;
+  if (!process.env.GEMINI_API_KEY && process.env.GOOGLE_GENAI_USE_VERTEXAI === "false") return null;
+  try {
+    const ai = createGenAIClient();
+    const parts: any[] = [
+      {
+        text: [
+          `Grade this student's exam response strictly against the model answer.`,
+          `Question: ${q.prompt}`,
+          `Model Answer: ${q.modelAnswer}`,
+          q.rubricKeywords?.length ? `Key concepts: ${q.rubricKeywords.join(", ")}` : "",
+          textAnswer ? `Student Text Answer: ${textAnswer}` : "Student submitted handwritten ink work attached as an image.",
+          `Return ONLY JSON: { "earnedRatio": 0.0 to 1.0, "errorCategory": "conceptual" | "calculation" | "sig_fig" | "misread" | null, "feedback": "1-2 concise sentences of constructive coaching" }`,
+        ].filter(Boolean).join("\n"),
+      },
+    ];
+    if (inkImageBase64) {
+      const cleanB64 = inkImageBase64.replace(/^data:image\/[a-z+]+;base64,/i, "").trim();
+      if (cleanB64.length > 64 && cleanB64.length < 4_000_000) {
+        parts.push({ inlineData: { mimeType: "image/png", data: cleanB64 } });
+      }
+    }
+    const res = await ai.models.generateContent({
+      model: WHITEPAPER_FAST_MODEL,
+      contents: [{ role: "user", parts }],
+      config: {
+        responseMimeType: "application/json",
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        maxOutputTokens: 512,
+      },
+    });
+    const parsed = JSON.parse(cleanJsonString(res.text || ""));
+    const ratio = Math.max(0, Math.min(1, Number(parsed.earnedRatio)));
+    if (!Number.isFinite(ratio)) return null;
+    const validErr = new Set(["conceptual", "calculation", "sig_fig", "misread"]);
+    const errCat = validErr.has(parsed.errorCategory) ? (parsed.errorCategory as PracticeExamErrorCategory) : undefined;
+    return {
+      earnedRatio: ratio,
+      errorCategory: ratio >= 0.85 ? undefined : errCat || "conceptual",
+      feedback: String(parsed.feedback || "Reviewed against grading rubric.").slice(0, 320),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function gradePracticeExamAttempt(opts: {
+  spec: PracticeExamSpec;
+  variantId: string;
+  answers: PracticeExamAttemptAnswer[];
+  elapsedSeconds: number;
+  allowAiRubric?: boolean;
+}): Promise<PracticeExamAttemptResult> {
+  const { spec, variantId, answers, elapsedSeconds } = opts;
+  const answerByQid = new Map(answers.map(a => [a.questionId, a]));
+
+  const questionGrades: PracticeExamQuestionGrade[] = [];
+  const topicTotals = new Map<string, { earned: number; possible: number }>();
+  const errorBreakdown: Record<PracticeExamErrorCategory, number> = {
+    conceptual: 0,
+    calculation: 0,
+    sig_fig: 0,
+    misread: 0,
+  };
+
+  for (const q of spec.questions) {
+    const ans = answerByQid.get(q.id);
+    let pointsEarned = 0;
+    let correct = false;
+    let errorCategory: PracticeExamErrorCategory | undefined;
+    let feedback = "";
+
+    if (q.kind === "mcq" || q.kind === "clinical_vignette") {
+      const chosen = ans?.selectedChoiceIndex;
+      if (chosen === undefined || chosen === null) {
+        pointsEarned = 0;
+        correct = false;
+        errorCategory = "misread";
+        feedback = "No option selected before submission.";
+      } else if (chosen === q.correctChoiceIndex) {
+        pointsEarned = q.points;
+        correct = true;
+        feedback = "Correct! " + q.explanation;
+      } else {
+        pointsEarned = 0;
+        correct = false;
+        errorCategory = q.commonTrap && /read|unit|sign|not|except/i.test(q.commonTrap) ? "misread" : "conceptual";
+        feedback = q.commonTrap ? `Incorrect. Trap check: ${q.commonTrap}` : `Incorrect. ${q.explanation}`;
+      }
+    } else if (q.kind === "numeric_symbolic" && q.expectedNumeric !== undefined) {
+      const parsed = parseNumericResponse(ans?.textAnswer || "");
+      if (!parsed) {
+        pointsEarned = 0;
+        correct = false;
+        errorCategory = "calculation";
+        feedback = `Expected a numeric value near ${q.expectedNumeric}${q.unit ? ` ${q.unit}` : ""}.`;
+      } else {
+        const tol = q.tolerance ?? Math.max(Math.abs(q.expectedNumeric) * 0.02, 0.01);
+        const withinTolerance = Math.abs(parsed.value - q.expectedNumeric) <= tol;
+        if (withinTolerance) {
+          if (q.requiredSigFigs && countSignificantFigures(parsed.numericToken) !== q.requiredSigFigs) {
+            pointsEarned = Math.round(q.points * 0.7);
+            correct = false;
+            errorCategory = "sig_fig";
+            feedback = `Value is numerically right, but check significant figures (expected ${q.requiredSigFigs} sig figs; got ${countSignificantFigures(parsed.numericToken)}).`;
+          } else {
+            pointsEarned = q.points;
+            correct = true;
+            feedback = `Exact match within tolerance (${q.expectedNumeric}${q.unit ? ` ${q.unit}` : ""}).`;
+          }
+        } else {
+          pointsEarned = 0;
+          correct = false;
+          // Check sign flip or order-of-magnitude misread vs calculation
+          const signFlip = Math.abs(-parsed.value - q.expectedNumeric) <= tol;
+          errorCategory = signFlip ? "misread" : "calculation";
+          feedback = signFlip
+            ? `Magnitude matches, but sign is inverted. Expected ${q.expectedNumeric}${q.unit ? ` ${q.unit}` : ""}.`
+            : `Calculated ${parsed.value}; expected ${q.expectedNumeric}${q.unit ? ` ${q.unit}` : ""}. ${q.explanation}`;
+        }
+      }
+    } else {
+      // short_answer or free_response_ink
+      const text = String(ans?.textAnswer || "").trim();
+      const hasInk = Boolean(ans?.inkImageBase64 && ans.inkImageBase64.length > 64);
+      const aiGrade = opts.allowAiRubric !== false && (text || hasInk)
+        ? await gradeFreeResponseWithGemini(q, text, ans?.inkImageBase64)
+        : null;
+
+      if (aiGrade) {
+        pointsEarned = Math.round(q.points * aiGrade.earnedRatio);
+        correct = aiGrade.earnedRatio >= 0.8;
+        errorCategory = aiGrade.errorCategory;
+        feedback = aiGrade.feedback;
+      } else if (!text && !hasInk) {
+        pointsEarned = 0;
+        correct = false;
+        errorCategory = "conceptual";
+        feedback = "No response entered.";
+      } else {
+        const keywords = (q.rubricKeywords && q.rubricKeywords.length > 0)
+          ? q.rubricKeywords
+          : q.modelAnswer.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length >= 5).slice(0, 6);
+        const hay = text.toLowerCase();
+        const hits = keywords.filter(kw => hay.includes(kw.toLowerCase())).length;
+        const ratio = hasInk && !text
+          ? 0.75
+          : keywords.length > 0
+            ? Math.min(1, hits / Math.max(1, Math.min(keywords.length, 4)))
+            : (text.length >= 25 ? 0.8 : 0.4);
+        pointsEarned = Math.round(q.points * ratio);
+        correct = ratio >= 0.75;
+        errorCategory = correct ? undefined : "conceptual";
+        feedback = correct
+          ? "Strong coverage of the core rubric concepts."
+          : `Partial credit (${pointsEarned}/${q.points}). Compare carefully with the model solution to cover missing concepts.`;
+      }
+    }
+
+    if (errorCategory) errorBreakdown[errorCategory]++;
+    const t = topicTotals.get(q.topic) || { earned: 0, possible: 0 };
+    t.earned += pointsEarned;
+    t.possible += q.points;
+    topicTotals.set(q.topic, t);
+
+    questionGrades.push({
+      questionId: q.id,
+      number: q.number,
+      topic: q.topic,
+      kind: q.kind,
+      pointsEarned,
+      pointsPossible: q.points,
+      correct,
+      errorCategory,
+      feedback,
+      modelAnswer: q.modelAnswer,
+      explanation: q.explanation,
+    });
+  }
+
+  const scorePoints = questionGrades.reduce((s, g) => s + g.pointsEarned, 0);
+  const totalPoints = Math.max(1, spec.totalPoints);
+  const scorePercent = Math.round((scorePoints / totalPoints) * 100);
+  const passed = scorePercent >= spec.passingPercent;
+
+  const topicBreakdown: PracticeExamTopicBreakdown[] = Array.from(topicTotals.entries())
+    .map(([topic, vals]) => ({
+      topic,
+      earned: vals.earned,
+      possible: vals.possible,
+      percent: Math.round((vals.earned / Math.max(1, vals.possible)) * 100),
+    }))
+    .sort((a, b) => a.percent - b.percent);
+
+  const weakTopics = topicBreakdown.filter(t => t.percent < 75).map(t => t.topic);
+  const topErr = (Object.entries(errorBreakdown) as Array<[PracticeExamErrorCategory, number]>)
+    .sort((a, b) => b[1] - a[1])[0];
+
+  const summaryFeedback = passed
+    ? `Passed with ${scorePercent}% (${scorePoints}/${totalPoints} pts).${weakTopics.length ? ` Polish ${weakTopics.slice(0, 2).join(" & ")} next.` : " Strong mastery across all tested topics!"}`
+    : `Scored ${scorePercent}% (${scorePoints}/${totalPoints} pts; target ${spec.passingPercent}%). Focus first on ${weakTopics.slice(0, 3).join(", ") || "missed items"}${topErr && topErr[1] > 0 ? ` — most misses were ${topErr[0].replace("_", " ")} errors.` : "."}`;
+
+  return {
+    attemptId: `att_${crypto.randomBytes(5).toString("hex")}`,
+    variantId,
+    submittedAt: new Date().toISOString(),
+    elapsedSeconds: Math.max(0, Math.round(elapsedSeconds)),
+    scorePoints,
+    totalPoints,
+    scorePercent,
+    passed,
+    questionGrades,
+    topicBreakdown,
+    errorBreakdown,
+    weakTopics,
+    summaryFeedback,
+  };
+}
+
+// ---- 4. Printable Packet, Answer Key, Interactive Web Runner & Thumbnail ---
+
+export function renderPracticeExamPacketHtml(spec: PracticeExamSpec, theme: VisualThemeDefinition): string {
+  const letters = ["A", "B", "C", "D", "E", "F"];
+  const itemsHtml = spec.questions.map(q => {
+    const promptHtml = renderStudyMathProseToHtml(q.prompt);
+    const eqHtml = q.promptLatex ? `<div class="eq">${renderStudyLatexToMathML(q.promptLatex, true)}</div>` : "";
+    let bodyHtml = "";
+    if (q.choices && q.choices.length > 0) {
+      bodyHtml = `<ol class="choices">${q.choices.map((c, idx) =>
+        `<li><span class="opt">${letters[idx] || idx + 1}</span><span>${renderStudyMathProseToHtml(c)}</span></li>`,
+      ).join("")}</ol>`;
+    } else if (q.kind === "numeric_symbolic") {
+      bodyHtml = `<div class="ans-line">Answer: ________________________________________ ${q.unit ? `<span>(${escapeHtml(q.unit)})</span>` : ""}</div>`;
+    } else {
+      bodyHtml = `<div class="work-box">${q.kind === "free_response_ink" ? "Show full derivation / sketch below:" : "Write concise response below:"}</div>`;
+    }
+    return `<section class="q-card">
+      <div class="q-meta"><strong>Question ${q.number}</strong> · ${escapeHtml(q.topic)} · ${q.points} pts</div>
+      <div class="q-prompt">${promptHtml}</div>
+      ${eqHtml}
+      ${bodyHtml}
+    </section>`;
+  }).join("\n");
+
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>${escapeHtml(spec.title)} — Exam Packet</title>
+<style>
+@page { size: letter; margin: 16mm; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #111827; margin: 0; line-height: 1.45; }
+.hdr { border-bottom: 2px solid ${theme.accentHex}; padding-bottom: 10px; margin-bottom: 16px; }
+.hdr h1 { margin: 0 0 4px; font-size: 18pt; }
+.meta { font-size: 9.5pt; color: #4B5563; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.student-row { display: flex; gap: 18px; margin-top: 10px; font-size: 10pt; }
+.inst { background: #F8FAFC; border-left: 3px solid ${theme.accentHex}; padding: 8px 12px; font-size: 9.5pt; margin-bottom: 16px; }
+.q-card { page-break-inside: avoid; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid #E5E7EB; }
+.q-meta { font-size: 8.5pt; color: ${theme.accentHex}; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 4px; }
+.q-prompt { font-size: 10.5pt; margin-bottom: 8px; }
+.eq { margin: 8px 0; text-align: center; }
+.choices { list-style: none; padding: 0; margin: 6px 0; display: grid; gap: 5px; }
+.choices li { display: flex; gap: 8px; font-size: 10pt; }
+.opt { font-weight: 700; min-width: 18px; }
+.ans-line { margin-top: 12px; font-size: 10pt; color: #374151; }
+.work-box { border: 1px dashed #9CA3AF; border-radius: 8px; height: 110px; padding: 8px; font-size: 8.5pt; color: #6B7280; margin-top: 8px; }
+</style></head><body>
+<div class="hdr">
+  <h1>${escapeHtml(spec.title)}</h1>
+  <div class="meta"><span>${escapeHtml(practiceExamModeLabel(spec.mode))} · ${spec.questions.length} Questions · ${spec.totalPoints} Points</span><span>Time Limit: ${spec.timeLimitMinutes} min</span></div>
+  <div class="student-row"><span>Name: ____________________________</span><span>Date: _______________</span><span>Score: ______ / ${spec.totalPoints}</span></div>
+</div>
+<div class="inst">${escapeHtml(spec.instructions)}</div>
+${itemsHtml}
+</body></html>`;
+}
+
+export function renderPracticeExamAnswerKeyHtml(spec: PracticeExamSpec, theme: VisualThemeDefinition): string {
+  const letters = ["A", "B", "C", "D", "E", "F"];
+  const rows = spec.questions.map(q => {
+    const ansLabel = (q.choices && q.correctChoiceIndex !== undefined)
+      ? `${letters[q.correctChoiceIndex] || q.correctChoiceIndex + 1}) ${renderStudyMathProseToHtml(q.choices[q.correctChoiceIndex] || q.modelAnswer)}`
+      : q.expectedNumeric !== undefined
+        ? `${q.expectedNumeric}${q.unit ? ` ${escapeHtml(q.unit)}` : ""}${q.requiredSigFigs ? ` (${q.requiredSigFigs} sig figs)` : ""}`
+        : renderStudyMathProseToHtml(q.modelAnswer);
+    return `<section class="key-row">
+      <div class="q-meta"><strong>Q${q.number}</strong> · ${escapeHtml(q.topic)} · ${q.points} pts</div>
+      <div class="ans"><strong>Model Answer:</strong> ${ansLabel}</div>
+      <div class="exp">${renderStudyMathProseToHtml(q.explanation)}</div>
+      ${q.commonTrap ? `<div class="trap"><strong>Common Trap:</strong> ${escapeHtml(q.commonTrap)}</div>` : ""}
+    </section>`;
+  }).join("\n");
+
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>${escapeHtml(spec.title)} — Answer Key</title>
+<style>
+@page { size: letter; margin: 16mm; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #111827; margin: 0; line-height: 1.45; }
+.hdr { border-bottom: 2px solid ${theme.accentHex}; padding-bottom: 10px; margin-bottom: 16px; }
+.hdr h1 { margin: 0 0 4px; font-size: 17pt; }
+.badge { display: inline-block; background: ${theme.accentHex}; color: #fff; font-size: 8.5pt; font-weight: 700; padding: 2px 8px; border-radius: 999px; margin-bottom: 6px; }
+.key-row { page-break-inside: avoid; margin-bottom: 12px; padding: 10px 12px; background: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 8px; }
+.q-meta { font-size: 8.5pt; color: ${theme.accentHex}; margin-bottom: 4px; }
+.ans { font-size: 10pt; margin-bottom: 4px; }
+.exp { font-size: 9.5pt; color: #374151; }
+.trap { font-size: 9pt; color: #B45309; margin-top: 4px; }
+</style></head><body>
+<div class="hdr">
+  <span class="badge">ANSWER KEY & RUBRIC</span>
+  <h1>${escapeHtml(spec.title)}</h1>
+  <div>Total Points: ${spec.totalPoints} · Passing Threshold: ${spec.passingPercent}%</div>
+</div>
+${rows}
+</body></html>`;
+}
+
+export function renderPracticeExamInteractiveHtml(spec: PracticeExamSpec, theme: VisualThemeDefinition): string {
+  const safeJson = JSON.stringify(spec).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escapeHtml(spec.title)}</title>
+<style>
+:root { --bg: ${theme.canvasBgHex}; --surface: ${theme.surfaceBgHex}; --ink: ${theme.inkHex}; --muted: ${theme.mutedInkHex}; --accent: ${theme.accentHex}; --border: rgba(148,163,184,0.28); }
+* { box-sizing: border-box; }
+body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
+.wrap { max-width: 820px; margin: 0 auto; padding: 18px 16px 48px; }
+.top { position: sticky; top: 0; z-index: 5; background: var(--surface); border-bottom: 1px solid var(--border); padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.timer { font-variant-numeric: tabular-nums; font-weight: 800; color: var(--accent); font-size: 15px; }
+.btn { border: 1px solid var(--border); background: var(--accent); color: #fff; padding: 8px 14px; border-radius: 999px; font-weight: 700; cursor: pointer; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px; margin: 14px 0; }
+.q-head { font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent); margin-bottom: 6px; }
+.choice { display: flex; align-items: flex-start; gap: 8px; padding: 9px 11px; border: 1px solid var(--border); border-radius: 10px; margin: 6px 0; cursor: pointer; }
+.inp { width: 100%; padding: 10px; border-radius: 10px; border: 1px solid var(--border); font-size: 14px; background: var(--bg); color: var(--ink); }
+.res { padding: 16px; border-radius: 14px; border: 2px solid var(--accent); background: var(--surface); margin-bottom: 16px; display: none; }
+</style></head><body>
+<div class="top">
+  <div><strong>${escapeHtml(spec.title)}</strong></div>
+  <div style="display:flex;align-items:center;gap:12px;">
+    <span class="timer" id="exTimer">${spec.timeLimitMinutes}:00</span>
+    <button class="btn" id="btnSubmit" type="button">Grade Exam</button>
+  </div>
+</div>
+<div class="wrap">
+  <div class="res" id="exResult"></div>
+  <div id="exHost"></div>
+</div>
+<script nonce="${EXAM_CSP_NONCE_TOKEN}">
+(function () {
+  var SPEC = ${safeJson};
+  var host = document.getElementById('exHost');
+  var resBox = document.getElementById('exResult');
+  var timerEl = document.getElementById('exTimer');
+  var answers = {};
+  var remSec = Math.max(60, SPEC.timeLimitMinutes * 60);
+  var submitted = false;
+
+  var iv = setInterval(function () {
+    if (submitted) { clearInterval(iv); return; }
+    remSec = Math.max(0, remSec - 1);
+    var m = Math.floor(remSec / 60), s = remSec % 60;
+    timerEl.textContent = m + ':' + (s < 10 ? '0' : '') + s;
+    if (remSec === 0) gradeNow();
+  }, 1000);
+
+  SPEC.questions.forEach(function (q) {
+    var card = document.createElement('div');
+    card.className = 'card';
+    var h = document.createElement('div');
+    h.className = 'q-head';
+    h.textContent = 'Q' + q.number + ' · ' + q.topic + ' · ' + q.points + ' pts';
+    card.appendChild(h);
+    var p = document.createElement('p');
+    p.textContent = q.prompt;
+    card.appendChild(p);
+    if (q.choices && q.choices.length) {
+      q.choices.forEach(function (c, idx) {
+        var lab = document.createElement('label');
+        lab.className = 'choice';
+        var rb = document.createElement('input');
+        rb.type = 'radio';
+        rb.name = q.id;
+        rb.value = String(idx);
+        rb.addEventListener('change', function () { answers[q.id] = { idx: idx }; });
+        lab.appendChild(rb);
+        lab.appendChild(document.createTextNode(c));
+        card.appendChild(lab);
+      });
+    } else {
+      var ta = document.createElement('textarea');
+      ta.className = 'inp';
+      ta.rows = q.kind === 'numeric_symbolic' ? 1 : 3;
+      ta.placeholder = q.kind === 'numeric_symbolic' ? 'Enter numeric value' : 'Type your response...';
+      ta.addEventListener('input', function () { answers[q.id] = { text: ta.value }; });
+      card.appendChild(ta);
+    }
+    var fb = document.createElement('div');
+    fb.id = 'fb_' + q.id;
+    fb.style.marginTop = '8px';
+    fb.style.fontSize = '13px';
+    card.appendChild(fb);
+    host.appendChild(card);
+  });
+
+  function gradeNow() {
+    submitted = true;
+    var earned = 0, possible = 0;
+    SPEC.questions.forEach(function (q) {
+      possible += q.points;
+      var a = answers[q.id] || {};
+      var ok = false;
+      if (q.choices && q.choices.length) {
+        ok = a.idx === q.correctChoiceIndex;
+        if (ok) earned += q.points;
+      } else if (typeof q.expectedNumeric === 'number') {
+        var v = parseFloat(String(a.text || '').replace(/,/g, ''));
+        var tol = q.tolerance || Math.max(Math.abs(q.expectedNumeric) * 0.02, 0.01);
+        ok = isFinite(v) && Math.abs(v - q.expectedNumeric) <= tol;
+        if (ok) earned += q.points;
+      } else if (a.text && a.text.trim().length >= 12) {
+        earned += Math.round(q.points * 0.8);
+        ok = true;
+      }
+      var fb = document.getElementById('fb_' + q.id);
+      if (fb) {
+        fb.style.color = ok ? '#15803D' : '#B91C1C';
+        fb.textContent = (ok ? '✓ ' : '✗ ') + 'Model Answer: ' + q.modelAnswer + ' — ' + q.explanation;
+      }
+    });
+    var pct = Math.round((earned / Math.max(1, possible)) * 100);
+    resBox.style.display = 'block';
+    resBox.textContent = 'Score: ' + pct + '% (' + earned + ' / ' + possible + ' pts) · ' + (pct >= SPEC.passingPercent ? 'PASSED' : 'REVIEW RECOMMENDED');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  document.getElementById('btnSubmit').addEventListener('click', gradeNow);
+})();
+</script></body></html>`;
+}
+
+export function renderPracticeExamThumbnailSvg(spec: PracticeExamSpec, theme: VisualThemeDefinition): string {
+  const modeLabel = practiceExamModeLabel(spec.mode).toUpperCase();
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 380" width="640" height="380">
+  <rect width="640" height="380" rx="22" fill="${theme.darkBgHex}"/>
+  <rect x="28" y="28" width="584" height="324" rx="18" fill="${theme.surfaceBgHex}" fill-opacity="0.09" stroke="${theme.accentHex}" stroke-opacity="0.45"/>
+  <rect x="48" y="50" width="164" height="28" rx="14" fill="${theme.accentHex}"/>
+  <text x="130" y="69" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11.5" font-weight="800" fill="#FFFFFF">${escapeHtml(modeLabel)}</text>
+  <text x="48" y="122" font-family="-apple-system,sans-serif" font-size="24" font-weight="800" fill="#FFFFFF">${escapeHtml(spec.title.slice(0, 34))}</text>
+  <text x="48" y="152" font-family="-apple-system,sans-serif" font-size="14" fill="#CBD5E1">${spec.questions.length} Questions · ${spec.timeLimitMinutes} Min · ${spec.totalPoints} Points</text>
+  <rect x="48" y="186" width="544" height="14" rx="7" fill="#FFFFFF" fill-opacity="0.14"/>
+  <rect x="48" y="186" width="420" height="14" rx="7" fill="${theme.accentHex}"/>
+  <text x="48" y="236" font-family="-apple-system,sans-serif" font-size="13" fill="#E2E8F0">Auto-Graded Diagnostics · Topic &amp; Error Taxonomy · Printable Packet</text>
+  <text x="48" y="326" font-family="-apple-system,sans-serif" font-size="12" font-weight="700" fill="#94A3B8">MEEKER PRACTICE EXAM STUDIO</text>
+</svg>`;
+}
+
+// ---- 5. Grounded Gemini Authoring & Async Studio Pipeline ------------------
+
+async function authorPracticeExamWithGemini(
+  report: WhitePaperReport,
+  mode: PracticeExamMode,
+  subject: Exclude<TutorialSubject, "auto">,
+  questionCount: number,
+  timeLimitMinutes: number,
+  instructions?: string,
+): Promise<PracticeExamSpec> {
+  const fallback = buildFallbackPracticeExamSpec(report, mode, subject, timeLimitMinutes);
+  try {
+    const ai = createGenAIClient();
+    const ctx = buildProjectKnowledgeContext(report);
+    const corpus = [ctx.existingReportBlock, ctx.userSourcesBlock, ctx.sourceCatalogBlock]
+      .filter(Boolean)
+      .join("\n\n")
+      .slice(0, 62_000);
+
+    const prompt = [
+      `Author a rigorous, strictly grounded ${practiceExamModeLabel(mode)} for subject "${subject}" with ${questionCount} questions and a ${timeLimitMinutes}-minute time limit.`,
+      instructions ? `User instructions: ${instructions}` : "",
+      `Mix question kinds naturally for this subject: mcq, numeric_symbolic (with expectedNumeric, tolerance, optional requiredSigFigs & unit), short_answer (with rubricKeywords), free_response_ink (multi-step derivation/sketch), and clinical_vignette (for medical/EMT/case studies).`,
+      `Return ONLY valid JSON:`,
+      `{
+  "title": "Concise Exam Title",
+  "subtitle": "One-sentence scope",
+  "timeLimitMinutes": ${timeLimitMinutes},
+  "passingPercent": 75,
+  "instructions": "Brief exam rules",
+  "questions": [{
+    "id": "q_1",
+    "kind": "mcq | numeric_symbolic | short_answer | free_response_ink | clinical_vignette",
+    "topic": "Short Topic Name",
+    "points": 10,
+    "prompt": "Clear exam question",
+    "promptLatex": "Optional LaTeX expression",
+    "choices": ["A...", "B...", "C...", "D..."],
+    "correctChoiceIndex": 0,
+    "expectedNumeric": 12.4,
+    "tolerance": 0.2,
+    "requiredSigFigs": 3,
+    "unit": "mol/L",
+    "rubricKeywords": ["keyword1", "keyword2"],
+    "modelAnswer": "Exact concise model answer",
+    "explanation": "Clear grounded rationale",
+    "commonTrap": "Most common student mistake",
+    "sourceRef": "Source title"
+  }]
+}`,
+      `PROJECT MATERIAL:\n${corpus}`,
+    ].filter(Boolean).join("\n\n");
+
+    for (const model of [WHITEPAPER_AUTHOR_MODEL, WHITEPAPER_FAST_MODEL]) {
+      try {
+        const res = await ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            responseMimeType: "application/json",
+            thinkingConfig: { thinkingLevel: model === WHITEPAPER_FAST_MODEL ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM },
+            maxOutputTokens: 16_384,
+          },
+        });
+        const parsed = JSON.parse(cleanJsonString(res.text || ""));
+        const normalized = normalizePracticeExamSpec(parsed, fallback);
+        if (normalized.questions.length >= 4) return normalized;
+      } catch (err: any) {
+        console.warn(`[practice-exam-studio] Model ${model} failed:`, String(err?.message || err).slice(0, 140));
+      }
+    }
+  } catch (err: any) {
+    console.warn("[practice-exam-studio] Using deterministic fallback exam:", String(err?.message || err).slice(0, 140));
+  }
+  return fallback;
+}
+
+export async function startPracticeExamJob(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  mode?: PracticeExamMode;
+  subject?: TutorialSubject;
+  questionCount?: number;
+  timeLimitMinutes?: number;
+  style?: ReportStyle;
+  visualTheme?: string;
+  instructions?: string;
+}): Promise<WhitePaperReport> {
+  const { store, userId, reportId } = opts;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) throw new Error("Project report not found");
+
+  const mode = normalizePracticeExamMode(opts.mode);
+  const rawSub = normalizeStudySubject(opts.subject || report.tutorialSubject);
+  const subject: Exclude<TutorialSubject, "auto"> = rawSub === "auto" ? "stem" : rawSub;
+  const questionCount = Math.max(4, Math.min(25, Math.round(opts.questionCount || defaultQuestionCountForMode(mode))));
+  const timeLimitMinutes = Math.max(5, Math.min(180, Math.round(opts.timeLimitMinutes || defaultTimeLimitForMode(mode))));
+  const style = normalizeReportStyle(opts.style || report.style);
+  const theme = resolveVisualTheme(opts.visualTheme, style);
+  const instructions = opts.instructions?.trim().slice(0, 1200) || undefined;
+
+  const jobKey = `${userId}::${reportId}::practice_exam`;
+  if (activePracticeExamJobs.has(jobKey)) return report;
+
+  const now = new Date().toISOString();
+  const queued = await store.upsertWhitePaperReport({
+    ...report,
+    practiceExamStatus: "queued",
+    practiceExamProgress: 6,
+    practiceExamStage: `Authoring ${practiceExamModeLabel(mode)} (${questionCount} questions)…`,
+    practiceExamMode: mode,
+    practiceExamThemeId: theme.id,
+    practiceExamError: undefined,
+    updatedAt: now,
+  });
+  emitUserSyncEvent(userId, { type: "report_update", report: queued });
+
+  if (queued.actionItemId) {
+    const updated = await store.updateActionItem(userId, queued.actionItemId, {
+      practiceExamStatus: "queued",
+      practiceExamProgress: 6,
+    }).catch(() => null);
+    if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
+  }
+
+  const job = runPracticeExamPipeline({
+    store,
+    userId,
+    report: queued,
+    mode,
+    subject,
+    questionCount,
+    timeLimitMinutes,
+    style,
+    theme,
+    instructions,
+  })
+    .catch(err => console.error("[practice-exam-studio] Uncaught job failure:", err))
+    .finally(() => activePracticeExamJobs.delete(jobKey));
+
+  activePracticeExamJobs.set(jobKey, job);
+  return queued;
+}
+
+async function runPracticeExamPipeline(opts: {
+  store: DataStore;
+  userId: string;
+  report: WhitePaperReport;
+  mode: PracticeExamMode;
+  subject: Exclude<TutorialSubject, "auto">;
+  questionCount: number;
+  timeLimitMinutes: number;
+  style: ReportStyle;
+  theme: VisualThemeDefinition;
+  instructions?: string;
+}): Promise<void> {
+  const { store, userId, mode, subject, questionCount, timeLimitMinutes, style, theme, instructions } = opts;
+  let current = { ...opts.report };
+  const reg = registerStudioJob({
+    kind: "practice_exam",
+    userId,
+    reportId: current.id,
+    actionItemId: current.actionItemId || undefined,
+    label: `Practice Exam (${practiceExamModeLabel(mode)})`,
+  });
+
+  const checkpoint = async (
+    status: WhitePaperPracticeExamStatus,
+    stage: string,
+    progress: number,
+    extra: Partial<WhitePaperReport> = {},
+    actionExtra: Partial<ActionItemRecord> = {},
+  ) => {
+    reg.touch();
+    const latest = (await store.getWhitePaperReport(userId, current.id)) || current;
+    current = {
+      ...latest,
+      ...extra,
+      practiceExamStatus: status,
+      practiceExamStage: stage,
+      practiceExamProgress: progress,
+      updatedAt: new Date().toISOString(),
+    };
+    await store.upsertWhitePaperReport(current);
+    emitUserSyncEvent(userId, { type: "report_update", report: current });
+    if (current.actionItemId) {
+      const updated = await store.updateActionItem(userId, current.actionItemId, {
+        practiceExamStatus: status,
+        practiceExamProgress: progress,
+        ...actionExtra,
+      }).catch(() => null);
+      if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
+    }
+  };
+
+  try {
+    await checkpoint("authoring", `Drafting ${questionCount} grounded questions & grading rubrics…`, 28);
+    const spec = await authorPracticeExamWithGemini(current, mode, subject, questionCount, timeLimitMinutes, instructions);
+
+    await checkpoint("rendering", "Building printable exam packet, answer key & interactive portal…", 76);
+    const variantId = `ex_${crypto.randomBytes(5).toString("hex")}`;
+    const specAssetId = `exam-spec-${variantId}`;
+    const packetAssetId = `exam-packet-${variantId}`;
+    const answerKeyAssetId = `exam-key-${variantId}`;
+    const htmlAssetId = `exam-html-${variantId}`;
+    const thumbnailAssetId = `exam-thumb-${variantId}`;
+    const attemptsAssetId = `exam-attempts-${variantId}`;
+    const slug = slugifyTitle(spec.title || current.title);
+
+    await Promise.all([
+      store.saveWhitePaperAssetBlob(userId, current.id, {
+        assetId: specAssetId,
+        fileName: `${slug}-exam.json`,
+        mimeType: "application/json",
+        data: Buffer.from(JSON.stringify(spec), "utf8"),
+      }),
+      store.saveWhitePaperAssetBlob(userId, current.id, {
+        assetId: packetAssetId,
+        fileName: `${slug}-packet.html`,
+        mimeType: "text/html; charset=utf-8",
+        data: Buffer.from(renderPracticeExamPacketHtml(spec, theme), "utf8"),
+      }),
+      store.saveWhitePaperAssetBlob(userId, current.id, {
+        assetId: answerKeyAssetId,
+        fileName: `${slug}-answer-key.html`,
+        mimeType: "text/html; charset=utf-8",
+        data: Buffer.from(renderPracticeExamAnswerKeyHtml(spec, theme), "utf8"),
+      }),
+      store.saveWhitePaperAssetBlob(userId, current.id, {
+        assetId: htmlAssetId,
+        fileName: `${slug}-interactive.html`,
+        mimeType: "text/html; charset=utf-8",
+        data: Buffer.from(renderPracticeExamInteractiveHtml(spec, theme), "utf8"),
+      }),
+      store.saveWhitePaperAssetBlob(userId, current.id, {
+        assetId: thumbnailAssetId,
+        fileName: `${slug}-thumb.svg`,
+        mimeType: "image/svg+xml",
+        data: Buffer.from(renderPracticeExamThumbnailSvg(spec, theme), "utf8"),
+      }),
+    ]);
+
+    const now = new Date().toISOString();
+    const newVariant: PracticeExamVariant = {
+      id: variantId,
+      title: spec.title,
+      subtitle: spec.subtitle,
+      mode: spec.mode,
+      subject: spec.subject,
+      style,
+      visualThemeId: theme.id,
+      visualThemeName: theme.name,
+      questionCount: spec.questions.length,
+      timeLimitMinutes: spec.timeLimitMinutes,
+      totalPoints: spec.totalPoints,
+      passingPercent: spec.passingPercent,
+      attemptCount: 0,
+      specAssetId,
+      packetAssetId,
+      answerKeyAssetId,
+      htmlAssetId,
+      thumbnailAssetId,
+      attemptsAssetId,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const existing = Array.isArray(current.practiceExamVariants) ? [...current.practiceExamVariants] : [];
+    existing.push(newVariant);
+    const evicted: PracticeExamVariant[] = [];
+    while (existing.length > MAX_PRACTICE_EXAM_VARIANTS) {
+      const drop = existing.shift();
+      if (drop) evicted.push(drop);
+    }
+    if (evicted.length > 0) {
+      await Promise.all(
+        evicted.flatMap(v =>
+          [v.specAssetId, v.packetAssetId, v.answerKeyAssetId, v.htmlAssetId, v.thumbnailAssetId, v.attemptsAssetId]
+            .filter(Boolean)
+            .map(aid => store.deleteWhitePaperAssetBlob(userId, current.id, aid!).catch(() => {})),
+        ),
+      );
+    }
+
+    await checkpoint(
+      "completed",
+      `Practice Exam ready · ${spec.questions.length} questions · ${spec.timeLimitMinutes} min`,
+      100,
+      {
+        practiceExamTitle: spec.title,
+        practiceExamMode: spec.mode,
+        practiceExamThemeId: theme.id,
+        practiceExamQuestionCount: spec.questions.length,
+        practiceExamThumbnailAssetId: thumbnailAssetId,
+        practiceExamActiveVariantId: variantId,
+        practiceExamVariants: existing,
+        practiceExamError: undefined,
+      },
+      {
+        practiceExamCount: existing.length,
+        practiceExamQuestionCount: spec.questions.length,
+      },
+    );
+
+    notifyUserJobCompletePush(store, userId, {
+      title: "Practice Exam Ready",
+      body: `${spec.title} (${spec.questions.length} questions, ${spec.timeLimitMinutes} min) is ready to take.`,
+      deepLink: `meeker://research?id=${encodeURIComponent(current.actionItemId || current.id)}`,
+      threadId: "meeker-practice-exam",
+    }).catch(() => {});
+  } catch (err: any) {
+    const msg = String(err?.message || "Practice Exam generation failed").slice(0, 260);
+    console.warn(`[practice-exam-studio] Failed for ${current.id}:`, msg);
+    await checkpoint("failed", "Practice Exam generation failed", 0, { practiceExamError: msg });
+  } finally {
+    reg.finish();
+  }
+}
+
+export async function loadPracticeExamPayload(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId?: string;
+}): Promise<{ variant: PracticeExamVariant; spec: PracticeExamSpec; attempts: PracticeExamAttemptResult[] } | null> {
+  const report = await opts.store.getWhitePaperReport(opts.userId, opts.reportId);
+  if (!report) return null;
+  const variant = getPracticeExamVariant(report, opts.variantId);
+  if (!variant) return null;
+  const specBlob = await opts.store.getWhitePaperAssetBlob(opts.userId, opts.reportId, variant.specAssetId).catch(() => null);
+  if (!specBlob || !specBlob.data.byteLength) return null;
+  const spec = JSON.parse(specBlob.data.toString("utf8")) as PracticeExamSpec;
+  let attempts: PracticeExamAttemptResult[] = [];
+  if (variant.attemptsAssetId) {
+    const attBlob = await opts.store.getWhitePaperAssetBlob(opts.userId, opts.reportId, variant.attemptsAssetId).catch(() => null);
+    if (attBlob && attBlob.data.byteLength > 0) {
+      try {
+        const parsed = JSON.parse(attBlob.data.toString("utf8"));
+        if (Array.isArray(parsed)) attempts = parsed;
+      } catch {}
+    }
+  }
+  return { variant, spec, attempts };
+}
+
+export async function submitPracticeExamAttempt(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId?: string;
+  answers: PracticeExamAttemptAnswer[];
+  elapsedSeconds: number;
+}): Promise<{ result: PracticeExamAttemptResult; variant: PracticeExamVariant; report: WhitePaperReport }> {
+  const loaded = await loadPracticeExamPayload(opts);
+  if (!loaded) throw new Error("Practice exam not found");
+  const { variant, spec, attempts } = loaded;
+
+  const result = await gradePracticeExamAttempt({
+    spec,
+    variantId: variant.id,
+    answers: opts.answers,
+    elapsedSeconds: opts.elapsedSeconds,
+  });
+
+  const nextAttempts = [...attempts, result].slice(-20);
+  const attemptsAssetId = variant.attemptsAssetId || `exam-attempts-${variant.id}`;
+  await opts.store.saveWhitePaperAssetBlob(opts.userId, opts.reportId, {
+    assetId: attemptsAssetId,
+    fileName: `${variant.id}-attempts.json`,
+    mimeType: "application/json",
+    data: Buffer.from(JSON.stringify(nextAttempts), "utf8"),
+  });
+
+  const latestReport = await opts.store.getWhitePaperReport(opts.userId, opts.reportId);
+  if (!latestReport) throw new Error("Report not found");
+  const now = new Date().toISOString();
+  const bestScorePercent = Math.max(variant.bestScorePercent ?? 0, result.scorePercent);
+  const updatedVariant: PracticeExamVariant = {
+    ...variant,
+    attemptCount: nextAttempts.length,
+    lastScorePercent: result.scorePercent,
+    bestScorePercent,
+    attemptsAssetId,
+    updatedAt: now,
+  };
+  const updatedVariants = (latestReport.practiceExamVariants || []).map(v =>
+    v.id === variant.id ? updatedVariant : v,
+  );
+  const updatedReport = await opts.store.upsertWhitePaperReport({
+    ...latestReport,
+    practiceExamVariants: updatedVariants,
+    practiceExamLastScorePercent: result.scorePercent,
+    updatedAt: now,
+  });
+  emitUserSyncEvent(opts.userId, { type: "report_update", report: updatedReport });
+
+  return { result, variant: updatedVariant, report: updatedReport };
+}
+
+export async function remediatePracticeExamWeakSpots(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId?: string;
+  target: "study_deck" | "tutorial";
+}): Promise<{ ok: true; target: "study_deck" | "tutorial"; weakTopics: string[] }> {
+  const loaded = await loadPracticeExamPayload(opts);
+  if (!loaded) throw new Error("Practice exam not found");
+  const latest = loaded.attempts[loaded.attempts.length - 1];
+  const weakTopics = latest?.weakTopics?.length
+    ? latest.weakTopics
+    : Array.from(new Set(loaded.spec.questions.map(q => q.topic))).slice(0, 4);
+  const missedPrompts = latest
+    ? latest.questionGrades.filter(g => !g.correct).slice(0, 6).map(g => `Q${g.number} (${g.topic}): ${g.feedback}`)
+    : [];
+  const focus = [
+    `Targeted remediation from Practice Exam "${loaded.spec.title}"`,
+    weakTopics.length ? `Priority weak topics: ${weakTopics.join(", ")}` : "",
+    missedPrompts.length ? `Missed items to reinforce:\n${missedPrompts.join("\n")}` : "",
+  ].filter(Boolean).join("\n").slice(0, 1200);
+
+  if (opts.target === "tutorial") {
+    void generateTutorialForReport({
+      store: opts.store,
+      userId: opts.userId,
+      reportId: opts.reportId,
+      subject: loaded.spec.subject,
+      visualThemeId: loaded.variant.visualThemeId,
+      instructions: focus,
+      forceRegenerate: true,
+    }).catch(err => console.warn("[practice-exam] Remediation tutorial failed:", err?.message || err));
+  } else {
+    void generateStudyDeckForReport({
+      store: opts.store,
+      userId: opts.userId,
+      reportId: opts.reportId,
+      subject: loaded.spec.subject,
+      cardCount: 16,
+      visualThemeId: loaded.variant.visualThemeId,
+      instructions: focus,
+      force: true,
+    }).catch(err => console.warn("[practice-exam] Remediation study deck failed:", err?.message || err));
+  }
+  return { ok: true, target: opts.target, weakTopics };
+}
+
+export async function renderStoredPracticeExamHtml(opts: {
+  store: DataStore;
+  userId: string;
+  report: WhitePaperReport;
+  variantId?: string;
+  kind: "interactive" | "packet" | "answer_key";
+  cspNonce?: string;
+}): Promise<{ html: string; variant: PracticeExamVariant } | null> {
+  const variant = getPracticeExamVariant(opts.report, opts.variantId);
+  if (!variant) return null;
+  const assetId = opts.kind === "packet"
+    ? variant.packetAssetId
+    : opts.kind === "answer_key"
+      ? variant.answerKeyAssetId
+      : variant.htmlAssetId;
+  const blob = await opts.store.getWhitePaperAssetBlob(opts.userId, opts.report.id, assetId).catch(() => null);
+  if (!blob || !blob.data.byteLength) return null;
+  const raw = blob.data.toString("utf8");
+  return {
+    html: opts.kind === "interactive" && opts.cspNonce ? injectPracticeExamNonce(raw, opts.cspNonce) : raw,
+    variant,
+  };
+}
+
+// ---- Offline Self-Check (`npx tsx src/services/practice-exam-studio.ts`) ---
+
+if (import.meta.url && process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  (async () => {
+    assert.equal(countSignificantFigures("0.0450"), 3);
+    assert.equal(countSignificantFigures("6.022e23"), 4);
+    assert.equal(parseNumericResponse("3/4")?.value, 0.75);
+
+    const spec: PracticeExamSpec = {
+      title: "CHEM 110 Midterm Practice",
+      subtitle: "Stoichiometry, Gas Laws & Acid-Base Equilibria",
+      mode: "midterm",
+      subject: "chemistry",
+      timeLimitMinutes: 45,
+      totalPoints: 40,
+      passingPercent: 75,
+      instructions: "Show all work and observe significant figures.",
+      questions: [
+        {
+          id: "q_1",
+          number: 1,
+          kind: "mcq",
+          topic: "Acid-Base",
+          points: 10,
+          prompt: "Which acid is a strong monoprotic acid in water?",
+          choices: ["HCl", "CH3COOH", "HF", "H2CO3"],
+          correctChoiceIndex: 0,
+          modelAnswer: "HCl",
+          explanation: "HCl dissociates completely in aqueous solution.",
+        },
+        {
+          id: "q_2",
+          number: 2,
+          kind: "numeric_symbolic",
+          topic: "Stoichiometry",
+          points: 10,
+          prompt: "Calculate molarity of 0.250 mol NaCl in 0.500 L solution (3 sig figs).",
+          expectedNumeric: 0.5,
+          tolerance: 0.01,
+          requiredSigFigs: 3,
+          unit: "M",
+          modelAnswer: "0.500 M",
+          explanation: "M = 0.250 / 0.500 = 0.500 M.",
+        },
+        {
+          id: "q_3",
+          number: 3,
+          kind: "numeric_symbolic",
+          topic: "Gas Laws",
+          points: 10,
+          prompt: "Find pressure P for n=1, T=273 K, V=22.4 L.",
+          expectedNumeric: 1.0,
+          tolerance: 0.05,
+          unit: "atm",
+          modelAnswer: "1.00 atm",
+          explanation: "Ideal gas law PV = nRT.",
+        },
+        {
+          id: "q_4",
+          number: 4,
+          kind: "short_answer",
+          topic: "Thermodynamics",
+          points: 10,
+          prompt: "When is a reaction spontaneous at all temperatures?",
+          rubricKeywords: ["exothermic", "entropy", "negative", "positive"],
+          modelAnswer: "When enthalpy is negative (exothermic) and entropy change is positive.",
+          explanation: "ΔG = ΔH - TΔS < 0 for all T > 0.",
+        },
+      ],
+    };
+
+    const result = await gradePracticeExamAttempt({
+      spec,
+      variantId: "ex_1",
+      elapsedSeconds: 1200,
+      allowAiRubric: false,
+      answers: [
+        { questionId: "q_1", selectedChoiceIndex: 0 },
+        { questionId: "q_2", textAnswer: "0.5 M" }, // right value, 1 sig fig instead of 3!
+        { questionId: "q_3", textAnswer: "2.4 atm" }, // calculation error
+        { questionId: "q_4", textAnswer: "When exothermic (negative enthalpy) and entropy increase is positive." },
+      ],
+    });
+    assert.equal(result.questionGrades[0].correct, true);
+    assert.equal(result.questionGrades[1].errorCategory, "sig_fig");
+    assert.equal(result.questionGrades[1].pointsEarned, 7);
+    assert.equal(result.questionGrades[2].errorCategory, "calculation");
+    assert.equal(result.questionGrades[3].correct, true);
+    assert.equal(result.errorBreakdown.sig_fig, 1);
+    assert.equal(result.errorBreakdown.calculation, 1);
+    assert.ok(result.weakTopics.includes("Gas Laws"));
+
+    const theme = resolveVisualTheme("editorial_magazine", "editorial");
+    const packet = renderPracticeExamPacketHtml(spec, theme);
+    const key = renderPracticeExamAnswerKeyHtml(spec, theme);
+    const interactive = injectPracticeExamNonce(renderPracticeExamInteractiveHtml(spec, theme), "exam_n1");
+    const thumb = renderPracticeExamThumbnailSvg(spec, theme);
+    assert.ok(packet.includes("Question 1") && !packet.includes("ANSWER KEY"));
+    assert.ok(key.includes("ANSWER KEY") && key.includes("0.500"));
+    assert.ok(interactive.includes('nonce="exam_n1"') && !interactive.includes("eval("));
+    assert.ok(thumb.startsWith("<svg") && thumb.includes("MIDTERM EXAM"));
+
+    const store = new InMemoryStore();
+    assert.ok(store);
+    console.log("practice-exam-studio self-check ✓ (MCQ, numeric tolerance, sig-fig error detection, rubric grading, printable packet/key, nonce-CSP web runner & SVG thumb verified)");
+  })().catch(err => {
+    console.error(err);
+    process.exit(1);
+  });
+}

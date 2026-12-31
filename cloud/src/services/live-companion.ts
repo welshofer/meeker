@@ -1300,6 +1300,45 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     },
   },
   {
+    name: "create_practice_exam",
+    description:
+      "Create a Timed Practice Exam & Auto-Graded Diagnostic Assessment (quiz, midterm, final, or clinical_practical) with MCQ, numeric/sig-fig, short-answer, free-response ink, and clinical vignette items, printable exam packet & separate answer key, and 1-tap weak-spot remediation. Runs in the background in Projects.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        reportId: {
+          type: Type.STRING,
+          description: "Optional exact project/report ID to attach the Practice Exam to.",
+        },
+        topic: {
+          type: Type.STRING,
+          description: "Topic for a new Practice Exam OR title/keyword matching an existing project (or 'latest').",
+        },
+        mode: {
+          type: Type.STRING,
+          description: "Exam mode: quiz (15m), midterm (45m), final (90m), or clinical_practical (30m).",
+        },
+        subject: {
+          type: Type.STRING,
+          description: "Optional subject: auto, math, chemistry, stem, coding, emergency_care, film_media, humanities.",
+        },
+        questionCount: {
+          type: Type.INTEGER,
+          description: "Optional number of questions (4 to 25).",
+        },
+        timeLimitMinutes: {
+          type: Type.INTEGER,
+          description: "Optional time limit in minutes (5 to 180).",
+        },
+        instructions: {
+          type: Type.STRING,
+          description: "Optional exam scope, chapters, or question style emphasis.",
+        },
+      },
+    },
+  },
+  {
     name: "start_scenario_drill",
     description:
       "Start a timed Practical Skills Checkoff scenario drill (especially for KINES 303 Emergency Care / AHA BLS / Red Cross First Aid / CPR / AED, or rapid-fire oral lab/exam checkoffs for CHEM 110 or GER 189N). Sends a live ordered checklist rubric and timer to the student's screen.",
@@ -4635,6 +4674,142 @@ export async function executeLiveToolCall(
     };
   }
 
+  if (name === "create_practice_exam") {
+    const rawReportId = String(args.reportId || args.report_id || "").trim();
+    const rawTopic = String(args.topic || args.query || args.title || "").trim().slice(0, 180);
+    const rawMode = String(args.mode || "").trim() || undefined;
+    const rawSubject = String(args.subject || "").trim() || undefined;
+    const questionCount = typeof args.questionCount === "number" ? args.questionCount : undefined;
+    const timeLimitMinutes = typeof args.timeLimitMinutes === "number" ? args.timeLimitMinutes : undefined;
+    const instructions = String(args.instructions || "").trim().slice(0, 1200) || undefined;
+
+    const { startPracticeExamJob, briefPracticeExamReportIdForItem, normalizePracticeExamMode } =
+      await import("./practice-exam-studio");
+    const mode = rawMode ? normalizePracticeExamMode(rawMode) : undefined;
+
+    let targetReport = rawReportId ? await ctx.store.getWhitePaperReport(ctx.userId, rawReportId) : null;
+    if (!targetReport && rawTopic) {
+      const allReports = await ctx.store.listWhitePaperReports(ctx.userId);
+      const qLower = rawTopic.toLowerCase();
+      targetReport = allReports.find(r =>
+        r.status === "completed" && (qLower === "latest" || r.title.toLowerCase().includes(qLower)),
+      ) || null;
+    }
+
+    if (targetReport) {
+      const reportId = targetReport.id;
+      void startPracticeExamJob({
+        store: ctx.store,
+        userId: ctx.userId,
+        reportId,
+        mode,
+        subject: rawSubject as any,
+        questionCount,
+        timeLimitMinutes,
+        instructions,
+      }).catch(err => console.warn("[live-companion] Existing-report create_practice_exam failed:", err?.message || err));
+      ctx.emitToClient({
+        type: "action_executed",
+        tool: "create_practice_exam",
+        mode: "existing_report_practice_exam",
+        reportId,
+        title: targetReport.title,
+        status: "queued",
+        requestedArtifact: "practice_exam",
+      });
+      return {
+        ok: true,
+        status: "queued",
+        mode: "existing_report_practice_exam",
+        reportId,
+        title: targetReport.title,
+        safeToLeave: true,
+        message: `Queued a Timed Practice Exam for "${targetReport.title}". It will be ready in Projects shortly.`,
+      };
+    }
+
+    if (!rawTopic) {
+      return { ok: false, error: "Tell me which topic or course you want a practice exam for." };
+    }
+    const now = new Date().toISOString();
+    const actionId = `act_live_exam_${crypto.randomBytes(4).toString("hex")}`;
+    const reportId = briefPracticeExamReportIdForItem(actionId);
+    const createdItem = await ctx.store.upsertActionItem({
+      id: actionId,
+      userId: ctx.userId,
+      sessionId: ctx.sessionId,
+      kind: "searchQuery",
+      title: rawTopic,
+      notes: instructions || "Timed Practice Exam & Auto-Graded Diagnostics",
+      status: "completed",
+      uncertain: false,
+      explicitCommand: true,
+      whitePaperId: reportId,
+      whitePaperStatus: "completed",
+      requestedArtifact: "practice_exam",
+      practiceExamStatus: "queued",
+      practiceExamProgress: 5,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await ctx.store.upsertWhitePaperReport({
+      id: reportId,
+      userId: ctx.userId,
+      actionItemId: actionId,
+      query: rawTopic,
+      title: rawTopic,
+      abstract: instructions || `Timed practice exam for ${rawTopic}.`,
+      markdown: `## Exam Scope\n${rawTopic}\n${instructions || ""}`,
+      sources: [],
+      assets: [],
+      style: ctx.prefs.reportStyle || "academic",
+      engine: "practice-exam-standalone",
+      status: "completed",
+      stageLabel: "Complete",
+      progressPercent: 100,
+      wordCount: 20,
+      estimatedReadMinutes: 1,
+      practiceExamStatus: "queued",
+      practiceExamProgress: 5,
+      practiceExamStage: "Authoring exam questions & grading rubrics...",
+      createdAt: now,
+      updatedAt: now,
+    });
+    ctx.touchedActionIds.add(actionId);
+    ctx.emitToClient({ type: "action_upsert", item: createdItem });
+    ctx.emitToClient({
+      type: "action_executed",
+      tool: "create_practice_exam",
+      mode: "standalone_practice_exam",
+      actionId,
+      reportId,
+      title: rawTopic,
+      status: "queued",
+      requestedArtifact: "practice_exam",
+    });
+    void startPracticeExamJob({
+      store: ctx.store,
+      userId: ctx.userId,
+      reportId,
+      mode,
+      subject: rawSubject as any,
+      questionCount,
+      timeLimitMinutes,
+      instructions,
+    }).catch(err => console.warn("[live-companion] Standalone create_practice_exam failed:", err?.message || err));
+
+    return {
+      ok: true,
+      status: "queued",
+      mode: "standalone_practice_exam",
+      id: actionId,
+      reportId,
+      title: rawTopic,
+      safeToLeave: true,
+      message: `Queued your Timed Practice Exam on "${rawTopic}" in Projects right now.`,
+    };
+  }
+
   if (name === "start_scenario_drill") {
     const scenarioTitle = String(args.scenarioTitle || args.scenario_title || args.title || "").trim().slice(0, 160);
     const rawSteps = Array.isArray(args.steps) ? args.steps : [];
@@ -6964,7 +7139,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(normalizeThinkingLevel("bogus"), DEFAULT_LIVE_THINKING_LEVEL);
 
     // Verify all declared tools are NON_BLOCKING (required for gemini-4-live thinking levels).
-    assert.equal(LIVE_TOOL_DECLARATIONS.length, 33);
+    assert.equal(LIVE_TOOL_DECLARATIONS.length, 34);
     assert.ok(
       LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "create_interactive_explainer"),
       "create_interactive_explainer must be declared as a Live Companion tool",
@@ -6972,6 +7147,10 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.ok(
       LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "create_knowledge_map"),
       "create_knowledge_map must be declared as a Live Companion tool",
+    );
+    assert.ok(
+      LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "create_practice_exam"),
+      "create_practice_exam must be declared as a Live Companion tool",
     );
     for (const fn of LIVE_TOOL_DECLARATIONS) {
       assert.equal(fn.behavior, Behavior.NON_BLOCKING, `${fn.name} must be NON_BLOCKING`);

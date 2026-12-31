@@ -13,6 +13,7 @@ public struct ProjectFormat: Sendable {
         (.video, ["video", "film"]), (.audio, ["audio", "podcast", "audiobook"]), (.parallaxStory, ["story"]),
         (.interactiveExplainer, ["explainer", "simulator", "simulation", "interactive", "model"]),
         (.knowledgeMap, ["map", "graph", "mindmap", "prerequisites", "conceptmap"]),
+        (.practiceExam, ["exam", "midterm", "mock", "test", "assessment", "quiz"]),
         (.tutorial, ["tutorial", "tutorials", "tutor", "walkthrough", "studyguide"])
     ]
 
