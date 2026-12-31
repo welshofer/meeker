@@ -134,6 +134,7 @@ import {
   FULL_AUDIO_ASSET_ID,
   exportWhitePaperToGoogleDocs,
   previewImmersivePodcast,
+  resolveAudioVariant,
   startFullWhitePaperAudioJob,
 } from "./services/whitepaper-extras";
 import { critiqueWhitePaperSlides, refineGoogleSlidesJob, startGoogleSlidesJob } from "./services/slides-studio";
@@ -638,11 +639,27 @@ app.get("/r/:token", shareReaderRateLimit, asyncHandler(async (req, res) => {
       a => store.getWhitePaperAssetBlob(shareLink.userId, shareLink.reportId, a.id).catch(() => null),
     );
 
+    let audioTranscript: import("./types").AudioTranscriptPayload | null = null;
+    if (shareLink.includeAudio && report.fullAudioStatus === "completed") {
+      const activeAudio = resolveAudioVariant(report);
+      if (activeAudio?.transcriptAssetId) {
+        const tBlob = await store
+          .getWhitePaperAssetBlob(shareLink.userId, shareLink.reportId, activeAudio.transcriptAssetId)
+          .catch(() => null);
+        if (tBlob && tBlob.data.byteLength > 0) {
+          try {
+            audioTranscript = JSON.parse(tBlob.data.toString("utf8")) as import("./types").AudioTranscriptPayload;
+          } catch {}
+        }
+      }
+    }
+
     const html = renderShareableReaderHTML({
       report,
       blobs,
       shareLink,
       brandKit: prefs?.brandKit,
+      audioTranscript,
     });
 
     store.incrementShareLinkViewCount(token).catch(() => {});
@@ -666,14 +683,16 @@ app.get("/r/:token/audio", shareReaderRateLimit, asyncHandler(async (req, res) =
       return;
     }
     const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
-    if (!report || report.fullAudioStatus !== "completed") {
+    if (!report || (report.fullAudioStatus !== "completed" && !(report.audioVariants && report.audioVariants.length > 0))) {
       res.status(404).end();
       return;
     }
+    const requestedVariantId = typeof req.query.variantId === "string" ? req.query.variantId.trim() : undefined;
+    const resolvedVariant = resolveAudioVariant(report, requestedVariantId);
     const descriptor = await store.openWhitePaperAssetStream(
       shareLink.userId,
       shareLink.reportId,
-      report.fullAudioAssetId || FULL_AUDIO_ASSET_ID,
+      resolvedVariant?.assetId || report.fullAudioAssetId || FULL_AUDIO_ASSET_ID,
     );
     if (!descriptor || !descriptor.byteSize) {
       res.status(404).end();
@@ -4659,19 +4678,60 @@ api.get("/research/reports/:reportId/audio/download", asyncHandler(async (req, r
     res.status(404).json({ error: "White paper report not found" });
     return;
   }
-  const assetId = report.fullAudioAssetId || FULL_AUDIO_ASSET_ID;
+  const requestedVariantId = typeof req.query.variantId === "string" ? req.query.variantId.trim() : undefined;
+  const resolvedVariant = resolveAudioVariant(report, requestedVariantId);
+  const assetId = resolvedVariant?.assetId || report.fullAudioAssetId || FULL_AUDIO_ASSET_ID;
   const descriptor = await store.openWhitePaperAssetStream(userId, reportId, assetId);
   if (!descriptor || !descriptor.byteSize) {
     res.status(404).json({ error: "Full white paper audio has not been generated yet" });
     return;
   }
+  const durationSec = resolvedVariant?.durationSeconds || report.fullAudioDurationSeconds;
   await streamAssetDescriptor(req, res, descriptor, {
     defaultMimeType: "audio/mp4",
     cacheControl: "private, no-store",
     disposition: "attachment",
-    extraHeaders: report.fullAudioDurationSeconds
-      ? { "X-Meeker-Audio-Duration": String(report.fullAudioDurationSeconds) }
+    extraHeaders: durationSec
+      ? { "X-Meeker-Audio-Duration": String(durationSec) }
       : undefined,
+  });
+}));
+
+api.get("/research/reports/:reportId/audio/transcript", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "White paper report not found" });
+    return;
+  }
+  const requestedVariantId = typeof req.query.variantId === "string" ? req.query.variantId.trim() : undefined;
+  const resolvedVariant = resolveAudioVariant(report, requestedVariantId);
+  if (!resolvedVariant) {
+    res.status(404).json({ error: "Audio edition has not been generated yet" });
+    return;
+  }
+  if (resolvedVariant.transcriptAssetId) {
+    const blob = await store.getWhitePaperAssetBlob(userId, reportId, resolvedVariant.transcriptAssetId).catch(() => null);
+    if (blob && blob.data.byteLength > 0) {
+      try {
+        const transcript = JSON.parse(blob.data.toString("utf8"));
+        res.json({ ok: true, transcript });
+        return;
+      } catch {}
+    }
+  }
+  res.json({
+    ok: true,
+    transcript: {
+      variantId: resolvedVariant.id,
+      format: resolvedVariant.format,
+      title: resolvedVariant.title,
+      durationSeconds: resolvedVariant.durationSeconds,
+      chapters: resolvedVariant.chapters || [],
+      turns: [],
+      createdAt: resolvedVariant.createdAt,
+    },
   });
 }));
 

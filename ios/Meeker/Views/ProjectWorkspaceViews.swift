@@ -664,9 +664,12 @@ private struct WhitePaperReaderPresentation: Identifiable {
 private struct AudioPlayerPresentation: Identifiable, Sendable {
     let id: String
     let reportId: String
+    let variantId: String?
     let title: String
     let subtitle: String
     let format: AudioProductionFormat
+    let hostVoices: String?
+    let initialChapters: [AudioChapter]
 }
 
 // MARK: - Single-Report @inline(never) Resolver (Zero Multi-Report Stack Frames)
@@ -1539,6 +1542,7 @@ private enum WorkspaceReportResolver {
     static func resolveAudioPlayerMeta(
         for item: ActionItem,
         preferredReportId: String?,
+        variantId: String? = nil,
         in model: MeekerAppModel
     ) -> AudioPlayerPresentation {
         let fallbackId = preferredReportId ?? resolveWorkspaceReportId(for: item, in: model) ?? item.whitePaperId ?? "wp_\(item.id)"
@@ -1546,26 +1550,48 @@ private enum WorkspaceReportResolver {
               let report = model.whitePaperReports[cachedId] else {
             let format = item.fullAudioFormat ?? .audiobook
             return AudioPlayerPresentation(
-                id: fallbackId,
+                id: "\(fallbackId)-\(variantId ?? "default")",
                 reportId: fallbackId,
+                variantId: variantId,
                 title: item.title,
                 subtitle: format.displayName,
-                format: format
+                format: format,
+                hostVoices: nil,
+                initialChapters: []
             )
         }
-        let format = report.fullAudioFormat ?? item.fullAudioFormat ?? .audiobook
+        let variants = report.resolvedAudioVariants
+        let matchedVariant: AudioVariant? = {
+            if let vid = variantId?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+                return variants.first(where: { $0.id == vid || $0.assetId == vid }) ?? variants.last
+            }
+            if let activeId = report.audioActiveVariantId {
+                return variants.first(where: { $0.id == activeId }) ?? variants.last
+            }
+            return variants.last
+        }()
+        let format = matchedVariant?.format ?? report.fullAudioFormat ?? item.fullAudioFormat ?? .audiobook
+        let hostVoices = matchedVariant?.castLabel ?? report.fullAudioCastLabel
         var subtitleParts: [String] = [format.displayName]
-        if let cast = report.fullAudioCastLabel { subtitleParts.append(cast) }
-        if let dur = report.formattedFullAudioDuration {
+        if let style = matchedVariant?.podcastStyle, format != .audiobook {
+            subtitleParts.append(style.displayName)
+        }
+        if let hostVoices { subtitleParts.append(hostVoices) }
+        if let dur = matchedVariant?.formattedDuration ?? report.formattedFullAudioDuration {
             subtitleParts.append(dur)
         }
-        let title = report.title.isEmpty ? item.title : report.title
+        let rawTitle = matchedVariant?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let title = !rawTitle.isEmpty ? rawTitle : (report.title.isEmpty ? item.title : report.title)
+        let resolvedVariantId = matchedVariant?.id ?? variantId
         return AudioPlayerPresentation(
-            id: report.id,
+            id: "\(report.id)-\(resolvedVariantId ?? "default")",
             reportId: report.id,
+            variantId: resolvedVariantId,
             title: title,
             subtitle: subtitleParts.joined(separator: " · "),
-            format: format
+            format: format,
+            hostVoices: hostVoices,
+            initialChapters: matchedVariant?.chapters ?? []
         )
     }
 
@@ -2464,7 +2490,7 @@ struct ProjectWorkspaceSheet: View {
             }
 
         case .audio:
-            openAudioPlayer(preferredReportId: artifact.reportId)
+            openAudioPlayer(preferredReportId: artifact.reportId, variantId: artifact.variantId)
 
         case .infographic:
             guard let appModel else { return }
@@ -2540,16 +2566,18 @@ struct ProjectWorkspaceSheet: View {
     }
 
     @inline(never)
-    private func openAudioPlayer(preferredReportId: String?) {
+    private func openAudioPlayer(preferredReportId: String?, variantId: String? = nil) {
         guard let appModel else { return }
         let currentItem = liveItem
         let presentation = WorkspaceReportResolver.resolveAudioPlayerMeta(
             for: currentItem,
             preferredReportId: preferredReportId,
+            variantId: variantId,
             in: appModel
         )
         let targetReportId = presentation.reportId
-        let audioId = "full-audio-\(targetReportId)"
+        let targetVariantId = presentation.variantId
+        let audioId = "full-audio-\(targetReportId)-\(targetVariantId ?? "default")"
 
         if !AudioBriefPlayer.shared.isActive(id: audioId) {
             AudioBriefPlayer.shared.togglePlayFile(id: audioId) { @MainActor @Sendable in
@@ -2558,7 +2586,7 @@ struct ProjectWorkspaceSheet: View {
                     preferredReportId: targetReportId,
                     in: appModel
                 )
-                return try await appModel.downloadFullWhitePaperAudioFile(report: report)
+                return try await appModel.downloadFullWhitePaperAudioFile(report: report, variantId: targetVariantId)
             }
         }
         audioPlayerPresentation = presentation
@@ -2704,6 +2732,8 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
     let onOpenArtifacts: () -> Void
     @State private var pendingReaderFollowUp = PendingModalTransition<ReaderFollowUp>()
     @State private var pendingAudioShareURL = PendingModalTransition<URL>()
+    @State private var pendingAudioLiveContext = PendingModalTransition<LiveAudioContext>()
+    @State private var liveAudioContextPresentation: LiveAudioContext?
     @State private var pendingShareReaderURL = PendingModalTransition<URL>()
 
     func body(content: Content) -> some View {
@@ -2758,16 +2788,22 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
             .sheet(item: $audioPlayerPresentation, onDismiss: {
                 if let url = pendingAudioShareURL.consume() {
                     shareFileURL = url
+                } else if let liveCtx = pendingAudioLiveContext.consume() {
+                    liveAudioContextPresentation = liveCtx
                 }
             }) { payload in
                 let currentItem = liveItem
                 let modelRef = appModel
                 let targetReportId = payload.reportId
+                let targetVariantId = payload.variantId
                 WorkspaceAudioPlayerSheet(
                     reportId: targetReportId,
+                    variantId: targetVariantId,
                     title: payload.title,
                     subtitle: payload.subtitle,
                     format: payload.format,
+                    hostVoices: payload.hostVoices,
+                    initialChapters: payload.initialChapters,
                     loadAudioFile: { @MainActor @Sendable in
                         guard let modelRef else { throw ResearchPDFExporter.ExportError.renderFailed }
                         let report = WorkspaceReportResolver.resolveOrSynthesizeReport(
@@ -2775,14 +2811,31 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                             preferredReportId: targetReportId,
                             in: modelRef
                         )
-                        return try await modelRef.downloadFullWhitePaperAudioFile(report: report)
+                        return try await modelRef.downloadFullWhitePaperAudioFile(report: report, variantId: targetVariantId)
+                    },
+                    loadTranscript: { @MainActor @Sendable in
+                        guard let modelRef else { return nil }
+                        return try? await modelRef.fetchFullWhitePaperAudioTranscript(
+                            reportId: targetReportId,
+                            variantId: targetVariantId
+                        )
                     },
                     onShareFile: { url in
                         pendingAudioShareURL.schedule(url)
                         audioPlayerPresentation = nil
+                    },
+                    onAskHostsLive: { ctx in
+                        pendingAudioLiveContext.schedule(ctx)
+                        audioPlayerPresentation = nil
                     }
                 )
-                .presentationDetents([.medium])
+                .presentationDetents([.medium, .large])
+                .macSpaciousSheetSizing()
+            }
+            .fullScreenCover(item: $liveAudioContextPresentation) { liveCtx in
+                if let appModel {
+                    LiveCompanionSheet(model: appModel, audioContext: liveCtx)
+                }
             }
             .sheet(isPresented: $showImportSourceSheet) {
                 if let appModel {
@@ -5583,40 +5636,56 @@ private struct WorkspaceAudioPlayerSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let reportId: String
+    let variantId: String?
     let title: String
     let subtitle: String
     let format: AudioProductionFormat
+    let hostVoices: String?
+    let initialChapters: [AudioChapter]
     let loadAudioFile: @MainActor @Sendable () async throws -> URL
+    let loadTranscript: @MainActor @Sendable () async -> AudioTranscriptPayload?
     let onShareFile: (URL) -> Void
+    let onAskHostsLive: (LiveAudioContext) -> Void
 
     @State private var isDownloading = false
+    @State private var isLoadingTranscript = false
+    @State private var transcript: AudioTranscriptPayload?
     @State private var errorMessage: String?
     @State private var scrubPosition: Double?
 
-    private var audioId: String { "full-audio-\(reportId)" }
+    private var audioId: String { "full-audio-\(reportId)-\(variantId ?? "default")" }
+
+    private var displayedChapters: [AudioChapter] {
+        if let loaded = transcript?.chapters, !loaded.isEmpty { return loaded }
+        return initialChapters
+    }
 
     var body: some View {
         let player = AudioBriefPlayer.shared
         let isThisActive = player.isActive(id: audioId)
         let isPlaying = player.isCurrentlyPlaying(id: audioId)
+        let currentSeconds = scrubPosition ?? (isThisActive ? player.currentTime : 0)
+        let activeTurn = transcript?.activeTurn(at: currentSeconds)
+        let activeChapter = transcript?.activeChapter(at: currentSeconds)
+            ?? displayedChapters.last(where: { Int((currentSeconds * 1000).rounded()) >= $0.startMs })
 
         NavigationStack {
-            VStack(spacing: 18) {
+            VStack(spacing: 14) {
                 HStack(spacing: 12) {
                     Image(systemName: format == .audiobook ? "headphones.circle.fill" : format.iconName)
                         .font(.title2.weight(.bold))
                         .foregroundStyle(.white)
-                        .frame(width: 52, height: 52)
+                        .frame(width: 48, height: 48)
                         .background(
                             LinearGradient(
                                 colors: PeerArtifactPalette.gradientColors(for: .audio, visualThemeId: nil),
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             ),
-                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            in: RoundedRectangle(cornerRadius: 13, style: .continuous)
                         )
 
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(title)
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(.primary)
@@ -5625,17 +5694,16 @@ private struct WorkspaceAudioPlayerSheet: View {
                         Text(subtitle)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(format == .immersive ? 3 : 1)
+                            .lineLimit(format == .immersive ? 2 : 1)
                     }
 
                     Spacer(minLength: 0)
                 }
 
                 VStack(spacing: 4) {
-                    let displayedTime = scrubPosition ?? (isThisActive ? player.currentTime : 0)
                     Slider(
                         value: Binding(
-                            get: { displayedTime },
+                            get: { currentSeconds },
                             set: { newValue in
                                 guard isThisActive else { return }
                                 scrubPosition = newValue
@@ -5654,10 +5722,10 @@ private struct WorkspaceAudioPlayerSheet: View {
                     .tint(PeerArtifactPalette.audioAccent)
                     .disabled(!isThisActive || player.duration <= 0)
                     .accessibilityLabel("Playback position")
-                    .accessibilityValue(WorkspaceFormatters.formatAudioTime(displayedTime))
+                    .accessibilityValue(WorkspaceFormatters.formatAudioTime(currentSeconds))
 
                     HStack {
-                        Text(WorkspaceFormatters.formatAudioTime(displayedTime))
+                        Text(WorkspaceFormatters.formatAudioTime(currentSeconds))
                         Spacer()
                         Text(WorkspaceFormatters.formatAudioTime(isThisActive ? player.duration : 0))
                     }
@@ -5671,7 +5739,7 @@ private struct WorkspaceAudioPlayerSheet: View {
                     } label: {
                         Image(systemName: "gobackward.15")
                             .font(.title3.weight(.semibold))
-                            .frame(width: 44, height: 44)
+                            .frame(width: 42, height: 42)
                             .background(Color.primary.opacity(0.07), in: Circle())
                     }
                     .buttonStyle(.plain)
@@ -5688,7 +5756,7 @@ private struct WorkspaceAudioPlayerSheet: View {
                         ZStack {
                             Circle()
                                 .fill(PeerArtifactPalette.audioAccent)
-                                .frame(width: 60, height: 60)
+                                .frame(width: 56, height: 56)
                             if isThisActive && player.isLoading {
                                 ProgressView().tint(.white)
                             } else {
@@ -5706,7 +5774,7 @@ private struct WorkspaceAudioPlayerSheet: View {
                     } label: {
                         Image(systemName: "goforward.15")
                             .font(.title3.weight(.semibold))
-                            .frame(width: 44, height: 44)
+                            .frame(width: 42, height: 42)
                             .background(Color.primary.opacity(0.07), in: Circle())
                     }
                     .buttonStyle(.plain)
@@ -5714,16 +5782,37 @@ private struct WorkspaceAudioPlayerSheet: View {
                     .disabled(!isThisActive || player.duration <= 0)
                 }
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Button {
                         MeekerHaptics.lightTap()
                         player.cyclePlaybackRate()
                     } label: {
-                        Text("Speed \(WorkspaceFormatters.formatRate(player.playbackRate))")
+                        Text(WorkspaceFormatters.formatRate(player.playbackRate))
                             .font(.caption.monospacedDigit().weight(.bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
                             .background(Color.primary.opacity(0.07), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Playback speed \(WorkspaceFormatters.formatRate(player.playbackRate))")
+
+                    Button {
+                        MeekerHaptics.lightTap()
+                        triggerAskTheHosts(
+                            currentSeconds: currentSeconds,
+                            activeChapter: activeChapter,
+                            activeTurn: activeTurn
+                        )
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "waveform.and.mic")
+                            Text(format == .audiobook ? "Ask Live" : "Ask the Hosts")
+                        }
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(MeekerTheme.amber, in: Capsule())
+                        .foregroundStyle(MeekerTheme.onAccent)
                     }
                     .buttonStyle(.plain)
 
@@ -5738,11 +5827,11 @@ private struct WorkspaceAudioPlayerSheet: View {
                             } else {
                                 Image(systemName: "square.and.arrow.up")
                             }
-                            Text(isDownloading ? "Preparing..." : "Share Audio")
+                            Text(isDownloading ? "Preparing..." : "Share")
                         }
                         .font(.caption.weight(.bold))
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 8)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
                         .background(PeerArtifactPalette.audioAccent.opacity(0.15), in: Capsule())
                         .foregroundStyle(PeerArtifactPalette.audioAccent)
                     }
@@ -5750,13 +5839,117 @@ private struct WorkspaceAudioPlayerSheet: View {
                     .disabled(isDownloading)
                 }
 
+                if !displayedChapters.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(displayedChapters) { chapter in
+                                let selected = activeChapter?.index == chapter.index
+                                Button {
+                                    MeekerHaptics.lightTap()
+                                    jumpTo(seconds: chapter.startSeconds)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Text(WorkspaceFormatters.formatAudioTime(chapter.startSeconds))
+                                            .font(.caption2.monospacedDigit().weight(.bold))
+                                            .foregroundStyle(selected ? .white.opacity(0.9) : PeerArtifactPalette.audioAccent)
+                                        Text(chapter.title)
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                            .foregroundStyle(selected ? .white : .primary)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        selected ? PeerArtifactPalette.audioAccent : Color.primary.opacity(0.06),
+                                        in: Capsule()
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
+                if let turns = transcript?.turns, !turns.isEmpty {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 8) {
+                                ForEach(turns) { turn in
+                                    let isCurrent = activeTurn?.index == turn.index
+                                    Button {
+                                        MeekerHaptics.lightTap()
+                                        jumpTo(seconds: turn.startSeconds)
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            HStack(spacing: 6) {
+                                                Text(turn.speaker.uppercased())
+                                                    .font(.caption2.weight(.bold))
+                                                    .foregroundStyle(speakerTint(for: turn.speaker))
+                                                if let v = turn.voiceName, !v.isEmpty {
+                                                    Text("· \(v)")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                                Spacer()
+                                                Text(WorkspaceFormatters.formatAudioTime(turn.startSeconds))
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Text(turn.text)
+                                                .font(.footnote)
+                                                .foregroundStyle(isCurrent ? .primary : .secondary)
+                                                .multilineTextAlignment(.leading)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(
+                                            isCurrent
+                                                ? PeerArtifactPalette.audioAccent.opacity(0.12)
+                                                : Color.primary.opacity(0.04),
+                                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        )
+                                        .overlay {
+                                            if isCurrent {
+                                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                                    .strokeBorder(PeerArtifactPalette.audioAccent.opacity(0.45), lineWidth: 1)
+                                            }
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .id(turn.index)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .onChange(of: activeTurn?.index) { _, newIdx in
+                            guard let newIdx, isPlaying else { return }
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                proxy.scrollTo(newIdx, anchor: .center)
+                            }
+                        }
+                    }
+                } else if isLoadingTranscript {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Loading interactive chapters & transcript…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 6)
+                }
+
                 if let errorMessage, !errorMessage.isEmpty {
                     WorkspaceInlineErrorBanner(message: errorMessage)
                 }
 
-                Spacer(minLength: 0)
+                if transcript == nil || (transcript?.turns.isEmpty == true) {
+                    Spacer(minLength: 0)
+                }
             }
-            .padding(20)
+            .padding(18)
             .background(MeekerTheme.groupedBackground)
             .navigationTitle(format == .audiobook ? "Studio Audiobook" : format.displayName)
             .navigationBarTitleDisplayMode(.inline)
@@ -5766,7 +5959,69 @@ private struct WorkspaceAudioPlayerSheet: View {
                         .fontWeight(.semibold)
                 }
             }
+            .task(id: audioId) {
+                isLoadingTranscript = true
+                let loaded = await loadTranscript()
+                transcript = loaded
+                isLoadingTranscript = false
+            }
         }
+    }
+
+    private func speakerTint(for speaker: String) -> Color {
+        switch speaker.lowercased() {
+        case "cohost": return .indigo
+        case "guest": return .teal
+        default: return PeerArtifactPalette.audioAccent
+        }
+    }
+
+    private func jumpTo(seconds: TimeInterval) {
+        let player = AudioBriefPlayer.shared
+        if player.isActive(id: audioId), player.duration > 0 {
+            player.seek(to: seconds)
+            if !player.isCurrentlyPlaying(id: audioId) {
+                let loader = loadAudioFile
+                player.togglePlayFile(id: audioId) {
+                    try await loader()
+                }
+            }
+        } else {
+            let loader = loadAudioFile
+            player.togglePlayFile(id: audioId) {
+                try await loader()
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(450))
+                if AudioBriefPlayer.shared.isActive(id: audioId), AudioBriefPlayer.shared.duration > 0 {
+                    AudioBriefPlayer.shared.seek(to: seconds)
+                }
+            }
+        }
+    }
+
+    private func triggerAskTheHosts(
+        currentSeconds: Double,
+        activeChapter: AudioChapter?,
+        activeTurn: AudioTranscriptTurn?
+    ) {
+        let player = AudioBriefPlayer.shared
+        if player.isCurrentlyPlaying(id: audioId) {
+            player.stop()
+        }
+        let excerpt = transcript?.excerptUpTo(seconds: currentSeconds, maxTurns: 10) ?? ""
+        let ctx = LiveAudioContext(
+            reportId: reportId,
+            variantId: variantId,
+            title: title,
+            format: format,
+            pausedAtSeconds: currentSeconds,
+            currentChapter: activeChapter?.title,
+            currentSpeaker: activeTurn?.speaker,
+            hostVoices: hostVoices,
+            transcriptExcerpt: excerpt
+        )
+        onAskHostsLive(ctx)
     }
 
     private func downloadAndShare() {

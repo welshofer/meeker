@@ -2710,15 +2710,16 @@ public struct MeekerAPIClient: Sendable {
         _ = try await perform(req, as: Res.self)
     }
 
-    /// Downloads the rendered full-length white paper audiobook (M4A/WAV) binary to save or play offline.
+    /// Downloads the rendered full-length white paper audiobook or podcast edition (M4A/WAV) binary.
     public func downloadWhitePaperFullAudio(
-        reportId: String
+        reportId: String,
+        variantId: String? = nil
     ) async throws -> (data: Data, contentType: String, fileName: String) {
-        var req = try makeRequest(
-            path: "/api/research/reports/\(encodePathSegment(reportId))/audio/download",
-            timeout: 120
-        )
-        // Every render shares this URL. Only the explicit per-recording disk cache is revision-aware.
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/audio/download"
+        if let vid = variantId?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+            path += "?variantId=\(encodePathSegment(vid))"
+        }
+        var req = try makeRequest(path: path, timeout: 120)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         let (data, http) = try await performDataGetWithResponse(req, defaultErrorMessage: "Could not download white paper audio")
         let mime = Self.headerValue("Content-Type", in: http) ?? "audio/mp4"
@@ -2728,6 +2729,20 @@ public struct MeekerAPIClient: Sendable {
             defaultName: "meeker-whitepaper-audiobook.\(ext)"
         )
         return (data, mime, fileName)
+    }
+
+    /// Fetches millisecond-aligned interactive chapters and speaker transcript for an audio edition.
+    public func fetchWhitePaperAudioTranscript(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> AudioTranscriptPayload {
+        struct Res: Decodable { let transcript: AudioTranscriptPayload }
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/audio/transcript"
+        if let vid = variantId?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+            path += "?variantId=\(encodePathSegment(vid))"
+        }
+        let req = try makeRequest(path: path, timeout: 30)
+        return try await perform(req, as: Res.self).transcript
     }
 
     // MARK: - Memory Bank

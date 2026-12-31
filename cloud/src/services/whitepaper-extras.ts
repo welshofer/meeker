@@ -17,7 +17,11 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { ThinkingLevel, type GoogleGenAI } from "@google/genai";
 import type {
+  AudioChapter,
   AudioProductionFormat,
+  AudioTranscriptPayload,
+  AudioTranscriptTurn,
+  AudioVariant,
   GoogleDocVariant,
   ImmersivePodcastSettings,
   PodcastStyle,
@@ -59,6 +63,258 @@ const execFileAsync = promisify(execFile);
 
 export { extractPcmFromWav } from "./tts";
 export const FULL_AUDIO_ASSET_ID = "audio-full";
+export const MAX_AUDIO_VARIANTS = 6;
+
+export interface AudioTimelineSegmentInput {
+  speaker: string;
+  voiceName?: string;
+  text: string;
+  label?: string;
+  transition?: boolean;
+  wav: Buffer;
+  pauseAfterMs: number;
+}
+
+function summarizeChapterHeadingFromTurn(text: string, fallbackIndex: number): string {
+  const cleaned = String(text || "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return `Chapter ${fallbackIndex + 1}`;
+  const firstClause = cleaned.split(/(?<=[.!?])\s+/)[0] || cleaned;
+  const words = firstClause.replace(/[^A-Za-z0-9\s'-]/g, " ").trim().split(/\s+/).filter(Boolean);
+  if (words.length <= 6) return firstClause.slice(0, 56).replace(/[.!?]+$/, "");
+  return `${words.slice(0, 6).join(" ")}…`;
+}
+
+/**
+ * Computes sample-accurate millisecond timestamps for every spoken turn and groups
+ * them into navigable chapters across Audiobook, Two-Host Podcast, and Immersive Podcast formats.
+ */
+export function buildAudioTimelineFromSegments(opts: {
+  segments: AudioTimelineSegmentInput[];
+  format: AudioProductionFormat;
+  initialOffsetMs?: number;
+  chapterPauseMinMs?: number;
+}): { turns: AudioTranscriptTurn[]; chapters: AudioChapter[] } {
+  const { segments, format } = opts;
+  const initialOffsetMs = Math.max(0, Math.round(opts.initialOffsetMs || 0));
+  const chapterPauseMinMs = Math.max(0, Math.round(opts.chapterPauseMinMs || 0));
+  const turns: AudioTranscriptTurn[] = [];
+  const chapters: AudioChapter[] = [];
+
+  let cursorMs = initialOffsetMs;
+  let currentChapterTitle = format === "audiobook" ? "Introduction & Abstract" : "Opening Brief";
+  let currentChapterStartMs = cursorMs;
+  let currentChapterTurnStart = 0;
+
+  const commitChapter = (endTurnIdx: number, endMs: number) => {
+    if (endTurnIdx < currentChapterTurnStart) return;
+    const chIdx = chapters.length;
+    chapters.push({
+      index: chIdx,
+      title: currentChapterTitle,
+      startMs: currentChapterStartMs,
+      endMs: Math.max(currentChapterStartMs, endMs),
+      turnStartIndex: currentChapterTurnStart,
+      turnEndIndex: endTurnIdx,
+    });
+    for (let i = currentChapterTurnStart; i <= endTurnIdx; i++) {
+      if (turns[i]) {
+        turns[i].chapterIndex = chIdx;
+        turns[i].chapterTitle = currentChapterTitle;
+      }
+    }
+  };
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const parsed = extractPcmFromWav(seg.wav);
+    const bytesPerSecond = Math.max(1, parsed.sampleRate * parsed.channels * 2);
+    const durationMs = Math.max(120, Math.round((parsed.pcm.length / bytesPerSecond) * 1000));
+    const startMs = cursorMs;
+    const endMs = startMs + durationMs;
+
+    if (format === "audiobook") {
+      const baseLabel = String(seg.label || `Part ${i + 1}`).replace(/\s*\(\d+\/\d+\)\s*$/, "").trim() || `Part ${i + 1}`;
+      if (i === 0) {
+        currentChapterTitle = baseLabel;
+        currentChapterStartMs = startMs;
+        currentChapterTurnStart = 0;
+      } else if (baseLabel !== currentChapterTitle) {
+        commitChapter(i - 1, startMs);
+        currentChapterTitle = baseLabel;
+        currentChapterStartMs = startMs;
+        currentChapterTurnStart = i;
+      }
+    } else if (format === "immersive") {
+      if (i === 0) {
+        currentChapterTitle = "Opening";
+        currentChapterStartMs = startMs;
+        currentChapterTurnStart = 0;
+      } else if (segments[i - 1]?.transition) {
+        commitChapter(i - 1, startMs);
+        currentChapterTitle = summarizeChapterHeadingFromTurn(seg.text, chapters.length);
+        currentChapterStartMs = startMs;
+        currentChapterTurnStart = i;
+      }
+    } else {
+      // Two-host podcast: group by topic shift pauses (pauseAfterMs >= 380) with >= 3 turns per chapter
+      if (i === 0) {
+        currentChapterTitle = "Opening Brief";
+        currentChapterStartMs = startMs;
+        currentChapterTurnStart = 0;
+      } else if (
+        segments[i - 1]?.pauseAfterMs >= 380
+        && (i - currentChapterTurnStart) >= 3
+        && i < segments.length - 1
+      ) {
+        commitChapter(i - 1, startMs);
+        currentChapterTitle = summarizeChapterHeadingFromTurn(seg.text, chapters.length);
+        currentChapterStartMs = startMs;
+        currentChapterTurnStart = i;
+      }
+    }
+
+    turns.push({
+      index: i,
+      speaker: seg.speaker,
+      ...(seg.voiceName ? { voiceName: seg.voiceName } : {}),
+      text: seg.text,
+      startMs,
+      endMs,
+    });
+
+    const isChapterGap = chapterPauseMinMs > 0 && Boolean(seg.transition) && i < segments.length - 1;
+    const pauseMs = Math.max(isChapterGap ? chapterPauseMinMs : 0, Math.max(0, Math.round(seg.pauseAfterMs || 0)));
+    cursorMs = endMs + pauseMs;
+  }
+
+  if (turns.length > 0) {
+    commitChapter(turns.length - 1, turns[turns.length - 1].endMs);
+  }
+
+  return { turns, chapters };
+}
+
+export function buildAudioVariantTitle(
+  reportTitle: string,
+  format: AudioProductionFormat,
+  podcastStyle?: PodcastStyle,
+): string {
+  const base = String(reportTitle || "Audio Edition").trim() || "Audio Edition";
+  if (format === "immersive") {
+    const styleTag = podcastStyle ? ` · ${podcastStyle[0].toUpperCase()}${podcastStyle.slice(1)}` : "";
+    return `${base} (Immersive${styleTag})`;
+  }
+  if (format === "podcast") {
+    const styleTag = podcastStyle ? ` · ${podcastStyle[0].toUpperCase()}${podcastStyle.slice(1)}` : "";
+    return `${base} (2-Host${styleTag})`;
+  }
+  return `${base} (Audiobook)`;
+}
+
+export function buildNextAudioVariants(
+  report: Pick<
+    WhitePaperReport,
+    | "title"
+    | "audioVariants"
+    | "fullAudioStatus"
+    | "fullAudioAssetId"
+    | "fullAudioFileName"
+    | "fullAudioMimeType"
+    | "fullAudioDurationSeconds"
+    | "fullAudioByteSize"
+    | "fullAudioVoiceName"
+    | "fullAudioFormat"
+    | "fullAudioPodcastStyle"
+    | "fullAudioCohostVoiceName"
+    | "fullAudioImmersive"
+    | "updatedAt"
+  >,
+  nextVariant: AudioVariant,
+  maxVariants = MAX_AUDIO_VARIANTS,
+): { variants: AudioVariant[]; evictedAssetIds: string[] } {
+  const existing: AudioVariant[] = Array.isArray(report.audioVariants)
+    ? [...report.audioVariants]
+    : [];
+
+  // Preserve a legacy single-slot audio recording when upgrading to multi-variant.
+  if (
+    existing.length === 0
+    && report.fullAudioStatus === "completed"
+    && report.fullAudioAssetId
+    && report.fullAudioAssetId !== nextVariant.assetId
+  ) {
+    const legacyFormat = normalizeAudioProductionFormat(report.fullAudioFormat);
+    existing.push({
+      id: "audio_legacy",
+      title: buildAudioVariantTitle(report.title, legacyFormat, report.fullAudioPodcastStyle),
+      format: legacyFormat,
+      podcastStyle: report.fullAudioPodcastStyle,
+      voiceName: report.fullAudioVoiceName,
+      cohostVoiceName: report.fullAudioCohostVoiceName,
+      immersive: report.fullAudioImmersive,
+      assetId: report.fullAudioAssetId,
+      fileName: report.fullAudioFileName,
+      mimeType: report.fullAudioMimeType,
+      durationSeconds: report.fullAudioDurationSeconds || 1,
+      byteSize: report.fullAudioByteSize,
+      createdAt: report.updatedAt || nextVariant.createdAt,
+      updatedAt: report.updatedAt || nextVariant.updatedAt,
+    });
+  }
+
+  const deduped = existing.filter(v => v.id !== nextVariant.id && v.assetId !== nextVariant.assetId);
+  deduped.push(nextVariant);
+
+  const evictedAssetIds: string[] = [];
+  while (deduped.length > maxVariants) {
+    const removed = deduped.shift();
+    if (removed) {
+      if (removed.assetId) evictedAssetIds.push(removed.assetId);
+      if (removed.transcriptAssetId) evictedAssetIds.push(removed.transcriptAssetId);
+    }
+  }
+  return { variants: deduped, evictedAssetIds };
+}
+
+export function resolveAudioVariant(
+  report: WhitePaperReport,
+  requestedVariantId?: string,
+): AudioVariant | null {
+  const variants = Array.isArray(report.audioVariants) ? report.audioVariants : [];
+  const cleanId = String(requestedVariantId || "").trim();
+  if (cleanId && variants.length > 0) {
+    const hit = variants.find(v => v.id === cleanId || v.assetId === cleanId);
+    if (hit) return hit;
+  }
+  if (variants.length > 0) {
+    const active = report.audioActiveVariantId
+      ? variants.find(v => v.id === report.audioActiveVariantId)
+      : undefined;
+    return active || variants[variants.length - 1];
+  }
+  if (report.fullAudioStatus === "completed" && report.fullAudioAssetId) {
+    const legacyFormat = normalizeAudioProductionFormat(report.fullAudioFormat);
+    return {
+      id: report.fullAudioAssetId,
+      title: buildAudioVariantTitle(report.title, legacyFormat, report.fullAudioPodcastStyle),
+      format: legacyFormat,
+      podcastStyle: report.fullAudioPodcastStyle,
+      voiceName: report.fullAudioVoiceName,
+      cohostVoiceName: report.fullAudioCohostVoiceName,
+      immersive: report.fullAudioImmersive,
+      assetId: report.fullAudioAssetId,
+      fileName: report.fullAudioFileName,
+      mimeType: report.fullAudioMimeType,
+      durationSeconds: report.fullAudioDurationSeconds || 0,
+      byteSize: report.fullAudioByteSize,
+      createdAt: report.updatedAt,
+      updatedAt: report.updatedAt,
+    };
+  }
+  return null;
+}
 
 interface ActiveAudioJob {
   promise: Promise<void>;
@@ -1258,9 +1514,10 @@ async function recordImmersivePodcast(
   settings: ImmersivePodcastSettings,
   preview: boolean,
   progress: (sent: number, total: number) => Promise<boolean>,
-): Promise<ImmersiveMix | undefined> {
+): Promise<{ mix: ImmersiveMix; segmentMeta: AudioTimelineSegmentInput[] } | undefined> {
   const { turns, mood } = await planImmersivePodcast(report, style, settings, preview);
   const segments: ImmersiveMix["segments"] = [];
+  const segmentMeta: AudioTimelineSegmentInput[] = [];
   const pause = { relaxed: 270, natural: 170, brisk: 110 }[settings.pace];
   let elapsed = 0;
   // Only record the opening exchange for a sample. If it runs short, record
@@ -1274,14 +1531,29 @@ async function recordImmersivePodcast(
       const text = sanitizePodcastTurnText(turn.text, start + offset === 0)
         .replace(/\[[^\]\n]*\]|<[^>\n]*>/g, " ").trim();
       if (!text) throw new Error("The podcast contained an empty turn. Please try again.");
-      const wav = await synthesizeChunkWithRetry(text, settings.cast[index].voiceName, speakerDirection(settings, index));
+      const speakerVoiceName = settings.cast[index].voiceName;
+      const wav = await synthesizeChunkWithRetry(text, speakerVoiceName, speakerDirection(settings, index));
       const last = start + offset === turns.length - 1;
       const transition = !last && turn.transition;
-      return { wav, transition, pauseAfterMs: last ? 0 : transition ? 520 : pause };
+      const pauseAfterMs = last ? 0 : transition ? 520 : pause;
+      return {
+        segment: { wav, transition, pauseAfterMs },
+        meta: {
+          speaker: turn.speaker,
+          voiceName: speakerVoiceName,
+          text,
+          transition,
+          wav,
+          pauseAfterMs,
+        } satisfies AudioTimelineSegmentInput,
+      };
     }));
-    segments.push(...recorded);
+    for (const r of recorded) {
+      segments.push(r.segment);
+      segmentMeta.push(r.meta);
+    }
     if (preview) {
-      for (const { wav, pauseAfterMs } of recorded) {
+      for (const { segment: { wav, pauseAfterMs } } of recorded) {
         const { pcm, sampleRate, channels } = extractPcmFromWav(wav);
         elapsed += pcm.length / (2 * channels * sampleRate) + pauseAfterMs / 1000;
       }
@@ -1289,7 +1561,10 @@ async function recordImmersivePodcast(
     }
   }
   const { music, effects } = settings;
-  return { segments, options: { music, effects, preview, mood, seed: report.id } };
+  return {
+    mix: { segments, options: { music, effects, preview, mood, seed: report.id } },
+    segmentMeta,
+  };
 }
 
 async function encodeImmersive(mix: ImmersiveMix, stem: string) {
@@ -1315,12 +1590,12 @@ export async function previewImmersivePodcast(opts: {
   if (!report) throw new Error("Project not found.");
   if (report.status !== "completed") throw new Error("Wait until the project is ready to preview.");
   signal.throwIfAborted();
-  const mix = await recordImmersivePodcast(report, normalizePodcastStyle(opts.podcastStyle), opts.immersive, true,
+  const recorded = await recordImmersivePodcast(report, normalizePodcastStyle(opts.podcastStyle), opts.immersive, true,
     async () => !signal.aborted);
-  if (!mix) throw new Error("Preview cancelled.");
+  if (!recorded) throw new Error("Preview cancelled.");
   return STUDIO_RENDER_SEMAPHORE.withPermit(async () => {
     signal.throwIfAborted();
-    return encodeImmersive(mix, "immersive-preview");
+    return encodeImmersive(recorded.mix, "immersive-preview");
   });
 }
 
@@ -1396,14 +1671,17 @@ async function runFullAudioPipeline(opts: {
 
   try {
     let wavByIndex: Array<{ wav: Buffer; pauseAfterMs: number }> = [];
+    let timelineSegments: AudioTimelineSegmentInput[] = [];
     let segmentCount = 0;
     let immersiveMix: ImmersiveMix | undefined;
 
     if (immersive) {
       if (!(await checkpoint("synthesizing", "Writing dialogue and planning the score...", 8))) return;
-      immersiveMix = await recordImmersivePodcast(current, normalizePodcastStyle(podcastStyle), immersive, false,
+      const rec = await recordImmersivePodcast(current, normalizePodcastStyle(podcastStyle), immersive, false,
         (sent, total) => checkpoint("synthesizing", `Recording cast · ${sent} of ${total} turns complete`, 16 + Math.round(68 * sent / total)));
-      if (!immersiveMix) return;
+      if (!rec) return;
+      immersiveMix = rec.mix;
+      timelineSegments = rec.segmentMeta;
       segmentCount = immersiveMix.segments.length;
     } else if (format === "podcast") {
       const style = podcastStyle || "conversational";
@@ -1422,6 +1700,7 @@ async function runFullAudioPipeline(opts: {
       }
 
       wavByIndex = new Array<{ wav: Buffer; pauseAfterMs: number }>(turns.length);
+      timelineSegments = new Array<AudioTimelineSegmentInput>(turns.length);
       const concurrency = 4;
       let completed = 0;
 
@@ -1432,7 +1711,15 @@ async function runFullAudioPipeline(opts: {
             const idx = start + offset;
             const speakerVoice = turn.speaker === "Cohost" ? cohost : voiceName;
             const wav = await synthesizeChunkWithRetry(turn.text, speakerVoice);
-            wavByIndex[idx] = { wav, pauseAfterMs: computePodcastTurnPauseMs(turns, idx) };
+            const pauseAfterMs = computePodcastTurnPauseMs(turns, idx);
+            wavByIndex[idx] = { wav, pauseAfterMs };
+            timelineSegments[idx] = {
+              speaker: turn.speaker,
+              voiceName: speakerVoice,
+              text: turn.text,
+              wav,
+              pauseAfterMs,
+            };
             completed++;
           }),
         );
@@ -1452,6 +1739,7 @@ async function runFullAudioPipeline(opts: {
       if (!(await checkpoint("synthesizing", `Narrating ${chunks.length} chapters with ${voiceName}...`, 8))) return;
 
       wavByIndex = new Array<{ wav: Buffer; pauseAfterMs: number }>(chunks.length);
+      timelineSegments = new Array<AudioTimelineSegmentInput>(chunks.length);
       const concurrency = 4;
       let completed = 0;
 
@@ -1461,6 +1749,14 @@ async function runFullAudioPipeline(opts: {
           batch.map(async chunk => {
             const wav = await synthesizeChunkWithRetry(chunk.text, voiceName);
             wavByIndex[chunk.index] = { wav, pauseAfterMs: chunk.pauseAfterMs };
+            timelineSegments[chunk.index] = {
+              speaker: "Narrator",
+              voiceName,
+              text: chunk.text,
+              label: chunk.label,
+              wav,
+              pauseAfterMs: chunk.pauseAfterMs,
+            };
             completed++;
           }),
         );
@@ -1471,6 +1767,14 @@ async function runFullAudioPipeline(opts: {
         }
       }
     }
+
+    const scoredImmersive = Boolean(immersiveMix && (immersiveMix.options.music !== "off" || immersiveMix.options.effects));
+    const { turns: transcriptTurns, chapters: audioChapters } = buildAudioTimelineFromSegments({
+      segments: timelineSegments,
+      format,
+      initialOffsetMs: scoredImmersive ? 900 : 0,
+      chapterPauseMinMs: immersiveMix?.options.effects ? 720 : 0,
+    });
 
     const renderStats = STUDIO_RENDER_SEMAPHORE.stats();
     if (renderStats.active >= renderStats.maxConcurrent) {
@@ -1497,15 +1801,67 @@ async function runFullAudioPipeline(opts: {
       : "Saving audiobook to cloud library...";
     if (!(await checkpoint("encoding", savingMsg, 95))) return;
 
+    const variantId = `aud_${crypto.randomBytes(4).toString("hex")}`;
+    const audioAssetId = `audio-${variantId}`;
+    const transcriptAssetId = `audio-meta-${variantId}`;
+    const completedAt = new Date().toISOString();
+    const variantTitle = buildAudioVariantTitle(current.title, format, podcastStyle);
+
+    const transcriptPayload: AudioTranscriptPayload = {
+      variantId,
+      format,
+      title: variantTitle,
+      durationSeconds: encoded.durationSeconds,
+      chapters: audioChapters,
+      turns: transcriptTurns,
+      createdAt: completedAt,
+    };
+
     console.log(
-      `[whitepaper-extras] Saving full ${format} for ${current.id}: ${(encoded.data.length / 1024 / 1024).toFixed(2)} MB (${encoded.mimeType}, ${encoded.durationSeconds}s)`,
+      `[whitepaper-extras] Saving full ${format} (${variantId}) for ${current.id}: ${(encoded.data.length / 1024 / 1024).toFixed(2)} MB (${encoded.mimeType}, ${encoded.durationSeconds}s, ${audioChapters.length} ch, ${transcriptTurns.length} turns)`,
     );
-    await store.saveWhitePaperAssetBlob(userId, current.id, {
-      assetId: FULL_AUDIO_ASSET_ID,
+    await Promise.all([
+      store.saveWhitePaperAssetBlob(userId, current.id, {
+        assetId: audioAssetId,
+        fileName: encoded.fileName,
+        mimeType: encoded.mimeType,
+        data: encoded.data,
+      }),
+      store.saveWhitePaperAssetBlob(userId, current.id, {
+        assetId: transcriptAssetId,
+        fileName: `${variantId}-transcript.json`,
+        mimeType: "application/json",
+        data: Buffer.from(JSON.stringify(transcriptPayload), "utf8"),
+      }),
+    ]);
+
+    const newVariant: AudioVariant = {
+      id: variantId,
+      title: variantTitle,
+      format,
+      ...(podcastStyle ? { podcastStyle } : {}),
+      voiceName,
+      ...(cohostVoiceName ? { cohostVoiceName } : {}),
+      ...(immersive ? { immersive } : {}),
+      assetId: audioAssetId,
+      transcriptAssetId,
       fileName: encoded.fileName,
       mimeType: encoded.mimeType,
-      data: encoded.data,
-    });
+      durationSeconds: encoded.durationSeconds,
+      byteSize: encoded.data.length,
+      chapterCount: audioChapters.length,
+      turnCount: transcriptTurns.length,
+      chapters: audioChapters,
+      createdAt: completedAt,
+      updatedAt: completedAt,
+    };
+
+    const { variants: nextVariants, evictedAssetIds } = buildNextAudioVariants(current, newVariant);
+    if (evictedAssetIds.length > 0) {
+      await Promise.all(
+        evictedAssetIds.map(aid => store.deleteWhitePaperAssetBlob(userId, current.id, aid).catch(() => {})),
+      );
+    }
 
     const mins = Math.floor(encoded.durationSeconds / 60);
     const secs = String(encoded.durationSeconds % 60).padStart(2, "0");
@@ -1514,7 +1870,7 @@ async function runFullAudioPipeline(opts: {
       : `Full audio ready · ${mins}:${secs}`;
 
     const completed = await checkpoint("completed", readyLabel, 100, {
-      fullAudioAssetId: FULL_AUDIO_ASSET_ID,
+      fullAudioAssetId: audioAssetId,
       fullAudioFileName: encoded.fileName,
       fullAudioMimeType: encoded.mimeType,
       fullAudioDurationSeconds: encoded.durationSeconds,
@@ -1523,8 +1879,17 @@ async function runFullAudioPipeline(opts: {
       fullAudioPodcastStyle: podcastStyle,
       fullAudioCohostVoiceName: cohostVoiceName,
       fullAudioError: undefined,
+      audioVariants: nextVariants,
+      audioActiveVariantId: variantId,
     });
     if (!completed) return;
+
+    if (current.actionItemId) {
+      const updated = await store.updateActionItem(userId, current.actionItemId, {
+        audioVariantCount: nextVariants.length,
+      }).catch(() => null);
+      if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
+    }
 
     console.log(
       `[whitepaper-extras] Completed full ${format} for ${current.id}: ${segmentCount} segments, ${mins}:${secs}, ${(encoded.data.length / 1024 / 1024).toFixed(2)} MB (${encoded.mimeType})`,
@@ -1775,8 +2140,54 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(audioStreamProbes, 1, "Audio cache-hit probe must use openWhitePaperAssetStream");
     assert.equal(audioBlobReads, 0, "Audio cache-hit probe must NOT call getWhitePaperAssetBlob");
 
+    // 8. Audio Studio v2: millisecond-aligned timeline, chapters & 6-variant rolling cap
+    const timelineRes = buildAudioTimelineFromSegments({
+      format: "immersive",
+      initialOffsetMs: 900,
+      chapterPauseMinMs: 720,
+      segments: [
+        { speaker: "Host", voiceName: "Aoede", text: "First headline finding.", wav: sampleWav1, pauseAfterMs: 170, transition: true },
+        { speaker: "Cohost", voiceName: "Puck", text: "Second chapter insight on scaling.", wav: sampleWav2, pauseAfterMs: 0, transition: false },
+      ],
+    });
+    assert.equal(timelineRes.turns.length, 2);
+    assert.equal(timelineRes.turns[0].startMs, 900);
+    assert.equal(timelineRes.turns[0].endMs, 1900);
+    assert.equal(timelineRes.turns[1].startMs, 2620); // 1900 + max(720, 170)
+    assert.equal(timelineRes.chapters.length, 2);
+    assert.equal(timelineRes.chapters[0].title, "Opening");
+    assert.equal(timelineRes.chapters[1].startMs, 2620);
+
+    let rollingAudio: AudioVariant[] = [];
+    const evictedTotal: string[] = [];
+    for (let i = 1; i <= 8; i++) {
+      const next = buildNextAudioVariants(
+        {
+          title: "Rolling Test",
+          audioVariants: rollingAudio,
+          updatedAt: "2026-12-31T00:00:00Z",
+        },
+        {
+          id: `aud_${i}`,
+          title: `Edition ${i}`,
+          format: i % 2 === 0 ? "podcast" : "audiobook",
+          assetId: `audio-aud_${i}`,
+          transcriptAssetId: `audio-meta-aud_${i}`,
+          durationSeconds: 60 * i,
+          createdAt: "2026-12-31T00:00:00Z",
+          updatedAt: "2026-12-31T00:00:00Z",
+        },
+      );
+      rollingAudio = next.variants;
+      evictedTotal.push(...next.evictedAssetIds);
+    }
+    assert.equal(rollingAudio.length, MAX_AUDIO_VARIANTS);
+    assert.equal(rollingAudio[0].id, "aud_3");
+    assert.equal(rollingAudio[5].id, "aud_8");
+    assert.ok(evictedTotal.includes("audio-aud_1") && evictedTotal.includes("audio-meta-aud_2"));
+
     console.log(
-      `whitepaper-extras self-check ✓ (${stitched.mimeType}, ${stitched.data.length} bytes, podcast + strict TTS scrubbing + zero-copy audio cache probe verified)`,
+      `whitepaper-extras self-check ✓ (${stitched.mimeType}, ${stitched.data.length} bytes, audio v2 timeline + 6-variant cap + podcast + strict TTS scrubbing + zero-copy audio cache probe verified)`,
     );
   })().catch(err => {
     console.error(err);

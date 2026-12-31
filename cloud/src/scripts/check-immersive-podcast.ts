@@ -99,7 +99,15 @@ try {
   assert.equal(full.fullAudioCohostVoiceName, "Puck");
   assert.ok(full.fullAudioDurationSeconds! > 60);
   assert.match(full.fullAudioFileName!, /-immersive-.*\.m4a$/);
-  const saved = await store.getWhitePaperAssetBlob(userId, reportId, FULL_AUDIO_ASSET_ID);
+  assert.ok(full.fullAudioAssetId && full.fullAudioAssetId.startsWith("audio-aud_"));
+  assert.equal(full.audioVariants?.length, 1);
+  assert.ok(full.audioVariants?.[0].transcriptAssetId);
+  const savedTranscript = await store.getWhitePaperAssetBlob(userId, reportId, full.audioVariants![0].transcriptAssetId!);
+  assert.ok(savedTranscript && savedTranscript.data.byteLength > 20);
+  const parsedTranscript = JSON.parse(savedTranscript.data.toString("utf8"));
+  assert.equal(parsedTranscript.turns.length, 9);
+  assert.ok(parsedTranscript.chapters.length >= 2);
+  const saved = await store.getWhitePaperAssetBlob(userId, reportId, full.fullAudioAssetId);
   assert.ok(saved && saved.data.length > sample.data.length);
   assert.equal((await startFullWhitePaperAudioJob(opts)).fullAudioStatus, "completed");
 
@@ -112,11 +120,13 @@ try {
     ...opts, immersive: { ...immersive, instructions: "invalid-script" },
   }), /Could not write/);
   assert.deepEqual(await store.getWhitePaperReport(userId, reportId), full);
-  assert.deepEqual(await store.getWhitePaperAssetBlob(userId, reportId, FULL_AUDIO_ASSET_ID), saved);
+  assert.deepEqual(await store.getWhitePaperAssetBlob(userId, reportId, full.fullAudioAssetId), saved);
   assert.equal((await startFullWhitePaperAudioJob({ ...opts, immersive: changed })).fullAudioStatus, "queued");
   const replacement = await completed();
   assert.notEqual(full.fullAudioFileName, replacement.fullAudioFileName);
   assert.deepEqual(replacement.fullAudioImmersive, changed);
+  assert.equal(replacement.audioVariants?.length, 2, "Multi-variant audio studio preserves prior editions");
+  assert.deepEqual(await store.getWhitePaperAssetBlob(userId, reportId, full.fullAudioAssetId), saved);
   // An immediate change during an active render must supersede the old run.
   const first = await startFullWhitePaperAudioJob({ ...opts, force: true });
   const final = await startFullWhitePaperAudioJob({

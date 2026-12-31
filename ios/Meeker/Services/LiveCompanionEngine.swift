@@ -449,6 +449,7 @@ final class LiveCompanionEngine {
         tutorialContext: LiveTutorialContext? = nil,
         tutorialDrillMode: TutorialDrillMode? = nil,
         tutorialProtocolStandard: String? = nil,
+        audioContext: LiveAudioContext? = nil,
         preserveTurns: Bool = false
     ) async {
         // Always tear down any prior stale/wedged connection cleanly before starting fresh.
@@ -534,6 +535,29 @@ final class LiveCompanionEngine {
                 tutObj["protocolStandard"] = std
             }
             startPayload["tutorialContext"] = tutObj
+        }
+
+        if let audioContext {
+            var audObj: [String: Any] = [
+                "reportId": audioContext.reportId,
+                "title": audioContext.title,
+                "format": audioContext.format.rawValue,
+                "pausedAtSeconds": audioContext.pausedAtSeconds,
+                "transcriptExcerpt": audioContext.transcriptExcerpt,
+            ]
+            if let vid = audioContext.variantId, !vid.isEmpty {
+                audObj["variantId"] = vid
+            }
+            if let ch = audioContext.currentChapter, !ch.isEmpty {
+                audObj["currentChapter"] = ch
+            }
+            if let sp = audioContext.currentSpeaker, !sp.isEmpty {
+                audObj["currentSpeaker"] = sp
+            }
+            if let hv = audioContext.hostVoices, !hv.isEmpty {
+                audObj["hostVoices"] = hv
+            }
+            startPayload["audioContext"] = audObj
         }
 
         await openWebSocket(

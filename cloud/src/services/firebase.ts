@@ -694,6 +694,8 @@ const ARTIFACT_SUMMARY_FIELDS = [
   "fullAudioDurationSeconds",
   "fullAudioFormat",
   "fullAudioAssetId",
+  "audioVariants",
+  "audioActiveVariantId",
 ] as const;
 
 export const PROJECTED_REPORT_SUMMARY_MARKER = Symbol.for("meeker.projectedReportSummary");
@@ -1277,7 +1279,8 @@ function hasActiveOrCompletedAudio(report?: WhitePaperReport): boolean {
   ) {
     return true;
   }
-  return report.fullAudioStatus === "completed" && Boolean(report.fullAudioAssetId);
+  return (report.fullAudioStatus === "completed" && Boolean(report.fullAudioAssetId))
+    || (Array.isArray(report.audioVariants) && report.audioVariants.length > 0);
 }
 
 export function briefSheetReportIdForItem(actionItemId: string): string {
@@ -1542,12 +1545,14 @@ export function hydrateResearchArtifacts(
     }
 
     if (hasActiveOrCompletedAudio(primary) && primary) {
-      patch.fullAudioStatus = primary.fullAudioStatus;
+      patch.fullAudioStatus = primary.fullAudioStatus || (primary.audioVariants?.length ? "completed" : undefined);
       if (primary.fullAudioProgress !== undefined) patch.fullAudioProgress = primary.fullAudioProgress;
       if (primary.fullAudioDurationSeconds !== undefined) {
         patch.fullAudioDurationSeconds = primary.fullAudioDurationSeconds;
       }
       if (primary.fullAudioFormat) patch.fullAudioFormat = primary.fullAudioFormat;
+      const audioCount = primary.audioVariants?.length || (primary.fullAudioStatus === "completed" && primary.fullAudioAssetId ? 1 : 0);
+      if (audioCount > 0) patch.audioVariantCount = audioCount;
     }
 
     const primaryUserSourceCount = primary?.userSources?.length ?? primary?.userSourceCount ?? 0;
