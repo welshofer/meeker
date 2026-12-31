@@ -3334,7 +3334,7 @@ export async function generateInteractiveExplainerForReport(opts: {
 
 // ---- 10. Deterministic Offline Self-Check ----------------------------------
 
-const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+const isMain = Boolean(import.meta.url && process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]);
 if (isMain) {
   (async () => {
     // 1. Safe recursive-descent expression parser & evaluator checks
