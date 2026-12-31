@@ -196,6 +196,7 @@ enum ResearchJobBannerKind: Sendable, Equatable {
     case interactiveExplainer
     case knowledgeMap
     case practiceExam
+    case decisionMatrix
     case audio
 }
 
@@ -401,6 +402,7 @@ final class MeekerAppModel {
     @ObservationIgnored private var explainerPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var knowledgeMapPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var practiceExamPollTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var decisionMatrixPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var whitePaperVariantPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var enrichResearchPollTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var pollTokens: [String: UUID] = [:]
@@ -915,6 +917,7 @@ final class MeekerAppModel {
         protected.formUnion(explainerPollTasks.keys)
         protected.formUnion(knowledgeMapPollTasks.keys)
         protected.formUnion(practiceExamPollTasks.keys)
+        protected.formUnion(decisionMatrixPollTasks.keys)
         if let visibleItemId = MeekerNotificationManager.shared.activeVisibleResearchItemId {
             protected.insert(Self.briefSlidesReportId(for: visibleItemId))
             protected.insert(Self.briefSheetReportId(for: visibleItemId))
@@ -940,6 +943,7 @@ final class MeekerAppModel {
             || report.isInteractiveExplainerRunning
             || report.isKnowledgeMapRunning
             || report.isPracticeExamRunning
+            || report.isDecisionMatrixRunning
             || report.isWhitePaperVariantRunning
             || report.isEnrichingResearch {
             protected.insert(reportId)
@@ -3100,6 +3104,17 @@ final class MeekerAppModel {
             )
             if examReport == nil {
                 let errMsg = whitePaperReports[report.id]?.practiceExamError ?? "Practice Exam could not be started."
+                throw MeekerAPIError.httpError(500, errMsg)
+            }
+        case .decisionMatrix:
+            let dmReport = await generateDecisionMatrix(
+                for: report.id,
+                visualThemeId: nil,
+                instructions: plan.instructions,
+                force: false
+            )
+            if dmReport == nil {
+                let errMsg = whitePaperReports[report.id]?.decisionMatrixError ?? "Decision Matrix could not be started."
                 throw MeekerAPIError.httpError(500, errMsg)
             }
         case .video:
@@ -8643,6 +8658,12 @@ final class MeekerAppModel {
                     linked.practiceExamStatus = updated.practiceExamStatus
                     linked.practiceExamProgress = updated.practiceExamProgress
                     linked.practiceExamQuestionCount = updated.practiceExamQuestionCount
+                case .decisionMatrix:
+                    let count = updated.decisionMatrixVariants?.count ?? 0
+                    linked.decisionMatrixCount = count == 0 ? nil : count
+                    linked.decisionMatrixStatus = updated.decisionMatrixStatus
+                    linked.decisionMatrixProgress = updated.decisionMatrixProgress
+                    linked.decisionMatrixOptionCount = updated.decisionMatrixOptionCount
                 case .parallaxStory:
                     let count = updated.parallaxStoryVariants?.count ?? 0
                     linked.parallaxStoryCount = count == 0 ? nil : count
@@ -8786,6 +8807,7 @@ final class MeekerAppModel {
             || report.isInteractiveExplainerRunning
             || report.isKnowledgeMapRunning
             || report.isPracticeExamRunning
+            || report.isDecisionMatrixRunning
             || report.isGeneratingFullAudio
     }
 
@@ -10591,6 +10613,204 @@ final class MeekerAppModel {
         )
     }
 
+    // MARK: - Weighted Decision Matrix & Trade-Off Workbench Studio
+
+    private func applyDecisionMatrixReport(_ report: WhitePaperReport, itemId: String?, isStandaloneBrief: Bool) {
+        whitePaperReports[report.id] = report
+        guard let itemId, let idx = actionItems.firstIndex(where: { $0.id == itemId }) else { return }
+        var updated = actionItems[idx]
+        updated.applyArtifactMetadata(from: report, isStandaloneBrief: isStandaloneBrief)
+        replaceItem(updated)
+    }
+
+    @discardableResult
+    func generateDecisionMatrix(
+        for reportId: String,
+        visualThemeId: String? = nil,
+        style: String? = nil,
+        instructions: String? = nil,
+        force: Bool = false
+    ) async -> WhitePaperReport? {
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+
+        let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
+        let isStandaloneBrief = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+
+        if var existing = whitePaperReports[reportId] {
+            existing.decisionMatrixStatus = WhitePaperDecisionMatrixStatus.queued.rawValue
+            existing.decisionMatrixProgress = 8
+            existing.decisionMatrixStage = "Structuring decision options, weighted criteria & cited trade-offs..."
+            existing.decisionMatrixError = nil
+            whitePaperReports[reportId] = existing
+        }
+        if let matchedItemId, let idx = actionItems.firstIndex(where: { $0.id == matchedItemId }) {
+            var optItem = actionItems[idx]
+            optItem.decisionMatrixStatus = WhitePaperDecisionMatrixStatus.queued.rawValue
+            optItem.decisionMatrixProgress = 8
+            replaceItem(optItem)
+        }
+
+        do {
+            let report = try await performAuthedCloudCall {
+                try await self.api.generateDecisionMatrix(
+                    reportId: reportId,
+                    visualThemeId: visualThemeId,
+                    style: style,
+                    instructions: instructions,
+                    force: force
+                )
+            }
+            applyDecisionMatrixReport(report, itemId: matchedItemId, isStandaloneBrief: isStandaloneBrief)
+            if report.isDecisionMatrixRunning {
+                startPollingDecisionMatrix(reportId: report.id, itemId: matchedItemId, isStandaloneBrief: isStandaloneBrief)
+                showToast("Building Decision Matrix...")
+            } else if report.hasDecisionMatrix {
+                MeekerHaptics.actionApproved()
+                showToast("Decision Matrix ready!")
+            } else if report.decisionMatrixStatus == WhitePaperDecisionMatrixStatus.failed.rawValue {
+                MeekerHaptics.warning()
+                showToast("Decision Matrix failed: \(report.decisionMatrixError ?? "Unknown error")")
+            }
+            return report
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Could not start Decision Matrix: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private func startPollingDecisionMatrix(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
+        let bgKey = "meeker-decision-\(reportId)"
+        let token = UUID()
+        decisionMatrixPollTasks[reportId]?.cancel()
+        pollTokens[bgKey] = token
+        beginManagedBackgroundTask(key: bgKey)
+        decisionMatrixPollTasks[reportId] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.pollTokens[bgKey] == token {
+                    self.pollTokens.removeValue(forKey: bgKey)
+                    self.decisionMatrixPollTasks.removeValue(forKey: reportId)
+                    self.endManagedBackgroundTask(key: bgKey)
+                }
+            }
+            let deadline = Date().addingTimeInterval(900)
+            while Date() < deadline {
+                if Task.isCancelled || self.pollTokens[bgKey] != token { return }
+                if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
+                if Task.isCancelled || self.pollTokens[bgKey] != token { return }
+                if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                do {
+                    let remote = try await self.performAuthedCloudCall {
+                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    }
+                    if Task.isCancelled || self.pollTokens[bgKey] != token { return }
+                    if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    self.applyDecisionMatrixReport(remote, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+
+                    if remote.decisionMatrixStatus == WhitePaperDecisionMatrixStatus.completed.rawValue && !remote.isDecisionMatrixRunning {
+                        MeekerHaptics.actionApproved()
+                        self.showToast("Decision Matrix ready!")
+                        return
+                    }
+                    if remote.decisionMatrixStatus == WhitePaperDecisionMatrixStatus.failed.rawValue {
+                        MeekerHaptics.warning()
+                        self.showToast("Decision Matrix failed: \(remote.decisionMatrixError ?? "Unknown error")")
+                        return
+                    }
+                    if !remote.isDecisionMatrixRunning && remote.hasDecisionMatrix {
+                        return
+                    }
+                } catch {}
+            }
+        }
+    }
+
+    func fetchDecisionMatrixPayload(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> DecisionMatrixPayloadResponse {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.fetchDecisionMatrixPayload(reportId: reportId, variantId: variantId)
+        }
+    }
+
+    func downloadDecisionMatrixMemoHTML(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> Data {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.downloadDecisionMatrixMemoHTML(reportId: reportId, variantId: variantId)
+        }
+    }
+
+    func commitDecisionMatrixActions(
+        reportId: String,
+        variantId: String,
+        selectedActions: [String]? = nil
+    ) async throws -> DecisionMatrixCommitResponse {
+        await ensureFirebaseAuthSession()
+        let res = try await performAuthedCloudCall {
+            try await self.api.commitDecisionMatrixActions(
+                reportId: reportId,
+                variantId: variantId,
+                selectedActions: selectedActions
+            )
+        }
+        for item in res.items {
+            replaceItem(item)
+        }
+        return res
+    }
+
+    func loadDecisionMatrixThumbnail(
+        reportId: String,
+        variantId: String? = nil,
+        assetId: String? = nil
+    ) async -> UIImage? {
+        let resolvedVariantId: String? = {
+            if let vid = variantId?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+                return vid
+            }
+            if let aid = assetId?.trimmingCharacters(in: .whitespacesAndNewlines), !aid.isEmpty,
+               let report = whitePaperReports[reportId],
+               let matched = report.decisionMatrixVariants?.first(where: { $0.thumbnailAssetId == aid || $0.id == aid }) {
+                return matched.id
+            }
+            return whitePaperReports[reportId]?.decisionMatrixActiveVariantId
+                ?? whitePaperReports[reportId]?.decisionMatrixVariants?.last?.id
+        }()
+        let cacheKey = "dec::\(reportId)::\(resolvedVariantId ?? assetId ?? "active")"
+        let maxPx = ThumbnailDecodePolicy.shelfCardMaxPixelDimension
+        if let cached = studyDeckThumbnailCache.data(forKey: cacheKey), !cached.isEmpty {
+            return await DecodedImageCache.shared.image(
+                namespace: "dec-thumb",
+                id: cacheKey,
+                data: cached,
+                maxPixelDimension: maxPx
+            )
+        }
+        await ensureFirebaseAuthSession()
+        guard let data = try? await performAuthedCloudCall({
+            try await self.api.downloadDecisionMatrixThumbnail(reportId: reportId, variantId: resolvedVariantId)
+        }), !data.isEmpty else {
+            return nil
+        }
+        studyDeckThumbnailCache.setData(data, forKey: cacheKey)
+        return await DecodedImageCache.shared.image(
+            namespace: "dec-thumb",
+            id: cacheKey,
+            data: data,
+            maxPixelDimension: maxPx
+        )
+    }
+
     func loadInteractiveExplainerThumbnail(
         reportId: String,
         variantId: String? = nil,
@@ -12187,6 +12407,9 @@ final class MeekerAppModel {
 
         case .practiceExam:
             return await loadPracticeExamThumbnail(reportId: reportId, assetId: trimmedAssetId.isEmpty ? nil : trimmedAssetId)
+
+        case .decisionMatrix:
+            return await loadDecisionMatrixThumbnail(reportId: reportId, assetId: trimmedAssetId.isEmpty ? nil : trimmedAssetId)
 
         case .video:
             guard let data = try? await loadVideoThumbnailData(

@@ -10,6 +10,7 @@ private extension PeerArtifactKind {
         case .interactiveExplainer: return InteractiveExplainerPalette.accent
         case .knowledgeMap: return KnowledgeMapPalette.accent
         case .practiceExam: return PracticeExamPalette.accent
+        case .decisionMatrix: return DecisionMatrixPalette.accent
         default: return MeekerTheme.amber
         }
     }
@@ -22,6 +23,7 @@ private extension PeerArtifactKind {
         case .interactiveExplainer: return "Interactive Explainer Visual Theme"
         case .knowledgeMap: return "Knowledge Map Visual Theme"
         case .practiceExam: return "Practice Exam Visual Theme"
+        case .decisionMatrix: return "Decision Matrix Visual Theme"
         case .video: return "Video Visual Theme"
         case .parallaxStory: return "2.5D Story Visual Theme"
         case .infographic: return "4K Poster Visual Theme"
@@ -45,6 +47,8 @@ private extension PeerArtifactKind {
             return "Choose the color & typography direction for your interactive node graph and vector SVG export."
         case .practiceExam:
             return "Choose the accent palette for your printable exam packet, answer key, and web exam portal."
+        case .decisionMatrix:
+            return "Choose the editorial theme for your 1-page Decision Memo PDF and interactive trade-off workbench."
         case .video:
             return "Choose from 21 curated art directions for your narrated video overview."
         case .parallaxStory:
@@ -205,6 +209,7 @@ private struct ArtifactCreatorSnapshot: Sendable {
             .interactiveExplainer: resolveThemeId(report.explainerThemeId ?? defaultInfographicThemeId, fallbackStyle: fallbackStyle),
             .knowledgeMap: resolveThemeId(report.knowledgeMapThemeId ?? defaultTutorialThemeId, fallbackStyle: fallbackStyle),
             .practiceExam: resolveThemeId(report.practiceExamThemeId ?? defaultTutorialThemeId, fallbackStyle: .academic),
+            .decisionMatrix: resolveThemeId(report.decisionMatrixThemeId ?? defaultSlidesThemeId, fallbackStyle: .consulting),
             .video: videoThemeId,
             .parallaxStory: parallaxThemeId,
             .infographic: infoThemeId,
@@ -887,6 +892,15 @@ struct ArtifactCreatorSheet: View {
                     force: true
                 )
 
+            case .decisionMatrix:
+                _ = await model.generateDecisionMatrix(
+                    for: report.id,
+                    visualThemeId: payload.themeId,
+                    style: resolvedTheme.baseStyle.rawValue,
+                    instructions: payload.instructions,
+                    force: true
+                )
+
             case .video:
                 let item = resolveActionItem(for: report, in: model)
                 _ = try await model.startVideo(
@@ -1071,6 +1085,12 @@ private struct CreatorOptionsRouterView: View {
                 selectedSubject: $practiceExamSubject,
                 questionCount: $practiceExamQuestionCount,
                 timeLimitMinutes: $practiceExamTimeLimitMinutes,
+                instructions: $customInstructions,
+                activeTheme: activeTheme,
+                onOpenThemePicker: onOpenThemePicker
+            )
+        case .decisionMatrix:
+            DecisionMatrixCreatorOptionsView(
                 instructions: $customInstructions,
                 activeTheme: activeTheme,
                 onOpenThemePicker: onOpenThemePicker
@@ -2752,6 +2772,45 @@ private struct PracticeExamCreatorOptionsView: View {
             CreatorInstructionsCard(
                 title: "Exam Scope & Focus (Optional)",
                 placeholder: "e.g. Emphasize stoichiometry, significant figures, and 2 multi-step derivations",
+                text: $instructions,
+                accent: accent
+            )
+        }
+    }
+}
+
+// MARK: - Decision Matrix Options
+
+private struct DecisionMatrixCreatorOptionsView: View {
+    @Binding var instructions: String
+    let activeTheme: VisualThemePreset
+    let onOpenThemePicker: () -> Void
+
+    private var accent: Color { DecisionMatrixPalette.accent }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Weighted Trade-Off Analysis")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(accent)
+                Text("Compares 3–5 options across weighted criteria with cited evidence cells, dealbreaker toggles, live sensitivity flip detection, a 1-page Decision Memo PDF, and 1-tap Commit Actions to Today.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+
+            CreatorThemePickerCard(
+                theme: activeTheme,
+                accent: accent,
+                onOpenThemePicker: onOpenThemePicker
+            )
+
+            CreatorInstructionsCard(
+                title: "Options, Criteria & Dealbreakers (Optional)",
+                placeholder: "e.g. Compare Vendor A, B, and C on TCO (35%), Latency (30%), SOC2 compliance (dealbreaker), and migration effort",
                 text: $instructions,
                 accent: accent
             )

@@ -74,6 +74,7 @@
 		DCFDA20C58F68B95CB2BDA18 /* LiveCameraCaptureBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCC349F619DC72E37B144BC8 /* LiveCameraCaptureBridge.swift */; };
 		DD0FA97031BEB3C86F67DEFE /* CaptureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9740778130EE6F7F418119B4 /* CaptureView.swift */; };
 		E023F76401E7E4E0654BA318 /* MeekerCore in Frameworks */ = {isa = PBXBuildFile; productRef = 6D6D8D8CBE7EA8D37C241B51 /* MeekerCore */; };
+		E26C16F941808F8C3F422F28 /* DecisionMatrixViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F13E364997398D23592CA65 /* DecisionMatrixViews.swift */; };
 		E670F8A78421E21BC6591100 /* BiometricLockManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 624F4C1288BC215B299EE444 /* BiometricLockManager.swift */; };
 		EA4D00609EDE640DA09A78E9 /* ActionItemCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF58F01EBFBDA8DD19481D60 /* ActionItemCard.swift */; };
 		EBD9CF098E3478EEF46AAB54 /* MeekerAppIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9881754FC3DA6401339A65C0 /* MeekerAppIntents.swift */; };
@@ -130,6 +131,7 @@
 		474C64AD987EE13134993C58 /* MeekerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeekerApp.swift; sourceTree = "<group>"; };
 		4938599A2E37A4123F84419D /* EventKitBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventKitBridge.swift; sourceTree = "<group>"; };
 		4EC402F2A91E9DB749A5B018 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		4F13E364997398D23592CA65 /* DecisionMatrixViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DecisionMatrixViews.swift; sourceTree = "<group>"; };
 		4F6A103A49393CA42B52A6F4 /* MeekerMediaCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeekerMediaCache.swift; sourceTree = "<group>"; };
 		604B9C87FF5B0C387F10B6A6 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		60AB1569B53329DC06C723D0 /* AppleHapticsEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleHapticsEngine.swift; sourceTree = "<group>"; };
@@ -321,6 +323,7 @@
 				743BC4C81FF5C9877E94BFCF /* ArtifactCreatorSheet.swift */,
 				9740778130EE6F7F418119B4 /* CaptureView.swift */,
 				93AC17829A9A4638CF04C19A /* DayScheduleViews.swift */,
+				4F13E364997398D23592CA65 /* DecisionMatrixViews.swift */,
 				B4C38540421E8A9401D88156 /* DuoAdaptiveLayout.swift */,
 				6341DD4EAD3429F1C22ED0EE /* EditActionSheet.swift */,
 				A687077C1B45BD651A96FBE7 /* ImportSourceViews.swift */,
@@ -553,6 +556,7 @@
 				E670F8A78421E21BC6591100 /* BiometricLockManager.swift in Sources */,
 				DD0FA97031BEB3C86F67DEFE /* CaptureView.swift in Sources */,
 				85A2CE5F3D013D3FC4D34168 /* DayScheduleViews.swift in Sources */,
+				E26C16F941808F8C3F422F28 /* DecisionMatrixViews.swift in Sources */,
 				B0F790293B50975A967B0691 /* DuoAdaptiveLayout.swift in Sources */,
 				BDD924EF8A3BEB231ABA82F6 /* EditActionSheet.swift in Sources */,
 				93B72E5FB3F87DA2C8A289B7 /* EventKitBridge.swift in Sources */,

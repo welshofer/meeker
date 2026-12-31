@@ -5667,9 +5667,9 @@ struct MeekerCoreTests {
         #expect(WhitePaperLengthPreset.comprehensive.displayName == "Comprehensive")
         #expect(WhitePaperLengthPreset.comprehensive.detailLabel == "~3.5K–4.5K words")
 
-        // PeerArtifactKind (all 13 equal peer studio artifact types)
+        // PeerArtifactKind (all 14 equal peer studio artifact types)
         #expect(PeerArtifactKind.allCases == [
-            .whitePaper, .tutorial, .studyDeck, .interactiveExplainer, .knowledgeMap, .practiceExam, .video, .parallaxStory, .audio, .infographic, .slides, .googleDoc, .googleSheet,
+            .whitePaper, .tutorial, .studyDeck, .interactiveExplainer, .knowledgeMap, .practiceExam, .decisionMatrix, .video, .parallaxStory, .audio, .infographic, .slides, .googleDoc, .googleSheet,
         ])
         #expect(PeerArtifactKind.whitePaper.displayName == "White Paper")
         #expect(PeerArtifactKind.tutorial.displayName == "Tutorial")
@@ -5677,6 +5677,7 @@ struct MeekerCoreTests {
         #expect(PeerArtifactKind.interactiveExplainer.displayName == "Interactive Explainer")
         #expect(PeerArtifactKind.knowledgeMap.displayName == "Knowledge Map")
         #expect(PeerArtifactKind.practiceExam.displayName == "Practice Exam")
+        #expect(PeerArtifactKind.decisionMatrix.displayName == "Decision Matrix")
         #expect(PeerArtifactKind.video.displayName == "Video")
         #expect(PeerArtifactKind.parallaxStory.displayName == "2.5D Story")
         #expect(PeerArtifactKind.audio.displayName == "Audio")
@@ -6193,6 +6194,22 @@ struct MeekerCoreTests {
                     updatedAt: "2026-12-15T07:02:00Z"
                 )
             ],
+            decisionMatrixStatus: "completed",
+            decisionMatrixVariants: [
+                DecisionMatrixVariant(
+                    id: "dm_v1",
+                    title: "Quantum Interconnect Vendor Matrix",
+                    decisionQuestion: "Which quantum repeater architecture should we pilot?",
+                    optionCount: 3,
+                    criterionCount: 5,
+                    winnerName: "Photonic Mesh",
+                    specAssetId: "dec-spec-dm_v1",
+                    memoAssetId: "dec-memo-dm_v1",
+                    htmlAssetId: "dec-html-dm_v1",
+                    createdAt: "2026-12-15T07:01:00Z",
+                    updatedAt: "2026-12-15T07:01:00Z"
+                )
+            ],
             fullAudioStatus: .completed,
             fullAudioAssetId: "aud_1",
             fullAudioDurationSeconds: 425,
@@ -6204,7 +6221,7 @@ struct MeekerCoreTests {
         )
 
         let artifacts = richReport.unifiedArtifacts()
-        #expect(artifacts.count == 14) // 2 whitepapers + 12 other peer kinds
+        #expect(artifacts.count == 15) // 2 whitepapers + 13 other peer kinds
         #expect(Set(artifacts.map(\.kind)) == Set(PeerArtifactKind.allCases))
 
         // Verify strict newest-first order including fractional second ordering (12:00:00.500Z > 12:00:00Z)
@@ -6223,6 +6240,7 @@ struct MeekerCoreTests {
             "exp_v1",     // 07:10:00Z
             "km_v1",      // 07:05:00Z
             "ex_v1",      // 07:02:00Z
+            "dm_v1",      // 07:01:00Z
         ])
 
         // Check deterministic IDs and key fields

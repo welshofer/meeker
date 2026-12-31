@@ -11,7 +11,7 @@ enum PeerArtifactPalette {
     static let audioAccent = Color(red: 0.88, green: 0.50, blue: 0.12)
 
     static let orderedKinds: [PeerArtifactKind] = [
-        .whitePaper, .tutorial, .studyDeck, .interactiveExplainer, .knowledgeMap, .practiceExam, .slides, .googleDoc, .googleSheet,
+        .whitePaper, .tutorial, .studyDeck, .interactiveExplainer, .knowledgeMap, .practiceExam, .decisionMatrix, .slides, .googleDoc, .googleSheet,
         .infographic, .audio, .video, .parallaxStory
     ]
 
@@ -23,6 +23,7 @@ enum PeerArtifactPalette {
         case .interactiveExplainer: return InteractiveExplainerPalette.accent
         case .knowledgeMap: return KnowledgeMapPalette.accent
         case .practiceExam: return PracticeExamPalette.accent
+        case .decisionMatrix: return DecisionMatrixPalette.accent
         case .video: return VideoStudioCardView.videoAccent
         case .parallaxStory: return ParallaxStoryStudioCard.parallaxAccent
         case .audio: return audioAccent
@@ -55,6 +56,8 @@ enum PeerArtifactPalette {
             return [Color(red: 0.10, green: 0.11, blue: 0.30), Color(red: 0.24, green: 0.23, blue: 0.72)]
         case .practiceExam:
             return [Color(red: 0.26, green: 0.06, blue: 0.08), Color(red: 0.76, green: 0.17, blue: 0.21)]
+        case .decisionMatrix:
+            return [Color(red: 0.25, green: 0.15, blue: 0.05), Color(red: 0.68, green: 0.38, blue: 0.08)]
         case .video:
             return [Color(red: 0.22, green: 0.08, blue: 0.13), Color(red: 0.58, green: 0.15, blue: 0.26)]
         case .parallaxStory:
@@ -1090,6 +1093,20 @@ private enum WorkspaceReportResolver {
             )
         }
 
+        if r.isDecisionMatrixRunning, seenKinds.insert("decision_matrix").inserted {
+            let pct = max(4, min(99, r.decisionMatrixProgress ?? 10))
+            let stage = r.decisionMatrixStage?.trimmingCharacters(in: .whitespacesAndNewlines)
+            jobs.append(
+                WorkspaceRunningJob(
+                    id: "\(reportId)-decision",
+                    kind: .decisionMatrix,
+                    title: "Building Decision Matrix",
+                    stage: (stage?.isEmpty == false) ? stage! : "Scoring options, criteria weights & trade-offs...",
+                    progress: pct
+                )
+            )
+        }
+
         if r.isGeneratingInfographic, seenKinds.insert("infographic").inserted {
             let pct = max(4, min(99, r.infographicProgress ?? 10))
             let stage = r.infographicStage?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1601,6 +1618,20 @@ private enum WorkspaceReportResolver {
     }
 
     @inline(never)
+    static func resolveDecisionMatrixPresentation(
+        for artifact: UnifiedArtifactDescriptor,
+        in model: MeekerAppModel
+    ) -> DecisionMatrixPresentation? {
+        guard let report = model.whitePaperReports[artifact.reportId] else { return nil }
+        let variants = report.decisionMatrixVariants ?? []
+        let matched = variants.first(where: { $0.id == artifact.variantId })
+            ?? report.activeDecisionMatrixVariant
+            ?? variants.last
+        guard let matched else { return nil }
+        return DecisionMatrixPresentation(reportId: artifact.reportId, variant: matched)
+    }
+
+    @inline(never)
     static func resolveNativeSlidesPresentation(
         for artifact: UnifiedArtifactDescriptor,
         in model: MeekerAppModel
@@ -1743,6 +1774,8 @@ private enum WorkspaceReportResolver {
             return await model.loadKnowledgeMapThumbnail(reportId: reportId, assetId: trimmedAsset)
         case .practiceExam:
             return await model.loadPracticeExamThumbnail(reportId: reportId, assetId: trimmedAsset)
+        case .decisionMatrix:
+            return await model.loadDecisionMatrixThumbnail(reportId: reportId, assetId: trimmedAsset)
         case .infographic:
             let cacheKey = MeekerAppModel.infographicCacheKey(reportId: reportId, assetId: trimmedAsset)
             let data: Data?
@@ -1809,6 +1842,7 @@ struct ProjectWorkspaceSheet: View {
     @State private var explainerPresentation: InteractiveExplainerPresentation?
     @State private var knowledgeMapPresentation: KnowledgeMapPresentation?
     @State private var practiceExamPresentation: PracticeExamPresentation?
+    @State private var decisionMatrixPresentation: DecisionMatrixPresentation?
     @State private var nativeSlidesPresentation: NativeSlidesPresentation?
     @State private var infographicLightboxPresentation: InfographicLightboxPresentation?
     @State private var audioPlayerPresentation: AudioPlayerPresentation?
@@ -1869,6 +1903,7 @@ struct ProjectWorkspaceSheet: View {
             || explainerPresentation != nil
             || knowledgeMapPresentation != nil
             || practiceExamPresentation != nil
+            || decisionMatrixPresentation != nil
             || nativeSlidesPresentation != nil
             || infographicLightboxPresentation != nil
             || pendingDeleteArtifact != nil
@@ -2154,6 +2189,7 @@ struct ProjectWorkspaceSheet: View {
                     explainerPresentation: $explainerPresentation,
                     knowledgeMapPresentation: $knowledgeMapPresentation,
                     practiceExamPresentation: $practiceExamPresentation,
+                    decisionMatrixPresentation: $decisionMatrixPresentation,
                     nativeSlidesPresentation: $nativeSlidesPresentation,
                     parallaxPlayerShareURL: $parallaxPlayerShareURL,
                     infographicLightboxPresentation: $infographicLightboxPresentation,
@@ -2605,6 +2641,22 @@ struct ProjectWorkspaceSheet: View {
                     } else {
                         MeekerHaptics.warning()
                         workspaceError = "Practice Exam is still syncing — try again in a moment."
+                    }
+                }
+            }
+
+        case .decisionMatrix:
+            guard let appModel else { return }
+            if let presentation = WorkspaceReportResolver.resolveDecisionMatrixPresentation(for: artifact, in: appModel) {
+                decisionMatrixPresentation = presentation
+            } else {
+                Task {
+                    await appModel.loadWhitePaperReport(for: liveItem)
+                    if let loaded = WorkspaceReportResolver.resolveDecisionMatrixPresentation(for: artifact, in: appModel) {
+                        decisionMatrixPresentation = loaded
+                    } else {
+                        MeekerHaptics.warning()
+                        workspaceError = "Decision Matrix is still syncing — try again in a moment."
                     }
                 }
             }
@@ -3085,6 +3137,7 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
     @Binding var explainerPresentation: InteractiveExplainerPresentation?
     @Binding var knowledgeMapPresentation: KnowledgeMapPresentation?
     @Binding var practiceExamPresentation: PracticeExamPresentation?
+    @Binding var decisionMatrixPresentation: DecisionMatrixPresentation?
     @Binding var nativeSlidesPresentation: NativeSlidesPresentation?
     @Binding var parallaxPlayerShareURL: URL?
     @Binding var infographicLightboxPresentation: InfographicLightboxPresentation?
@@ -3207,6 +3260,18 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
                     .environment(appModel)
                 }
             }
+            .fullScreenCover(item: $decisionMatrixPresentation) { presentation in
+                if let appModel {
+                    DecisionMatrixWorkbenchSheet(
+                        reportId: presentation.reportId,
+                        variant: presentation.variant,
+                        onShareLink: {
+                            onShareParallaxStory(presentation.reportId)
+                        }
+                    )
+                    .environment(appModel)
+                }
+            }
             .fullScreenCover(item: $nativeSlidesPresentation) { presentation in
                 if let appModel {
                     NativeSlidesPlayerSheet(
@@ -3263,6 +3328,7 @@ extension PeerArtifactKind {
         case .interactiveExplainer: "Interactive explainer"
         case .knowledgeMap: "Knowledge map"
         case .practiceExam: "Practice exam"
+        case .decisionMatrix: "Decision matrix"
         case .slides: "Slides"
         case .googleDoc: "Document"
         case .googleSheet: "Spreadsheet"
@@ -3281,6 +3347,7 @@ extension PeerArtifactKind {
         case .interactiveExplainer: "Interactive HTML model with sliders, switches & live charts"
         case .knowledgeMap: "Interactive concept graph, prerequisites & live mastery heatmap"
         case .practiceExam: "Timed mock exam with auto-graded diagnostics & printable packet"
+        case .decisionMatrix: "Weighted trade-off matrix, sensitivity flips & 1-page decision memo"
         case .slides: "Native 16:9 deck, PowerPoint export & optional Google Slides sync"
         case .googleDoc: "Editable document in Google Docs"
         case .googleSheet: "Workbook with formulas in Google Sheets"

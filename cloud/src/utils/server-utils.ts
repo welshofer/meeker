@@ -544,6 +544,7 @@ export function computeShareReaderETag(input: {
   includeInfographic?: boolean;
   includeKnowledgeMap?: boolean;
   includePracticeExam?: boolean;
+  includeDecisionMatrix?: boolean;
   allowStudentSync?: boolean;
   brandKit?: BrandKit | null;
   assetVersions?: string[];
@@ -577,6 +578,7 @@ export function computeShareReaderETag(input: {
     includeInfographic: input.includeInfographic !== false,
     includeKnowledgeMap: input.includeKnowledgeMap !== false,
     includePracticeExam: input.includePracticeExam !== false,
+    includeDecisionMatrix: input.includeDecisionMatrix !== false,
     allowStudentSync: Boolean(input.allowStudentSync),
     brandKit: bk,
     assets: input.assetVersions || [],

@@ -262,7 +262,7 @@ function sanitizeDeliverableAudience(raw: unknown): string | undefined {
 export function isActionBackgroundJobActive(item: ActionItemRecord): boolean {
   return [
     item.whitePaperStatus, item.googleSlidesStatus, item.googleSheetStatus, item.infographicStatus,
-    item.videoStatus, item.parallaxStoryStatus, item.tutorialStatus, item.studyDeckStatus, item.explainerStatus, item.knowledgeMapStatus, item.practiceExamStatus, item.fullAudioStatus,
+    item.videoStatus, item.parallaxStoryStatus, item.tutorialStatus, item.studyDeckStatus, item.explainerStatus, item.knowledgeMapStatus, item.practiceExamStatus, item.decisionMatrixStatus, item.fullAudioStatus,
   ].some(status => status && status !== "completed" && status !== "failed");
 }
 
@@ -424,6 +424,8 @@ function mergePlanIntoActionItems(
         briefParts.push("Interactive Knowledge Map & Prerequisite Graph");
       } else if (q.requestedArtifact === "practice_exam") {
         briefParts.push("Timed Practice Exam & Auto-Graded Diagnostics");
+      } else if (q.requestedArtifact === "decision_matrix") {
+        briefParts.push("Weighted Decision Matrix & Trade-Off Workbench");
       } else if (q.requestedArtifact === "whitepaper" || q.whitePaper) {
         briefParts.push("Full illustrated White Paper");
       }
@@ -715,6 +717,17 @@ const ARTIFACT_SUMMARY_FIELDS = [
   "practiceExamActiveVariantId",
   "practiceExamError",
   "practiceExamVariants",
+  "decisionMatrixStatus",
+  "decisionMatrixProgress",
+  "decisionMatrixStage",
+  "decisionMatrixTitle",
+  "decisionMatrixThemeId",
+  "decisionMatrixOptionCount",
+  "decisionMatrixWinnerName",
+  "decisionMatrixThumbnailAssetId",
+  "decisionMatrixActiveVariantId",
+  "decisionMatrixError",
+  "decisionMatrixVariants",
   "userSourceCount",
   "fullAudioStatus",
   "fullAudioProgress",
@@ -1597,6 +1610,14 @@ export function hydrateResearchArtifacts(
       const exCount = primary.practiceExamVariants?.length || (primary.practiceExamActiveVariantId ? 1 : 0);
       if (exCount > 0) patch.practiceExamCount = exCount;
       if (primary.practiceExamQuestionCount !== undefined) patch.practiceExamQuestionCount = primary.practiceExamQuestionCount;
+    }
+
+    if (primary && (primary.decisionMatrixStatus || (primary.decisionMatrixVariants && primary.decisionMatrixVariants.length > 0))) {
+      patch.decisionMatrixStatus = primary.decisionMatrixStatus || "completed";
+      if (primary.decisionMatrixProgress !== undefined) patch.decisionMatrixProgress = primary.decisionMatrixProgress;
+      const dmCount = primary.decisionMatrixVariants?.length || (primary.decisionMatrixActiveVariantId ? 1 : 0);
+      if (dmCount > 0) patch.decisionMatrixCount = dmCount;
+      if (primary.decisionMatrixOptionCount !== undefined) patch.decisionMatrixOptionCount = primary.decisionMatrixOptionCount;
     }
 
     const primaryUserSourceCount = primary?.userSources?.length ?? primary?.userSourceCount ?? 0;

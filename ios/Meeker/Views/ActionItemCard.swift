@@ -566,6 +566,7 @@ struct ActionItemCard: View {
         case .interactiveExplainer: return "slider.horizontal.below.square.and.square.filled"
         case .knowledgeMap: return "point.3.connected.trianglepath.dotted"
         case .practiceExam: return "timer.square"
+        case .decisionMatrix: return "scale.3d"
         case .whitepaper: return "book.pages.fill"
         default: return "sparkles"
         }
@@ -583,6 +584,7 @@ struct ActionItemCard: View {
         case .interactiveExplainer: return InteractiveExplainerPalette.accent
         case .knowledgeMap: return KnowledgeMapPalette.accent
         case .practiceExam: return PracticeExamPalette.accent
+        case .decisionMatrix: return DecisionMatrixPalette.accent
         default: return accentColor
         }
     }
@@ -605,6 +607,8 @@ struct ActionItemCard: View {
         case .knowledgeMap:
             return .white
         case .practiceExam:
+            return .white
+        case .decisionMatrix:
             return .white
         default:
             return MeekerTheme.onAccent
@@ -916,6 +920,8 @@ private struct ResearchLiveProgressBannerView: View {
             return KnowledgeMapPalette.accent
         case .practiceExam:
             return PracticeExamPalette.accent
+        case .decisionMatrix:
+            return DecisionMatrixPalette.accent
         case .audio:
             return MeekerTheme.sage
         }
@@ -1023,6 +1029,7 @@ private struct DeliverableQuickLaunchPill: View {
         case .interactiveExplainer: return InteractiveExplainerPalette.accent
         case .knowledgeMap: return KnowledgeMapPalette.accent
         case .practiceExam: return PracticeExamPalette.accent
+        case .decisionMatrix: return DecisionMatrixPalette.accent
         case .video: return Color(red: 0.78, green: 0.22, blue: 0.44)
         case .parallaxStory: return Color(red: 0.44, green: 0.30, blue: 0.86)
         case .audio: return MeekerTheme.sage

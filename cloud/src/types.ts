@@ -17,11 +17,13 @@ export type RequestedArtifactKind =
   | "study_deck"
   | "interactive_explainer"
   | "knowledge_map"
-  | "practice_exam";
+  | "practice_exam"
+  | "decision_matrix";
 export type KnowledgeMapMode = "concept_prerequisite" | "causal_argument";
 export type PracticeExamMode = "quiz" | "midterm" | "final" | "clinical_practical";
 export type PracticeExamQuestionKind = "mcq" | "numeric_symbolic" | "short_answer" | "free_response_ink" | "clinical_vignette";
 export type PracticeExamErrorCategory = "conceptual" | "calculation" | "sig_fig" | "misread";
+export type DecisionCriterionDirection = "higher_better" | "lower_better" | "pass_fail";
 export type ExplainerDomainKind =
   | "auto"
   | "climate"
@@ -89,6 +91,7 @@ export interface ReportShareLink {
   includeInfographic?: boolean;
   includeKnowledgeMap?: boolean;
   includePracticeExam?: boolean;
+  includeDecisionMatrix?: boolean;
   allowStudentSync?: boolean;
   shareUrl?: string;
 }
@@ -391,6 +394,32 @@ export interface PracticeExamVariant {
   htmlAssetId: string;
   thumbnailAssetId?: string;
   attemptsAssetId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type WhitePaperDecisionMatrixStatus =
+  | "queued"
+  | "analyzing"
+  | "rendering"
+  | "completed"
+  | "failed";
+
+export interface DecisionMatrixVariant {
+  id: string;
+  title: string;
+  subtitle?: string;
+  decisionQuestion: string;
+  style: ReportStyle;
+  visualThemeId: string;
+  visualThemeName: string;
+  optionCount: number;
+  criterionCount: number;
+  winnerName?: string;
+  specAssetId: string;
+  memoAssetId: string;
+  htmlAssetId: string;
+  thumbnailAssetId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -914,6 +943,17 @@ export interface WhitePaperReport {
   practiceExamActiveVariantId?: string;
   practiceExamError?: string;
   practiceExamVariants?: PracticeExamVariant[];
+  decisionMatrixStatus?: WhitePaperDecisionMatrixStatus;
+  decisionMatrixProgress?: number;
+  decisionMatrixStage?: string;
+  decisionMatrixTitle?: string;
+  decisionMatrixThemeId?: string;
+  decisionMatrixOptionCount?: number;
+  decisionMatrixWinnerName?: string;
+  decisionMatrixThumbnailAssetId?: string;
+  decisionMatrixActiveVariantId?: string;
+  decisionMatrixError?: string;
+  decisionMatrixVariants?: DecisionMatrixVariant[];
   shareToken?: string;
   shareUrl?: string;
   shareExpiresAt?: string;
@@ -1125,6 +1165,10 @@ export interface ActionItemRecord {
   practiceExamProgress?: number;
   practiceExamCount?: number;
   practiceExamQuestionCount?: number;
+  decisionMatrixStatus?: WhitePaperDecisionMatrixStatus;
+  decisionMatrixProgress?: number;
+  decisionMatrixCount?: number;
+  decisionMatrixOptionCount?: number;
   userSourceCount?: number;
   requestedArtifact?: RequestedArtifactKind;
   requestedSlideCount?: number;

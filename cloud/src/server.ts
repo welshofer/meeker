@@ -244,6 +244,14 @@ import {
   startPracticeExamJob,
   submitPracticeExamAttempt,
 } from "./services/practice-exam-studio";
+import {
+  commitDecisionMatrixActions,
+  getDecisionMatrixVariant,
+  isDecisionMatrixJobInFlight,
+  loadDecisionMatrixPayload,
+  renderStoredDecisionMatrixHtml,
+  startDecisionMatrixJob,
+} from "./services/decision-matrix-studio";
 import { importCourseSyllabus } from "./services/syllabus-importer";
 import { listVisualThemeSummaries, normalizeVisualThemeId } from "./services/visual-themes";
 import {
@@ -654,6 +662,7 @@ app.get("/r/:token", shareReaderRateLimit, asyncHandler(async (req, res) => {
       includeInfographic: shareLink.includeInfographic,
       includeKnowledgeMap: shareLink.includeKnowledgeMap,
       includePracticeExam: shareLink.includePracticeExam,
+      includeDecisionMatrix: shareLink.includeDecisionMatrix,
       allowStudentSync: shareLink.allowStudentSync,
       brandKit: prefs?.brandKit,
       assetVersions: report.assets.map(a => `${a.id}:${a.createdAt || ""}`),
@@ -1186,6 +1195,55 @@ app.get("/r/:token/exam", shareReaderRateLimit, asyncHandler(async (req, res) =>
   } catch (err: any) {
     console.warn("[share-reader] Practice exam render failed:", err?.message || err);
     res.status(500).send("Could not render shared practice exam.");
+  }
+}));
+
+app.get("/r/:token/decision", shareReaderRateLimit, asyncHandler(async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).send("Shared decision matrix not found or link expired.");
+    return;
+  }
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || shareLink.includeDecisionMatrix === false) {
+      res.status(404).send("This shared decision matrix link has expired or been revoked.");
+      return;
+    }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    if (!report || report.status !== "completed") {
+      res.status(404).send("Shared decision matrix is no longer available.");
+      return;
+    }
+    const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+      ? req.query.variantId.trim()
+      : undefined;
+    const nonce = crypto.randomBytes(16).toString("base64");
+    const rendered = await renderStoredDecisionMatrixHtml({
+      store,
+      userId: shareLink.userId,
+      report,
+      variantId,
+      kind: "interactive",
+      cspNonce: nonce,
+    });
+    if (!rendered) {
+      res.status(404).send("Decision matrix is not available for this report.");
+      return;
+    }
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader(
+      "Content-Security-Policy",
+      `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+    );
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    res.status(200).send(rendered.html);
+  } catch (err: any) {
+    console.warn("[share-reader] Decision matrix render failed:", err?.message || err);
+    res.status(500).send("Could not render shared decision matrix.");
   }
 }));
 
@@ -2238,6 +2296,7 @@ const CreateShareLinkSchema = z.object({
   includeInfographic: z.boolean().optional(),
   includeKnowledgeMap: z.boolean().optional(),
   includePracticeExam: z.boolean().optional(),
+  includeDecisionMatrix: z.boolean().optional(),
   allowStudentSync: z.boolean().optional(),
   regenerate: z.boolean().optional(),
 });
@@ -2265,6 +2324,7 @@ api.post("/research/reports/:reportId/share", aiRateLimit, asyncHandler(async (r
       includeInfographic: data.includeInfographic,
       includeKnowledgeMap: data.includeKnowledgeMap,
       includePracticeExam: data.includePracticeExam,
+      includeDecisionMatrix: data.includeDecisionMatrix,
       allowStudentSync: data.allowStudentSync,
       regenerate: data.regenerate,
     });
@@ -4954,6 +5014,116 @@ api.get("/research/reports/:reportId/practice-exam/thumbnail", asyncHandler(asyn
   });
 }));
 
+// ---- Weighted Decision Matrix & Trade-Off Workbench Studio ----------------
+
+const DecisionMatrixJobSchema = z.object({
+  visualThemeId: z.string().max(64).optional(),
+  visualTheme: z.string().max(64).optional(),
+  style: z.string().max(40).optional(),
+  instructions: z.string().max(1_500).optional(),
+  force: z.boolean().optional(),
+  forceRegenerate: z.boolean().optional(),
+});
+
+const DecisionMatrixCommitSchema = z.object({
+  selectedActions: z.array(z.string().min(1).max(200)).max(12).optional(),
+});
+
+api.post("/research/reports/:reportId/decision-matrix", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(DecisionMatrixJobSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const existing = await store.getWhitePaperReport(userId, reportId);
+    if (!existing) { res.status(404).json({ error: "Research report not found" }); return; }
+    const force = Boolean(data.force ?? data.forceRegenerate);
+    if (isDecisionMatrixJobInFlight(userId, reportId) && !force) {
+      res.status(202).json({ ok: true, report: existing, status: existing.decisionMatrixStatus || "queued" });
+      return;
+    }
+    const queuedReport = await startDecisionMatrixJob({
+      store,
+      userId,
+      reportId,
+      style: data.style ? normalizeReportStyle(data.style) : undefined,
+      visualTheme: data.visualThemeId || data.visualTheme,
+      instructions: data.instructions,
+    });
+    res.status(202).json({ ok: true, report: queuedReport, status: "queued" });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not start Decision Matrix");
+    res.status(/not found/i.test(msg) ? 404 : 500).json({ error: msg });
+  }
+}));
+
+api.get("/research/reports/:reportId/decision-matrix/spec", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const payload = await loadDecisionMatrixPayload({ store, userId, reportId, variantId });
+  if (!payload) { res.status(404).json({ error: "Decision matrix not found for this report" }); return; }
+  res.setHeader("Cache-Control", "private, no-store");
+  res.status(200).json(payload);
+}));
+
+api.get("/research/reports/:reportId/decision-matrix/memo", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) { res.status(404).json({ error: "Research report not found" }); return; }
+  const rendered = await renderStoredDecisionMatrixHtml({ store, userId, report, variantId, kind: "memo" });
+  if (!rendered) { res.status(404).json({ error: "Decision memo not available" }); return; }
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", "private, no-store");
+  res.status(200).send(rendered.html);
+}));
+
+api.post("/research/reports/:reportId/decision-matrix/:variantId/commit-actions", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(DecisionMatrixCommitSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = safeSeg(req.params.variantId, "dm");
+  try {
+    const out = await commitDecisionMatrixActions({
+      store,
+      userId,
+      reportId,
+      variantId,
+      selectedActions: data.selectedActions,
+    });
+    res.status(201).json(out);
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not commit decision actions");
+    res.status(/not found/i.test(msg) ? 404 : 500).json({ error: msg });
+  }
+}));
+
+api.get("/research/reports/:reportId/decision-matrix/thumbnail", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) { res.status(404).json({ error: "Research report not found" }); return; }
+  const variant = getDecisionMatrixVariant(report, variantId);
+  if (!variant?.thumbnailAssetId) { res.status(404).json({ error: "Decision matrix thumbnail not available" }); return; }
+  const descriptor = await store.openWhitePaperAssetStream(userId, reportId, variant.thumbnailAssetId);
+  if (!descriptor || !descriptor.byteSize) { res.status(404).json({ error: "Decision matrix thumbnail not ready" }); return; }
+  await streamAssetDescriptor(req, res, descriptor, {
+    defaultMimeType: "image/svg+xml",
+    cacheControl: "private, max-age=604800, immutable",
+    disposition: "inline",
+  });
+}));
+
 api.get("/study-decks/due-summary", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   try {
@@ -5068,7 +5238,7 @@ const IngestSourceSchema = z.object({
   text: z.string().max(120_000).optional(),
   title: z.string().max(300).optional(),
   instructions: z.string().max(1_500).optional(),
-  autoLaunchArtifact: z.enum(["research", "whitepaper", "slides", "sheet", "infographic", "video", "parallax_story", "tutorial", "study_deck", "interactive_explainer", "knowledge_map", "practice_exam", "audio"]).optional(),
+  autoLaunchArtifact: z.enum(["research", "whitepaper", "slides", "sheet", "infographic", "video", "parallax_story", "tutorial", "study_deck", "interactive_explainer", "knowledge_map", "practice_exam", "decision_matrix", "audio"]).optional(),
   visualThemeId: z.string().max(64).optional(),
   tutorialLearnerName: z.string().max(64).optional(),
   tutorialSubject: z.enum(["auto", "math", "chemistry", "stem", "coding", "emergency_care", "film_media", "humanities"]).optional(),

@@ -36,6 +36,7 @@ private enum PostImportStudioAction: String, CaseIterable, Identifiable {
     case interactiveExplainer = "interactive_explainer"
     case knowledgeMap = "knowledge_map"
     case practiceExam = "practice_exam"
+    case decisionMatrix = "decision_matrix"
     case video
     case parallaxStory = "parallax_story"
     case infographic
@@ -53,6 +54,7 @@ private enum PostImportStudioAction: String, CaseIterable, Identifiable {
         case .interactiveExplainer: return "Interactive explainer"
         case .knowledgeMap: return "Knowledge map"
         case .practiceExam: return "Practice exam"
+        case .decisionMatrix: return "Decision matrix"
         case .video: return "Video"
         case .parallaxStory: return "Interactive story"
         case .infographic: return "Infographic"
@@ -70,6 +72,7 @@ private enum PostImportStudioAction: String, CaseIterable, Identifiable {
         case .interactiveExplainer: return "slider.horizontal.below.square.and.square.filled"
         case .knowledgeMap: return "point.3.connected.trianglepath.dotted"
         case .practiceExam: return "timer.square"
+        case .decisionMatrix: return "scale.3d"
         case .video: return "film.stack.fill"
         case .parallaxStory: return "square.3.layers.3d.top.filled"
         case .infographic: return "rectangle.3.group.fill"
@@ -963,6 +966,13 @@ struct ImportSourceSheet: View {
                         for: report.id,
                         mode: .midterm,
                         subject: .auto,
+                        instructions: nil,
+                        force: false
+                    )
+                case .decisionMatrix:
+                    _ = await model.generateDecisionMatrix(
+                        for: report.id,
+                        visualThemeId: nil,
                         instructions: nil,
                         force: false
                     )
