@@ -538,6 +538,9 @@ export function computeShareReaderETag(input: {
   includeAudio?: boolean;
   includeVideo?: boolean;
   includeParallaxStory?: boolean;
+  includeTutorial?: boolean;
+  includeStudyDeck?: boolean;
+  allowStudentSync?: boolean;
   brandKit?: BrandKit | null;
   assetVersions?: string[];
   templateVersion?: string;
@@ -564,6 +567,9 @@ export function computeShareReaderETag(input: {
     includeAudio: Boolean(input.includeAudio),
     includeVideo: input.includeVideo !== false,
     includeParallaxStory: input.includeParallaxStory !== false,
+    includeTutorial: input.includeTutorial !== false,
+    includeStudyDeck: input.includeStudyDeck !== false,
+    allowStudentSync: Boolean(input.allowStudentSync),
     brandKit: bk,
     assets: input.assetVersions || [],
   });
@@ -1474,6 +1480,49 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       includeVideo: true,
       includeParallaxStory: true,
       brandKit: { enabled: true, brandName: "Acme", primaryHex: "#990000", secondaryHex: "#445566" },
+    }),
+  );
+  // FUNC-2: ETag must also invalidate when includeTutorial, includeStudyDeck, or allowStudentSync flips
+  assert.notEqual(
+    etagBase,
+    computeShareReaderETag({
+      reportId: "wp_1",
+      reportUpdatedAt: "2026-12-18T10:00:00.000Z",
+      token: "a".repeat(64),
+      includeSlidesLink: true,
+      includeAudio: true,
+      includeVideo: true,
+      includeParallaxStory: true,
+      includeTutorial: false,
+      brandKit: { enabled: true, brandName: "Acme", primaryHex: "#112233", secondaryHex: "#445566" },
+    }),
+  );
+  assert.notEqual(
+    etagBase,
+    computeShareReaderETag({
+      reportId: "wp_1",
+      reportUpdatedAt: "2026-12-18T10:00:00.000Z",
+      token: "a".repeat(64),
+      includeSlidesLink: true,
+      includeAudio: true,
+      includeVideo: true,
+      includeParallaxStory: true,
+      includeStudyDeck: false,
+      brandKit: { enabled: true, brandName: "Acme", primaryHex: "#112233", secondaryHex: "#445566" },
+    }),
+  );
+  assert.notEqual(
+    etagBase,
+    computeShareReaderETag({
+      reportId: "wp_1",
+      reportUpdatedAt: "2026-12-18T10:00:00.000Z",
+      token: "a".repeat(64),
+      includeSlidesLink: true,
+      includeAudio: true,
+      includeVideo: true,
+      includeParallaxStory: true,
+      allowStudentSync: true,
+      brandKit: { enabled: true, brandName: "Acme", primaryHex: "#112233", secondaryHex: "#445566" },
     }),
   );
 

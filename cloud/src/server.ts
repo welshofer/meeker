@@ -605,6 +605,9 @@ app.get("/r/:token", shareReaderRateLimit, asyncHandler(async (req, res) => {
       includeAudio: shareLink.includeAudio,
       includeVideo: shareLink.includeVideo,
       includeParallaxStory: shareLink.includeParallaxStory,
+      includeTutorial: shareLink.includeTutorial,
+      includeStudyDeck: shareLink.includeStudyDeck,
+      allowStudentSync: shareLink.allowStudentSync,
       brandKit: prefs?.brandKit,
       assetVersions: report.assets.map(a => `${a.id}:${a.createdAt || ""}`),
     });
@@ -1210,7 +1213,7 @@ app.get("/r/:token/story/layer/:assetId", shareReaderRateLimit, asyncHandler(asy
     const isJpeg = assetId.endsWith("-scene");
     await streamAssetDescriptor(req, res, descriptor, {
       defaultMimeType: isJpeg ? "image/jpeg" : "image/png",
-      cacheControl: "public, max-age=3600",
+      cacheControl: "private, no-store",
       disposition: "inline",
       extraHeaders: {
         "X-Content-Type-Options": "nosniff",
