@@ -940,6 +940,10 @@ struct MultiVariantInfographicLightbox: View {
     @State private var statusError: String?
     @State private var pendingDeleteVariant: InfographicVariant?
     @State private var isDeleting = false
+    @State private var isExportingVectorPDF = false
+    @State private var isSavingCarousel = false
+    @State private var carouselCardIndex = 0
+    @State private var editingPlanVariant: InfographicVariant?
     @State private var savedToPhotosResetTask: Task<Void, Never>?
 
     init(
@@ -989,19 +993,39 @@ struct MultiVariantInfographicLightbox: View {
                 if !variants.isEmpty {
                     TabView(selection: $selectedVariantId) {
                         ForEach(variants) { variant in
-                            LightboxVariantZoomPage(
-                                reportId: reportId,
-                                variant: variant,
-                                isActive: variant.id == selectedVariantId,
-                                resetToken: zoomResetToken,
-                                accent: accent,
-                                activeZoomScale: $currentZoomScale
-                            )
-                            .tag(variant.id)
+                            if variant.isCarousel, let cardIds = variant.carouselAssetIds, !cardIds.isEmpty {
+                                LightboxCarouselPageView(
+                                    reportId: reportId,
+                                    cardAssetIds: cardIds,
+                                    accent: accent,
+                                    currentCardIndex: $carouselCardIndex
+                                )
+                                .tag(variant.id)
+                            } else {
+                                LightboxVariantZoomPage(
+                                    reportId: reportId,
+                                    variant: variant,
+                                    isActive: variant.id == selectedVariantId,
+                                    resetToken: zoomResetToken,
+                                    accent: accent,
+                                    activeZoomScale: $currentZoomScale
+                                )
+                                .tag(variant.id)
+                            }
                         }
                     }
                     .tabViewStyle(.page(indexDisplayMode: variants.count > 1 ? .automatic : .never))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .sheet(item: $editingPlanVariant) { targetVariant in
+                        InfographicInlineCopyEditorSheet(
+                            reportId: reportId,
+                            variant: targetVariant,
+                            onSaved: {
+                                zoomResetToken = UUID()
+                            }
+                        )
+                        .environment(appModel)
+                    }
                 } else {
                     ContentUnavailableView(
                         "No Variants",
@@ -1246,7 +1270,68 @@ struct MultiVariantInfographicLightbox: View {
                 }
             }
 
-            HStack(spacing: 8) {
+                if variant.isHybridVector {
+                    HStack(spacing: 8) {
+                        Button {
+                            MeekerHaptics.lightTap()
+                            exportVectorPDF(variant)
+                        } label: {
+                            HStack(spacing: 5) {
+                                if isExportingVectorPDF {
+                                    ProgressView().controlSize(.mini).tint(.white)
+                                } else {
+                                    Image(systemName: "doc.richtext")
+                                }
+                                Text("Vector PDF")
+                            }
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isExportingVectorPDF)
+
+                        Button {
+                            MeekerHaptics.lightTap()
+                            editingPlanVariant = variant
+                        } label: {
+                            Label("Edit Copy", systemImage: "pencil.line")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 9)
+                                .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+
+                        if variant.isCarousel, let cards = variant.carouselAssetIds, !cards.isEmpty {
+                            Button {
+                                MeekerHaptics.lightTap()
+                                saveAllCarouselCards(variant, cardAssetIds: cards)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if isSavingCarousel {
+                                        ProgressView().controlSize(.mini).tint(.white)
+                                    } else {
+                                        Image(systemName: "square.stack.3d.down.right")
+                                    }
+                                    Text("Save \(cards.count)")
+                                }
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(accent.opacity(0.26), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isSavingCarousel)
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
                 Button {
                     MeekerHaptics.lightTap()
                     onRenderAnotherStyle()
@@ -1374,6 +1459,224 @@ struct MultiVariantInfographicLightbox: View {
         Task {
             defer { isDeleting = false }
             await onDeleteVariant(variant)
+        }
+    }
+
+    private func exportVectorPDF(_ variant: InfographicVariant) {
+        guard let appModel, !isExportingVectorPDF else { return }
+        statusError = nil
+        isExportingVectorPDF = true
+        Task {
+            defer { isExportingVectorPDF = false }
+            do {
+                let svg = try await appModel.fetchInfographicSVG(reportId: reportId, variantId: variant.id)
+                let html = """
+                <!DOCTYPE html><html><head><meta charset="utf-8"><style>@page{margin:0.2in;}body{margin:0;background:#fff;}svg{display:block;width:100%;height:auto;}</style></head><body>\(svg)</body></html>
+                """
+                let pdfURL = try await ResearchPDFExporter.exportRawHTMLToPDF(
+                    html: html,
+                    documentTitle: variant.title,
+                    headerLabel: "Meeker Vector Infographic"
+                )
+                MeekerHaptics.actionApproved()
+                shareFileURL = pdfURL
+            } catch {
+                MeekerHaptics.warning()
+                statusError = "Could not export Vector PDF: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func saveAllCarouselCards(_ variant: InfographicVariant, cardAssetIds: [String]) {
+        guard let appModel, !isSavingCarousel else { return }
+        statusError = nil
+        isSavingCarousel = true
+        Task {
+            defer { isSavingCarousel = false }
+            do {
+                var savedCount = 0
+                for cid in cardAssetIds {
+                    let data = try await appModel.loadInfographicImageData(
+                        reportId: reportId,
+                        assetId: cid,
+                        forceRefresh: false
+                    )
+                    if UIImage(data: data) != nil {
+                        try await InfographicPhotoSaver.saveToPhotos(data: data)
+                        savedCount += 1
+                    }
+                }
+                MeekerHaptics.actionApproved()
+                savedToPhotosVariantId = variant.id
+                appModel.showToast("Saved \(savedCount) carousel cards to Photos!")
+            } catch {
+                MeekerHaptics.warning()
+                statusError = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct LightboxCarouselPageView: View {
+    let reportId: String
+    let cardAssetIds: [String]
+    let accent: Color
+    @Binding var currentCardIndex: Int
+
+    @Environment(MeekerAppModel.self) private var appModel: MeekerAppModel?
+    @State private var cardImages: [String: UIImage] = [:]
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack {
+                Text("Carousel Card \(min(currentCardIndex + 1, max(1, cardAssetIds.count))) of \(cardAssetIds.count)")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white.opacity(0.85))
+                Spacer()
+                Text("Swipe cards ↔")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+            .padding(.horizontal, 18)
+
+            TabView(selection: $currentCardIndex) {
+                ForEach(Array(cardAssetIds.enumerated()), id: \.element) { idx, assetId in
+                    Group {
+                        if let img = cardImages[assetId] {
+                            Image(uiImage: img)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .padding(.horizontal, 16)
+                        } else {
+                            ProgressView().tint(accent)
+                        }
+                    }
+                    .tag(idx)
+                    .task(id: assetId) {
+                        guard cardImages[assetId] == nil, let appModel else { return }
+                        if let data = try? await appModel.loadInfographicImageData(reportId: reportId, assetId: assetId, forceRefresh: false),
+                           let uiImg = UIImage(data: data) {
+                            cardImages[assetId] = uiImg
+                        }
+                    }
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .always))
+        }
+    }
+}
+
+private struct InfographicInlineCopyEditorSheet: View {
+    @Environment(MeekerAppModel.self) private var appModel: MeekerAppModel?
+    @Environment(\.dismiss) private var dismiss
+
+    let reportId: String
+    let variant: InfographicVariant
+    let onSaved: () -> Void
+
+    @State private var titleText: String = ""
+    @State private var subtitleText: String = ""
+    @State private var footerText: String = ""
+    @State private var sections: [InfographicSectionPlan] = []
+    @State private var isLoading = true
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if isLoading {
+                    ProgressView("Loading vector copy…")
+                } else {
+                    Form {
+                        Section("Headline") {
+                            TextField("Title", text: $titleText)
+                            TextField("Subtitle", text: $subtitleText, axis: .vertical)
+                                .lineLimit(2...4)
+                            TextField("Sources footer", text: $footerText)
+                        }
+                        ForEach(sections.indices, id: \.self) { idx in
+                            Section("Section \(idx + 1)") {
+                                TextField("Heading", text: $sections[idx].heading)
+                                TextField("Key Stat (e.g. 42%)", text: Binding(
+                                    get: { sections[idx].stat ?? "" },
+                                    set: { sections[idx].stat = $0.isEmpty ? nil : $0 }
+                                ))
+                                TextField("Stat Label", text: Binding(
+                                    get: { sections[idx].statLabel ?? "" },
+                                    set: { sections[idx].statLabel = $0.isEmpty ? nil : $0 }
+                                ))
+                                ForEach(sections[idx].bullets.indices, id: \.self) { bIdx in
+                                    TextField("Bullet \(bIdx + 1)", text: $sections[idx].bullets[bIdx], axis: .vertical)
+                                        .lineLimit(1...3)
+                                }
+                            }
+                        }
+                        if let errorMessage {
+                            Section {
+                                Text(errorMessage).foregroundStyle(.red).font(.caption)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Edit Infographic Copy")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isSaving ? "Updating…" : "Apply") {
+                        savePatch()
+                    }
+                    .disabled(isLoading || isSaving || titleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .fontWeight(.semibold)
+                }
+            }
+            .task {
+                await loadPlan()
+            }
+        }
+    }
+
+    private func loadPlan() async {
+        guard let appModel else { isLoading = false; return }
+        do {
+            let plan = try await appModel.fetchInfographicPlan(reportId: reportId, variantId: variant.id)
+            titleText = plan.title
+            subtitleText = plan.subtitle
+            footerText = plan.footerSourceLine ?? ""
+            sections = plan.sections
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        isLoading = false
+    }
+
+    private func savePatch() {
+        guard let appModel, !isSaving else { return }
+        isSaving = true
+        errorMessage = nil
+        Task {
+            defer { isSaving = false }
+            do {
+                _ = try await appModel.patchInfographicVariantText(
+                    reportId: reportId,
+                    variantId: variant.id,
+                    assetId: variant.assetId,
+                    carouselAssetIds: variant.carouselAssetIds,
+                    title: titleText,
+                    subtitle: subtitleText,
+                    footerSourceLine: footerText,
+                    sections: sections
+                )
+                onSaved()
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 }

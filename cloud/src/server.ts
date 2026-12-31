@@ -148,9 +148,13 @@ import {
 import { refineGoogleSheetJob, startGoogleSheetJob } from "./services/sheets-studio";
 import {
   INFOGRAPHIC_ASSET_ID,
+  INFOGRAPHIC_PLAN_ASSET_ID,
   deleteInfographicVariant,
   normalizeInfographicOrientation,
+  patchInfographicVariantText,
   refineWhitePaperInfographic,
+  renderPublicInfographicHtml,
+  resolveInfographicVariant,
   startStandaloneInfographic,
   startWhitePaperInfographic,
 } from "./services/infographic-studio";
@@ -627,6 +631,7 @@ app.get("/r/:token", shareReaderRateLimit, asyncHandler(async (req, res) => {
       includeTutorial: shareLink.includeTutorial,
       includeStudyDeck: shareLink.includeStudyDeck,
       includeExplainer: shareLink.includeExplainer,
+      includeInfographic: shareLink.includeInfographic,
       allowStudentSync: shareLink.allowStudentSync,
       brandKit: prefs?.brandKit,
       assetVersions: report.assets.map(a => `${a.id}:${a.createdAt || ""}`),
@@ -1110,6 +1115,90 @@ app.get("/r/:token/slides", shareReaderRateLimit, asyncHandler(async (req, res) 
   } catch (err: any) {
     console.warn("[share-reader] Native slides render failed:", err?.message || err);
     res.status(500).send("Could not render shared slide deck.");
+  }
+}));
+
+app.get("/r/:token/infographic", shareReaderRateLimit, asyncHandler(async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).send("Shared infographic not found or link expired.");
+    return;
+  }
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || shareLink.includeInfographic === false) {
+      res.status(404).send("This shared infographic link has expired or been revoked.");
+      return;
+    }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    if (!report || report.infographicStatus !== "completed") {
+      res.status(404).send("Shared infographic is no longer available.");
+      return;
+    }
+    const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+      ? req.query.variantId.trim()
+      : undefined;
+    const variant = resolveInfographicVariant(report, variantId);
+    if (!variant) {
+      res.status(404).send("Infographic not found.");
+      return;
+    }
+    let primarySvg: string | undefined;
+    let primaryImageDataUri: string | undefined;
+    let carouselSvgs: string[] | undefined;
+
+    if (variant.format === "carousel" && variant.carouselAssetIds && variant.carouselAssetIds.length > 0) {
+      const blobs = await Promise.all(
+        variant.carouselAssetIds.map(cid => store.getWhitePaperAssetBlob(shareLink.userId, shareLink.reportId, cid).catch(() => null)),
+      );
+      const renderedCards: string[] = [];
+      for (const b of blobs) {
+        if (!b || !b.data.byteLength) continue;
+        if (b.mimeType.includes("svg")) {
+          renderedCards.push(b.data.toString("utf8"));
+        } else {
+          const safeMime = /^image\/(png|jpeg|jpg|webp)$/i.test(b.mimeType) ? b.mimeType : "image/png";
+          renderedCards.push(`<img src="data:${safeMime};base64,${b.data.toString("base64")}" alt="Carousel card" style="width:100%;height:auto;border-radius:10px;display:block;" />`);
+        }
+      }
+      if (renderedCards.length > 0) carouselSvgs = renderedCards;
+    }
+    if (!carouselSvgs && variant.svgAssetId) {
+      const svgBlob = await store.getWhitePaperAssetBlob(shareLink.userId, shareLink.reportId, variant.svgAssetId).catch(() => null);
+      if (svgBlob && svgBlob.data.byteLength > 0) {
+        primarySvg = svgBlob.data.toString("utf8");
+      }
+    }
+    if (!carouselSvgs && !primarySvg) {
+      const imgBlob = await store.getWhitePaperAssetBlob(shareLink.userId, shareLink.reportId, variant.assetId).catch(() => null);
+      if (imgBlob && imgBlob.data.byteLength > 0) {
+        if (imgBlob.mimeType.includes("svg")) {
+          primarySvg = imgBlob.data.toString("utf8");
+        } else {
+          const safeMime = /^image\/(png|jpeg|jpg|webp)$/i.test(imgBlob.mimeType) ? imgBlob.mimeType : "image/png";
+          primaryImageDataUri = `data:${safeMime};base64,${imgBlob.data.toString("base64")}`;
+        }
+      }
+    }
+    const html = renderPublicInfographicHtml({
+      title: variant.title || report.title,
+      subtitle: variant.caption,
+      primarySvg,
+      primaryImageDataUri,
+      carouselSvgs,
+      format: variant.format || (variant.orientation === "landscape" ? "landscape" : "portrait"),
+      themeName: variant.visualThemeName,
+    });
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    res.status(200).send(html);
+  } catch (err: any) {
+    console.warn("[share-reader] Infographic render failed:", err?.message || err);
+    res.status(500).send("Could not render shared infographic.");
   }
 }));
 
@@ -2027,6 +2116,7 @@ const CreateShareLinkSchema = z.object({
   includeTutorial: z.boolean().optional(),
   includeStudyDeck: z.boolean().optional(),
   includeExplainer: z.boolean().optional(),
+  includeInfographic: z.boolean().optional(),
   allowStudentSync: z.boolean().optional(),
   regenerate: z.boolean().optional(),
 });
@@ -2051,6 +2141,7 @@ api.post("/research/reports/:reportId/share", aiRateLimit, asyncHandler(async (r
       includeTutorial: data.includeTutorial,
       includeStudyDeck: data.includeStudyDeck,
       includeExplainer: data.includeExplainer,
+      includeInfographic: data.includeInfographic,
       allowStudentSync: data.allowStudentSync,
       regenerate: data.regenerate,
     });
@@ -2643,6 +2734,8 @@ api.post("/research/reports/:reportId/google-slides/critique", aiRateLimit, asyn
 const InfographicJobSchema = z.object({
   orientation: z.enum(["portrait", "landscape"]).optional(),
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
+  format: z.enum(["portrait", "landscape", "carousel", "print_sheet"]).optional(),
+  renderMode: z.enum(["hybrid_vector", "illustrated"]).optional(),
   visualTheme: z.string().max(64).optional(),
   createNewVariant: z.boolean().optional(),
   instructions: z.string().max(1500).optional(),
@@ -2654,6 +2747,8 @@ const InfographicJobSchema = z.object({
 const StandaloneInfographicSchema = z.object({
   query: z.string().min(2).max(MAX_QUERY_CHARS),
   orientation: z.enum(["portrait", "landscape"]).optional(),
+  format: z.enum(["portrait", "landscape", "carousel", "print_sheet"]).optional(),
+  renderMode: z.enum(["hybrid_vector", "illustrated"]).optional(),
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   visualTheme: z.string().max(64).optional(),
   actionItemId: z.string().max(120).optional(),
@@ -2664,11 +2759,25 @@ const StandaloneInfographicSchema = z.object({
 const RefineInfographicSchema = z.object({
   instructions: z.string().min(3).max(1500),
   orientation: z.enum(["portrait", "landscape"]).optional(),
+  format: z.enum(["portrait", "landscape", "carousel", "print_sheet"]).optional(),
+  renderMode: z.enum(["hybrid_vector", "illustrated"]).optional(),
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   visualTheme: z.string().max(64).optional(),
   sourceVariantId: z.string().max(64).optional(),
   createNewVariant: z.boolean().optional(),
   accessToken: z.string().min(10).optional(),
+});
+
+const PatchInfographicTextSchema = z.object({
+  title: z.string().trim().min(1).max(120).optional(),
+  subtitle: z.string().trim().max(220).optional(),
+  footerSourceLine: z.string().trim().max(160).optional(),
+  sections: z.array(z.object({
+    heading: z.string().trim().min(1).max(80),
+    stat: z.string().trim().max(28).optional(),
+    statLabel: z.string().trim().max(56).optional(),
+    bullets: z.array(z.string().trim().max(160)).max(5),
+  })).min(1).max(6).optional(),
 });
 
 api.post("/research/reports/:reportId/infographic", aiRateLimit, asyncHandler(async (req, res) => {
@@ -2685,6 +2794,8 @@ api.post("/research/reports/:reportId/infographic", aiRateLimit, asyncHandler(as
       userId,
       reportId,
       orientation: data.orientation ?? prefs?.defaultInfographicOrientation,
+      format: data.format,
+      renderMode: data.renderMode,
       style: data.style ?? prefs?.reportStyle,
       visualTheme: data.visualTheme ?? prefs?.defaultInfographicThemeId,
       createNewVariant: data.createNewVariant,
@@ -2759,6 +2870,8 @@ api.post("/research/infographic", aiRateLimit, asyncHandler(async (req, res) => 
       userId,
       query: data.query.trim(),
       orientation,
+      format: data.format,
+      renderMode: data.renderMode,
       style: data.style ?? prefs?.reportStyle,
       visualTheme: data.visualTheme ?? prefs?.defaultInfographicThemeId,
       actionItemId,
@@ -2789,6 +2902,8 @@ api.post("/research/reports/:reportId/infographic/refine", aiRateLimit, asyncHan
       reportId,
       instructions: data.instructions,
       orientation: data.orientation,
+      format: data.format,
+      renderMode: data.renderMode,
       style: data.style,
       visualTheme: data.visualTheme,
       sourceVariantId: data.sourceVariantId,
@@ -2838,7 +2953,11 @@ api.get("/research/reports/:reportId/infographic/image", asyncHandler(async (req
     const allowedAssets = new Set<string>([
       INFOGRAPHIC_ASSET_ID,
       ...(report.infographicAssetId ? [report.infographicAssetId] : []),
-      ...((report.infographicVariants || []).map(v => v.assetId)),
+      ...((report.infographicVariants || []).flatMap(v => [
+        v.assetId,
+        ...(v.svgAssetId ? [v.svgAssetId] : []),
+        ...(v.carouselAssetIds || []),
+      ])),
     ]);
     if (!allowedAssets.has(requestedAssetId)) {
       res.status(404).json({ error: "Requested infographic variant asset not found" });
@@ -2855,6 +2974,80 @@ api.get("/research/reports/:reportId/infographic/image", asyncHandler(async (req
     defaultMimeType: "image/png",
     disposition: "inline",
   });
+}));
+
+api.get("/research/reports/:reportId/infographic/svg", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Infographic report not found" });
+    return;
+  }
+  const variantId = typeof req.query.variantId === "string" ? req.query.variantId.trim() : undefined;
+  const variant = resolveInfographicVariant(report, variantId);
+  if (!variant?.svgAssetId) {
+    res.status(404).json({ error: "Vector SVG is not available for this infographic variant." });
+    return;
+  }
+  const blob = await store.getWhitePaperAssetBlob(userId, reportId, variant.svgAssetId);
+  if (!blob || !blob.data.byteLength) {
+    res.status(404).json({ error: "Vector SVG file not found." });
+    return;
+  }
+  res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.status(200).send(blob.data.toString("utf8"));
+}));
+
+api.get("/research/reports/:reportId/infographic/plan", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Infographic report not found" });
+    return;
+  }
+  const variantId = typeof req.query.variantId === "string" ? req.query.variantId.trim() : undefined;
+  const variant = resolveInfographicVariant(report, variantId);
+  const planId = variant?.planAssetId || (variant ? `infographic-plan-${variant.id}` : INFOGRAPHIC_PLAN_ASSET_ID);
+  const blob = (await store.getWhitePaperAssetBlob(userId, reportId, planId).catch(() => null))
+    || (await store.getWhitePaperAssetBlob(userId, reportId, INFOGRAPHIC_PLAN_ASSET_ID).catch(() => null));
+  if (!blob || !blob.data.byteLength) {
+    res.status(404).json({ error: "Infographic plan not found." });
+    return;
+  }
+  res.status(200).json({ ok: true, plan: JSON.parse(blob.data.toString("utf8")) });
+}));
+
+api.patch("/research/reports/:reportId/infographic/variants/:variantId", aiRateLimit, asyncHandler(async (req, res) => {
+  const data = parseOr400(PatchInfographicTextSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = safeSeg(req.params.variantId, "");
+  if (!variantId) {
+    res.status(400).json({ error: "Invalid variantId" });
+    return;
+  }
+  try {
+    const result = await patchInfographicVariantText({
+      store,
+      userId,
+      reportId,
+      variantId,
+      title: data.title,
+      subtitle: data.subtitle,
+      footerSourceLine: data.footerSourceLine,
+      sections: data.sections,
+    });
+    res.status(200).json({ ok: true, report: result.report, plan: result.plan });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not update infographic text");
+    const status = /not found/i.test(msg) ? 404 : 500;
+    res.status(status).json({ error: msg });
+  }
 }));
 
 // ---- Video Studio (Explainer & Cinematic Veo 3.1 Hybrid MP4) ---------------

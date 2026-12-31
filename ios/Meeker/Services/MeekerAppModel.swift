@@ -6425,6 +6425,8 @@ final class MeekerAppModel {
         for item: ActionItem,
         report: WhitePaperReport? = nil,
         orientation: InfographicOrientation? = nil,
+        format: InfographicFormat? = nil,
+        renderMode: InfographicRenderMode? = nil,
         style: ReportStyle? = nil,
         visualTheme: String? = nil,
         createNewVariant: Bool? = nil,
@@ -6548,6 +6550,8 @@ final class MeekerAppModel {
                     try await self.api.startWhitePaperInfographic(
                         reportId: targetReportId,
                         orientation: chosenOrientation,
+                        format: format,
+                        renderMode: renderMode,
                         style: chosenStyle,
                         instructions: effectiveInstructions,
                         force: force,
@@ -6568,6 +6572,8 @@ final class MeekerAppModel {
                     try await self.api.startStandaloneInfographic(
                         query: item.title,
                         orientation: chosenOrientation,
+                        format: format,
+                        renderMode: renderMode,
                         style: chosenStyle,
                         actionItemId: item.id,
                         instructions: effectiveInstructions,
@@ -7065,6 +7071,54 @@ final class MeekerAppModel {
                 }
             }
         }
+    }
+
+    /// Downloads true selectable-text vector SVG markup for a hybrid-vector infographic variant.
+    func fetchInfographicSVG(reportId: String, variantId: String) async throws -> String {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.fetchInfographicSVG(reportId: reportId, variantId: variantId)
+        }
+    }
+
+    /// Fetches structured infographic sections for instant inline copy editing.
+    func fetchInfographicPlan(reportId: String, variantId: String) async throws -> InfographicPlanPayload {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.fetchInfographicPlan(reportId: reportId, variantId: variantId)
+        }
+    }
+
+    /// Patches inline copy on a hybrid-vector infographic/carousel, re-composes vector/PNG immediately, and invalidates cached image bytes.
+    func patchInfographicVariantText(
+        reportId: String,
+        variantId: String,
+        assetId: String,
+        carouselAssetIds: [String]?,
+        title: String,
+        subtitle: String,
+        footerSourceLine: String?,
+        sections: [InfographicSectionPlan]
+    ) async throws -> WhitePaperReport {
+        await ensureFirebaseAuthSession()
+        let result = try await performAuthedCloudCall {
+            try await self.api.patchInfographicVariantText(
+                reportId: reportId,
+                variantId: variantId,
+                title: title,
+                subtitle: subtitle,
+                footerSourceLine: footerSourceLine,
+                sections: sections
+            )
+        }
+        invalidateCachedInfographicImage(reportId: reportId, assetId: assetId)
+        for cid in carouselAssetIds ?? [] {
+            invalidateCachedInfographicImage(reportId: reportId, assetId: cid)
+        }
+        applyFetchedWhitePaper(result.report, itemId: result.report.actionItemId)
+        MeekerHaptics.actionApproved()
+        showToast("Infographic copy updated!")
+        return result.report
     }
 
     /// Loads rendered Infographic PNG/JPEG bytes from memory cache, variant-specific disk cache

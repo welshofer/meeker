@@ -3715,10 +3715,96 @@ public struct WhitePaperAsset: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+public enum InfographicRenderMode: String, Codable, CaseIterable, Identifiable, Sendable, Hashable {
+    case hybridVector = "hybrid_vector"
+    case illustrated = "illustrated"
+
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .hybridVector: "Hybrid Vector"
+        case .illustrated: "4K Illustrated"
+        }
+    }
+    public var tagline: String {
+        switch self {
+        case .hybridVector: "Crisp selectable text & copy edit"
+        case .illustrated: "Full-bleed AI poster artwork"
+        }
+    }
+}
+
+public enum InfographicFormat: String, Codable, CaseIterable, Identifiable, Sendable, Hashable {
+    case portrait = "portrait"
+    case landscape = "landscape"
+    case carousel = "carousel"
+    case printSheet = "print_sheet"
+
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .portrait: "Portrait"
+        case .landscape: "Landscape"
+        case .carousel: "Carousel"
+        case .printSheet: "Print Sheet"
+        }
+    }
+    public var ratioLabel: String {
+        switch self {
+        case .portrait: "3:4 Poster"
+        case .landscape: "16:9 Wide"
+        case .carousel: "4:5 Cards (5-8)"
+        case .printSheet: "US Letter 1-Pager"
+        }
+    }
+    public var iconName: String {
+        switch self {
+        case .portrait: "rectangle.portrait.fill"
+        case .landscape: "rectangle.fill"
+        case .carousel: "square.stack.3d.forward.dottedline"
+        case .printSheet: "doc.plaintext.fill"
+        }
+    }
+}
+
+public struct InfographicSectionPlan: Codable, Hashable, Sendable, Identifiable {
+    public var id: String { "\(heading)::\(stat ?? "")" }
+    public var heading: String
+    public var stat: String?
+    public var statLabel: String?
+    public var bullets: [String]
+
+    public init(heading: String, stat: String? = nil, statLabel: String? = nil, bullets: [String] = []) {
+        self.heading = heading
+        self.stat = stat
+        self.statLabel = statLabel
+        self.bullets = bullets
+    }
+}
+
+public struct InfographicPlanPayload: Codable, Hashable, Sendable {
+    public var title: String
+    public var subtitle: String
+    public var sections: [InfographicSectionPlan]
+    public var footerSourceLine: String?
+
+    public init(title: String, subtitle: String, sections: [InfographicSectionPlan], footerSourceLine: String? = nil) {
+        self.title = title
+        self.subtitle = subtitle
+        self.sections = sections
+        self.footerSourceLine = footerSourceLine
+    }
+}
+
 public struct InfographicVariant: Codable, Hashable, Sendable, Identifiable {
     public var id: String
     public var assetId: String
     public var orientation: InfographicOrientation
+    public var format: InfographicFormat?
+    public var renderMode: InfographicRenderMode?
+    public var svgAssetId: String?
+    public var carouselAssetIds: [String]?
+    public var planAssetId: String?
     public var style: ReportStyle
     public var visualThemeId: String
     public var visualThemeName: String
@@ -3732,6 +3818,11 @@ public struct InfographicVariant: Codable, Hashable, Sendable, Identifiable {
         id: String,
         assetId: String,
         orientation: InfographicOrientation = .portrait,
+        format: InfographicFormat? = nil,
+        renderMode: InfographicRenderMode? = nil,
+        svgAssetId: String? = nil,
+        carouselAssetIds: [String]? = nil,
+        planAssetId: String? = nil,
         style: ReportStyle = .editorial,
         visualThemeId: String,
         visualThemeName: String,
@@ -3744,6 +3835,11 @@ public struct InfographicVariant: Codable, Hashable, Sendable, Identifiable {
         self.id = id
         self.assetId = assetId
         self.orientation = orientation
+        self.format = format
+        self.renderMode = renderMode
+        self.svgAssetId = svgAssetId
+        self.carouselAssetIds = carouselAssetIds
+        self.planAssetId = planAssetId
         self.style = style
         self.visualThemeId = visualThemeId
         self.visualThemeName = visualThemeName
@@ -3755,7 +3851,8 @@ public struct InfographicVariant: Codable, Hashable, Sendable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, assetId, orientation, style, visualThemeId, visualThemeName, title, caption, driveUrl, qa, createdAt
+        case id, assetId, orientation, format, renderMode, svgAssetId, carouselAssetIds, planAssetId
+        case style, visualThemeId, visualThemeName, title, caption, driveUrl, qa, createdAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -3768,6 +3865,11 @@ public struct InfographicVariant: Codable, Hashable, Sendable, Identifiable {
         self.id = (decodedId?.isEmpty == false) ? decodedId! : resolvedAssetId
         self.assetId = resolvedAssetId
         self.orientation = (try? c.decodeIfPresent(InfographicOrientation.self, forKey: .orientation)) ?? .portrait
+        self.format = try? c.decodeIfPresent(InfographicFormat.self, forKey: .format)
+        self.renderMode = try? c.decodeIfPresent(InfographicRenderMode.self, forKey: .renderMode)
+        self.svgAssetId = try? c.decodeIfPresent(String.self, forKey: .svgAssetId)
+        self.carouselAssetIds = try? c.decodeIfPresent([String].self, forKey: .carouselAssetIds)
+        self.planAssetId = try? c.decodeIfPresent(String.self, forKey: .planAssetId)
         let resolvedStyle = (try? c.decodeIfPresent(ReportStyle.self, forKey: .style)) ?? .editorial
         self.style = resolvedStyle
         let rawThemeId = (try? c.decodeIfPresent(String.self, forKey: .visualThemeId))?
@@ -3784,6 +3886,18 @@ public struct InfographicVariant: Codable, Hashable, Sendable, Identifiable {
         self.driveUrl = try? c.decodeIfPresent(String.self, forKey: .driveUrl)
         self.qa = try? c.decodeIfPresent(VisualQaSummary.self, forKey: .qa)
         self.createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? DateFormatting.isoString()
+    }
+
+    public var effectiveFormat: InfographicFormat {
+        format ?? (orientation == .landscape ? .landscape : .portrait)
+    }
+
+    public var isHybridVector: Bool {
+        renderMode == .hybridVector || !(svgAssetId?.isEmpty ?? true)
+    }
+
+    public var isCarousel: Bool {
+        effectiveFormat == .carousel && !(carouselAssetIds ?? []).isEmpty
     }
 
     public var visualTheme: VisualThemePreset {
@@ -7729,6 +7843,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
     public var includeVideo: Bool?
     public var includeParallaxStory: Bool?
     public var includeExplainer: Bool?
+    public var includeInfographic: Bool?
     public var allowStudentSync: Bool?
     public var shareUrl: String?
 
@@ -7744,6 +7859,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         includeVideo: Bool? = nil,
         includeParallaxStory: Bool? = nil,
         includeExplainer: Bool? = nil,
+        includeInfographic: Bool? = nil,
         allowStudentSync: Bool? = nil,
         shareUrl: String? = nil
     ) {
@@ -7758,6 +7874,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         self.includeVideo = includeVideo
         self.includeParallaxStory = includeParallaxStory
         self.includeExplainer = includeExplainer
+        self.includeInfographic = includeInfographic
         self.allowStudentSync = allowStudentSync
         self.shareUrl = shareUrl
     }

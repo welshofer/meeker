@@ -31,6 +31,8 @@ export type TutorialCoachingMode = "tutor" | "self_study";
 export type TutorialDrillMode = "socratic" | "scenario_checkoff";
 export type TutorialPdfEngine = "xelatex" | "html";
 export type InfographicOrientation = "portrait" | "landscape";
+export type InfographicRenderMode = "hybrid_vector" | "illustrated";
+export type InfographicFormat = "portrait" | "landscape" | "carousel" | "print_sheet";
 export type VideoProductionMode = "explainer" | "parallax" | "cinematic";
 export type VideoAspectRatio = "landscape" | "portrait";
 export type VideoNarrationFormat = "two_host" | "narrator";
@@ -78,6 +80,7 @@ export interface ReportShareLink {
   includeTutorial?: boolean;
   includeStudyDeck?: boolean;
   includeExplainer?: boolean;
+  includeInfographic?: boolean;
   allowStudentSync?: boolean;
   shareUrl?: string;
 }
@@ -579,6 +582,11 @@ export interface InfographicVariant {
   id: string;
   assetId: string;
   orientation: InfographicOrientation;
+  format?: InfographicFormat;
+  renderMode?: InfographicRenderMode;
+  svgAssetId?: string;
+  carouselAssetIds?: string[];
+  planAssetId?: string;
   style: ReportStyle;
   visualThemeId: string;
   visualThemeName: string;
