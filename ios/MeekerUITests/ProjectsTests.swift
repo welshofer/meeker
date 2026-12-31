@@ -338,4 +338,28 @@ final class ProjectsTests: XCTestCase {
         allFormats.tap()
         XCTAssertTrue(app.staticTexts["Your work"].waitForExistence(timeout: 3))
     }
+
+    func testScanToTutorialSheetPresentsControlsAndCleanDismissal() {
+        app.tapMeekerTab("Projects")
+
+        let addButton = app.buttons["New project"].firstMatch
+        XCTAssertTrue(addButton.waitForExistence(timeout: 6), app.debugDescription)
+        addButton.tap()
+
+        let scanShortcut = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Scan Assignment")).firstMatch
+        XCTAssertTrue(scanShortcut.waitForExistence(timeout: 5), app.debugDescription)
+        scanShortcut.tap()
+
+        let scanNav = app.navigationBars["Scan to Tutorial"].firstMatch
+        XCTAssertTrue(scanNav.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.buttons["Choose Assignment Photos"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["Import Assignment PDF"].waitForExistence(timeout: 4))
+
+        let buildButton = app.buttons["Build Tutorial + Student Worksheet"].firstMatch
+        XCTAssertTrue(buildButton.waitForExistence(timeout: 4))
+        XCTAssertFalse(buildButton.isEnabled, "Build Tutorial CTA must remain disabled before an assignment is attached")
+
+        scanNav.buttons["Cancel"].tap()
+        XCTAssertTrue(scanNav.waitForNonExistence(timeout: 5))
+    }
 }
