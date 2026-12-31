@@ -27,7 +27,7 @@ New accounts start in **Manual** mode. For more automation, open the account ico
 
 - **Record a thought** by tapping the orange orb or microphone. Speech availability depends on device support and permissions.
 - **Pick a capture mode** (`Chat`, `Research`, or `Task`) right above the message field, or switch mid-thread.
-- **Talk live** using the **Talk live** button, the top **Live** pill, or the waveform button beside an empty message field. The connected Gemini Live voice and camera session exposes **28 non-blocking tools** — including live calendar/reminders actions, inline math and graph cards, Studio creation/refinement, **Live Socratic Tutoring**, and hands-free **"Snap & Tutor This"** camera capture.
+- **Talk live** using the **Talk live** button, the top **Live** pill, or the waveform button beside an empty message field. The connected Gemini Live voice and camera session exposes **35 non-blocking tools** — including live calendar/reminders actions, inline math and graph cards, every Artifact Studio (including **Interactive Explainers**, **Knowledge Maps**, **Timed Practice Exams**, and **Weighted Decision Matrices**), **Live Socratic Tutoring**, and hands-free **"Snap & Tutor This"** camera capture.
 - **Add context** with the **+** button to choose a template, start a diarized **Meeting Mode** recording, or attach a source such as a photo, PDF, or link.
 
 <br clear="all">
@@ -59,21 +59,28 @@ New accounts start in **Manual** mode. For more automation, open the account ico
 
 Import a PDF, web article, YouTube link, photo/scanned page, or notes — or start directly from a question. **Ask this project** searches saved passages on the device and cites matching text. Projects built from your own material stay strictly grounded in those files (`Your sources only`) unless you explicitly choose **Add web research**.
 
-Inside every project, **Artifacts** lets you filter by format, sort **Newest** or **Oldest**, and switch between **Grid** and **List** views, while **Studio** turns the same project sources into **9 equal peer artifact formats** styled across **21 curated visual themes** (or your synced custom **Brand Kit**):
+Inside every project, **Artifacts** lets you filter by format, sort **Newest** or **Oldest**, and switch between **Grid** and **List** views, while **Studio** turns the same project sources into **14 equal peer artifact formats** styled across **21 curated visual themes** (or your synced custom **Brand Kit**):
 
 | Format | Output |
 | --- | --- |
 | **White paper** | Illustrated multi-variant report with reader, PDF export, and downloadable Markdown + assets bundle |
 | **Tutorial** | Step-by-step worked study guide (XeLaTeX PDF + interactive reader), SymPy math checks, blank **Student Worksheet PDF**, **Weak-Spot Drills**, **2-Column Exam Cram Sheet PDF**, and **Commute Audio Review** |
-| **Slides, Document, Spreadsheet** | Editable Google Slides deck (Narrative Engine v3, transparent-cutout visuals, speaker notes), themed Google Doc, or multi-tab Google Sheet with live formulas |
-| **Infographic** | High-resolution 4K portrait (`3:4`) or landscape (`16:9`) visual poster |
-| **Audio** | Audiobook, two-host podcast, or multi-speaker immersive podcast |
+| **Study Deck v2** | Spaced-repetition SM-2 flashcards with exam-date interval compression, image occlusion masks, hands-free Voice Quiz mode, course-wide due queues, and Anki `.apkg` / CSV export |
+| **Interactive Explainer** | Self-contained offline HTML5 simulation with live levers, switches, scenario presets, and reactive SVG/Canvas charts (climate, finance, physics, math, pricing) (`/r/:token/explainer`) |
+| **Knowledge Map** | Zoomable prerequisite DAG & causal argument map with live mastery overlays, SVG/PDF export, and 1-tap "Drill Branch" into Tutorial or Study Deck (`/r/:token/map`) |
+| **Practice Exam** | Timed diagnostic exam (MCQ, numeric/tolerance/sig-fig, short answer, PencilKit ink, clinical vignettes) with auto-grading, error taxonomy, printable packet + answer key, and 1-tap remediation (`/r/:token/exam`) |
+| **Decision Matrix** | Interactive weighted trade-off workbench with live criterion sliders, dealbreaker filters, Sensitivity Flip Calculator, 1-page Tufte Decision Memo PDF, and 1-tap "Commit Actions to Today" (`/r/:token/decision`) |
+| **Slides v4** | Standalone native 16:9 HTML5 slide player, editable `.pptx` export, 2-up printable handouts, and optional 1-tap Google Slides sync (zero OAuth required) |
+| **Document Studio** | 6 purpose-built templates (Executive Memo, PRD/RFC, Meeting Brief, Lab Report, Literature Review, Publication Document) with native `.docx`, Vector PDF, Markdown, `/r/:token/doc`, and 1-tap Google Docs sync |
+| **Data Workbook** | Multi-tab native Excel (`.xlsx`) & `.csv` workbook with live formulas, interactive What-If sensitivity sliders, `/r/:token/sheet`, and optional 1-tap Google Sheets sync with conditional formatting & charts |
+| **Infographic v2** | Hybrid Vector-Native SVG (editable text + charts + transparent cutouts) or 4K Poster across Portrait (`3:4`), Widescreen (`16:9`), 6-Card Carousel (`4:5`), and Print 1-Pager |
+| **Audio v2** | Multi-variant audiobook, two-host podcast, or multi-speaker immersive podcast with synchronized interactive transcript, chapter pills, and timestamp-grounded "Ask the Host" Q&A |
 | **Video** | 1080p narrated explainer, 3-plane 2.5D parallax video, or cinematic video with closed captions and chapters |
 | **Interactive story** | Layered 2.5D parallax presentation viewable offline on device or via a shareable web link (`/r/:token/story`) |
 
 Generated infographics, white paper figures, tutorial diagrams and SVG plots, Google Slides visuals, videos, and 2.5D stories run through a **PaperViz Stylist & multi-round Vision Critic** pipeline with surfaced **Studio Quality Telemetry** badges, score breakdowns, and single-asset re-roll.
 
-You can export files directly from Studio or create a revocable, expiring public web link (`/r/:token`) for a report, interactive 2.5D story (`/r/:token/story`), or spoiler-free student study guide (`/r/:token/tutorial?mode=student`).
+You can export files directly from Studio or create a revocable, expiring public web link (`/r/:token`) for a report, interactive explainer (`/r/:token/explainer`), knowledge map (`/r/:token/map`), practice exam (`/r/:token/exam`), decision matrix (`/r/:token/decision`), data workbook (`/r/:token/sheet`), document (`/r/:token/doc`), interactive 2.5D story (`/r/:token/story`), or spoiler-free student study guide (`/r/:token/tutorial?mode=student`).
 
 ## Tutoring and Course Mastery
 

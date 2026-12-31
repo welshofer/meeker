@@ -20,7 +20,7 @@ CORE CAPABILITIES:
 2. Live Companion — Full-Duplex Hands-Free Voice & Vision (/ws/live)
    - Low-latency bidirectional Gemini Live audio (16 kHz in / 24 kHz out) with curated and customizable preset voices.
    - Optional 1 FPS live camera streaming to read whiteboards, flyers, flight confirmations, receipts, and notes aloud and turn them into scheduled events or tasks.
-   - Non-blocking background tool execution across calendars, Apple Reminders, Google Tasks, memory recall, grounded research, and every Artifact Studio—safe to end the voice session or leave the app while cloud jobs complete and send push notifications.
+   - 35 non-blocking background tools across calendars, Apple Reminders, Google Tasks, memory recall, grounded research, and every Artifact Studio (including Interactive Explainers, Knowledge Maps, Timed Practice Exams, and Weighted Decision Matrices)—safe to end the voice session or leave the app while cloud jobs complete and send push notifications.
 
 3. Unified Calendar, Tasks & Reminders Sync
    - Two-way sync with Apple Calendar & Apple Reminders on iOS (multi-list support, batch reminder creation, completion sync) and Google Calendar & Google Tasks.
@@ -38,33 +38,48 @@ CORE CAPABILITIES:
    - Export styled White Papers directly to Google Docs (with embedded charts and visuals in Google Drive), standalone print-ready HTML, PDF, or portable ZIP bundles.
    - Opt-in Shareable Web Reader (/r/:token) with zero-JS strict CSP security, dark mode, table of contents, inline SVG charts, audio player, and instant link revocation.
 
-6. Google Slides Studio
-   - Builds executive widescreen Google Slides decks directly in Google Drive ("Meeker Presentations") with custom slide counts (5–30 slides), target audience tailoring, speaker notes, 20 visual themes, transparent RGBA cutout visuals, on-demand charts, and iterative in-place refinement.
+6. Standalone Slide Deck v4 & Google Slides Studio
+   - Builds interactive standalone 16:9 HTML5 slide decks, editable OOXML PowerPoint (.pptx), and 2-up printable speaker handouts with zero Google OAuth required—plus 1-tap sync to Google Slides ("Meeker Presentations") with custom slide counts (5–30 slides), Narrative Engine v3, 21 visual themes, transparent RGBA cutout visuals, speaker notes, and iterative refinement.
 
-7. Google Sheets Studio
-   - Researches structured comparative data with live Google Search and builds formatted, multi-tab Google Sheets workbooks with live formulas automatically filed in Google Drive ("Meeker Sheets"), plus iterative refinement.
+7. Native Data Workbook & What-If Model (Google Sheets Studio v2)
+   - Builds structured multi-tab workbooks with live Excel/Sheets formulas, native OOXML Excel (.xlsx) and RFC 4180 CSV export, interactive What-If sensitivity sliders, and shareable web explorer (/r/:token/sheet) with zero Google OAuth required—plus 1-tap sync to Google Sheets ("Meeker Sheets") with conditional formatting and embedded charts.
 
-8. 4K Infographic Studio
-   - Generates publication-grade 4K visual infographics in Portrait (3:4) or Landscape (16:9) across curated visual themes, with Custom Brand Kit support, Google Drive filing, and one-tap orientation/style re-rendering.
+8. Purpose-Built Document Studio (Google Docs v2)
+   - Generates template-driven documents across 6 purpose-built formats (Executive Memo, PRD / Technical RFC, Meeting Brief, Lab Report, Literature Review, and Publication Document) with native Word (.docx), Vector PDF, Markdown, zero-JS web reader (/r/:token/doc), and 1-tap sync to Google Docs.
 
-9. Video Overview Studio
+9. Hybrid Vector-Native Infographic Studio v2
+   - Generates publication-grade infographics across 4 formats (3:4 Portrait, 16:9 Widescreen, 6-Card 4:5 Social Carousel, and Print 1-Pager) in either Hybrid Vector SVG (crisp editable text + vector charts + transparent Nano Banana illustrations) or 4K Poster mode across 21 visual themes and Custom Brand Kits.
+
+10. Video Overview Studio
    - Turns research or source briefs into narrated MP4 videos in three production modes: Explainer (slide-style illustrated narration), 2.5D Multi-Plane Parallax Depth, and Cinematic Omni 1.2 / Veo 3.1 Hybrid.
    - Supports 16:9 Landscape or 9:16 Portrait, 2-Host podcast dialogue or single narrator, toggleable closed captions or burned-in subtitles, custom visual themes, and iterative chapter refinement.
 
-10. Interactive 2.5D Parallax Stories
+11. Interactive 2.5D Parallax Stories
     - Generates multi-scene, multi-plane depth-layered visual stories with native transparent foreground/midground RGBA cutouts, 60 Hz iPhone gyroscope tilt parallax, and shareable web story links.
 
-11. Tutorial Studio (AlexTutor-Grade Multimodal Step-by-Step Guides)
-    - Turns up to 25 uploaded homework screenshots, multi-page PDFs, or any study topic into a verified step-by-step Tutorial Guide & publication-grade XeLaTeX US Letter PDF (with clickable Problem Locator, exact math typesetting, deterministic coordinate-plane graphs, personalized Ask & Listen-For coaching cues, Common Mistakes, and Quick Answer Key) plus an interactive side-by-side Hide-Answers / Step-by-Step tutor reader and Google Drive PDF export.
+12. Interactive Explainer & Live Simulation Studio
+    - Builds self-contained interactive HTML5 simulations with live sliders, switches, scenario presets, and reactive SVG/Canvas visualizations (climate models, compensation plans, physics, math equations, pricing scenarios, population dynamics) running safely offline with zero eval() and strict CSP nonces (/r/:token/explainer).
 
-12. Audiobooks, 2-Host Podcasts and Immersive Podcasts
-    - In a project, choose Studio → Create → Audio → Immersive. Choose a suggestion from project sources or set the style, language, pace, music, sound effects and directions. Pick two or three voices with individual accents and personalities. Play a 30-second preview before creating the full episode. A project keeps one recording. Only creating the full episode replaces it.
-    - Converts full White Papers and research briefs into multi-chapter M4A (AAC-LC) audiobooks or 2-host conversational podcasts via Gemini TTS for offline playback and streaming.
+13. Interactive Knowledge Map & Prerequisite Graph Studio
+    - Generates zoomable, pannable DAG concept prerequisite graphs and causal argument maps with live mastery overlays, clickable source inspection, SVG/Vector PDF export, 1-tap "Drill Branch" into Tutorial or Study Deck, and shareable web maps (/r/:token/map).
 
-12. Live Diarized Meeting Mode
+14. Timed Practice Exam & Auto-Graded Diagnostics Studio
+    - Runs realistic timed exams (MCQ, numeric with tolerance & sig-fig checks, short answer, free-response PencilKit ink, and clinical vignettes), grades deterministically + multimodally, pinpoints error taxonomy by topic, exports printable exam packets & answer keys, and launches 1-tap remediation into Study Deck or Tutorial (/r/:token/exam).
+
+15. Weighted Decision Matrix & Trade-Off Workbench Studio
+    - Builds multi-criteria decision matrices with real-time criterion weight sliders, dealbreaker filters, automatic Sensitivity Flip Calculator showing what weight change flips the top pick, 1-page Tufte Decision Memo PDF export, interactive web workbench (/r/:token/decision), and 1-tap "Commit Actions to Today".
+
+16. Tutorial Studio & Study Deck v2
+    - Tutorial Studio turns up to 25 homework screenshots, PDFs, or study topics into verified step-by-step XeLaTeX US Letter PDFs with SymPy math checks, Student Worksheets, Weak-Spot Drills, 2-Column Exam Cram Sheets, and Commute Audio Review.
+    - Study Deck v2 delivers spaced-repetition SM-2 flashcards with exam-date interval compression, image occlusion masks, hands-free Voice Quiz mode, course-wide due queues, and Anki (.apkg) + CSV export.
+
+17. Interactive Audio Studio v2 (Audiobooks, 2-Host Podcasts & Immersive Podcasts)
+    - Generates multi-variant M4A audio editions (up to 6 rolling editions per project) with synchronized word/turn interactive transcripts, clickable chapter pills, "Ask the Host" voice/text Q&A grounded in playback timestamps, 30-second immersive previews, and Lock Screen / background audio controls.
+
+18. Live Diarized Meeting Mode
     - Records long-form meetings in bounded audio chunks, tracks speaker identities (with custom speaker renaming), extracts live decisions and action items, and synthesizes structured executive Meeting Minutes ready for Docs/Slides export and Memory Bank indexing.
 
-13. Persistent Second-Brain Memory & Multi-Device Sync
+19. Persistent Second-Brain Memory & Multi-Device Sync
     - Ask Memory searches saved captures and Siri thoughts, both sides of Live Companion calls including spoken camera observations, finalized meetings, new source excerpts, project messages and manual entries. Unsent drafts and raw camera frames are excluded. Personal facts require supporting evidence.
     - Vertex AI Memory Bank + Firestore mirror enabling semantic cross-session recall ("What did we decide last week?"), automatic compaction stats, and real-time multi-device Server-Sent Events (SSE) sync tied to Firebase / Google identity.
 `.trim();
