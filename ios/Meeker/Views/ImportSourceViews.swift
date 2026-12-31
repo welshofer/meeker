@@ -33,6 +33,7 @@ private enum PostImportStudioAction: String, CaseIterable, Identifiable {
     case importOnly
     case tutorial
     case studyDeck = "study_deck"
+    case interactiveExplainer = "interactive_explainer"
     case video
     case parallaxStory = "parallax_story"
     case infographic
@@ -47,6 +48,7 @@ private enum PostImportStudioAction: String, CaseIterable, Identifiable {
         case .importOnly: return "Brief only"
         case .tutorial: return "Tutorial"
         case .studyDeck: return "Study Deck"
+        case .interactiveExplainer: return "Interactive explainer"
         case .video: return "Video"
         case .parallaxStory: return "Interactive story"
         case .infographic: return "Infographic"
@@ -61,6 +63,7 @@ private enum PostImportStudioAction: String, CaseIterable, Identifiable {
         case .importOnly: return "tray.and.arrow.down.fill"
         case .tutorial: return "graduationcap.fill"
         case .studyDeck: return "rectangle.on.rectangle.angled"
+        case .interactiveExplainer: return "slider.horizontal.below.square.and.square.filled"
         case .video: return "film.stack.fill"
         case .parallaxStory: return "square.3.layers.3d.top.filled"
         case .infographic: return "rectangle.3.group.fill"
@@ -930,6 +933,15 @@ struct ImportSourceSheet: View {
                         visualThemeId: model.preferences.defaultTutorialThemeId,
                         instructions: nil,
                         protocolStandard: nil,
+                        force: false
+                    )
+                case .interactiveExplainer:
+                    _ = await model.generateInteractiveExplainer(
+                        for: report.id,
+                        domain: .auto,
+                        visualThemeId: nil,
+                        instructions: nil,
+                        sourceVariantId: nil,
                         force: false
                     )
                 case .video:

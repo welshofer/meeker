@@ -2077,6 +2077,87 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: StudyDeckCardsResponse.self)
     }
 
+    // MARK: - Interactive Explainer Studio (Rich HTML Simulation Workbench)
+
+    /// Starts (or refines) an Interactive Explainer generation job for a project.
+    public func generateInteractiveExplainer(
+        reportId: String,
+        domain: ExplainerDomainKind = .auto,
+        visualThemeId: String? = nil,
+        style: String? = nil,
+        instructions: String? = nil,
+        sourceVariantId: String? = nil,
+        force: Bool = false
+    ) async throws -> WhitePaperReport {
+        struct Req: Encodable {
+            let domain: String
+            let visualThemeId: String?
+            let style: String?
+            let instructions: String?
+            let sourceVariantId: String?
+            let force: Bool
+        }
+        struct ReportEnvelope: Decodable {
+            let report: WhitePaperReport
+
+            private enum CodingKeys: String, CodingKey { case report }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                if container.contains(.report) {
+                    self.report = try container.decode(WhitePaperReport.self, forKey: .report)
+                } else {
+                    self.report = try WhitePaperReport(from: decoder)
+                }
+            }
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                domain: domain.rawValue,
+                visualThemeId: cleanOptionalString(visualThemeId),
+                style: cleanOptionalString(style),
+                instructions: cleanOptionalString(instructions),
+                sourceVariantId: cleanOptionalString(sourceVariantId),
+                force: force
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/explainer",
+            method: "POST",
+            body: body,
+            timeout: 60
+        )
+        return try await perform(req, as: ReportEnvelope.self).report
+    }
+
+    /// Downloads the self-contained interactive HTML document for an Interactive Explainer variant.
+    public func downloadInteractiveExplainerHTML(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> Data {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/explainer/html"
+        if let cleanVariant = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(cleanVariant))"
+        }
+        var req = try makeRequest(path: path, timeout: 60)
+        req.setValue("text/html, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not download interactive explainer HTML")
+    }
+
+    /// Downloads the SVG preview thumbnail for an Interactive Explainer variant.
+    public func downloadInteractiveExplainerThumbnail(
+        reportId: String,
+        variantId: String? = nil
+    ) async throws -> Data {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/explainer/thumbnail"
+        if let cleanVariant = cleanOptionalString(variantId) {
+            path += "?variantId=\(encodeQueryValue(cleanVariant))"
+        }
+        var req = try makeRequest(path: path, timeout: 30)
+        req.setValue("image/svg+xml, image/*, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not download interactive explainer thumbnail")
+    }
+
     /// Records an SM-2 flashcard review (`again` / `hard` / `good` / `easy`) and returns the updated card and deck variant stats.
     public func recordStudyCardReview(
         reportId: String,
@@ -3204,6 +3285,7 @@ public struct MeekerAPIClient: Sendable {
         includeVideo: Bool? = nil,
         includeParallaxStory: Bool? = true,
         includeStudyDeck: Bool = true,
+        includeExplainer: Bool = true,
         allowStudentSync: Bool? = nil,
         regenerate: Bool = false
     ) async throws -> ReportShareLinkInfo {
@@ -3214,6 +3296,7 @@ public struct MeekerAPIClient: Sendable {
             let includeVideo: Bool?
             let includeParallaxStory: Bool?
             let includeStudyDeck: Bool
+            let includeExplainer: Bool
             let allowStudentSync: Bool?
             let regenerate: Bool
         }
@@ -3226,6 +3309,7 @@ public struct MeekerAPIClient: Sendable {
                 includeVideo: includeVideo,
                 includeParallaxStory: includeParallaxStory,
                 includeStudyDeck: includeStudyDeck,
+                includeExplainer: includeExplainer,
                 allowStudentSync: allowStudentSync,
                 regenerate: regenerate
             )

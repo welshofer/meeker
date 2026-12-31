@@ -11,7 +11,7 @@ enum PeerArtifactPalette {
     static let audioAccent = Color(red: 0.88, green: 0.50, blue: 0.12)
 
     static let orderedKinds: [PeerArtifactKind] = [
-        .whitePaper, .tutorial, .studyDeck, .slides, .googleDoc, .googleSheet,
+        .whitePaper, .tutorial, .studyDeck, .interactiveExplainer, .slides, .googleDoc, .googleSheet,
         .infographic, .audio, .video, .parallaxStory
     ]
 
@@ -20,6 +20,7 @@ enum PeerArtifactPalette {
         case .whitePaper: return MeekerTheme.amber
         case .tutorial: return TutorialStudioPalette.teal
         case .studyDeck: return studyDeckAccent
+        case .interactiveExplainer: return InteractiveExplainerPalette.accent
         case .video: return VideoStudioCardView.videoAccent
         case .parallaxStory: return ParallaxStoryStudioCard.parallaxAccent
         case .audio: return audioAccent
@@ -46,6 +47,8 @@ enum PeerArtifactPalette {
             return [Color(red: 0.13, green: 0.22, blue: 0.26), Color(red: 0.09, green: 0.43, blue: 0.45)]
         case .studyDeck:
             return [Color(red: 0.14, green: 0.13, blue: 0.34), Color(red: 0.39, green: 0.40, blue: 0.95)]
+        case .interactiveExplainer:
+            return [Color(red: 0.05, green: 0.22, blue: 0.20), Color(red: 0.06, green: 0.54, blue: 0.44)]
         case .video:
             return [Color(red: 0.22, green: 0.08, blue: 0.13), Color(red: 0.58, green: 0.15, blue: 0.26)]
         case .parallaxStory:
@@ -1036,6 +1039,20 @@ private enum WorkspaceReportResolver {
             )
         }
 
+        if r.isInteractiveExplainerRunning, seenKinds.insert("interactive_explainer").inserted {
+            let pct = max(4, min(99, r.explainerProgress ?? 10))
+            let stage = r.explainerStage?.trimmingCharacters(in: .whitespacesAndNewlines)
+            jobs.append(
+                WorkspaceRunningJob(
+                    id: "\(reportId)-explainer",
+                    kind: .interactiveExplainer,
+                    title: "Building Interactive Explainer",
+                    stage: (stage?.isEmpty == false) ? stage! : "Designing live levers, formulas & charts...",
+                    progress: pct
+                )
+            )
+        }
+
         if r.isGeneratingInfographic, seenKinds.insert("infographic").inserted {
             let pct = max(4, min(99, r.infographicProgress ?? 10))
             let stage = r.infographicStage?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1505,6 +1522,20 @@ private enum WorkspaceReportResolver {
     }
 
     @inline(never)
+    static func resolveExplainerPresentation(
+        for artifact: UnifiedArtifactDescriptor,
+        in model: MeekerAppModel
+    ) -> InteractiveExplainerPresentation? {
+        guard let report = model.whitePaperReports[artifact.reportId] else { return nil }
+        let variants = report.explainerVariants ?? []
+        let matched = variants.first(where: { $0.id == artifact.variantId })
+            ?? report.activeExplainerVariant
+            ?? variants.last
+        guard let matched else { return nil }
+        return InteractiveExplainerPresentation(reportId: artifact.reportId, variant: matched)
+    }
+
+    @inline(never)
     static func resolveAudioPlayerMeta(
         for item: ActionItem,
         preferredReportId: String?,
@@ -1605,6 +1636,8 @@ private enum WorkspaceReportResolver {
             return await model.loadTutorialThumbnail(reportId: reportId, assetId: trimmedAsset)
         case .studyDeck:
             return await model.loadStudyDeckThumbnail(reportId: reportId, assetId: trimmedAsset)
+        case .interactiveExplainer:
+            return await model.loadInteractiveExplainerThumbnail(reportId: reportId, assetId: trimmedAsset)
         case .infographic:
             let cacheKey = MeekerAppModel.infographicCacheKey(reportId: reportId, assetId: trimmedAsset)
             let data: Data?
@@ -1668,6 +1701,7 @@ struct ProjectWorkspaceSheet: View {
     @State private var parallaxPresentation: ParallaxPlayerPresentation?
     @State private var tutorialPresentation: TutorialPlayerPresentation?
     @State private var studyDeckPresentation: StudyDeckPresentation?
+    @State private var explainerPresentation: InteractiveExplainerPresentation?
     @State private var infographicLightboxPresentation: InfographicLightboxPresentation?
     @State private var audioPlayerPresentation: AudioPlayerPresentation?
     @State private var showImportSourceSheet = false
@@ -1724,6 +1758,7 @@ struct ProjectWorkspaceSheet: View {
             || parallaxPresentation != nil
             || tutorialPresentation != nil
             || studyDeckPresentation != nil
+            || explainerPresentation != nil
             || infographicLightboxPresentation != nil
             || pendingDeleteArtifact != nil
             || confirmWeb
@@ -2005,6 +2040,7 @@ struct ProjectWorkspaceSheet: View {
                     parallaxPresentation: $parallaxPresentation,
                     tutorialPresentation: $tutorialPresentation,
                     studyDeckPresentation: $studyDeckPresentation,
+                    explainerPresentation: $explainerPresentation,
                     parallaxPlayerShareURL: $parallaxPlayerShareURL,
                     infographicLightboxPresentation: $infographicLightboxPresentation,
                     onPresentCreator: { kind in presentArtifactCreator(initialKind: kind) },
@@ -2410,6 +2446,22 @@ struct ProjectWorkspaceSheet: View {
                 for: artifact,
                 in: appModel
             )
+
+        case .interactiveExplainer:
+            guard let appModel else { return }
+            if let presentation = WorkspaceReportResolver.resolveExplainerPresentation(for: artifact, in: appModel) {
+                explainerPresentation = presentation
+            } else {
+                Task {
+                    await appModel.loadWhitePaperReport(for: liveItem)
+                    if let loaded = WorkspaceReportResolver.resolveExplainerPresentation(for: artifact, in: appModel) {
+                        explainerPresentation = loaded
+                    } else {
+                        MeekerHaptics.warning()
+                        workspaceError = "Interactive Explainer is still syncing — try again in a moment."
+                    }
+                }
+            }
 
         case .audio:
             openAudioPlayer(preferredReportId: artifact.reportId)
@@ -2837,6 +2889,7 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
     @Binding var parallaxPresentation: ParallaxPlayerPresentation?
     @Binding var tutorialPresentation: TutorialPlayerPresentation?
     @Binding var studyDeckPresentation: StudyDeckPresentation?
+    @Binding var explainerPresentation: InteractiveExplainerPresentation?
     @Binding var parallaxPlayerShareURL: URL?
     @Binding var infographicLightboxPresentation: InfographicLightboxPresentation?
     private enum InfographicFollowUp: Equatable, Sendable {
@@ -2922,6 +2975,18 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
                     .macSpaciousSheetSizing()
                 }
             }
+            .fullScreenCover(item: $explainerPresentation) { presentation in
+                if let appModel {
+                    InteractiveExplainerReaderSheet(
+                        reportId: presentation.reportId,
+                        variant: presentation.variant,
+                        onShare: {
+                            onShareParallaxStory(presentation.reportId)
+                        }
+                    )
+                    .environment(appModel)
+                }
+            }
             .fullScreenCover(item: $infographicLightboxPresentation, onDismiss: {
                 if pendingInfographicFollowUp.consume() == .renderAnotherStyle {
                     onPresentCreator(.infographic)
@@ -2963,6 +3028,7 @@ extension PeerArtifactKind {
         case .whitePaper: "White paper"
         case .tutorial: "Tutorial"
         case .studyDeck: "Study Deck"
+        case .interactiveExplainer: "Interactive explainer"
         case .slides: "Slides"
         case .googleDoc: "Document"
         case .googleSheet: "Spreadsheet"
@@ -2978,6 +3044,7 @@ extension PeerArtifactKind {
         case .whitePaper: "Illustrated report with citations and PDF export"
         case .tutorial: "Step-by-step worked solutions, exact graphs and coaching PDF"
         case .studyDeck: "Spaced-repetition flashcards, cloze & active-recall quiz deck"
+        case .interactiveExplainer: "Interactive HTML model with sliders, switches & live charts"
         case .slides: "Google Slides deck with speaker notes"
         case .googleDoc: "Editable document in Google Docs"
         case .googleSheet: "Workbook with formulas in Google Sheets"

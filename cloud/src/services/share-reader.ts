@@ -22,6 +22,7 @@ import { sanitizeBrandKit } from "./brand-kit";
 import { getParallaxStoryVariant } from "./parallax-studio";
 import { getTutorialVariant } from "./tutorial-studio";
 import { getStudyDeckVariant, studySubjectDisplayLabel } from "./study-deck-studio";
+import { explainerDomainLabel, getExplainerVariant } from "./explainer-studio";
 
 const DEFAULT_SHARE_TTL_DAYS = 14;
 const MAX_SHARE_TTL_DAYS = 90;
@@ -101,6 +102,7 @@ export async function createOrRefreshShareLink(opts: {
   includeParallaxStory?: boolean;
   includeTutorial?: boolean;
   includeStudyDeck?: boolean;
+  includeExplainer?: boolean;
   allowStudentSync?: boolean;
   regenerate?: boolean;
 }): Promise<ReportShareLink> {
@@ -121,6 +123,7 @@ export async function createOrRefreshShareLink(opts: {
       const wantParallaxStory = opts.includeParallaxStory !== undefined ? Boolean(opts.includeParallaxStory) : existing.includeParallaxStory !== false;
       const wantTutorial = opts.includeTutorial !== undefined ? Boolean(opts.includeTutorial) : existing.includeTutorial !== false;
       const wantStudyDeck = opts.includeStudyDeck !== undefined ? Boolean(opts.includeStudyDeck) : existing.includeStudyDeck !== false;
+      const wantExplainer = opts.includeExplainer !== undefined ? Boolean(opts.includeExplainer) : existing.includeExplainer !== false;
       const wantSync = opts.allowStudentSync !== undefined ? Boolean(opts.allowStudentSync) : Boolean(existing.allowStudentSync);
       const needsUpdate =
         wantSlidesLink !== Boolean(existing.includeSlidesLink) ||
@@ -129,6 +132,7 @@ export async function createOrRefreshShareLink(opts: {
         wantParallaxStory !== (existing.includeParallaxStory !== false) ||
         wantTutorial !== (existing.includeTutorial !== false) ||
         wantStudyDeck !== (existing.includeStudyDeck !== false) ||
+        wantExplainer !== (existing.includeExplainer !== false) ||
         wantSync !== Boolean(existing.allowStudentSync);
       if (needsUpdate) {
         const updatedLink = await store.saveReportShareLink({
@@ -139,6 +143,7 @@ export async function createOrRefreshShareLink(opts: {
           includeParallaxStory: wantParallaxStory,
           includeTutorial: wantTutorial,
           includeStudyDeck: wantStudyDeck,
+          includeExplainer: wantExplainer,
           allowStudentSync: wantSync,
           shareUrl: `${cleanBase}/r/${existing.token}`,
         });
@@ -178,6 +183,7 @@ export async function createOrRefreshShareLink(opts: {
     includeParallaxStory: opts.includeParallaxStory ?? true,
     includeTutorial: opts.includeTutorial !== false,
     includeStudyDeck: opts.includeStudyDeck !== false,
+    includeExplainer: opts.includeExplainer !== false,
     allowStudentSync,
     shareUrl,
   });
@@ -282,8 +288,28 @@ export function renderShareableReaderHTML(opts: {
   const activeStudyDeck = shareLink.includeStudyDeck !== false
     ? getStudyDeckVariant(report)
     : undefined;
+  const activeExplainer = shareLink.includeExplainer !== false
+    ? getExplainerVariant(report)
+    : undefined;
 
   const mediaBarParts: string[] = [];
+  if (activeExplainer) {
+    const expHref = `/r/${encodeURIComponent(shareLink.token)}/explainer`;
+    const expMeta = [
+      explainerDomainLabel(activeExplainer.domain),
+      `${activeExplainer.controlCount} levers`,
+      `${activeExplainer.visualCount} live visuals`,
+    ].join(" · ");
+    mediaBarParts.push(`
+      <div class="share-media-card share-story-row">
+        <div>
+          <div class="share-pill share-pill-story">INTERACTIVE EXPLAINER</div>
+          <div class="share-slides-title">${escapeHtml(activeExplainer.title || report.explainerTitle || report.title)}</div>
+          <div class="share-slides-sub">${escapeHtml(expMeta)}</div>
+        </div>
+        <a class="share-cta share-cta-story" href="${escapeHtml(expHref)}">Launch Interactive Model →</a>
+      </div>`);
+  }
   if (activeTutorial) {
     const tutHref = `/r/${encodeURIComponent(shareLink.token)}/tutorial`;
     const tutPdfHref = activeTutorial.pdfAssetId

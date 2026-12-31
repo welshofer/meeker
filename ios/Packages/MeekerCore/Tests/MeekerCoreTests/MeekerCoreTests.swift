@@ -5667,13 +5667,14 @@ struct MeekerCoreTests {
         #expect(WhitePaperLengthPreset.comprehensive.displayName == "Comprehensive")
         #expect(WhitePaperLengthPreset.comprehensive.detailLabel == "~3.5K–4.5K words")
 
-        // PeerArtifactKind (all 10 equal peer studio artifact types)
+        // PeerArtifactKind (all 11 equal peer studio artifact types)
         #expect(PeerArtifactKind.allCases == [
-            .whitePaper, .tutorial, .studyDeck, .video, .parallaxStory, .audio, .infographic, .slides, .googleDoc, .googleSheet,
+            .whitePaper, .tutorial, .studyDeck, .interactiveExplainer, .video, .parallaxStory, .audio, .infographic, .slides, .googleDoc, .googleSheet,
         ])
         #expect(PeerArtifactKind.whitePaper.displayName == "White Paper")
         #expect(PeerArtifactKind.tutorial.displayName == "Tutorial")
         #expect(PeerArtifactKind.studyDeck.displayName == "Study Deck")
+        #expect(PeerArtifactKind.interactiveExplainer.displayName == "Interactive Explainer")
         #expect(PeerArtifactKind.video.displayName == "Video")
         #expect(PeerArtifactKind.parallaxStory.displayName == "2.5D Story")
         #expect(PeerArtifactKind.audio.displayName == "Audio")
@@ -6137,6 +6138,21 @@ struct MeekerCoreTests {
                     updatedAt: "2026-12-15T07:15:00Z"
                 )
             ],
+            explainerStatus: "completed",
+            explainerVariants: [
+                InteractiveExplainerVariant(
+                    id: "exp_v1",
+                    title: "Climate Warming Pathways",
+                    domain: "climate",
+                    controlCount: 5,
+                    visualCount: 4,
+                    presetCount: 3,
+                    specAssetId: "exp-exp_v1-spec",
+                    htmlAssetId: "exp-exp_v1-html",
+                    createdAt: "2026-12-15T07:10:00Z",
+                    updatedAt: "2026-12-15T07:10:00Z"
+                )
+            ],
             fullAudioStatus: .completed,
             fullAudioAssetId: "aud_1",
             fullAudioDurationSeconds: 425,
@@ -6148,7 +6164,7 @@ struct MeekerCoreTests {
         )
 
         let artifacts = richReport.unifiedArtifacts()
-        #expect(artifacts.count == 11) // 2 whitepapers + 9 other peer kinds
+        #expect(artifacts.count == 12) // 2 whitepapers + 10 other peer kinds
         #expect(Set(artifacts.map(\.kind)) == Set(PeerArtifactKind.allCases))
 
         // Verify strict newest-first order including fractional second ordering (12:00:00.500Z > 12:00:00Z)
@@ -6164,6 +6180,7 @@ struct MeekerCoreTests {
             "wpv_1",      // 08:00:00Z
             "tut_v1",     // 07:30:00Z
             "deck_v1",    // 07:15:00Z
+            "exp_v1",     // 07:10:00Z
         ])
 
         // Check deterministic IDs and key fields

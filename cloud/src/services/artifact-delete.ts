@@ -13,6 +13,7 @@ import { deleteVideoVariant } from "./video-studio";
 export type DeletableArtifactKind =
   | "tutorial"
   | "study_deck"
+  | "interactive_explainer"
   | "parallax_story"
   | "whitepaper"
   | "slides"
@@ -25,6 +26,7 @@ export type DeletableArtifactKind =
 const DELETABLE_KINDS = new Set<string>([
   "tutorial",
   "study_deck",
+  "interactive_explainer",
   "parallax_story",
   "whitepaper",
   "slides",
@@ -40,6 +42,7 @@ export function normalizeDeletableArtifactKind(raw: string): DeletableArtifactKi
   if (DELETABLE_KINDS.has(clean)) return clean as DeletableArtifactKind;
   if (clean === "white_paper") return "whitepaper";
   if (clean === "studydeck") return "study_deck";
+  if (clean === "explainer" || clean === "interactiveexplainer") return "interactive_explainer";
   if (clean === "parallaxstory") return "parallax_story";
   if (clean === "googledoc") return "google_doc";
   if (clean === "googlesheet") return "google_sheet";
@@ -269,6 +272,67 @@ export async function deleteReportArtifact(opts: {
           studyDeckCount: remaining.length,
           studyDeckCardCount: totalCards,
           studyDeckDueCount: totalDue,
+        };
+      }
+      break;
+    }
+
+    case "interactive_explainer": {
+      const variants = Array.isArray(report.explainerVariants) ? report.explainerVariants : [];
+      const targetIdx = cleanVariantId
+        ? variants.findIndex(v => v.id === cleanVariantId)
+        : variants.length - 1;
+      if (targetIdx === -1) {
+        throw new Error("Interactive explainer variant not found");
+      }
+      const target = variants[targetIdx];
+      await deleteBlobsBestEffort(store, userId, reportId, [
+        target.specAssetId,
+        target.htmlAssetId,
+        target.thumbnailAssetId,
+      ]);
+      const remaining = variants.filter((_, idx) => idx !== targetIdx);
+      if (remaining.length === 0) {
+        updatedReport = {
+          ...updatedReport,
+          explainerVariants: [],
+          explainerStatus: undefined,
+          explainerProgress: undefined,
+          explainerStage: undefined,
+          explainerTitle: undefined,
+          explainerDomain: undefined,
+          explainerThemeId: undefined,
+          explainerControlCount: undefined,
+          explainerVisualCount: undefined,
+          explainerThumbnailAssetId: undefined,
+          explainerActiveVariantId: undefined,
+          explainerError: undefined,
+          exportedExplainerAt: undefined,
+        };
+        actionPatch = {
+          explainerStatus: undefined,
+          explainerProgress: undefined,
+          explainerCount: 0,
+          explainerControlCount: undefined,
+          explainerVisualCount: undefined,
+        };
+      } else {
+        const nextActive = remaining.find(v => v.id === report.explainerActiveVariantId) || remaining[remaining.length - 1];
+        updatedReport = {
+          ...updatedReport,
+          explainerVariants: remaining,
+          explainerActiveVariantId: nextActive.id,
+          explainerTitle: nextActive.title,
+          explainerDomain: nextActive.domain,
+          explainerThemeId: nextActive.visualThemeId,
+          explainerControlCount: nextActive.controlCount,
+          explainerVisualCount: nextActive.visualCount,
+          explainerThumbnailAssetId: nextActive.thumbnailAssetId,
+        };
+        actionPatch = {
+          explainerCount: remaining.length,
+          explainerControlCount: nextActive.controlCount,
+          explainerVisualCount: nextActive.visualCount,
         };
       }
       break;

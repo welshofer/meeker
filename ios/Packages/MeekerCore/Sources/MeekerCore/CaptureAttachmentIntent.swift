@@ -42,6 +42,7 @@ public struct CaptureAttachmentPlan: Equatable, Sendable {
         case .parallaxStory: return .parallaxStory
         case .tutorial: return .tutorial
         case .studyDeck: return .studyDeck
+        case .interactiveExplainer: return .interactiveExplainer
         case .audio, .googleDoc, .none: return nil
         }
     }
@@ -278,6 +279,10 @@ public enum CaptureAttachmentIntent {
         // Check in specificity order so compound phrases like "study deck", "flashcard deck",
         // "parallax story", "google doc", and "google sheet" always beat generic single words.
         let orderedMatchers: [(PeerArtifactKind, String)] = [
+            (
+                .interactiveExplainer,
+                #"\b(?:interactive\s+(?:explainer|model|simulat(?:or|ion)|diagram|calculator|sandbox|workbench)|explorable\s+explanation|live\s+(?:model|simulat(?:or|ion))|what[- ]if\s+simulat(?:or|ion))\b"#
+            ),
             (
                 .studyDeck,
                 #"\b(?:study\s+deck|flash\s*card\s*deck|flash\s*cards?|quiz\s+deck|drill\s+(?:cards?|deck)|cloze\s+cards?|spaced[- ]repetition|active[- ]recall|quiz\s+me)\b"#

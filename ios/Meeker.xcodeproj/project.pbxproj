@@ -28,6 +28,7 @@
 		2BBD6D38C057F0DFE46B0820 /* ProjectWorkspaceViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7157882D271C3177768EABA9 /* ProjectWorkspaceViews.swift */; };
 		2F62945C9D8FB79B5B314884 /* VisualThemePickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67FC3EA855822FA93EB3C9D3 /* VisualThemePickerView.swift */; };
 		3219374A6E07EC43E23F88F9 /* TutorialToolsViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 09CD03A9D821EAECE3B01286 /* TutorialToolsViews.swift */; };
+		3424E373F4F76493B0A8FE57 /* InteractiveExplainerViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDD8F5B59BD22A4F71943777 /* InteractiveExplainerViews.swift */; };
 		3760CD190E7C29A9BB189517 /* MeekerMediaCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F6A103A49393CA42B52A6F4 /* MeekerMediaCache.swift */; };
 		3820A45F57CBE97657449986 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 93D1A0DD39B867AE0FD24F12 /* PrivacyInfo.xcprivacy */; };
 		43F40BF6A83A90D099CADCA9 /* SpeechCaptureEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FB2C4C51A7D27F917AF9BFD /* SpeechCaptureEngine.swift */; };
@@ -177,6 +178,7 @@
 		E42A905759A3F24A3E156046 /* MeekerWidgetsMac.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MeekerWidgetsMac.entitlements; sourceTree = "<group>"; };
 		E6EC0B53780C77E5E998B872 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		EA433D8C862DB2D1B89F74D0 /* MeekerCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = MeekerCore; path = Packages/MeekerCore; sourceTree = SOURCE_ROOT; };
+		EDD8F5B59BD22A4F71943777 /* InteractiveExplainerViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InteractiveExplainerViews.swift; sourceTree = "<group>"; };
 		EF3BF3546C09AC8B84FD720F /* LiveCompanionEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCompanionEngine.swift; sourceTree = "<group>"; };
 		F3467212F2275B55AF8CD3DD /* WhitePaperReaderSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhitePaperReaderSheet.swift; sourceTree = "<group>"; };
 		F6EEA34977FF8CE5CF3A41CB /* MeekerNotificationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeekerNotificationManager.swift; sourceTree = "<group>"; };
@@ -316,6 +318,7 @@
 				B4C38540421E8A9401D88156 /* DuoAdaptiveLayout.swift */,
 				6341DD4EAD3429F1C22ED0EE /* EditActionSheet.swift */,
 				A687077C1B45BD651A96FBE7 /* ImportSourceViews.swift */,
+				EDD8F5B59BD22A4F71943777 /* InteractiveExplainerViews.swift */,
 				B98FC59D3B914F3E20FFDD6D /* LiveCompanionSheet.swift */,
 				A4552D68F7DDDD06088FC330 /* MathExpressionCardView.swift */,
 				A340DD199E1057F0A162100B /* MeekerTheme.swift */,
@@ -546,6 +549,7 @@
 				93B72E5FB3F87DA2C8A289B7 /* EventKitBridge.swift in Sources */,
 				744A088B7E91EA3F72982014 /* GoogleAuthManager.swift in Sources */,
 				60AAFFCBA72296FC31B50DDC /* ImportSourceViews.swift in Sources */,
+				3424E373F4F76493B0A8FE57 /* InteractiveExplainerViews.swift in Sources */,
 				1499AF799C03FA0AB8E126F4 /* LiveActivityManager.swift in Sources */,
 				DCFDA20C58F68B95CB2BDA18 /* LiveCameraCaptureBridge.swift in Sources */,
 				49D61C7DE573B046978CD73A /* LiveCompanionEngine.swift in Sources */,

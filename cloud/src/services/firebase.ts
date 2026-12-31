@@ -262,7 +262,7 @@ function sanitizeDeliverableAudience(raw: unknown): string | undefined {
 export function isActionBackgroundJobActive(item: ActionItemRecord): boolean {
   return [
     item.whitePaperStatus, item.googleSlidesStatus, item.googleSheetStatus, item.infographicStatus,
-    item.videoStatus, item.parallaxStoryStatus, item.tutorialStatus, item.studyDeckStatus, item.fullAudioStatus,
+    item.videoStatus, item.parallaxStoryStatus, item.tutorialStatus, item.studyDeckStatus, item.explainerStatus, item.fullAudioStatus,
   ].some(status => status && status !== "completed" && status !== "failed");
 }
 
@@ -418,6 +418,8 @@ function mergePlanIntoActionItems(
         briefParts.push("Step-by-Step Tutorial Guide");
       } else if (q.requestedArtifact === "study_deck") {
         briefParts.push("Spaced-Repetition Flashcard & Quiz Deck");
+      } else if (q.requestedArtifact === "interactive_explainer") {
+        briefParts.push("Interactive HTML Explainer & Live Model");
       } else if (q.requestedArtifact === "whitepaper" || q.whitePaper) {
         briefParts.push("Full illustrated White Paper");
       }
@@ -672,6 +674,19 @@ const ARTIFACT_SUMMARY_FIELDS = [
   "studyDeckActiveVariantId",
   "studyDeckError",
   "studyDeckVariants",
+  "explainerStatus",
+  "explainerProgress",
+  "explainerStage",
+  "explainerTitle",
+  "explainerDomain",
+  "explainerThemeId",
+  "explainerControlCount",
+  "explainerVisualCount",
+  "explainerThumbnailAssetId",
+  "explainerActiveVariantId",
+  "explainerError",
+  "explainerVariants",
+  "exportedExplainerAt",
   "userSourceCount",
   "fullAudioStatus",
   "fullAudioProgress",

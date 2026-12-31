@@ -1274,6 +1274,124 @@ public enum WhitePaperStudyDeckStatus: String, Codable, CaseIterable, Hashable, 
     }
 }
 
+public enum WhitePaperExplainerStatus: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case queued
+    case planning
+    case verifying
+    case rendering
+    case completed
+    case failed
+
+    public var id: String { rawValue }
+
+    public var isActive: Bool {
+        switch self {
+        case .queued, .planning, .verifying, .rendering:
+            return true
+        case .completed, .failed:
+            return false
+        }
+    }
+}
+
+public enum ExplainerDomainKind: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case auto
+    case climate
+    case compensation
+    case population
+    case pricing
+    case math
+    case physics
+    case finance
+    case systems
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "Auto-Detect"
+        case .climate: return "Climate Model"
+        case .compensation: return "Comp Plan"
+        case .population: return "Population"
+        case .pricing: return "Pricing"
+        case .math: return "Math Equations"
+        case .physics: return "Physics Model"
+        case .finance: return "Finance"
+        case .systems: return "Systems Model"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .auto: return "Auto"
+        case .climate: return "Climate"
+        case .compensation: return "Comp"
+        case .population: return "Population"
+        case .pricing: return "Pricing"
+        case .math: return "Math"
+        case .physics: return "Physics"
+        case .finance: return "Finance"
+        case .systems: return "Systems"
+        }
+    }
+}
+
+public struct InteractiveExplainerVariant: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var title: String
+    public var subtitle: String?
+    public var domain: String
+    public var style: String
+    public var visualThemeId: String
+    public var visualThemeName: String
+    public var controlCount: Int
+    public var visualCount: Int
+    public var presetCount: Int
+    public var specAssetId: String
+    public var htmlAssetId: String
+    public var thumbnailAssetId: String?
+    public var createdAt: String
+    public var updatedAt: String
+
+    public var parsedDomain: ExplainerDomainKind {
+        ExplainerDomainKind(rawValue: domain) ?? .systems
+    }
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String? = nil,
+        domain: String = "systems",
+        style: String = "editorial",
+        visualThemeId: String = "executive_summary",
+        visualThemeName: String = "Executive Summary",
+        controlCount: Int = 4,
+        visualCount: Int = 3,
+        presetCount: Int = 3,
+        specAssetId: String = "",
+        htmlAssetId: String = "",
+        thumbnailAssetId: String? = nil,
+        createdAt: String = DateFormatting.isoString(),
+        updatedAt: String = DateFormatting.isoString()
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.domain = domain
+        self.style = style
+        self.visualThemeId = visualThemeId
+        self.visualThemeName = visualThemeName
+        self.controlCount = controlCount
+        self.visualCount = visualCount
+        self.presetCount = presetCount
+        self.specAssetId = specAssetId
+        self.htmlAssetId = htmlAssetId
+        self.thumbnailAssetId = thumbnailAssetId
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
 public enum StudyCardKind: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
     case qa
     case cloze
@@ -2701,6 +2819,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
     case whitePaper = "whitepaper"
     case tutorial = "tutorial"
     case studyDeck = "study_deck"
+    case interactiveExplainer = "interactive_explainer"
     case video = "video"
     case parallaxStory = "parallax_story"
     case audio = "audio"
@@ -2716,6 +2835,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         case .whitePaper: return "White Paper"
         case .tutorial: return "Tutorial"
         case .studyDeck: return "Study Deck"
+        case .interactiveExplainer: return "Interactive Explainer"
         case .video: return "Video"
         case .parallaxStory: return "2.5D Story"
         case .audio: return "Audio"
@@ -2731,6 +2851,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         case .whitePaper: return "Paper"
         case .tutorial: return "Tutorial"
         case .studyDeck: return "Cards"
+        case .interactiveExplainer: return "Explainer"
         case .video: return "Video"
         case .parallaxStory: return "2.5D Story"
         case .audio: return "Audio"
@@ -2746,6 +2867,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         case .whitePaper: return "doc.richtext.fill"
         case .tutorial: return "graduationcap.fill"
         case .studyDeck: return "rectangle.on.rectangle.angled"
+        case .interactiveExplainer: return "slider.horizontal.below.square.and.square.filled"
         case .video: return "play.rectangle.fill"
         case .parallaxStory: return "square.3.layers.3d.top.filled"
         case .audio: return "headphones"
@@ -2761,6 +2883,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         case .whitePaper: return "Long-form illustrated report with citations & themes"
         case .tutorial: return "Step-by-step worked solutions, exact graphs & coaching PDF"
         case .studyDeck: return "Spaced-repetition flashcards, cloze & active-recall quiz deck"
+        case .interactiveExplainer: return "Live HTML model with sliders, switches & reactive SVG charts"
         case .video: return "Narrated explainer, 2.5D parallax, or Veo cinematic MP4"
         case .parallaxStory: return "Interactive multi-plane 2.5D scroll story"
         case .audio: return "Audiobook, two-host podcast or immersive show"
@@ -3136,6 +3259,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
     case parallaxStory = "parallax_story"
     case tutorial
     case studyDeck = "study_deck"
+    case interactiveExplainer = "interactive_explainer"
 
     public var id: String { rawValue }
 
@@ -3150,6 +3274,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .parallaxStory: return "Interactive Story"
         case .tutorial: return "Tutorial Guide"
         case .studyDeck: return "Study Deck"
+        case .interactiveExplainer: return "Interactive Explainer"
         }
     }
 
@@ -3164,6 +3289,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .parallaxStory: return "Story"
         case .tutorial: return "Tutorial"
         case .studyDeck: return "Cards"
+        case .interactiveExplainer: return "Explainer"
         }
     }
 
@@ -3178,6 +3304,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .parallaxStory: return "square.3.layers.3d.top.filled"
         case .tutorial: return "graduationcap.fill"
         case .studyDeck: return "rectangle.on.rectangle.angled"
+        case .interactiveExplainer: return "slider.horizontal.below.square.and.square.filled"
         }
     }
 }
@@ -4032,6 +4159,19 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var studyDeckActiveVariantId: String?
     public var studyDeckError: String?
     public var studyDeckVariants: [StudyDeckVariant]?
+    public var explainerStatus: String?
+    public var explainerProgress: Int?
+    public var explainerStage: String?
+    public var explainerTitle: String?
+    public var explainerDomain: String?
+    public var explainerThemeId: String?
+    public var explainerControlCount: Int?
+    public var explainerVisualCount: Int?
+    public var explainerThumbnailAssetId: String?
+    public var explainerActiveVariantId: String?
+    public var explainerError: String?
+    public var explainerVariants: [InteractiveExplainerVariant]?
+    public var exportedExplainerAt: String?
     public var shareToken: String?
     public var shareUrl: String?
     public var shareExpiresAt: String?
@@ -4198,6 +4338,19 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         studyDeckActiveVariantId: String? = nil,
         studyDeckError: String? = nil,
         studyDeckVariants: [StudyDeckVariant]? = nil,
+        explainerStatus: String? = nil,
+        explainerProgress: Int? = nil,
+        explainerStage: String? = nil,
+        explainerTitle: String? = nil,
+        explainerDomain: String? = nil,
+        explainerThemeId: String? = nil,
+        explainerControlCount: Int? = nil,
+        explainerVisualCount: Int? = nil,
+        explainerThumbnailAssetId: String? = nil,
+        explainerActiveVariantId: String? = nil,
+        explainerError: String? = nil,
+        explainerVariants: [InteractiveExplainerVariant]? = nil,
+        exportedExplainerAt: String? = nil,
         shareToken: String? = nil,
         shareUrl: String? = nil,
         shareExpiresAt: String? = nil,
@@ -4363,6 +4516,19 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.studyDeckActiveVariantId = studyDeckActiveVariantId
         self.studyDeckError = studyDeckError
         self.studyDeckVariants = studyDeckVariants
+        self.explainerStatus = explainerStatus
+        self.explainerProgress = explainerProgress
+        self.explainerStage = explainerStage
+        self.explainerTitle = explainerTitle
+        self.explainerDomain = explainerDomain
+        self.explainerThemeId = explainerThemeId
+        self.explainerControlCount = explainerControlCount
+        self.explainerVisualCount = explainerVisualCount
+        self.explainerThumbnailAssetId = explainerThumbnailAssetId
+        self.explainerActiveVariantId = explainerActiveVariantId
+        self.explainerError = explainerError
+        self.explainerVariants = explainerVariants
+        self.exportedExplainerAt = exportedExplainerAt
         self.shareToken = shareToken
         self.shareUrl = shareUrl
         self.shareExpiresAt = shareExpiresAt
@@ -4527,6 +4693,31 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var isStudyDeckRunning: Bool {
         guard let raw = studyDeckStatus,
               let parsed = WhitePaperStudyDeckStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
+    public var activeExplainerVariant: InteractiveExplainerVariant? {
+        let variants = explainerVariants ?? []
+        guard !variants.isEmpty else { return nil }
+        if let activeId = explainerActiveVariantId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !activeId.isEmpty,
+           let matched = variants.first(where: { $0.id == activeId }) {
+            return matched
+        }
+        return variants.last
+    }
+
+    public var hasInteractiveExplainer: Bool {
+        let variants = explainerVariants ?? []
+        if !variants.isEmpty { return true }
+        return explainerStatus == WhitePaperExplainerStatus.completed.rawValue
+    }
+
+    public var isInteractiveExplainerRunning: Bool {
+        guard let raw = explainerStatus,
+              let parsed = WhitePaperExplainerStatus(rawValue: raw) else {
             return false
         }
         return parsed.isActive
@@ -4747,13 +4938,14 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         case .whitePaper: return 0
         case .tutorial: return 1
         case .studyDeck: return 2
-        case .video: return 3
-        case .parallaxStory: return 4
-        case .audio: return 5
-        case .infographic: return 6
-        case .slides: return 7
-        case .googleDoc: return 8
-        case .googleSheet: return 9
+        case .interactiveExplainer: return 3
+        case .video: return 4
+        case .parallaxStory: return 5
+        case .audio: return 6
+        case .infographic: return 7
+        case .slides: return 8
+        case .googleDoc: return 9
+        case .googleSheet: return 10
         }
     }
 
@@ -4925,6 +5117,32 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
                     variantId: v.id,
                     title: resolvedTitle,
                     subtitle: subtitleParts.joined(separator: " · "),
+                    badge: badge,
+                    visualThemeId: v.visualThemeId,
+                    thumbnailAssetId: v.thumbnailAssetId,
+                    externalURL: nil,
+                    createdAt: v.createdAt
+                )
+            )
+        }
+
+        // 1d. Interactive Explainer variants
+        let explainers = explainerVariants ?? []
+        for v in explainers {
+            let trimmedTitle = v.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = trimmedTitle.isEmpty ? "\(title) Model" : trimmedTitle
+            let badge = "\(v.controlCount) levers"
+            let subtitle = "\(v.parsedDomain.shortName) · \(v.controlCount) levers · \(v.visualCount) visuals"
+            items.append(
+                UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .interactiveExplainer, variantId: v.id),
+                    reportId: id,
+                    actionItemId: actionItemId,
+                    projectTitle: title,
+                    kind: .interactiveExplainer,
+                    variantId: v.id,
+                    title: resolvedTitle,
+                    subtitle: subtitle,
                     badge: badge,
                     visualThemeId: v.visualThemeId,
                     thumbnailAssetId: v.thumbnailAssetId,
@@ -5572,6 +5790,11 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var studyDeckCount: Int?
     public var studyDeckCardCount: Int?
     public var studyDeckDueCount: Int?
+    public var explainerStatus: String?
+    public var explainerProgress: Int?
+    public var explainerCount: Int?
+    public var explainerControlCount: Int?
+    public var explainerVisualCount: Int?
     public var userSourceCount: Int?
     public var requestedArtifact: RequestedArtifactKind?
     public var requestedSlideCount: Int?
@@ -5661,6 +5884,11 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         studyDeckCount: Int? = nil,
         studyDeckCardCount: Int? = nil,
         studyDeckDueCount: Int? = nil,
+        explainerStatus: String? = nil,
+        explainerProgress: Int? = nil,
+        explainerCount: Int? = nil,
+        explainerControlCount: Int? = nil,
+        explainerVisualCount: Int? = nil,
         userSourceCount: Int? = nil,
         requestedArtifact: RequestedArtifactKind? = nil,
         requestedSlideCount: Int? = nil,
@@ -5749,6 +5977,11 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         self.studyDeckCount = studyDeckCount
         self.studyDeckCardCount = studyDeckCardCount
         self.studyDeckDueCount = studyDeckDueCount
+        self.explainerStatus = explainerStatus
+        self.explainerProgress = explainerProgress
+        self.explainerCount = explainerCount
+        self.explainerControlCount = explainerControlCount
+        self.explainerVisualCount = explainerVisualCount
         self.userSourceCount = userSourceCount
         self.requestedArtifact = requestedArtifact
         self.requestedSlideCount = requestedSlideCount
@@ -5836,6 +6069,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
             || isGeneratingParallaxStory
             || isGeneratingTutorial
             || isGeneratingStudyDeck
+            || isGeneratingInteractiveExplainer
             || isGeneratingFullAudio
     }
 
@@ -5895,6 +6129,21 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var isGeneratingStudyDeck: Bool {
         guard let raw = studyDeckStatus,
               let parsed = WhitePaperStudyDeckStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
+    public var hasCompletedInteractiveExplainer: Bool {
+        if explainerStatus == WhitePaperExplainerStatus.completed.rawValue {
+            return true
+        }
+        return (explainerCount ?? 0) > 0
+    }
+
+    public var isGeneratingInteractiveExplainer: Bool {
+        guard let raw = explainerStatus,
+              let parsed = WhitePaperExplainerStatus(rawValue: raw) else {
             return false
         }
         return parsed.isActive
@@ -6070,6 +6319,18 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         } else if report.hasStudyDeck && (self.studyDeckCount ?? 0) == 0 {
             self.studyDeckCount = 1
         }
+        if let expStatus = report.explainerStatus {
+            self.explainerStatus = expStatus
+            self.explainerProgress = report.explainerProgress
+        }
+        let expVariants = report.explainerVariants ?? []
+        if !expVariants.isEmpty {
+            self.explainerCount = expVariants.count
+            self.explainerControlCount = report.explainerControlCount ?? expVariants.last?.controlCount
+            self.explainerVisualCount = report.explainerVisualCount ?? expVariants.last?.visualCount
+        } else if report.hasInteractiveExplainer && (self.explainerCount ?? 0) == 0 {
+            self.explainerCount = 1
+        }
         if let srcCount = report.userSources?.count, srcCount > 0 {
             self.userSourceCount = srcCount
         }
@@ -6198,6 +6459,11 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     public var studyDeckCount: Int?
     public var studyDeckCardCount: Int?
     public var studyDeckDueCount: Int?
+    public var explainerStatus: String?
+    public var explainerProgress: Int?
+    public var explainerCount: Int?
+    public var explainerControlCount: Int?
+    public var explainerVisualCount: Int?
     public var studyDeckReportId: String?
     public var googleDocUrl: String?
     public var googleDocVariantCount: Int?
@@ -6244,6 +6510,11 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         studyDeckCount: Int? = nil,
         studyDeckCardCount: Int? = nil,
         studyDeckDueCount: Int? = nil,
+        explainerStatus: String? = nil,
+        explainerProgress: Int? = nil,
+        explainerCount: Int? = nil,
+        explainerControlCount: Int? = nil,
+        explainerVisualCount: Int? = nil,
         studyDeckReportId: String? = nil,
         googleDocUrl: String? = nil,
         googleDocVariantCount: Int? = nil,
@@ -6289,6 +6560,11 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         self.studyDeckCount = studyDeckCount
         self.studyDeckCardCount = studyDeckCardCount
         self.studyDeckDueCount = studyDeckDueCount
+        self.explainerStatus = explainerStatus
+        self.explainerProgress = explainerProgress
+        self.explainerCount = explainerCount
+        self.explainerControlCount = explainerControlCount
+        self.explainerVisualCount = explainerVisualCount
         self.studyDeckReportId = studyDeckReportId
         self.googleDocUrl = googleDocUrl
         self.googleDocVariantCount = googleDocVariantCount
@@ -6401,6 +6677,21 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     public var isGeneratingStudyDeck: Bool {
         guard let raw = studyDeckStatus,
               let parsed = WhitePaperStudyDeckStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
+    public var hasCompletedInteractiveExplainer: Bool {
+        if explainerStatus == WhitePaperExplainerStatus.completed.rawValue {
+            return true
+        }
+        return (explainerCount ?? 0) > 0
+    }
+
+    public var isGeneratingInteractiveExplainer: Bool {
+        guard let raw = explainerStatus,
+              let parsed = WhitePaperExplainerStatus(rawValue: raw) else {
             return false
         }
         return parsed.isActive
@@ -7082,6 +7373,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
     public var includeAudio: Bool
     public var includeVideo: Bool?
     public var includeParallaxStory: Bool?
+    public var includeExplainer: Bool?
     public var allowStudentSync: Bool?
     public var shareUrl: String?
 
@@ -7096,6 +7388,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         includeAudio: Bool = true,
         includeVideo: Bool? = nil,
         includeParallaxStory: Bool? = nil,
+        includeExplainer: Bool? = nil,
         allowStudentSync: Bool? = nil,
         shareUrl: String? = nil
     ) {
@@ -7109,6 +7402,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         self.includeAudio = includeAudio
         self.includeVideo = includeVideo
         self.includeParallaxStory = includeParallaxStory
+        self.includeExplainer = includeExplainer
         self.allowStudentSync = allowStudentSync
         self.shareUrl = shareUrl
     }

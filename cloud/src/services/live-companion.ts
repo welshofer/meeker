@@ -160,6 +160,11 @@ export const DISMISSED_ACTION_ARTIFACT_CLEAR_PATCH: Partial<ActionItemRecord> = 
   studyDeckCount: undefined,
   studyDeckCardCount: undefined,
   studyDeckDueCount: undefined,
+  explainerStatus: undefined,
+  explainerProgress: undefined,
+  explainerCount: undefined,
+  explainerControlCount: undefined,
+  explainerVisualCount: undefined,
   userSourceCount: undefined,
   fullAudioStatus: undefined,
   fullAudioProgress: undefined,
@@ -1228,6 +1233,37 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         protocolStandard: {
           type: Type.STRING,
           description: "Optional clinical or academic standard to enforce (e.g. 'AHA BLS', 'Red Cross First Aid/CPR/AED', 'IUPAC').",
+        },
+      },
+    },
+  },
+  {
+    name: "create_interactive_explainer",
+    description:
+      "Create a rich interactive HTML Explainer & Live Simulation artifact with movable sliders, toggle switches, scenario presets, and live-updating SVG charts, diagrams, waterfalls, physics canvases, and sensitivity tornados (e.g. climate change models, compensation plans, population models, pricing scenarios, math equations, physics models). Runs in the background in Projects.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        reportId: {
+          type: Type.STRING,
+          description: "Optional exact project/report ID to attach the Interactive Explainer to.",
+        },
+        topic: {
+          type: Type.STRING,
+          description: "Topic for a new Interactive Explainer OR title/keyword matching an existing project (or 'latest').",
+        },
+        domain: {
+          type: Type.STRING,
+          description: "Optional domain: auto, climate, compensation, population, pricing, math, physics, finance, or systems.",
+        },
+        visualTheme: {
+          type: Type.STRING,
+          description: "Optional curated Visual Theme ID (e.g. 'executive_summary', 'eclipse_dark', 'vintage_blueprint').",
+        },
+        instructions: {
+          type: Type.STRING,
+          description: "Optional levers, switches, scenarios, or charts to include.",
         },
       },
     },
@@ -4261,6 +4297,136 @@ export async function executeLiveToolCall(
     };
   }
 
+  if (name === "create_interactive_explainer") {
+    const rawReportId = String(args.reportId || args.report_id || "").trim();
+    const rawTopic = String(args.topic || args.query || args.title || "").trim().slice(0, 180);
+    const domain = String(args.domain || "auto").trim();
+    const visualThemeId = String(args.visualTheme || args.visual_theme || "").trim() || undefined;
+    const instructions = String(args.instructions || "").trim().slice(0, 1200) || undefined;
+
+    const { generateInteractiveExplainerForReport, briefExplainerReportIdForItem, normalizeExplainerDomain } =
+      await import("./explainer-studio");
+    const normDomain = normalizeExplainerDomain(domain);
+
+    let targetReport = rawReportId ? await ctx.store.getWhitePaperReport(ctx.userId, rawReportId) : null;
+    if (!targetReport && rawTopic) {
+      const allReports = await ctx.store.listWhitePaperReports(ctx.userId);
+      const qLower = rawTopic.toLowerCase();
+      targetReport = allReports.find(r =>
+        r.status === "completed" && (qLower === "latest" || r.title.toLowerCase().includes(qLower)),
+      ) || null;
+    }
+
+    if (targetReport) {
+      const reportId = targetReport.id;
+      void generateInteractiveExplainerForReport({
+        store: ctx.store,
+        userId: ctx.userId,
+        reportId,
+        domain: normDomain,
+        visualThemeId,
+        instructions,
+      }).catch(err => console.warn("[live-companion] Existing-report create_interactive_explainer failed:", err?.message || err));
+      ctx.emitToClient({
+        type: "action_executed",
+        tool: "create_interactive_explainer",
+        mode: "existing_report_explainer",
+        reportId,
+        title: targetReport.title,
+        status: "queued",
+        requestedArtifact: "interactive_explainer",
+      });
+      return {
+        ok: true,
+        status: "queued",
+        mode: "existing_report_explainer",
+        reportId,
+        title: targetReport.title,
+        safeToLeave: true,
+        message: `Queued an Interactive Explainer for "${targetReport.title}" with live levers and charts. It will appear in Projects shortly.`,
+      };
+    }
+
+    if (!rawTopic) {
+      return { ok: false, error: "Tell me what model or scenario you want to explore interactively." };
+    }
+    const now = new Date().toISOString();
+    const actionId = `act_live_exp_${crypto.randomBytes(4).toString("hex")}`;
+    const reportId = briefExplainerReportIdForItem(actionId);
+    const createdItem = await ctx.store.upsertActionItem({
+      id: actionId,
+      userId: ctx.userId,
+      sessionId: ctx.sessionId,
+      kind: "searchQuery",
+      title: rawTopic,
+      notes: instructions || "Interactive Explainer & Live Model",
+      status: "completed",
+      uncertain: false,
+      explicitCommand: true,
+      whitePaperId: reportId,
+      whitePaperStatus: "completed",
+      requestedArtifact: "interactive_explainer",
+      explainerStatus: "queued",
+      explainerProgress: 5,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await ctx.store.upsertWhitePaperReport({
+      id: reportId,
+      userId: ctx.userId,
+      actionItemId: actionId,
+      query: rawTopic,
+      title: rawTopic,
+      abstract: instructions || `Interactive model exploring ${rawTopic}.`,
+      markdown: `## Overview\n${rawTopic}\n${instructions || ""}`,
+      sources: [],
+      assets: [],
+      style: ctx.prefs.reportStyle || "editorial",
+      engine: "explainer-standalone",
+      status: "completed",
+      stageLabel: "Complete",
+      progressPercent: 100,
+      wordCount: 20,
+      estimatedReadMinutes: 1,
+      explainerStatus: "queued",
+      explainerProgress: 5,
+      explainerStage: "Designing interactive levers & charts...",
+      createdAt: now,
+      updatedAt: now,
+    });
+    ctx.touchedActionIds.add(actionId);
+    ctx.emitToClient({ type: "action_upsert", item: createdItem });
+    ctx.emitToClient({
+      type: "action_executed",
+      tool: "create_interactive_explainer",
+      mode: "standalone_explainer",
+      actionId,
+      reportId,
+      title: rawTopic,
+      status: "queued",
+      requestedArtifact: "interactive_explainer",
+    });
+    void generateInteractiveExplainerForReport({
+      store: ctx.store,
+      userId: ctx.userId,
+      reportId,
+      domain: normDomain,
+      visualThemeId,
+      instructions,
+    }).catch(err => console.warn("[live-companion] Standalone create_interactive_explainer failed:", err?.message || err));
+
+    return {
+      ok: true,
+      status: "queued",
+      mode: "standalone_explainer",
+      id: actionId,
+      reportId,
+      title: rawTopic,
+      safeToLeave: true,
+      message: `Queued your Interactive Explainer on "${rawTopic}" in Projects right now. You can keep chatting or leave the app and it will be ready with live levers and charts.`,
+    };
+  }
+
   if (name === "start_scenario_drill") {
     const scenarioTitle = String(args.scenarioTitle || args.scenario_title || args.title || "").trim().slice(0, 160);
     const rawSteps = Array.isArray(args.steps) ? args.steps : [];
@@ -6468,7 +6634,11 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(normalizeThinkingLevel("bogus"), DEFAULT_LIVE_THINKING_LEVEL);
 
     // Verify all declared tools are NON_BLOCKING (required for gemini-4-live thinking levels).
-    assert.equal(LIVE_TOOL_DECLARATIONS.length, 31);
+    assert.equal(LIVE_TOOL_DECLARATIONS.length, 32);
+    assert.ok(
+      LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "create_interactive_explainer"),
+      "create_interactive_explainer must be declared as a Live Companion tool",
+    );
     for (const fn of LIVE_TOOL_DECLARATIONS) {
       assert.equal(fn.behavior, Behavior.NON_BLOCKING, `${fn.name} must be NON_BLOCKING`);
     }

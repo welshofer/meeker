@@ -3532,6 +3532,15 @@ export async function ingestUserSourceToNewResearch(opts: {
             subject: input.tutorialSubject,
             instructions: input.instructions,
           });
+        } else if (autoLaunchArtifact === "interactive_explainer") {
+          const { generateInteractiveExplainerForReport } = await import("./explainer-studio");
+          await generateInteractiveExplainerForReport({
+            store,
+            userId,
+            reportId: report.id,
+            visualThemeId,
+            instructions: input.instructions,
+          });
         } else if (autoLaunchArtifact === "audio") {
           const { startFullWhitePaperAudioJob } = await import("./whitepaper-extras");
           await startFullWhitePaperAudioJob({

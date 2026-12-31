@@ -5,7 +5,27 @@ export type LiveThinkingLevel = "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
 export type ReportStyle = "editorial" | "consulting" | "academic" | "technical" | "minimalist" | "tufte";
 export type EditorialVoice = "briefer" | "operator" | "analyst" | "scholar" | "narrator";
 export type SlideDeckMode = "executive" | "strategy" | "keynote" | "technical";
-export type RequestedArtifactKind = "research" | "whitepaper" | "slides" | "sheet" | "infographic" | "video" | "parallax_story" | "tutorial" | "study_deck";
+export type RequestedArtifactKind =
+  | "research"
+  | "whitepaper"
+  | "slides"
+  | "sheet"
+  | "infographic"
+  | "video"
+  | "parallax_story"
+  | "tutorial"
+  | "study_deck"
+  | "interactive_explainer";
+export type ExplainerDomainKind =
+  | "auto"
+  | "climate"
+  | "compensation"
+  | "population"
+  | "pricing"
+  | "math"
+  | "physics"
+  | "finance"
+  | "systems";
 export type TutorialSubject = "auto" | "math" | "chemistry" | "stem" | "coding" | "emergency_care" | "film_media" | "humanities";
 export type TutorialCoachingMode = "tutor" | "self_study";
 export type TutorialDrillMode = "socratic" | "scenario_checkoff";
@@ -57,6 +77,7 @@ export interface ReportShareLink {
   includeParallaxStory?: boolean;
   includeTutorial?: boolean;
   includeStudyDeck?: boolean;
+  includeExplainer?: boolean;
   allowStudentSync?: boolean;
   shareUrl?: string;
 }
@@ -225,6 +246,32 @@ export type WhitePaperStudyDeckStatus =
   | "generating"
   | "completed"
   | "failed";
+
+export type WhitePaperExplainerStatus =
+  | "queued"
+  | "planning"
+  | "verifying"
+  | "rendering"
+  | "completed"
+  | "failed";
+
+export interface InteractiveExplainerVariant {
+  id: string;
+  title: string;
+  subtitle?: string;
+  domain: Exclude<ExplainerDomainKind, "auto">;
+  style: ReportStyle;
+  visualThemeId: string;
+  visualThemeName: string;
+  controlCount: number;
+  visualCount: number;
+  presetCount: number;
+  specAssetId: string;
+  htmlAssetId: string;
+  thumbnailAssetId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export type StudyCardKind = "qa" | "cloze" | "formula" | "scenario" | "multiple_choice";
 export type StudyCardRating = "again" | "hard" | "good" | "easy";
@@ -686,6 +733,19 @@ export interface WhitePaperReport {
   studyDeckActiveVariantId?: string;
   studyDeckError?: string;
   studyDeckVariants?: StudyDeckVariant[];
+  explainerStatus?: WhitePaperExplainerStatus;
+  explainerProgress?: number;
+  explainerStage?: string;
+  explainerTitle?: string;
+  explainerDomain?: ExplainerDomainKind;
+  explainerThemeId?: string;
+  explainerControlCount?: number;
+  explainerVisualCount?: number;
+  explainerThumbnailAssetId?: string;
+  explainerActiveVariantId?: string;
+  explainerError?: string;
+  explainerVariants?: InteractiveExplainerVariant[];
+  exportedExplainerAt?: string;
   shareToken?: string;
   shareUrl?: string;
   shareExpiresAt?: string;
@@ -882,6 +942,11 @@ export interface ActionItemRecord {
   studyDeckCount?: number;
   studyDeckCardCount?: number;
   studyDeckDueCount?: number;
+  explainerStatus?: WhitePaperExplainerStatus;
+  explainerProgress?: number;
+  explainerCount?: number;
+  explainerControlCount?: number;
+  explainerVisualCount?: number;
   userSourceCount?: number;
   requestedArtifact?: RequestedArtifactKind;
   requestedSlideCount?: number;

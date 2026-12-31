@@ -66,6 +66,48 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         rootDirectory.appendingPathComponent("tutorials", isDirectory: true)
     }
 
+    public var explainersRootDirectory: URL {
+        rootDirectory.appendingPathComponent("explainers", isDirectory: true)
+    }
+
+    /// Returns an isolated per-variant directory under `explainers/` for offline `WKWebView` sandboxing.
+    public func explainerDirectory(reportId: String, variantId: String) -> URL {
+        let safeReport = Self.sanitizeDirectorySegment(reportId, fallback: "report")
+        let safeVariant = Self.sanitizeDirectorySegment(variantId, fallback: "variant")
+        return explainersRootDirectory
+            .appendingPathComponent("\(safeReport)_\(safeVariant)", isDirectory: true)
+    }
+
+    public func explainerHTMLURL(reportId: String, variantId: String) -> URL {
+        explainerDirectory(reportId: reportId, variantId: variantId)
+            .appendingPathComponent("index.html", isDirectory: false)
+    }
+
+    public func cachedExplainerHTMLURL(reportId: String, variantId: String) -> URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        let url = explainerHTMLURL(reportId: reportId, variantId: variantId)
+        guard Self.isNonEmptyRegularFile(at: url) else { return nil }
+        Self.touchAccessDate(at: url, date: Date())
+        return url
+    }
+
+    @discardableResult
+    public func writeExplainerHTML(reportId: String, variantId: String, data: Data) throws -> URL {
+        guard !data.isEmpty else { throw ParallaxStoryCacheError.emptyHTML }
+        lock.lock()
+        defer { lock.unlock() }
+        let fm = FileManager.default
+        let url = explainerHTMLURL(reportId: reportId, variantId: variantId)
+        let parentDir = url.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        try data.write(to: url, options: AppleDataProtection.cacheWriteOptions)
+        AppleDataProtection.applyProtection(to: url, excludeFromBackup: true)
+        Self.touchAccessDate(at: url, date: Date())
+        Self.touchAccessDate(at: parentDir, date: Date())
+        return url
+    }
+
     /// Returns an isolated directory per `(reportId, variantId, ext)` under `tutorials/`
     /// so `WKWebView.loadFileURL(_:allowingReadAccessTo:)` never exposes sibling tutorials,
     /// PDFs, worksheets, or audio files to JavaScript running in a cached tutorial HTML document.
@@ -221,7 +263,7 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         defer { lock.unlock() }
         let fm = FileManager.default
         let storiesRoot = storiesRootDirectory
-        for dir in [storiesRoot, tutorialsRootDirectory] {
+        for dir in [storiesRoot, tutorialsRootDirectory, explainersRootDirectory] {
             guard fm.fileExists(atPath: dir.path) else { continue }
             do {
                 try fm.removeItem(at: dir)
