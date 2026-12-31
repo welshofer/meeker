@@ -467,6 +467,14 @@ export async function deleteReportArtifact(opts: {
         if (targetIdx === -1) {
           throw new Error("Slides variant not found");
         }
+        const target = variants[targetIdx];
+        await deleteBlobsBestEffort(store, userId, reportId, [
+          target.storyboardAssetId,
+          target.htmlAssetId,
+          target.handoutAssetId,
+          target.pptxAssetId,
+          target.thumbnailAssetId,
+        ]);
         const remaining = variants.filter((_, idx) => idx !== targetIdx);
         if (remaining.length === 0) {
           updatedReport = {

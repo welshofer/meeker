@@ -245,6 +245,10 @@ export function renderShareableReaderHTML(opts: {
   const anchoredHtml = annotateHeadingAnchors(baseHtml, headings);
 
   const safeSlidesUrl = shareLink.includeSlidesLink ? safeExternalUrl(report.googleSlidesUrl) : null;
+  const nativeSlidesVariant = shareLink.includeSlidesLink
+    ? (report.slidesVariants || []).slice().reverse().find(v => Boolean(v.htmlAssetId))
+    : undefined;
+  const hasNativeSlides = Boolean(nativeSlidesVariant?.htmlAssetId);
   const hasAudio = Boolean(shareLink.includeAudio && report.fullAudioStatus === "completed" && report.fullAudioAssetId);
 
   const activeVideoVariant =
@@ -482,19 +486,27 @@ export function renderShareableReaderHTML(opts: {
         </audio>${chapterPillsHtml}${turnsHtml}
       </div>`);
   }
-  if (safeSlidesUrl) {
+  if (hasNativeSlides || safeSlidesUrl) {
     const slideMeta = [
-      report.googleSlidesCount ? `${report.googleSlidesCount} slides` : "Executive deck",
-      report.googleSlidesMode ? `${report.googleSlidesMode} mode` : "",
+      (nativeSlidesVariant?.slideCount || report.googleSlidesCount)
+        ? `${nativeSlidesVariant?.slideCount || report.googleSlidesCount} slides`
+        : "Executive deck",
+      (nativeSlidesVariant?.deckMode || report.googleSlidesMode)
+        ? `${nativeSlidesVariant?.deckMode || report.googleSlidesMode} mode`
+        : "",
     ].filter(Boolean).join(" · ");
+    const nativeSlidesHref = `/r/${escapeHtml(shareLink.token)}/slides${nativeSlidesVariant ? `?variantId=${encodeURIComponent(nativeSlidesVariant.id)}` : ""}`;
     mediaBarParts.push(`
       <div class="share-media-card share-slides-row">
         <div>
-          <div class="share-pill share-pill-gold">GOOGLE SLIDES DECK</div>
-          <div class="share-slides-title">${escapeHtml(report.googleSlidesTitle || report.title)}</div>
+          <div class="share-pill share-pill-gold">${hasNativeSlides ? "INTERACTIVE SLIDE DECK" : "GOOGLE SLIDES DECK"}</div>
+          <div class="share-slides-title">${escapeHtml(nativeSlidesVariant?.title || report.googleSlidesTitle || report.title)}</div>
           <div class="share-slides-sub">${escapeHtml(slideMeta)}</div>
         </div>
-        <a class="share-cta" href="${escapeHtml(safeSlidesUrl)}" target="_blank" rel="noopener noreferrer">Open Slides ↗</a>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          ${hasNativeSlides ? `<a class="share-cta" href="${nativeSlidesHref}" target="_blank" rel="noopener noreferrer">Present Slides ↗</a>` : ""}
+          ${safeSlidesUrl ? `<a class="share-cta" href="${escapeHtml(safeSlidesUrl)}" target="_blank" rel="noopener noreferrer">Open Slides ↗</a>` : ""}
+        </div>
       </div>`);
   }
 

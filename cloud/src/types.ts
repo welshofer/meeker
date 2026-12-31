@@ -601,6 +601,12 @@ export interface SlidesVariant {
   deckMode: SlideDeckMode;
   slideCount?: number;
   narrativeArcName?: string;
+  storyboardAssetId?: string;
+  htmlAssetId?: string;
+  handoutAssetId?: string;
+  pptxAssetId?: string;
+  thumbnailAssetId?: string;
+  syncedToGoogleSlides?: boolean;
   qa?: VisualQaSummary;
   createdAt: string;
 }

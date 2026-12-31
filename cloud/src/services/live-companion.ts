@@ -1713,6 +1713,15 @@ export function buildLiveSystemInstruction(opts: {
     transcriptExcerpt: string;
     abstract?: string;
   };
+  slidesSession?: {
+    deckTitle: string;
+    activeSlideIndex: number;
+    totalSlides: number;
+    slideTitle: string;
+    slideBullets: string[];
+    speakerNotes: string;
+    narrativeArcName?: string;
+  };
 }): string {
   const tz = opts.timeZone || "UTC";
   const nowDate = new Date(opts.nowISO);
@@ -1934,6 +1943,22 @@ export function buildLiveSystemInstruction(opts: {
           "- Keep answers crisp and radio-ready (2–4 sentences unless they ask to go deeper) and invite whether they want to unpack another angle or resume listening.",
           opts.audioSession.abstract ? `PROJECT ABSTRACT:\n${opts.audioSession.abstract}` : "",
           `TRANSCRIPT UP TO PAUSED MOMENT (${opts.audioSession.pausedAtLabel}):\n${opts.audioSession.transcriptExcerpt}`,
+        ].filter(Boolean)
+      : []),
+    ...(opts.slidesSession
+      ? [
+          "",
+          `ACTIVE PRESENTATION REHEARSAL COACH ("${opts.slidesSession.deckTitle}" · Slide ${opts.slidesSession.activeSlideIndex + 1} of ${opts.slidesSession.totalSlides}${opts.slidesSession.narrativeArcName ? ` · Arc: ${opts.slidesSession.narrativeArcName}` : ""}):`,
+          "- You are a sharp executive presentation coach helping the presenter rehearse live.",
+          "- Listen to their spoken pitch for this slide, then give concise, actionable coaching on clarity, pacing, narrative flow, and whether they hit the key numbers.",
+          "- When they finish pitching or ask for tough Q&A, role-play a skeptical board member or executive asking one incisive counter-narrative objection grounded strictly in this slide.",
+          `ACTIVE SLIDE TITLE: ${opts.slidesSession.slideTitle}`,
+          opts.slidesSession.slideBullets.length > 0
+            ? `SLIDE KEY POINTS:\n${opts.slidesSession.slideBullets.map(b => `  - ${b}`).join("\n")}`
+            : "",
+          opts.slidesSession.speakerNotes
+            ? `SPEAKER NOTES:\n${opts.slidesSession.speakerNotes}`
+            : "",
         ].filter(Boolean)
       : []),
     "",
@@ -5635,6 +5660,17 @@ export function attachLiveCompanionWebSocket(
           transcriptExcerpt?: string;
           hostVoices?: string;
         };
+        slidesContext?: {
+          reportId?: string;
+          variantId?: string;
+          deckTitle?: string;
+          activeSlideIndex?: number;
+          totalSlides?: number;
+          slideTitle?: string;
+          slideBullets?: string[];
+          speakerNotes?: string;
+          narrativeArcName?: string;
+        };
       }) => {
         if (liveSession || startingUpstream || isClosing || stopping) return;
         startingUpstream = true;
@@ -5879,6 +5915,21 @@ export function attachLiveCompanionWebSocket(
             }
           }
 
+          const slCtx = startOpts.slidesContext;
+          const slidesSession = slCtx && (slCtx.deckTitle || slCtx.slideTitle)
+            ? {
+                deckTitle: String(slCtx.deckTitle || "Presentation Deck").slice(0, 140),
+                activeSlideIndex: Math.max(0, Math.floor(Number(slCtx.activeSlideIndex || 0))),
+                totalSlides: Math.max(1, Math.floor(Number(slCtx.totalSlides || 1))),
+                slideTitle: String(slCtx.slideTitle || "Current Slide").slice(0, 180),
+                slideBullets: Array.isArray(slCtx.slideBullets)
+                  ? slCtx.slideBullets.slice(0, 8).map(b => String(b).slice(0, 220))
+                  : [],
+                speakerNotes: String(slCtx.speakerNotes || "").slice(0, 2_400),
+                ...(slCtx.narrativeArcName ? { narrativeArcName: String(slCtx.narrativeArcName).slice(0, 90) } : {}),
+              }
+            : undefined;
+
           const systemInstruction = buildLiveSystemInstruction({
             nowISO: new Date().toISOString(),
             timeZone,
@@ -5894,6 +5945,7 @@ export function attachLiveCompanionWebSocket(
             cameraEnabled: currentCameraEnabled,
             tutorialSession,
             audioSession,
+            slidesSession,
           });
 
           const connectLiveUpstream = async (useVertexFallback: boolean): Promise<void> => {
@@ -6604,6 +6656,19 @@ export function attachLiveCompanionWebSocket(
                   currentSpeaker: typeof msg.audioContext.currentSpeaker === "string" ? msg.audioContext.currentSpeaker : undefined,
                   transcriptExcerpt: typeof msg.audioContext.transcriptExcerpt === "string" ? msg.audioContext.transcriptExcerpt : undefined,
                   hostVoices: typeof msg.audioContext.hostVoices === "string" ? msg.audioContext.hostVoices : undefined,
+                }
+              : undefined,
+            slidesContext: msg.slidesContext && typeof msg.slidesContext === "object"
+              ? {
+                  reportId: typeof msg.slidesContext.reportId === "string" ? msg.slidesContext.reportId : undefined,
+                  variantId: typeof msg.slidesContext.variantId === "string" ? msg.slidesContext.variantId : undefined,
+                  deckTitle: typeof msg.slidesContext.deckTitle === "string" ? msg.slidesContext.deckTitle : undefined,
+                  activeSlideIndex: typeof msg.slidesContext.activeSlideIndex === "number" ? msg.slidesContext.activeSlideIndex : undefined,
+                  totalSlides: typeof msg.slidesContext.totalSlides === "number" ? msg.slidesContext.totalSlides : undefined,
+                  slideTitle: typeof msg.slidesContext.slideTitle === "string" ? msg.slidesContext.slideTitle : undefined,
+                  slideBullets: Array.isArray(msg.slidesContext.slideBullets) ? msg.slidesContext.slideBullets.map(String) : undefined,
+                  speakerNotes: typeof msg.slidesContext.speakerNotes === "string" ? msg.slidesContext.speakerNotes : undefined,
+                  narrativeArcName: typeof msg.slidesContext.narrativeArcName === "string" ? msg.slidesContext.narrativeArcName : undefined,
                 }
               : undefined,
           }).catch(failSetup);

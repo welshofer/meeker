@@ -2531,6 +2531,41 @@ public struct StudyReviewNudge: Codable, Sendable, Hashable, Identifiable {
     }
 }
 
+public struct LiveSlidesContext: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { "\(reportId)::\(variantId ?? "default")::\(activeSlideIndex)" }
+    public let reportId: String
+    public let variantId: String?
+    public let deckTitle: String
+    public let activeSlideIndex: Int
+    public let totalSlides: Int
+    public let slideTitle: String
+    public let slideBullets: [String]
+    public let speakerNotes: String
+    public let narrativeArcName: String?
+
+    public init(
+        reportId: String,
+        variantId: String? = nil,
+        deckTitle: String,
+        activeSlideIndex: Int,
+        totalSlides: Int,
+        slideTitle: String,
+        slideBullets: [String] = [],
+        speakerNotes: String = "",
+        narrativeArcName: String? = nil
+    ) {
+        self.reportId = reportId
+        self.variantId = variantId
+        self.deckTitle = deckTitle
+        self.activeSlideIndex = activeSlideIndex
+        self.totalSlides = totalSlides
+        self.slideTitle = slideTitle
+        self.slideBullets = slideBullets
+        self.speakerNotes = speakerNotes
+        self.narrativeArcName = narrativeArcName
+    }
+}
+
 public struct LiveAudioContext: Codable, Sendable, Hashable, Identifiable {
     public var id: String { "\(reportId)::\(variantId ?? "default")::\(Int(pausedAtSeconds))" }
     public let reportId: String
@@ -3768,13 +3803,19 @@ public struct SlidesVariant: Codable, Hashable, Sendable, Identifiable {
     public var deckMode: SlideDeckMode
     public var slideCount: Int?
     public var narrativeArcName: String?
+    public var storyboardAssetId: String?
+    public var htmlAssetId: String?
+    public var handoutAssetId: String?
+    public var pptxAssetId: String?
+    public var thumbnailAssetId: String?
+    public var syncedToGoogleSlides: Bool?
     public var qa: VisualQaSummary?
     public var createdAt: String
 
     public init(
         id: String,
         slidesId: String,
-        slidesUrl: String,
+        slidesUrl: String = "",
         folderUrl: String? = nil,
         title: String,
         style: ReportStyle = .editorial,
@@ -3783,6 +3824,12 @@ public struct SlidesVariant: Codable, Hashable, Sendable, Identifiable {
         deckMode: SlideDeckMode = .strategy,
         slideCount: Int? = nil,
         narrativeArcName: String? = nil,
+        storyboardAssetId: String? = nil,
+        htmlAssetId: String? = nil,
+        handoutAssetId: String? = nil,
+        pptxAssetId: String? = nil,
+        thumbnailAssetId: String? = nil,
+        syncedToGoogleSlides: Bool? = nil,
         qa: VisualQaSummary? = nil,
         createdAt: String = DateFormatting.isoString()
     ) {
@@ -3797,12 +3844,20 @@ public struct SlidesVariant: Codable, Hashable, Sendable, Identifiable {
         self.deckMode = deckMode
         self.slideCount = slideCount
         self.narrativeArcName = narrativeArcName
+        self.storyboardAssetId = storyboardAssetId
+        self.htmlAssetId = htmlAssetId
+        self.handoutAssetId = handoutAssetId
+        self.pptxAssetId = pptxAssetId
+        self.thumbnailAssetId = thumbnailAssetId
+        self.syncedToGoogleSlides = syncedToGoogleSlides
         self.qa = qa
         self.createdAt = createdAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, slidesId, slidesUrl, folderUrl, title, style, visualThemeId, visualThemeName, deckMode, slideCount, narrativeArcName, qa, createdAt
+        case id, slidesId, slidesUrl, folderUrl, title, style, visualThemeId, visualThemeName, deckMode, slideCount, narrativeArcName
+        case storyboardAssetId, htmlAssetId, handoutAssetId, pptxAssetId, thumbnailAssetId, syncedToGoogleSlides
+        case qa, createdAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -3830,12 +3885,26 @@ public struct SlidesVariant: Codable, Hashable, Sendable, Identifiable {
         self.deckMode = (try? c.decodeIfPresent(SlideDeckMode.self, forKey: .deckMode)) ?? .strategy
         self.slideCount = try? c.decodeIfPresent(Int.self, forKey: .slideCount)
         self.narrativeArcName = try? c.decodeIfPresent(String.self, forKey: .narrativeArcName)
+        self.storyboardAssetId = try? c.decodeIfPresent(String.self, forKey: .storyboardAssetId)
+        self.htmlAssetId = try? c.decodeIfPresent(String.self, forKey: .htmlAssetId)
+        self.handoutAssetId = try? c.decodeIfPresent(String.self, forKey: .handoutAssetId)
+        self.pptxAssetId = try? c.decodeIfPresent(String.self, forKey: .pptxAssetId)
+        self.thumbnailAssetId = try? c.decodeIfPresent(String.self, forKey: .thumbnailAssetId)
+        self.syncedToGoogleSlides = try? c.decodeIfPresent(Bool.self, forKey: .syncedToGoogleSlides)
         self.qa = try? c.decodeIfPresent(VisualQaSummary.self, forKey: .qa)
         self.createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? DateFormatting.isoString()
     }
 
     public var visualTheme: VisualThemePreset {
         VisualThemePreset.resolve(visualThemeId, fallbackStyle: style)
+    }
+
+    public var hasNativeSlides: Bool {
+        !(htmlAssetId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    public var isSyncedToGoogleSlides: Bool {
+        syncedToGoogleSlides == true || !slidesUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
 
@@ -5628,8 +5697,8 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
                     subtitle: subtitleText,
                     badge: badge,
                     visualThemeId: v.visualThemeId,
-                    thumbnailAssetId: nil,
-                    externalURL: v.slidesUrl,
+                    thumbnailAssetId: v.thumbnailAssetId,
+                    externalURL: v.slidesUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : v.slidesUrl,
                     createdAt: v.createdAt
                 )
             )
@@ -6445,10 +6514,13 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     }
 
     public var hasCompletedGoogleSlides: Bool {
-        guard let url = googleSlidesUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty else {
-            return false
+        if let url = googleSlidesUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty {
+            return googleSlidesStatus == nil || googleSlidesStatus == .completed
         }
-        return googleSlidesStatus == nil || googleSlidesStatus == .completed
+        if googleSlidesStatus == .completed || (slidesVariantCount ?? 0) > 0 {
+            return true
+        }
+        return false
     }
 
     public var isGeneratingGoogleSlides: Bool {

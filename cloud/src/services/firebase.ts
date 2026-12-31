@@ -1265,7 +1265,7 @@ function hasActiveOrCompletedSlides(report?: WhitePaperReport): boolean {
     return true;
   }
   return Boolean(
-    report.googleSlidesUrl?.trim()
+    (report.googleSlidesUrl?.trim() || (Array.isArray(report.slidesVariants) && report.slidesVariants.length > 0))
     && (!report.googleSlidesStatus || report.googleSlidesStatus === "completed"),
   );
 }
