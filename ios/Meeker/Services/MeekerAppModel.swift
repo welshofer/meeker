@@ -540,6 +540,17 @@ final class MeekerAppModel {
                         sources: [GroundingSource(uri: "https://example.org/kelp", title: "Site survey")]
                     )]
                 }
+                if ProcessInfo.processInfo.arguments.contains("--mastery-error-fixture") {
+                    state.preferences.enableCompletionNotifications = false
+                    state.actionItems = [ActionItem(
+                        id: "fixture-mastery", sessionId: "fixture", kind: .searchQuery,
+                        title: "Calculus Midterm Prep", status: .completed,
+                        condensedAnswer: "Worked tutorial with weak spots for error-handling UI verification.",
+                        whitePaperId: "wp_fixture_mastery",
+                        whitePaperStatus: .completed,
+                        whitePaperWordCount: 950
+                    )]
+                }
                 if ProcessInfo.processInfo.arguments.contains("--artifacts-hittest-fixture") {
                     state.actionItems = [ActionItem(
                         id: "fixture-hittest", sessionId: "fixture", kind: .searchQuery,
@@ -699,6 +710,53 @@ final class MeekerAppModel {
             whitePaperReports[rep.id] = rep
             wpCache.saveReport(rep)
             wpCache.saveAsset(reportId: rep.id, asset: asset, data: portraitData, mimeType: "image/png")
+        }
+        if isUITest && ProcessInfo.processInfo.arguments.contains("--mastery-error-fixture") {
+            let tutorial = TutorialVariant(
+                id: "tut_fixture_mastery",
+                title: "Calculus Integration Worked Guide",
+                learnerName: "Alex",
+                subject: "math",
+                coachingMode: "tutor",
+                problemCount: 3,
+                verifiedMath: true,
+                problemProgress: [
+                    "p1": TutorialProblemProgressEntry(status: .mastered, updatedAt: "2026-12-28T10:00:00Z"),
+                    "p2": TutorialProblemProgressEntry(status: .stuck, note: "Integration by parts sign error", updatedAt: "2026-12-28T10:05:00Z"),
+                    "p3": TutorialProblemProgressEntry(status: .revisit, updatedAt: "2026-12-28T10:10:00Z"),
+                ],
+                createdAt: "2026-12-28T09:00:00Z"
+            )
+            let rep = WhitePaperReport(
+                id: "wp_fixture_mastery",
+                userId: cloudSettings.userId,
+                actionItemId: "fixture-mastery",
+                query: "Calculus Midterm Prep",
+                title: "Calculus Midterm Prep",
+                abstract: "Worked tutorial with active share link for error-path verification.",
+                markdown: "# Calculus Midterm Prep\n\nPractice integration techniques.",
+                sources: [],
+                assets: [],
+                style: .editorial,
+                engine: "source-ingestion",
+                status: .completed,
+                stageLabel: "Completed",
+                progressPercent: 100,
+                wordCount: 950,
+                estimatedReadMinutes: 5,
+                tutorialStatus: "completed",
+                tutorialProgress: 100,
+                tutorialActiveVariantId: tutorial.id,
+                tutorialVariants: [tutorial],
+                shareToken: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                shareUrl: "https://meeker.example/r/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                shareExpiresAt: "2027-12-30T00:00:00Z",
+                shareAllowStudentSync: true,
+                createdAt: "2026-12-28T09:00:00Z",
+                updatedAt: "2026-12-28T10:10:00Z"
+            )
+            whitePaperReports[rep.id] = rep
+            wpCache.saveReport(rep)
         }
         if isUITest && ProcessInfo.processInfo.arguments.contains("--capture-math-fixture") {
             let solvePrompt = "Solve y=x^2-8x+15"
@@ -14596,6 +14654,7 @@ final class MeekerAppModel {
         updated.shareToken = nil
         updated.shareUrl = nil
         updated.shareExpiresAt = nil
+        updated.shareAllowStudentSync = nil
         whitePaperReports[report.id] = updated
         wpCache.saveReport(updated)
         persistAndReloadWidgets()

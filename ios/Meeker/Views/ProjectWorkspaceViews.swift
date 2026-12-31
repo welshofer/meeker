@@ -5788,13 +5788,24 @@ private struct WorkspaceShareSheet: View {
                         if hasTutorials {
                             VStack(alignment: .leading, spacing: 8) {
                                 Toggle(isOn: Binding(
-                                    get: { meta.syncEnabled ?? allowStudentSync },
+                                    get: { isUpdatingStudentSync ? allowStudentSync : (meta.syncEnabled ?? allowStudentSync) },
                                     set: { newVal in
+                                        guard !isUpdatingStudentSync else { return }
+                                        let previousVal = meta.syncEnabled ?? allowStudentSync
                                         allowStudentSync = newVal
                                         isUpdatingStudentSync = true
+                                        errorMessage = nil
                                         Task {
                                             defer { isUpdatingStudentSync = false }
-                                            _ = try? await onCreateLink(newVal)
+                                            do {
+                                                let updated = try await onCreateLink(newVal)
+                                                allowStudentSync = updated.allowStudentSync ?? newVal
+                                                MeekerHaptics.actionApproved()
+                                            } catch {
+                                                allowStudentSync = previousVal
+                                                MeekerHaptics.warning()
+                                                errorMessage = "Could not update student check-in sync: \(error.localizedDescription)"
+                                            }
                                         }
                                     }
                                 )) {
