@@ -2599,6 +2599,30 @@ public struct MeekerAPIClient: Sendable {
         return try await performDataGet(req, defaultErrorMessage: "Could not download study deck thumbnail")
     }
 
+    public func fetchCourseStudyQueue(
+        collectionName: String,
+        limit: Int = 60
+    ) async throws -> CourseStudyQueueResponse {
+        let encoded = encodePathSegment(collectionName)
+        let req = try makeRequest(path: "/api/courses/\(encoded)/study-deck/queue?limit=\(limit)", timeout: 45)
+        return try await perform(req, as: CourseStudyQueueResponse.self)
+    }
+
+    public func downloadStudyDeckExport(
+        reportId: String,
+        variantId: String? = nil,
+        format: String = "csv"
+    ) async throws -> Data {
+        var query = ["format=\(encodeQueryValue(format))"]
+        if let cleanVariant = cleanOptionalString(variantId) {
+            query.append("variantId=\(encodeQueryValue(cleanVariant))")
+        }
+        let path = "/api/research/reports/\(encodePathSegment(reportId))/study-deck/export?\(query.joined(separator: "&"))"
+        var req = try makeRequest(path: path, timeout: 45)
+        req.setValue("text/csv, application/octet-stream, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not export study deck")
+    }
+
     /// Fetches the user's course-wide due flashcards summary across all active Study Decks.
     public func fetchDueStudyDecksSummary() async throws -> DueStudyDecksSummary {
         struct SummaryEnvelope: Decodable {

@@ -395,8 +395,17 @@ export interface PracticeExamVariant {
   updatedAt: string;
 }
 
-export type StudyCardKind = "qa" | "cloze" | "formula" | "scenario" | "multiple_choice";
+export type StudyCardKind = "qa" | "cloze" | "formula" | "scenario" | "multiple_choice" | "occlusion";
 export type StudyCardRating = "again" | "hard" | "good" | "easy";
+
+export interface StudyOcclusionMask {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  label: string;
+}
 
 export interface StudyCardProgress {
   easeFactor: number;
@@ -421,6 +430,8 @@ export interface StudyCardItem {
   explanation?: string;
   tag?: string;
   protocolStandard?: string;
+  imageAssetId?: string;
+  occlusionMasks?: StudyOcclusionMask[];
   progress: StudyCardProgress;
 }
 

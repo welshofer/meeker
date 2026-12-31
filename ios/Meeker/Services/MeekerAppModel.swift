@@ -10790,6 +10790,27 @@ final class MeekerAppModel {
         }
     }
 
+    func fetchCourseStudyQueue(
+        collectionName: String,
+        limit: Int = 60
+    ) async throws -> CourseStudyQueueResponse {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.fetchCourseStudyQueue(collectionName: collectionName, limit: limit)
+        }
+    }
+
+    func downloadStudyDeckExport(
+        reportId: String,
+        variantId: String? = nil,
+        format: String = "csv"
+    ) async throws -> Data {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.downloadStudyDeckExport(reportId: reportId, variantId: variantId, format: format)
+        }
+    }
+
     @discardableResult
     func submitStudyCardReview(
         reportId: String,

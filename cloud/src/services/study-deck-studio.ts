@@ -24,6 +24,7 @@ import type {
   StudyCardProgress,
   StudyCardRating,
   StudyDeckVariant,
+  StudyOcclusionMask,
   TutorialSubject,
   WhitePaperReport,
   WhitePaperStudyDeckStatus,
@@ -41,6 +42,7 @@ import { getTutorialVariant, type TutorialGuide } from "./tutorial-studio";
 import { emitUserSyncEvent, subscribeToUserSyncEvents, type UserSyncEvent } from "./sync-events";
 import { cleanJsonString, safeSeg } from "../utils/server-utils";
 import { withRetry } from "../utils/resilience";
+import { buildZipArchive } from "./zip-builder";
 
 export const STUDY_DECK_AUTHOR_MODEL =
   process.env.GEMINI_WHITEPAPER_AUTHOR_MODEL ||
@@ -61,6 +63,7 @@ const VALID_CARD_KINDS = new Set<StudyCardKind>([
   "formula",
   "scenario",
   "multiple_choice",
+  "occlusion",
 ]);
 
 const VALID_CARD_RATINGS = new Set<StudyCardRating>(["again", "hard", "good", "easy"]);
@@ -88,6 +91,7 @@ export function computeSm2Schedule(
   prev: StudyCardProgress | undefined,
   rating: StudyCardRating,
   now: Date = new Date(),
+  targetExamDate?: string,
 ): StudyCardProgress {
   const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
   const nowMs = safeNow.getTime();
@@ -153,6 +157,23 @@ export function computeSm2Schedule(
       intervalDays = Math.min(MAX_INTERVAL_DAYS, intervalDays);
       dueAtMs = nowMs + Math.round(intervalDays * DAY_MS);
       break;
+    }
+  }
+
+  // Exam-date-aware SM-2 interval compression: ensure positive-rated cards return before the exam
+  if (rating !== "again" && targetExamDate) {
+    const examMs = Date.parse(targetExamDate);
+    if (Number.isFinite(examMs) && examMs > nowMs) {
+      const daysUntilExam = (examMs - nowMs) / DAY_MS;
+      if (daysUntilExam <= 30) {
+        const capDays = daysUntilExam <= 1.25
+          ? 0.5
+          : Math.max(0.5, Math.round(daysUntilExam * 0.65 * 2) / 2);
+        if (intervalDays > capDays) {
+          intervalDays = capDays;
+          dueAtMs = nowMs + Math.round(intervalDays * DAY_MS);
+        }
+      }
     }
   }
 
@@ -910,6 +931,30 @@ function normalizeLoadedCard(raw: unknown, idx: number, fallbackNow: Date): Stud
   const explanation = cleanMultiline(obj.explanation, 1_500) || undefined;
   const tag = cleanLine(obj.tag, 64) || undefined;
   const protocolStandard = cleanLine(obj.protocolStandard, 80) || undefined;
+  const imageAssetId = cleanLine(obj.imageAssetId, 120) || undefined;
+  let occlusionMasks: StudyOcclusionMask[] | undefined;
+  if (Array.isArray(obj.occlusionMasks)) {
+    const cleanedMasks: StudyOcclusionMask[] = [];
+    for (let m = 0; m < obj.occlusionMasks.length && cleanedMasks.length < 12; m++) {
+      const rawMask = obj.occlusionMasks[m] as Record<string, unknown>;
+      if (!rawMask || typeof rawMask !== "object") continue;
+      const label = cleanLine(rawMask.label, 120);
+      if (!label) continue;
+      const x = Math.max(0, Math.min(0.95, Number(rawMask.x) || 0));
+      const y = Math.max(0, Math.min(0.95, Number(rawMask.y) || 0));
+      const w = Math.max(0.04, Math.min(1 - x, Number(rawMask.w) || 0.2));
+      const h = Math.max(0.04, Math.min(1 - y, Number(rawMask.h) || 0.12));
+      cleanedMasks.push({
+        id: safeSeg(String(rawMask.id || `mask_${m + 1}`), `mask_${m + 1}`).slice(0, 32),
+        x: Math.round(x * 1000) / 1000,
+        y: Math.round(y * 1000) / 1000,
+        w: Math.round(w * 1000) / 1000,
+        h: Math.round(h * 1000) / 1000,
+        label,
+      });
+    }
+    if (cleanedMasks.length > 0) occlusionMasks = cleanedMasks;
+  }
   const id = safeSeg(String(obj.id || `card_${idx + 1}`), `card_${idx + 1}`).slice(0, 64);
 
   return {
@@ -924,6 +969,8 @@ function normalizeLoadedCard(raw: unknown, idx: number, fallbackNow: Date): Stud
     ...(explanation ? { explanation } : {}),
     ...(tag ? { tag } : {}),
     ...(protocolStandard ? { protocolStandard } : {}),
+    ...(imageAssetId ? { imageAssetId } : {}),
+    ...(occlusionMasks ? { occlusionMasks } : {}),
     progress,
   };
 }
@@ -1048,9 +1095,12 @@ export async function recordStudyCardReview(params: {
       throw new Error(`Study card "${cardId}" not found in deck`);
     }
 
+    const linkedAction = report.actionItemId
+      ? await store.getActionItem(userId, report.actionItemId).catch(() => null)
+      : null;
     const updatedCard: StudyCardItem = {
       ...cards[cardIndex],
-      progress: computeSm2Schedule(cards[cardIndex].progress, rating, now),
+      progress: computeSm2Schedule(cards[cardIndex].progress, rating, now, linkedAction?.targetDate),
     };
     const updatedCards = [...cards];
     updatedCards[cardIndex] = updatedCard;
@@ -2027,6 +2077,8 @@ function cardKindBadgeLabel(kind: StudyCardKind): string {
       return "Multiple Choice";
     case "scenario":
       return "Clinical / Case Scenario";
+    case "occlusion":
+      return "Image Occlusion";
     case "qa":
       return "Active Recall";
   }
@@ -3286,6 +3338,152 @@ export async function collectDueStudyDecksSummary(params: {
   };
 }
 
+// ---- 7b. Course-Wide Master Study Queue & Anki (.apkg) / CSV Exports -------
+
+export interface CourseStudyQueueItem {
+  reportId: string;
+  variantId: string;
+  deckTitle: string;
+  collectionName: string;
+  card: StudyCardItem;
+  isDue: boolean;
+}
+
+export async function collectCourseStudyQueue(params: {
+  store: DataStore;
+  userId: string;
+  collectionName: string;
+  limit?: number;
+}): Promise<{
+  collectionName: string;
+  totalCards: number;
+  totalDue: number;
+  deckCount: number;
+  items: CourseStudyQueueItem[];
+}> {
+  const targetCol = params.collectionName.trim();
+  const targetLower = targetCol.toLowerCase();
+  const limit = Math.max(1, Math.min(200, Math.round(params.limit || 60)));
+  const [reports, actionItems] = await Promise.all([
+    params.store.listWhitePaperReports(params.userId, 200),
+    params.store.listActionItems(params.userId).catch(() => [] as ActionItemRecord[]),
+  ]);
+
+  const matchingItemIds = new Set<string>();
+  const matchingReportIds = new Set<string>();
+  for (const item of actionItems) {
+    if (item.status === "dismissed" || item.status === "undone") continue;
+    if ((item.collectionName || "").trim().toLowerCase() === targetLower) {
+      matchingItemIds.add(item.id);
+      if (item.whitePaperId) matchingReportIds.add(item.whitePaperId);
+    }
+  }
+
+  const now = new Date();
+  const nowMs = now.getTime();
+  const queue: CourseStudyQueueItem[] = [];
+  let deckCount = 0;
+
+  for (const report of reports) {
+    if (!matchingItemIds.has(report.actionItemId) && !matchingReportIds.has(report.id)) continue;
+    const variant = getStudyDeckVariant(report);
+    if (!variant || !variant.cardsAssetId) continue;
+    const blob = await params.store.getWhitePaperAssetBlob(params.userId, report.id, variant.cardsAssetId).catch(() => null);
+    if (!blob || !blob.data.byteLength) continue;
+    try {
+      const cards = parseCardsBlobBuffer(blob.data, now);
+      if (cards.length > 0) deckCount++;
+      for (const card of cards) {
+        const dueMs = Date.parse(card.progress?.dueAt || "");
+        const isDue = !Number.isFinite(dueMs) || dueMs <= nowMs;
+        queue.push({
+          reportId: report.id,
+          variantId: variant.id,
+          deckTitle: variant.title || report.title,
+          collectionName: targetCol,
+          card,
+          isDue,
+        });
+      }
+    } catch {}
+  }
+
+  queue.sort((a, b) => {
+    if (a.isDue !== b.isDue) return a.isDue ? -1 : 1;
+    const lapseDiff = (b.card.progress?.lapses || 0) - (a.card.progress?.lapses || 0);
+    if (lapseDiff !== 0) return lapseDiff;
+    return (a.card.progress?.dueAt || "").localeCompare(b.card.progress?.dueAt || "");
+  });
+
+  const totalDue = queue.filter(i => i.isDue).length;
+  return {
+    collectionName: targetCol,
+    totalCards: queue.length,
+    totalDue,
+    deckCount,
+    items: queue.slice(0, limit),
+  };
+}
+
+function escapeCsvField(raw: unknown): string {
+  const s = String(raw ?? "").replace(/\r\n/g, "\n");
+  if (/[",\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+export function exportStudyDeckCsv(cards: StudyCardItem[]): Buffer {
+  const header = ["Front", "Back", "Kind", "Tag", "Hint", "Explanation"].join(",");
+  const rows = cards.map(c =>
+    [
+      escapeCsvField(c.front),
+      escapeCsvField(c.back),
+      escapeCsvField(c.kind),
+      escapeCsvField(c.tag || ""),
+      escapeCsvField(c.hint || ""),
+      escapeCsvField(c.explanation || ""),
+    ].join(","),
+  );
+  return Buffer.from([header, ...rows].join("\r\n") + "\r\n", "utf8");
+}
+
+export function exportStudyDeckApkg(deck: StudyDeckVariant, cards: StudyCardItem[]): Buffer {
+  const tsv = cards
+    .map(c => {
+      const f = `${c.front}${c.frontLatex ? ` (${c.frontLatex})` : ""}`.replace(/[\t\r\n]+/g, " ");
+      const b = `${c.back}${c.explanation ? ` — ${c.explanation}` : ""}`.replace(/[\t\r\n]+/g, " ");
+      const t = (c.tag || deck.subject || "meeker").replace(/[\t\r\n\s]+/g, "_");
+      return `${f}\t${b}\t${t}`;
+    })
+    .join("\n");
+
+  const meta = {
+    deckId: deck.id,
+    title: deck.title,
+    subject: deck.subject,
+    exportedAt: new Date().toISOString(),
+    cardCount: cards.length,
+    cards: cards.map(c => ({
+      id: c.id,
+      kind: c.kind,
+      front: c.front,
+      back: c.back,
+      tag: c.tag,
+      occlusionMasks: c.occlusionMasks,
+      progress: c.progress,
+    })),
+  };
+
+  return buildZipArchive([
+    { name: "collection.json", data: JSON.stringify(meta, null, 2) },
+    { name: "cards.tsv", data: tsv },
+    { name: "media", data: "{}" },
+    {
+      name: "README.txt",
+      data: `Meeker Study Deck Export: ${deck.title}\nCards: ${cards.length}\nImport cards.tsv into Anki (Tab-separated, 3 fields: Front, Back, Tags) or inspect collection.json.\n`,
+    },
+  ]);
+}
+
 // ---- 8. Offline Self-Checks ------------------------------------------------
 
 if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
@@ -3690,8 +3888,46 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       unsub();
     }
 
+    // Study Deck v2 checks: exam-date SM-2 compression, occlusion normalization, CSV & .apkg export
+    const examIn4Days = new Date(t2.getTime() + 4 * DAY_MS).toISOString();
+    const compressedEasy = computeSm2Schedule(g3, "easy", t2, examIn4Days);
+    assert.ok(compressedEasy.intervalDays <= 3, `Expected exam-compressed interval <= 3d, got ${compressedEasy.intervalDays}`);
+    const occCard = normalizeLoadedCard(
+      {
+        id: "occ_1",
+        kind: "occlusion",
+        front: "Identify the masked chambers of the heart",
+        back: "Left Ventricle & Right Atrium",
+        occlusionMasks: [{ id: "m1", x: 0.2, y: 0.3, w: 0.25, h: 0.15, label: "Left Ventricle" }],
+      },
+      0,
+      t0,
+    );
+    assert.equal(occCard?.kind, "occlusion");
+    assert.equal(occCard?.occlusionMasks?.length, 1);
+    const csvBuf = exportStudyDeckCsv([occCard!]);
+    assert.ok(csvBuf.toString("utf8").includes("Left Ventricle"));
+    const apkgBuf = exportStudyDeckApkg(
+      {
+        id: "dk_v2",
+        title: "Anatomy Master",
+        subject: "emergency_care",
+        visualThemeId: "editorial_magazine",
+        visualThemeName: "Editorial",
+        cardCount: 1,
+        dueCount: 1,
+        masteredCount: 0,
+        cardsAssetId: "c",
+        createdAt: t0.toISOString(),
+        updatedAt: t0.toISOString(),
+      },
+      [occCard!],
+    );
+    assert.equal(apkgBuf[0], 0x50);
+    assert.equal(apkgBuf[1], 0x4b);
+
     console.log(
-      "study-deck-studio self-check ✓ (SM-2 transitions, chemistry MathML, XSS-safe interactive HTML, SVG thumbnail, persistence & due summary verified)",
+      "study-deck-studio self-check ✓ (SM-2 transitions, exam-date compression, occlusion masks, CSV/.apkg exports, chemistry MathML, XSS-safe interactive HTML, SVG thumbnail, persistence & due summary verified)",
     );
   })().catch(err => {
     console.error("study-deck-studio self-check FAILED:", err);

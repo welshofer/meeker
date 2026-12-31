@@ -1,6 +1,12 @@
+import AVFoundation
 import MeekerCore
 import SwiftUI
 import UIKit
+
+private struct StudyDeckExportFile: Identifiable {
+    let id = UUID()
+    let url: URL
+}
 
 // MARK: - Presentation Model
 
@@ -56,6 +62,7 @@ private extension StudyCardKind {
         case .formula: return "function"
         case .scenario: return "cross.case.fill"
         case .multipleChoice: return "checklist"
+        case .occlusion: return "rectangle.dashed.and.paperclip"
         }
     }
 
@@ -66,6 +73,7 @@ private extension StudyCardKind {
         case .formula: return MeekerTheme.cobalt
         case .scenario: return MeekerTheme.coral
         case .multipleChoice: return MeekerTheme.sage
+        case .occlusion: return MeekerTheme.cobalt
         }
     }
 }
@@ -594,6 +602,11 @@ struct StudyDeckPlayerSheet: View {
     @State private var isRevealed = false
     @State private var showHint = false
     @State private var selectedChoiceIndex: Int?
+    @State private var revealedMaskIds: Set<String> = []
+    @State private var handsFreeVoiceEnabled = false
+    @State private var speechSynthesizer = AVSpeechSynthesizer()
+    @State private var exportFile: StudyDeckExportFile?
+    @State private var isExportingDeck = false
 
     // Sync & Share Feedback
     @State private var syncErrorToast: String?
@@ -744,7 +757,59 @@ struct StudyDeckPlayerSheet: View {
                     Button("Done") { dismiss() }
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    toolbarShareControl
+                    HStack(spacing: 10) {
+                        Button {
+                            MeekerHaptics.lightTap()
+                            handsFreeVoiceEnabled.toggle()
+                            if handsFreeVoiceEnabled, let card = currentCard {
+                                speakCardText(isRevealed ? card.back : card.front)
+                            } else {
+                                speechSynthesizer.stopSpeaking(at: .immediate)
+                            }
+                        } label: {
+                            Image(systemName: handsFreeVoiceEnabled ? "speaker.wave.2.fill" : "speaker.slash")
+                                .foregroundStyle(handsFreeVoiceEnabled ? accentColor : .secondary)
+                        }
+                        .accessibilityLabel(handsFreeVoiceEnabled ? "Disable Voice Quiz" : "Enable Hands-Free Voice Quiz")
+
+                        Menu {
+                            Button {
+                                Task { await exportDeckFile(format: "apkg") }
+                            } label: {
+                                Label("Export Anki Deck (.apkg)", systemImage: "square.and.arrow.down")
+                            }
+                            Button {
+                                Task { await exportDeckFile(format: "csv") }
+                            } label: {
+                                Label("Export CSV (Quizlet / Sheets)", systemImage: "tablecells")
+                            }
+                        } label: {
+                            if isExportingDeck {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "arrow.down.doc")
+                            }
+                        }
+                        .disabled(isExportingDeck || allCards.isEmpty)
+                        .accessibilityLabel("Export Study Deck")
+
+                        toolbarShareControl
+                    }
+                }
+            }
+            .sheet(item: $exportFile) { wrapped in
+                PDFActivityShareSheet(url: wrapped.url)
+                    .presentationDetents([.medium, .large])
+            }
+            .onChange(of: currentIndex) { _, _ in
+                revealedMaskIds = []
+                if handsFreeVoiceEnabled, let card = currentCard {
+                    speakCardText(card.front)
+                }
+            }
+            .onChange(of: isRevealed) { _, revealed in
+                if revealed && handsFreeVoiceEnabled, let card = currentCard {
+                    speakCardText(card.back)
                 }
             }
             .task(id: "\(reportId)::\(variantId ?? "active")") {
@@ -752,6 +817,7 @@ struct StudyDeckPlayerSheet: View {
             }
             .onDisappear {
                 syncToastDismissTask?.cancel()
+                speechSynthesizer.stopSpeaking(at: .immediate)
             }
         }
         .macSpaciousSheetSizing()
@@ -1083,6 +1149,15 @@ struct StudyDeckPlayerSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             if card.kind == .cloze {
                 clozePromptView(for: card)
+            } else if card.kind == .occlusion, let masks = card.occlusionMasks, !masks.isEmpty {
+                StudyDeckRichText(
+                    text: card.front,
+                    font: .title3.weight(.semibold),
+                    fontSizePt: 19,
+                    lineSpacing: 4
+                )
+                .foregroundStyle(.primary)
+                occlusionMasksView(masks: masks)
             } else {
                 StudyDeckRichText(
                     text: card.front,
@@ -1719,6 +1794,85 @@ struct StudyDeckPlayerSheet: View {
     }
 
     // MARK: - Actions & Networking
+
+    @ViewBuilder
+    private func occlusionMasksView(masks: [StudyOcclusionMask]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Tap masked regions to reveal")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            MeekerFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                ForEach(Array(masks.enumerated()), id: \.element.id) { idx, mask in
+                    let shown = isRevealed || revealedMaskIds.contains(mask.id)
+                    Button {
+                        MeekerHaptics.lightTap()
+                        if revealedMaskIds.contains(mask.id) {
+                            revealedMaskIds.remove(mask.id)
+                        } else {
+                            revealedMaskIds.insert(mask.id)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text("#\(idx + 1)")
+                                .font(.caption2.weight(.heavy))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background((shown ? MeekerTheme.sage : accentColor).opacity(0.2), in: Capsule())
+                            Text(shown ? mask.label : "Tap to reveal")
+                                .font(.caption.weight(.bold))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(
+                            shown ? MeekerTheme.sage.opacity(0.14) : accentColor.opacity(0.14),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(shown ? MeekerTheme.sage : accentColor, lineWidth: 1.2)
+                        )
+                        .foregroundStyle(shown ? MeekerTheme.sage : accentColor)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func speakCardText(_ raw: String) {
+        let cleaned = raw
+            .replacingOccurrences(of: #"\$\$?|\{\{|\}\}|\\ce\{|\}"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        speechSynthesizer.stopSpeaking(at: .immediate)
+        let utterance = AVSpeechUtterance(string: cleaned)
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.96
+        speechSynthesizer.speak(utterance)
+    }
+
+    private func exportDeckFile(format: String) async {
+        guard let activeModel = model else { return }
+        isExportingDeck = true
+        defer { isExportingDeck = false }
+        do {
+            let data = try await activeModel.downloadStudyDeckExport(
+                reportId: reportId,
+                variantId: variantId ?? variant?.id,
+                format: format
+            )
+            let safeSlug = deckTitle
+                .replacingOccurrences(of: "[^A-Za-z0-9_-]+", with: "-", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            let ext = format == "apkg" ? "apkg" : "csv"
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(safeSlug.isEmpty ? "study-deck" : safeSlug).\(ext)")
+            try data.write(to: url, options: .atomic)
+            exportFile = StudyDeckExportFile(url: url)
+        } catch {
+            syncErrorToast = "Export failed: \(error.localizedDescription)"
+        }
+    }
 
     private func loadDeck() async {
         guard let activeModel = model else {

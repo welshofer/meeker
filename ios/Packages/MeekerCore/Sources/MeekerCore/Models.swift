@@ -1398,6 +1398,7 @@ public enum StudyCardKind: String, Codable, CaseIterable, Hashable, Sendable, Id
     case formula
     case scenario
     case multipleChoice = "multiple_choice"
+    case occlusion
 
     public var id: String { rawValue }
 
@@ -1408,7 +1409,26 @@ public enum StudyCardKind: String, Codable, CaseIterable, Hashable, Sendable, Id
         case .formula: return "Formula"
         case .scenario: return "Scenario"
         case .multipleChoice: return "Quiz"
+        case .occlusion: return "Occlusion"
         }
+    }
+}
+
+public struct StudyOcclusionMask: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var x: Double
+    public var y: Double
+    public var w: Double
+    public var h: Double
+    public var label: String
+
+    public init(id: String, x: Double, y: Double, w: Double, h: Double, label: String) {
+        self.id = id
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.label = label
     }
 }
 
@@ -1476,6 +1496,8 @@ public struct StudyCardItem: Codable, Hashable, Sendable, Identifiable {
     public var explanation: String?
     public var tag: String?
     public var protocolStandard: String?
+    public var imageAssetId: String?
+    public var occlusionMasks: [StudyOcclusionMask]?
     public var progress: StudyCardProgress
 
     public init(
@@ -1491,6 +1513,8 @@ public struct StudyCardItem: Codable, Hashable, Sendable, Identifiable {
         explanation: String? = nil,
         tag: String? = nil,
         protocolStandard: String? = nil,
+        imageAssetId: String? = nil,
+        occlusionMasks: [StudyOcclusionMask]? = nil,
         progress: StudyCardProgress = StudyCardProgress()
     ) {
         self.id = id
@@ -1505,8 +1529,28 @@ public struct StudyCardItem: Codable, Hashable, Sendable, Identifiable {
         self.explanation = explanation
         self.tag = tag
         self.protocolStandard = protocolStandard
+        self.imageAssetId = imageAssetId
+        self.occlusionMasks = occlusionMasks
         self.progress = progress
     }
+}
+
+public struct CourseStudyQueueItem: Codable, Hashable, Sendable, Identifiable {
+    public var id: String { "\(reportId)::\(variantId)::\(card.id)" }
+    public var reportId: String
+    public var variantId: String
+    public var deckTitle: String
+    public var collectionName: String
+    public var card: StudyCardItem
+    public var isDue: Bool
+}
+
+public struct CourseStudyQueueResponse: Codable, Hashable, Sendable {
+    public var collectionName: String
+    public var totalCards: Int
+    public var totalDue: Int
+    public var deckCount: Int
+    public var items: [CourseStudyQueueItem]
 }
 
 public struct StudyDeckVariant: Codable, Hashable, Sendable, Identifiable {
