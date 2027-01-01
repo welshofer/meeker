@@ -5208,17 +5208,27 @@ export async function startGoogleSlidesJob(opts: {
 
   const countPrefix = targetSlideCount ? `${targetSlideCount}-slide ` : "";
   const now = new Date().toISOString();
-  const queued = await store.upsertWhitePaperReport({
+  const queuedStage = refinementInstructions
+    ? `Refining Google Slides deck: "${refinementInstructions.slice(0, 56)}"...`
+    : freshTopicQuery && !usesOnlyProjectSources(report)
+      ? `Researching topic & planning ${countPrefix}deck...`
+      : `Starting ${countPrefix}${SLIDE_DECK_MODE_META[chosenMode].name} (${getSlideTheme(chosenStyle, brandKit, slideThemeVisualId).name})...`;
+  const queued = (await store.updateWhitePaperReport(userId, reportId, cur => ({
+    ...cur,
+    googleSlidesStyle: chosenStyle,
+    googleSlidesMode: chosenMode,
+    googleSlidesStatus: "queued",
+    googleSlidesProgress: 5,
+    googleSlidesStage: queuedStage,
+    googleSlidesError: undefined,
+    updatedAt: now,
+  }))) || await store.upsertWhitePaperReport({
     ...report,
     googleSlidesStyle: chosenStyle,
     googleSlidesMode: chosenMode,
     googleSlidesStatus: "queued",
     googleSlidesProgress: 5,
-    googleSlidesStage: refinementInstructions
-      ? `Refining Google Slides deck: "${refinementInstructions.slice(0, 56)}"...`
-      : freshTopicQuery && !usesOnlyProjectSources(report)
-        ? `Researching topic & planning ${countPrefix}deck...`
-        : `Starting ${countPrefix}${SLIDE_DECK_MODE_META[chosenMode].name} (${getSlideTheme(chosenStyle, brandKit, slideThemeVisualId).name})...`,
+    googleSlidesStage: queuedStage,
     googleSlidesError: undefined,
     updatedAt: now,
   });
@@ -5369,9 +5379,7 @@ async function runGoogleSlidesPipeline(opts: {
     extra: Partial<WhitePaperReport> = {},
   ) => {
     reg.touch();
-    const latest = await store.getWhitePaperReport(userId, current.id);
-    if (!latest) return false;
-    current = {
+    const saved = await store.updateWhitePaperReport(userId, current.id, latest => ({
       ...latest,
       ...extra,
       googleSlidesStyle: style,
@@ -5380,8 +5388,9 @@ async function runGoogleSlidesPipeline(opts: {
       googleSlidesStage: stage,
       googleSlidesProgress: progress,
       updatedAt: new Date().toISOString(),
-    };
-    await store.upsertWhitePaperReport(current);
+    }));
+    if (!saved) return false;
+    current = saved;
     emitUserSyncEvent(userId, { type: "report_update", report: current });
     if (current.actionItemId) {
       const linked = await store.getActionItem(userId, current.actionItemId).catch(() => null);
@@ -5546,8 +5555,7 @@ async function runGoogleSlidesPipeline(opts: {
         .join("\n\n---\n\n") || groundingTopic;
       const wc = Math.max(1, combinedMarkdown.split(/\s+/).length);
 
-      const latestForGrounding = (await store.getWhitePaperReport(userId, current.id)) || current;
-      current = {
+      const savedGrounding = await store.updateWhitePaperReport(userId, current.id, latestForGrounding => ({
         ...latestForGrounding,
         abstract: combinedAbstract,
         markdown: combinedMarkdown,
@@ -5555,11 +5563,11 @@ async function runGoogleSlidesPipeline(opts: {
         wordCount: wc,
         estimatedReadMinutes: Math.max(1, Math.ceil(wc / 220)),
         updatedAt: new Date().toISOString(),
-      };
+      }));
+      if (savedGrounding) current = savedGrounding;
       console.log(
         `[slides-studio] Stage 0 grounding ready for "${groundingTopic.slice(0, 50)}": ${wc} words, ${resolvedSources.length} verified sources`,
       );
-      await store.upsertWhitePaperReport(current);
       if (current.actionItemId) {
         const latestAction = await store.getActionItem(userId, current.actionItemId).catch(() => null);
         if (latestAction && (latestAction.status === "dismissed" || latestAction.status === "undone")) return;
@@ -5599,19 +5607,21 @@ async function runGoogleSlidesPipeline(opts: {
             8,
           );
           if (supText.length >= 60 || supSources.length > 0) {
-            const mergedSources = Array.from(
-              new Map([...(current.sources || []), ...supSources].map(s => [s.uri, s])).values(),
-            );
-            const mergedMd = supText.length >= 60
-              ? `${current.markdown || ""}\n\n---\n\n## Refinement Research (${dateCtx.fullDate})\n\n${supText}`.trim()
-              : current.markdown;
-            current = {
-              ...current,
-              markdown: mergedMd,
-              sources: mergedSources,
-              updatedAt: new Date().toISOString(),
-            };
-            await store.upsertWhitePaperReport(current);
+            const savedSup = await store.updateWhitePaperReport(userId, current.id, latest => {
+              const mergedSources = Array.from(
+                new Map([...(latest.sources || []), ...supSources].map(s => [s.uri, s])).values(),
+              );
+              const mergedMd = supText.length >= 60
+                ? `${latest.markdown || ""}\n\n---\n\n## Refinement Research (${dateCtx.fullDate})\n\n${supText}`.trim()
+                : latest.markdown;
+              return {
+                ...latest,
+                markdown: mergedMd,
+                sources: mergedSources,
+                updatedAt: new Date().toISOString(),
+              };
+            });
+            if (savedSup) current = savedSup;
           }
         } catch (supErr: any) {
           console.warn("[slides-studio] Refinement supplemental search skipped:", supErr?.message || supErr);
@@ -6150,23 +6160,42 @@ export async function syncSlidesVariantToGoogleSlides(opts: {
     await gdriveMoveFileToFolder(googleAccessToken, created.presentationId, folder.id);
   } catch {}
 
-  const updatedVariants = (report.slidesVariants || []).map(v =>
-    v.id === variant.id
-      ? {
-          ...v,
-          slidesId: created.presentationId,
-          slidesUrl: created.webViewLink,
-          ...(folderUrl ? { folderUrl } : {}),
-          syncedToGoogleSlides: true,
-        }
-      : v,
-  );
-  const saved = await store.upsertWhitePaperReport({
+  const saved = (await store.updateWhitePaperReport(userId, report.id, latest => {
+    const updatedVariants = (latest.slidesVariants || []).map(v =>
+      v.id === variant.id
+        ? {
+            ...v,
+            slidesId: created.presentationId,
+            slidesUrl: created.webViewLink,
+            ...(folderUrl ? { folderUrl } : {}),
+            syncedToGoogleSlides: true,
+          }
+        : v,
+    );
+    return {
+      ...latest,
+      googleSlidesId: created.presentationId,
+      googleSlidesUrl: created.webViewLink,
+      googleSlidesFolderUrl: folderUrl,
+      slidesVariants: updatedVariants,
+      updatedAt: new Date().toISOString(),
+    };
+  })) || await store.upsertWhitePaperReport({
     ...report,
     googleSlidesId: created.presentationId,
     googleSlidesUrl: created.webViewLink,
     googleSlidesFolderUrl: folderUrl,
-    slidesVariants: updatedVariants,
+    slidesVariants: (report.slidesVariants || []).map(v =>
+      v.id === variant.id
+        ? {
+            ...v,
+            slidesId: created.presentationId,
+            slidesUrl: created.webViewLink,
+            ...(folderUrl ? { folderUrl } : {}),
+            syncedToGoogleSlides: true,
+          }
+        : v,
+    ),
     updatedAt: new Date().toISOString(),
   });
   emitUserSyncEvent(userId, { type: "report_update", report: saved });

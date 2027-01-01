@@ -2085,19 +2085,27 @@ export async function startGoogleSheetJob(opts: {
   }
 
   const needsResearch = opts.freshDataQuery && !usesOnlyProjectSources(existing) && (existing.markdown || "").trim().length < 80;
-  const queuedReport: WhitePaperReport = {
-    ...existing,
-    googleSheetStatus: refinementInstructions ? "structuring" : needsResearch ? "researching" : "queued",
+  const queuedStatus = refinementInstructions ? "structuring" : needsResearch ? "researching" : "queued";
+  const queuedStage = refinementInstructions
+    ? `Refining Data Workbook: "${refinementInstructions.slice(0, 52)}"...`
+    : needsResearch
+      ? "Gathering verified data via Google Search..."
+      : "Queued Native Data Workbook Studio...";
+  const queuedReport = (await store.updateWhitePaperReport(userId, reportId, cur => ({
+    ...cur,
+    googleSheetStatus: queuedStatus,
     googleSheetProgress: 6,
-    googleSheetStage: refinementInstructions
-      ? `Refining Data Workbook: "${refinementInstructions.slice(0, 52)}"...`
-      : needsResearch
-        ? "Gathering verified data via Google Search..."
-        : "Queued Native Data Workbook Studio...",
+    googleSheetStage: queuedStage,
     googleSheetError: undefined,
     updatedAt: now,
-  };
-  await store.upsertWhitePaperReport(queuedReport);
+  }))) || await store.upsertWhitePaperReport({
+    ...existing,
+    googleSheetStatus: queuedStatus,
+    googleSheetProgress: 6,
+    googleSheetStage: queuedStage,
+    googleSheetError: undefined,
+    updatedAt: now,
+  });
   emitUserSyncEvent(userId, { type: "report_update", report: queuedReport });
 
   const mirrored = await mirrorSheetStateToActionItem(store, userId, queuedReport.actionItemId, {
@@ -2278,7 +2286,6 @@ export async function syncWorkbookToGoogleSheets(opts: {
     existingFolderUrl: loaded.variant.folderUrl,
   });
 
-  const latest = (await store.getWhitePaperReport(userId, reportId)) || report;
   const now = new Date().toISOString();
   const updatedVariant: SheetVariant = {
     ...loaded.variant,
@@ -2289,24 +2296,45 @@ export async function syncWorkbookToGoogleSheets(opts: {
     rowCount: synced.totalRows,
     syncedToGoogleSheets: true,
   };
-  const nextVariants = buildNextSheetVariants(latest, updatedVariant, loaded.variant.id);
-  const updatedReport = await store.upsertWhitePaperReport({
-    ...latest,
-    googleSheetId: synced.spreadsheetId,
-    googleSheetUrl: synced.sheetUrl,
-    googleSheetFolderUrl: synced.folderUrl,
-    googleSheetTitle: loaded.spec.title,
-    googleSheetTabCount: synced.tabCount,
-    googleSheetRowCount: synced.totalRows,
-    googleSheetStatus: "completed",
-    googleSheetProgress: 100,
-    googleSheetStage: "Synced to Google Sheets",
-    sheetVariants: nextVariants,
-    exportedToSheetsAt: now,
-    updatedAt: now,
-  });
-  emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
-  const mirrored = await mirrorSheetStateToActionItem(store, userId, updatedReport.actionItemId, {
+  let nextVariants: SheetVariant[] = [];
+  const updatedReport = (await store.updateWhitePaperReport(userId, reportId, latest => {
+    nextVariants = buildNextSheetVariants(latest, updatedVariant, loaded.variant.id);
+    return {
+      ...latest,
+      googleSheetId: synced.spreadsheetId,
+      googleSheetUrl: synced.sheetUrl,
+      googleSheetFolderUrl: synced.folderUrl,
+      googleSheetTitle: loaded.spec.title,
+      googleSheetTabCount: synced.tabCount,
+      googleSheetRowCount: synced.totalRows,
+      googleSheetStatus: "completed",
+      googleSheetProgress: 100,
+      googleSheetStage: "Synced to Google Sheets",
+      sheetVariants: nextVariants,
+      exportedToSheetsAt: now,
+      updatedAt: now,
+    };
+  })) || (() => {
+    nextVariants = buildNextSheetVariants(report, updatedVariant, loaded.variant.id);
+    return store.upsertWhitePaperReport({
+      ...report,
+      googleSheetId: synced.spreadsheetId,
+      googleSheetUrl: synced.sheetUrl,
+      googleSheetFolderUrl: synced.folderUrl,
+      googleSheetTitle: loaded.spec.title,
+      googleSheetTabCount: synced.tabCount,
+      googleSheetRowCount: synced.totalRows,
+      googleSheetStatus: "completed",
+      googleSheetProgress: 100,
+      googleSheetStage: "Synced to Google Sheets",
+      sheetVariants: nextVariants,
+      exportedToSheetsAt: now,
+      updatedAt: now,
+    });
+  })();
+  const resolvedUpdatedReport = await updatedReport;
+  emitUserSyncEvent(userId, { type: "report_update", report: resolvedUpdatedReport });
+  const mirrored = await mirrorSheetStateToActionItem(store, userId, resolvedUpdatedReport.actionItemId, {
     googleSheetUrl: synced.sheetUrl,
     googleSheetStatus: "completed",
     googleSheetProgress: 100,
@@ -2316,7 +2344,7 @@ export async function syncWorkbookToGoogleSheets(opts: {
   if (mirrored && opts.onActionUpsert) opts.onActionUpsert(mirrored);
 
   return {
-    report: updatedReport,
+    report: resolvedUpdatedReport,
     variant: updatedVariant,
     googleSheetId: synced.spreadsheetId,
     googleSheetUrl: synced.sheetUrl,
@@ -2356,15 +2384,16 @@ async function runGoogleSheetPipeline(opts: {
     extra?: Partial<WhitePaperReport>,
   ) => {
     reg.touch();
-    current = {
-      ...current,
+    const saved = await store.updateWhitePaperReport(userId, current.id, latest => ({
+      ...latest,
       ...extra,
       googleSheetStatus: status,
       googleSheetProgress: progress,
       googleSheetStage: stage,
       updatedAt: new Date().toISOString(),
-    };
-    await store.upsertWhitePaperReport(current);
+    }));
+    if (!saved) return;
+    current = saved;
     emitUserSyncEvent(userId, { type: "report_update", report: current });
     const mirrored = await mirrorSheetStateToActionItem(store, userId, current.actionItemId, {
       googleSheetStatus: status,
@@ -2415,15 +2444,15 @@ async function runGoogleSheetPipeline(opts: {
       workingMarkdown = inDepth || condensed || response.text || opts.freshDataQuery;
       workingSources = resolved;
 
-      current = {
-        ...current,
-        abstract: condensed || current.abstract,
+      const savedResearch = await store.updateWhitePaperReport(userId, current.id, latest => ({
+        ...latest,
+        abstract: condensed || latest.abstract,
         markdown: workingMarkdown,
         sources: workingSources,
         wordCount: workingMarkdown.trim().split(/\s+/).filter(Boolean).length,
         updatedAt: new Date().toISOString(),
-      };
-      await store.upsertWhitePaperReport(current);
+      }));
+      if (savedResearch) current = savedResearch;
       if (current.actionItemId) {
         const latestAction = await store.getActionItem(userId, current.actionItemId).catch(() => null);
         if (latestAction && (latestAction.status === "dismissed" || latestAction.status === "undone")) {
@@ -2472,13 +2501,18 @@ async function runGoogleSheetPipeline(opts: {
           }
           if (supplementalMarkdown.length >= 40) {
             workingMarkdown = `${workingMarkdown}\n\n---\n\n## Refinement Data (${dateCtx.fullDate})\n\n${supplementalMarkdown}`.trim();
-            current = {
-              ...current,
-              markdown: workingMarkdown,
-              sources: workingSources,
-              updatedAt: new Date().toISOString(),
-            };
-            await store.upsertWhitePaperReport(current);
+            const savedSup = await store.updateWhitePaperReport(userId, current.id, latest => {
+              const mergedSupSources = Array.from(
+                new Map([...(latest.sources || []), ...workingSources].map(s => [s.uri, s])).values(),
+              );
+              return {
+                ...latest,
+                markdown: workingMarkdown,
+                sources: mergedSupSources,
+                updatedAt: new Date().toISOString(),
+              };
+            });
+            if (savedSup) current = savedSup;
           }
         } catch (supErr: any) {
           console.warn("[sheets-studio] Refinement supplemental search skipped:", supErr?.message || supErr);

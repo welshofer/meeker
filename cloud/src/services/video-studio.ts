@@ -4793,9 +4793,7 @@ async function runVideoPipeline(opts: {
   ): Promise<boolean> => {
     if (isSuperseded()) return false;
     reg.touch();
-    const latest = await store.getWhitePaperReport(userId, current.id);
-    if (!latest) return false;
-    current = {
+    const saved = await store.updateWhitePaperReport(userId, current.id, latest => ({
       ...latest,
       ...extra,
       videoStatus: status,
@@ -4807,8 +4805,9 @@ async function runVideoPipeline(opts: {
       videoBurnCaptions: burnCaptions,
       videoStyle: style,
       updatedAt: new Date().toISOString(),
-    };
-    await store.upsertWhitePaperReport(current);
+    }));
+    if (!saved) return false;
+    current = saved;
     emitUserSyncEvent(userId, { type: "report_update", report: current });
 
     await mirrorVideoStateToActionItem(store, userId, current.actionItemId, {
@@ -4869,8 +4868,7 @@ async function runVideoPipeline(opts: {
       const workingAbstract = condensed || workingMarkdown.slice(0, 480);
       const wc = Math.max(1, workingMarkdown.trim().split(/\s+/).filter(Boolean).length);
 
-      const latestForGrounding = (await store.getWhitePaperReport(userId, current.id)) || current;
-      current = {
+      const savedGrounding = await store.updateWhitePaperReport(userId, current.id, latestForGrounding => ({
         ...latestForGrounding,
         abstract: workingAbstract,
         markdown: workingMarkdown,
@@ -4878,8 +4876,8 @@ async function runVideoPipeline(opts: {
         wordCount: wc,
         estimatedReadMinutes: Math.max(1, Math.ceil(wc / 220)),
         updatedAt: new Date().toISOString(),
-      };
-      await store.upsertWhitePaperReport(current);
+      }));
+      if (savedGrounding) current = savedGrounding;
       emitUserSyncEvent(userId, { type: "report_update", report: current });
 
       if (current.actionItemId) {
@@ -5876,30 +5874,32 @@ export async function startWhitePaperVideo(opts: {
         }
         const matchedTheme = resolveVisualTheme(matched.visualThemeId, matched.style);
         const { modeLabel, aspectLabel } = formatVideoStageLabels(matched.mode, matched.aspectRatio);
-        const seededVariants = ensureLegacyVideoVariantSeeded(report);
-        const switched = await store.upsertWhitePaperReport({
-          ...report,
-          videoStatus: "completed",
-          videoProgress: 100,
-          videoStage: `${modeLabel} · ${matchedTheme.shortName} (${aspectLabel}${matched.durationSeconds ? `, ${matched.durationSeconds}s` : ""}) ready`,
-          videoAssetId: matched.assetId,
-          videoThumbnailAssetId: matched.thumbnailAssetId,
-          videoVttAssetId: matched.vttAssetId,
-          videoThemeId: matched.visualThemeId,
-          videoMode: matched.mode,
-          videoAspectRatio: matched.aspectRatio,
-          videoNarrationFormat: matched.narrationFormat,
-          videoBurnCaptions: matched.burnCaptions,
-          videoStyle: matched.style,
-          videoTitle: matched.title,
-          videoDurationSeconds: matched.durationSeconds,
-          videoByteSize: matched.byteSize,
-          videoChapters: matched.chapters,
-          videoDriveUrl: matched.driveUrl,
-          videoVariants: seededVariants.length > 0 ? seededVariants : report.videoVariants,
-          videoError: undefined,
-          updatedAt: new Date().toISOString(),
-        });
+        const switched = (await store.updateWhitePaperReport(userId, reportId, cur => {
+          const seededVariants = ensureLegacyVideoVariantSeeded(cur);
+          return {
+            ...cur,
+            videoStatus: "completed",
+            videoProgress: 100,
+            videoStage: `${modeLabel} · ${matchedTheme.shortName} (${aspectLabel}${matched.durationSeconds ? `, ${matched.durationSeconds}s` : ""}) ready`,
+            videoAssetId: matched.assetId,
+            videoThumbnailAssetId: matched.thumbnailAssetId,
+            videoVttAssetId: matched.vttAssetId,
+            videoThemeId: matched.visualThemeId,
+            videoMode: matched.mode,
+            videoAspectRatio: matched.aspectRatio,
+            videoNarrationFormat: matched.narrationFormat,
+            videoBurnCaptions: matched.burnCaptions,
+            videoStyle: matched.style,
+            videoTitle: matched.title,
+            videoDurationSeconds: matched.durationSeconds,
+            videoByteSize: matched.byteSize,
+            videoChapters: matched.chapters,
+            videoDriveUrl: matched.driveUrl,
+            videoVariants: seededVariants.length > 0 ? seededVariants : cur.videoVariants,
+            videoError: undefined,
+            updatedAt: new Date().toISOString(),
+          };
+        })) || report;
         emitUserSyncEvent(userId, { type: "report_update", report: switched });
         await mirrorVideoStateToActionItem(store, userId, switched.actionItemId, {
           videoStatus: "completed",
@@ -5923,21 +5923,23 @@ export async function startWhitePaperVideo(opts: {
 
   const now = new Date().toISOString();
   const { modeLabel, aspectLabel } = formatVideoStageLabels(mode, aspectRatio);
-  const preservedVariants = ensureLegacyVideoVariantSeeded(report);
-  const queued = await store.upsertWhitePaperReport({
-    ...report,
-    ...(preservedVariants.length > 0 ? { videoVariants: preservedVariants } : {}),
-    videoStatus: "queued",
-    videoProgress: 4,
-    videoStage: `Queued ${modeLabel} ${theme.shortName} video (${aspectLabel})...`,
-    videoMode: mode,
-    videoAspectRatio: aspectRatio,
-    videoNarrationFormat: narrationFormat,
-    videoBurnCaptions: burnCaptions,
-    videoStyle: style,
-    videoError: undefined,
-    updatedAt: now,
-  });
+  const queued = (await store.updateWhitePaperReport(userId, reportId, cur => {
+    const preservedVariants = ensureLegacyVideoVariantSeeded(cur);
+    return {
+      ...cur,
+      ...(preservedVariants.length > 0 ? { videoVariants: preservedVariants } : {}),
+      videoStatus: "queued",
+      videoProgress: 4,
+      videoStage: `Queued ${modeLabel} ${theme.shortName} video (${aspectLabel})...`,
+      videoMode: mode,
+      videoAspectRatio: aspectRatio,
+      videoNarrationFormat: narrationFormat,
+      videoBurnCaptions: burnCaptions,
+      videoStyle: style,
+      videoError: undefined,
+      updatedAt: now,
+    };
+  })) || report;
 
   emitUserSyncEvent(userId, { type: "report_update", report: queued });
   await mirrorVideoStateToActionItem(store, userId, queued.actionItemId, {
@@ -6327,90 +6329,91 @@ export async function deleteVideoVariant(opts: {
     blobsToDelete.map(aid => store.deleteWhitePaperAssetBlob(userId, reportId, aid).catch(() => {})),
   );
 
-  const remaining = currentVariants.filter((_, i) => i !== targetIndex);
+  let actionPatch: Partial<ActionItemRecord> = {};
   const now = new Date().toISOString();
-  let updatedReport: WhitePaperReport;
-  let actionPatch: Partial<ActionItemRecord>;
-
-  if (remaining.length === 0) {
-    updatedReport = {
-      ...report,
-      videoVariants: [],
-      videoStatus: undefined,
-      videoProgress: undefined,
-      videoStage: undefined,
-      videoMode: undefined,
-      videoAspectRatio: undefined,
-      videoNarrationFormat: undefined,
-      videoBurnCaptions: undefined,
-      videoStyle: undefined,
-      videoThemeId: undefined,
-      videoAssetId: undefined,
-      videoThumbnailAssetId: undefined,
-      videoVttAssetId: undefined,
-      videoTitle: undefined,
-      videoDurationSeconds: undefined,
-      videoByteSize: undefined,
-      videoChapters: undefined,
-      videoDriveUrl: undefined,
-      videoError: undefined,
-      exportedVideoAt: undefined,
-      updatedAt: now,
-    };
-    actionPatch = {
-      videoStatus: undefined,
-      videoProgress: undefined,
-      videoMode: undefined,
-      videoDurationSeconds: undefined,
-      videoDriveUrl: undefined,
-      videoVariantCount: 0,
-    };
-  } else if (report.videoAssetId === target.assetId) {
-    const fallback = remaining[remaining.length - 1];
-    const fallbackTheme = resolveVisualTheme(fallback.visualThemeId, fallback.style);
-    const { modeLabel, aspectLabel } = formatVideoStageLabels(fallback.mode, fallback.aspectRatio);
-    updatedReport = {
-      ...report,
-      videoVariants: remaining,
-      videoAssetId: fallback.assetId,
-      videoThumbnailAssetId: fallback.thumbnailAssetId,
-      videoVttAssetId: fallback.vttAssetId,
-      videoThemeId: fallback.visualThemeId,
-      videoMode: fallback.mode,
-      videoAspectRatio: fallback.aspectRatio,
-      videoNarrationFormat: fallback.narrationFormat,
-      videoBurnCaptions: fallback.burnCaptions,
-      videoStyle: fallback.style,
-      videoTitle: fallback.title,
-      videoDurationSeconds: fallback.durationSeconds,
-      videoByteSize: fallback.byteSize,
-      videoChapters: fallback.chapters,
-      videoDriveUrl: fallback.driveUrl,
-      ...(report.videoStatus === "completed"
-        ? {
-            videoStage: `${modeLabel} · ${fallbackTheme.shortName} (${aspectLabel}${fallback.durationSeconds ? `, ${fallback.durationSeconds}s` : ""}) ready`,
-          }
-        : {}),
-      updatedAt: now,
-    };
-    actionPatch = {
-      videoMode: fallback.mode,
-      videoDurationSeconds: fallback.durationSeconds,
-      videoDriveUrl: fallback.driveUrl,
-      videoVariantCount: remaining.length,
-    };
-  } else {
-    updatedReport = {
-      ...report,
-      videoVariants: remaining,
-      updatedAt: now,
-    };
+  const saved = (await store.updateWhitePaperReport(userId, reportId, latest => {
+    const latestVariants = ensureLegacyVideoVariantSeeded(latest);
+    const remaining = latestVariants.filter(
+      v => v.id !== target.id && v.assetId !== target.assetId,
+    );
+    if (remaining.length === 0) {
+      actionPatch = {
+        videoStatus: undefined,
+        videoProgress: undefined,
+        videoMode: undefined,
+        videoDurationSeconds: undefined,
+        videoDriveUrl: undefined,
+        videoVariantCount: 0,
+      };
+      return {
+        ...latest,
+        videoVariants: [],
+        videoStatus: undefined,
+        videoProgress: undefined,
+        videoStage: undefined,
+        videoMode: undefined,
+        videoAspectRatio: undefined,
+        videoNarrationFormat: undefined,
+        videoBurnCaptions: undefined,
+        videoStyle: undefined,
+        videoThemeId: undefined,
+        videoAssetId: undefined,
+        videoThumbnailAssetId: undefined,
+        videoVttAssetId: undefined,
+        videoTitle: undefined,
+        videoDurationSeconds: undefined,
+        videoByteSize: undefined,
+        videoChapters: undefined,
+        videoDriveUrl: undefined,
+        videoError: undefined,
+        exportedVideoAt: undefined,
+        updatedAt: now,
+      };
+    }
+    if (latest.videoAssetId === target.assetId) {
+      const fallback = remaining[remaining.length - 1];
+      const fallbackTheme = resolveVisualTheme(fallback.visualThemeId, fallback.style);
+      const { modeLabel, aspectLabel } = formatVideoStageLabels(fallback.mode, fallback.aspectRatio);
+      actionPatch = {
+        videoMode: fallback.mode,
+        videoDurationSeconds: fallback.durationSeconds,
+        videoDriveUrl: fallback.driveUrl,
+        videoVariantCount: remaining.length,
+      };
+      return {
+        ...latest,
+        videoVariants: remaining,
+        videoAssetId: fallback.assetId,
+        videoThumbnailAssetId: fallback.thumbnailAssetId,
+        videoVttAssetId: fallback.vttAssetId,
+        videoThemeId: fallback.visualThemeId,
+        videoMode: fallback.mode,
+        videoAspectRatio: fallback.aspectRatio,
+        videoNarrationFormat: fallback.narrationFormat,
+        videoBurnCaptions: fallback.burnCaptions,
+        videoStyle: fallback.style,
+        videoTitle: fallback.title,
+        videoDurationSeconds: fallback.durationSeconds,
+        videoByteSize: fallback.byteSize,
+        videoChapters: fallback.chapters,
+        videoDriveUrl: fallback.driveUrl,
+        ...(latest.videoStatus === "completed"
+          ? {
+              videoStage: `${modeLabel} · ${fallbackTheme.shortName} (${aspectLabel}${fallback.durationSeconds ? `, ${fallback.durationSeconds}s` : ""}) ready`,
+            }
+          : {}),
+        updatedAt: now,
+      };
+    }
     actionPatch = {
       videoVariantCount: remaining.length,
     };
-  }
-
-  const saved = await store.upsertWhitePaperReport(updatedReport);
+    return {
+      ...latest,
+      videoVariants: remaining,
+      updatedAt: now,
+    };
+  })) || report;
   emitUserSyncEvent(userId, { type: "report_update", report: saved });
   await mirrorVideoStateToActionItem(store, userId, saved.actionItemId, actionPatch);
   return saved;

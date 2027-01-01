@@ -78,6 +78,16 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         rootDirectory.appendingPathComponent("knowledge_maps", isDirectory: true)
     }
 
+    public var allCacheRootDirectories: [URL] {
+        [
+            storiesRootDirectory,
+            tutorialsRootDirectory,
+            explainersRootDirectory,
+            slidesRootDirectory,
+            knowledgeMapsRootDirectory,
+        ]
+    }
+
     /// Returns an isolated per-variant directory under `slides/` for offline `WKWebView` sandboxing.
     public func slidesDirectory(reportId: String, variantId: String) -> URL {
         let safeReport = Self.sanitizeDirectorySegment(reportId, fallback: "report")
@@ -113,6 +123,7 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         AppleDataProtection.applyProtection(to: url, excludeFromBackup: true)
         Self.touchAccessDate(at: url, date: Date())
         Self.touchAccessDate(at: parentDir, date: Date())
+        evictStoriesIfNeededLocked(preserving: parentDir)
         return url
     }
 
@@ -151,6 +162,7 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         AppleDataProtection.applyProtection(to: url, excludeFromBackup: true)
         Self.touchAccessDate(at: url, date: Date())
         Self.touchAccessDate(at: parentDir, date: Date())
+        evictStoriesIfNeededLocked(preserving: parentDir)
         return url
     }
 
@@ -195,6 +207,9 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         AppleDataProtection.applyProtection(to: url, excludeFromBackup: true)
         Self.touchAccessDate(at: url, date: Date())
         Self.touchAccessDate(at: parentDir, date: Date())
+        let variantBundleDir = parentDir.deletingLastPathComponent()
+        Self.touchAccessDate(at: variantBundleDir, date: Date())
+        evictStoriesIfNeededLocked(preserving: variantBundleDir)
         return url
     }
 
@@ -233,6 +248,7 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         AppleDataProtection.applyProtection(to: url, excludeFromBackup: true)
         Self.touchAccessDate(at: url, date: Date())
         Self.touchAccessDate(at: parentDir, date: Date())
+        evictStoriesIfNeededLocked(preserving: parentDir)
         return url
     }
 
@@ -341,13 +357,13 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         try? FileManager.default.removeItem(at: bundleDir)
     }
 
-    /// Synchronously removes all cached 2.5D Parallax Story bundles on disk (e.g., on sign-out).
+    /// Synchronously removes all cached offline studio bundles on disk (stories, tutorials,
+    /// explainers, native slides, and knowledge maps) — e.g., on sign-out or account switch.
     public func clearAll() {
         lock.lock()
         defer { lock.unlock() }
         let fm = FileManager.default
-        let storiesRoot = storiesRootDirectory
-        for dir in [storiesRoot, tutorialsRootDirectory, explainersRootDirectory] {
+        for dir in allCacheRootDirectories {
             guard fm.fileExists(atPath: dir.path) else { continue }
             do {
                 try fm.removeItem(at: dir)
@@ -361,7 +377,7 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         }
     }
 
-    /// Manually runs the bounded-LRU story eviction pass against `maxDiskBytes`.
+    /// Manually runs the bounded-LRU eviction pass against `maxDiskBytes` across all studio bundle caches.
     public func pruneStoriesIfNeeded() {
         lock.lock()
         defer { lock.unlock() }
@@ -372,19 +388,6 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         guard maxDiskBytes > 0 else { return }
 
         let fm = FileManager.default
-        let storiesRoot = storiesRootDirectory
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: storiesRoot.path, isDirectory: &isDir), isDir.boolValue else {
-            return
-        }
-
-        guard let entries = try? fm.contentsOfDirectory(
-            at: storiesRoot,
-            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey, .contentAccessDateKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return
-        }
 
         struct StoryBundleEntry {
             let directory: URL
@@ -396,18 +399,31 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         var bundles: [StoryBundleEntry] = []
         var totalBytes: Int64 = 0
 
-        for entryURL in entries {
-            guard let values = try? entryURL.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey, .contentAccessDateKey]),
-                  values.isDirectory == true else {
+        for cacheRoot in allCacheRootDirectories {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: cacheRoot.path, isDirectory: &isDir), isDir.boolValue else {
                 continue
             }
-            let stats = Self.measureBundleDirectory(entryURL, directoryValues: values)
-            bundles.append(StoryBundleEntry(
-                directory: entryURL,
-                totalBytes: stats.totalBytes,
-                lastUsedDate: stats.lastUsedDate
-            ))
-            totalBytes += stats.totalBytes
+            guard let entries = try? fm.contentsOfDirectory(
+                at: cacheRoot,
+                includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey, .contentAccessDateKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                continue
+            }
+            for entryURL in entries {
+                guard let values = try? entryURL.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey, .contentAccessDateKey]),
+                      values.isDirectory == true else {
+                    continue
+                }
+                let stats = Self.measureBundleDirectory(entryURL, directoryValues: values)
+                bundles.append(StoryBundleEntry(
+                    directory: entryURL,
+                    totalBytes: stats.totalBytes,
+                    lastUsedDate: stats.lastUsedDate
+                ))
+                totalBytes += stats.totalBytes
+            }
         }
 
         guard totalBytes > maxDiskBytes else { return }
@@ -417,7 +433,7 @@ public final class ParallaxStoryCache: @unchecked Sendable {
             if lhs.lastUsedDate != rhs.lastUsedDate {
                 return lhs.lastUsedDate < rhs.lastUsedDate
             }
-            return lhs.directory.lastPathComponent < rhs.directory.lastPathComponent
+            return lhs.directory.path < rhs.directory.path
         }
 
         for bundle in bundles {

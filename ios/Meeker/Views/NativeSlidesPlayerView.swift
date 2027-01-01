@@ -448,6 +448,21 @@ struct NativeSlidesPlayerSheet: View {
 
 // MARK: - Fail-Closed Offline WKWebView with Slide Telemetry Bridge
 
+private final class NativeSlidesWeakScriptHandler: NSObject, WKScriptMessageHandler {
+    weak var target: NativeSlidesOfflineWebView.Coordinator?
+
+    init(target: NativeSlidesOfflineWebView.Coordinator) {
+        self.target = target
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        target?.handleScriptMessage(message)
+    }
+}
+
 private struct NativeSlidesOfflineWebView: UIViewRepresentable {
     let indexURL: URL
     let bundleDir: URL
@@ -467,7 +482,7 @@ private struct NativeSlidesOfflineWebView: UIViewRepresentable {
         config.websiteDataStore = .nonPersistent()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         let ucc = WKUserContentController()
-        ucc.add(context.coordinator, name: "meekerSlideChanged")
+        ucc.add(NativeSlidesWeakScriptHandler(target: context.coordinator), name: "meekerSlideChanged")
         config.userContentController = ucc
 
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -476,28 +491,32 @@ private struct NativeSlidesOfflineWebView: UIViewRepresentable {
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear
         webView.scrollView.isScrollEnabled = false
+        webView.isInspectable = false
 
-        context.coordinator.installOfflineRuleAndLoad(webView: webView, indexURL: indexURL)
+        context.coordinator.installOfflineRuleAndLoad(webView: webView, indexURL: indexURL, bundleDir: bundleDir)
         return webView
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.onSlideChanged = onSlideChanged
+        context.coordinator.onSecurityPolicyFailed = onSecurityPolicyFailed
         if context.coordinator.loadedURL != indexURL {
-            context.coordinator.installOfflineRuleAndLoad(webView: uiView, indexURL: indexURL)
+            context.coordinator.installOfflineRuleAndLoad(webView: uiView, indexURL: indexURL, bundleDir: bundleDir)
         }
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
-        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "meekerSlideChanged")
-        uiView.stopLoading()
+        coordinator.teardown(webView: uiView)
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
-        let bundleDir: URL
-        var onSlideChanged: (ActiveSlideTelemetry) -> Void
-        let onSecurityPolicyFailed: (String) -> Void
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        private static var cachedOfflineRuleList: WKContentRuleList?
+        var bundleDir: URL
+        var onSlideChanged: ((ActiveSlideTelemetry) -> Void)?
+        var onSecurityPolicyFailed: ((String) -> Void)?
         var loadedURL: URL?
+        private var pendingLoadTask: Task<Void, Never>?
 
         init(
             bundleDir: URL,
@@ -509,27 +528,65 @@ private struct NativeSlidesOfflineWebView: UIViewRepresentable {
             self.onSecurityPolicyFailed = onSecurityPolicyFailed
         }
 
-        func installOfflineRuleAndLoad(webView: WKWebView, indexURL: URL) {
+        deinit {
+            pendingLoadTask?.cancel()
+        }
+
+        func teardown(webView: WKWebView) {
+            pendingLoadTask?.cancel()
+            pendingLoadTask = nil
+            onSlideChanged = nil
+            onSecurityPolicyFailed = nil
+            loadedURL = nil
+            webView.stopLoading()
+            webView.navigationDelegate = nil
+            webView.configuration.userContentController.removeScriptMessageHandler(forName: "meekerSlideChanged")
+            webView.configuration.userContentController.removeAllContentRuleLists()
+        }
+
+        func installOfflineRuleAndLoad(webView: WKWebView, indexURL: URL, bundleDir: URL) {
+            self.bundleDir = bundleDir
             loadedURL = indexURL
-            let dir = bundleDir
-            WKContentRuleListStore.default().compileContentRuleList(
-                forIdentifier: "meeker-native-slides-offline-v1",
-                encodedContentRuleList: ParallaxStoryWebPolicy.offlineContentRuleListJSON
-            ) { [weak webView, weak self] ruleList, error in
-                DispatchQueue.main.async {
-                    guard let webView, let self else { return }
-                    guard let ruleList, error == nil else {
-                        self.onSecurityPolicyFailed("Could not enforce offline slide security policy.")
-                        return
-                    }
-                    webView.configuration.userContentController.removeAllContentRuleLists()
-                    webView.configuration.userContentController.add(ruleList)
-                    webView.loadFileURL(indexURL, allowingReadAccessTo: dir)
+            pendingLoadTask?.cancel()
+
+            if let cached = Self.cachedOfflineRuleList {
+                webView.configuration.userContentController.removeAllContentRuleLists()
+                webView.configuration.userContentController.add(cached)
+                webView.loadFileURL(indexURL, allowingReadAccessTo: bundleDir)
+                return
+            }
+
+            pendingLoadTask = Task { @MainActor [weak self, weak webView] in
+                let ruleList = await Self.compileOfflineRuleList()
+                guard !Task.isCancelled,
+                      let self,
+                      let webView,
+                      self.loadedURL == indexURL else { return }
+                guard let ruleList else {
+                    self.loadedURL = nil
+                    self.onSecurityPolicyFailed?("Could not enforce offline slide security policy.")
+                    return
+                }
+                Self.cachedOfflineRuleList = ruleList
+                webView.configuration.userContentController.removeAllContentRuleLists()
+                webView.configuration.userContentController.add(ruleList)
+                webView.loadFileURL(indexURL, allowingReadAccessTo: bundleDir)
+            }
+        }
+
+        private static func compileOfflineRuleList() async -> WKContentRuleList? {
+            guard let store = WKContentRuleListStore.default() else { return nil }
+            return await withCheckedContinuation { continuation in
+                store.compileContentRuleList(
+                    forIdentifier: ParallaxStoryWebPolicy.offlineContentRuleListIdentifier,
+                    encodedContentRuleList: ParallaxStoryWebPolicy.offlineContentRuleListJSON
+                ) { ruleList, _ in
+                    continuation.resume(returning: ruleList)
                 }
             }
         }
 
-        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        func handleScriptMessage(_ message: WKScriptMessage) {
             guard message.name == "meekerSlideChanged",
                   let dict = message.body as? [String: Any] else { return }
             let idx = (dict["index"] as? Int) ?? 0
@@ -537,13 +594,19 @@ private struct NativeSlidesOfflineWebView: UIViewRepresentable {
             let title = (dict["title"] as? String) ?? ""
             let notes = (dict["speakerNotes"] as? String) ?? ""
             let bullets = (dict["bullets"] as? [String]) ?? []
-            onSlideChanged(ActiveSlideTelemetry(index: idx, total: total, title: title, speakerNotes: notes, bullets: bullets))
+            onSlideChanged?(ActiveSlideTelemetry(index: idx, total: total, title: title, speakerNotes: notes, bullets: bullets))
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            guard let url = loadedURL else { return }
+            loadedURL = nil
+            installOfflineRuleAndLoad(webView: webView, indexURL: url, bundleDir: bundleDir)
         }
 
         func webView(
             _ webView: WKWebView,
             decidePolicyFor navigationAction: WKNavigationAction,
-            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+            decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
         ) {
             guard let url = navigationAction.request.url else {
                 decisionHandler(.cancel)

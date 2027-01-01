@@ -559,30 +559,31 @@ export async function exportWhitePaperToGoogleDocs(opts: {
     }
   }
 
-  // Re-read the latest report after Drive uploads so we never clobber concurrent Studio jobs
-  const latestReport = (await store.getWhitePaperReport(userId, reportId)) || report;
+  // Transactional merge so we never clobber concurrent Studio jobs during Drive uploads
   const now = new Date().toISOString();
-  const nextVariants = buildNextGoogleDocVariants(latestReport, {
-    docId: importedDoc.id,
-    docUrl: importedDoc.webViewLink,
-    folderUrl: assetsFolderUrl,
-    title: docTitle,
-    style: chosenStyle,
-    visualThemeId: theme.id,
-    visualThemeName: theme.name,
-    createdAt: now,
-  });
-
-  const updatedReport = await store.upsertWhitePaperReport({
-    ...latestReport,
-    googleDocId: importedDoc.id,
-    googleDocUrl: importedDoc.webViewLink,
-    googleDocThemeId: theme.id,
-    googleDocVariants: nextVariants,
-    googleDriveFolderUrl: assetsFolderUrl,
-    exportedToDriveAt: now,
-    updatedAt: now,
-  });
+  let nextVariants: GoogleDocVariant[] = [];
+  const updatedReport = (await store.updateWhitePaperReport(userId, reportId, latestReport => {
+    nextVariants = buildNextGoogleDocVariants(latestReport, {
+      docId: importedDoc.id,
+      docUrl: importedDoc.webViewLink,
+      folderUrl: assetsFolderUrl,
+      title: docTitle,
+      style: chosenStyle,
+      visualThemeId: theme.id,
+      visualThemeName: theme.name,
+      createdAt: now,
+    });
+    return {
+      ...latestReport,
+      googleDocId: importedDoc.id,
+      googleDocUrl: importedDoc.webViewLink,
+      googleDocThemeId: theme.id,
+      googleDocVariants: nextVariants,
+      googleDriveFolderUrl: assetsFolderUrl,
+      exportedToDriveAt: now,
+      updatedAt: now,
+    };
+  })) || report;
 
   emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
 
@@ -1447,8 +1448,8 @@ export async function startFullWhitePaperAudioJob(opts: {
   const initialStage = immersive ? "Planning immersive podcast and score..." : format === "podcast"
     ? `Scripting two-host ${podcastStyle} podcast (${voiceName} & ${cohostVoiceName})...`
     : `Preparing full-paper narration (${voiceName})...`;
-  const queued = await store.upsertWhitePaperReport({
-    ...report,
+  const queued = (await store.updateWhitePaperReport(userId, reportId, cur => ({
+    ...cur,
     fullAudioStatus: "queued",
     fullAudioProgress: 4,
     fullAudioStage: initialStage,
@@ -1461,7 +1462,7 @@ export async function startFullWhitePaperAudioJob(opts: {
     fullAudioCohostVoiceName: cohostVoiceName,
     fullAudioError: undefined,
     updatedAt: now,
-  });
+  }))) || report;
 
   emitUserSyncEvent(userId, { type: "report_update", report: queued });
 
@@ -1640,21 +1641,23 @@ async function runFullAudioPipeline(opts: {
   ) => {
     if (isSuperseded()) return false;
     reg.touch();
-    const latest = await store.getWhitePaperReport(userId, current.id);
-    if (!latest || latest.fullAudioRunId !== runId || isSuperseded()) return false;
-    current = {
-      ...latest,
-      ...extra,
-      fullAudioStatus: status,
-      fullAudioStage: stage,
-      fullAudioProgress: progress,
-      fullAudioVoiceName: voiceName,
-      fullAudioFormat: format,
-      fullAudioPodcastStyle: podcastStyle,
-      fullAudioCohostVoiceName: cohostVoiceName,
-      updatedAt: new Date().toISOString(),
-    };
-    await store.upsertWhitePaperReport(current);
+    const saved = await store.updateWhitePaperReport(userId, current.id, latest => {
+      if (latest.fullAudioRunId !== runId || isSuperseded()) return null;
+      return {
+        ...latest,
+        ...extra,
+        fullAudioStatus: status,
+        fullAudioStage: stage,
+        fullAudioProgress: progress,
+        fullAudioVoiceName: voiceName,
+        fullAudioFormat: format,
+        fullAudioPodcastStyle: podcastStyle,
+        fullAudioCohostVoiceName: cohostVoiceName,
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    if (!saved) return false;
+    current = saved;
     emitUserSyncEvent(userId, { type: "report_update", report: current });
     if (current.actionItemId) {
       const linked = await store.getActionItem(userId, current.actionItemId).catch(() => null);

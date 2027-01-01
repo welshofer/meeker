@@ -250,6 +250,10 @@ final class MeekerMediaCache {
             maxBytes: Self.maxTemporaryExportsDiskBytes
         )
         scheduleDiskPrune(
+            directory: FileManager.default.temporaryDirectory.appendingPathComponent("MeekerPPTXExports", isDirectory: true),
+            maxBytes: Self.maxTemporaryExportsDiskBytes
+        )
+        scheduleDiskPrune(
             directory: MeekerBackupCodec.backupsRootDirectory,
             maxBytes: Self.maxTemporaryBackupsDiskBytes
         )

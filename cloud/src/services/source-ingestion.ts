@@ -3677,40 +3677,42 @@ export async function attachUserSourceToReport(opts: {
     }
 
     const attachedSection = buildAttachedSourceMarkdownSection(source);
-    const baseMarkdown = (existing.markdown || "").trimEnd();
-    const nextMarkdown = baseMarkdown ? `${baseMarkdown}\n\n${attachedSection}` : attachedSection;
-    const nextWordCount = Math.max(1, countWords(nextMarkdown));
-    const nextReadMinutes = Math.max(1, Math.ceil(nextWordCount / 220));
-    const nextUserSources = [...currentSources, source];
-    const nextGroundingSources = mergeGroundingSources(existing.sources || [], source);
-    const existingIsUserSourcesOnly =
-      existing.originKind === "user_sources"
-      || (!existing.originKind && (existing.engine === "source-ingestion" || existing.engine === "byos-source-ingest"));
-    const nextOriginKind: ProjectOriginKind = existingIsUserSourcesOnly
-      ? "user_sources"
-      : (existing.originKind === "web_research" || existing.originKind === "hybrid" || (existing.sources?.length ?? 0) > 0)
-        ? "hybrid"
-        : "user_sources";
     const now = new Date().toISOString();
 
-    const persistedReport = await store.upsertWhitePaperReport({
-      ...existing,
-      originKind: nextOriginKind,
-      markdown: nextMarkdown,
-      sources: nextGroundingSources,
-      userSources: nextUserSources,
-      wordCount: nextWordCount,
-      estimatedReadMinutes: nextReadMinutes,
-      updatedAt: now,
-    });
+    const persistedReport = (await store.updateWhitePaperReport(userId, reportId, latest => {
+      const latestUserSources = [...(latest.userSources || []), source];
+      const latestBaseMarkdown = (latest.markdown || "").trimEnd();
+      const latestMarkdown = latestBaseMarkdown ? `${latestBaseMarkdown}\n\n${attachedSection}` : attachedSection;
+      const latestWordCount = Math.max(1, countWords(latestMarkdown));
+      const latestReadMinutes = Math.max(1, Math.ceil(latestWordCount / 220));
+      const latestGroundingSources = mergeGroundingSources(latest.sources || [], source);
+      const latestIsUserSourcesOnly =
+        latest.originKind === "user_sources"
+        || (!latest.originKind && (latest.engine === "source-ingestion" || latest.engine === "byos-source-ingest"));
+      const latestOriginKind: ProjectOriginKind = latestIsUserSourcesOnly
+        ? "user_sources"
+        : (latest.originKind === "web_research" || latest.originKind === "hybrid" || (latest.sources?.length ?? 0) > 0)
+          ? "hybrid"
+          : "user_sources";
+      return {
+        ...latest,
+        originKind: latestOriginKind,
+        markdown: latestMarkdown,
+        sources: latestGroundingSources,
+        userSources: latestUserSources,
+        wordCount: latestWordCount,
+        estimatedReadMinutes: latestReadMinutes,
+        updatedAt: now,
+      };
+    })) || existing;
 
     let persistedItem: ActionItemRecord | null = null;
-    if (existing.actionItemId) {
-      persistedItem = await store.updateActionItem(userId, existing.actionItemId, {
-        userSourceCount: nextUserSources.length,
-        whitePaperWordCount: nextWordCount,
-        detailedAnswer: nextMarkdown,
-        sources: nextGroundingSources,
+    if (persistedReport.actionItemId) {
+      persistedItem = await store.updateActionItem(userId, persistedReport.actionItemId, {
+        userSourceCount: (persistedReport.userSources || []).length,
+        whitePaperWordCount: persistedReport.wordCount,
+        detailedAnswer: persistedReport.markdown,
+        sources: persistedReport.sources,
       });
     }
 
@@ -3756,38 +3758,41 @@ export async function deleteUserSourceFromReport(opts: {
         sessionToNotify = target.id;
       }
 
-      const nextUserSources = currentSources.filter(s => s.id !== sourceId);
-      const nextMarkdown = removeAttachedSourceSectionFromMarkdown(
-        existing.markdown || "",
-        target.title,
-        target.id,
-      );
-      const nextGroundingSources = pruneDeletedSourceFromGroundingSources(
-        existing.sources || [],
-        nextUserSources,
-        target,
-      );
-      const nextWordCount = Math.max(1, countWords(nextMarkdown));
-      const nextReadMinutes = Math.max(1, Math.ceil(nextWordCount / 220));
       const now = new Date().toISOString();
 
-      const persistedReport = await store.upsertWhitePaperReport({
-        ...existing,
-        markdown: nextMarkdown,
-        sources: nextGroundingSources,
-        userSources: nextUserSources,
-        wordCount: nextWordCount,
-        estimatedReadMinutes: nextReadMinutes,
-        updatedAt: now,
-      });
+      const persistedReport = (await store.updateWhitePaperReport(userId, reportId, latest => {
+        const latestSources = Array.isArray(latest.userSources) ? latest.userSources : [];
+        const latestNextUserSources = latestSources.filter(s => s.id !== sourceId);
+        const latestNextMarkdown = removeAttachedSourceSectionFromMarkdown(
+          latest.markdown || "",
+          target.title,
+          target.id,
+        );
+        const latestNextGroundingSources = pruneDeletedSourceFromGroundingSources(
+          latest.sources || [],
+          latestNextUserSources,
+          target,
+        );
+        const latestWordCount = Math.max(1, countWords(latestNextMarkdown));
+        const latestReadMinutes = Math.max(1, Math.ceil(latestWordCount / 220));
+        return {
+          ...latest,
+          markdown: latestNextMarkdown,
+          sources: latestNextGroundingSources,
+          userSources: latestNextUserSources,
+          wordCount: latestWordCount,
+          estimatedReadMinutes: latestReadMinutes,
+          updatedAt: now,
+        };
+      })) || existing;
 
       let persistedItem: ActionItemRecord | null = null;
-      if (existing.actionItemId) {
-        persistedItem = await store.updateActionItem(userId, existing.actionItemId, {
-          userSourceCount: nextUserSources.length,
-          whitePaperWordCount: nextWordCount,
-          detailedAnswer: nextMarkdown,
-          sources: nextGroundingSources,
+      if (persistedReport.actionItemId) {
+        persistedItem = await store.updateActionItem(userId, persistedReport.actionItemId, {
+          userSourceCount: (persistedReport.userSources || []).length,
+          whitePaperWordCount: persistedReport.wordCount,
+          detailedAnswer: persistedReport.markdown,
+          sources: persistedReport.sources,
         });
       }
 

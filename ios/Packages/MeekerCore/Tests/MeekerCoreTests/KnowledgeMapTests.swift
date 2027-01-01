@@ -96,4 +96,44 @@ struct KnowledgeMapTests {
         let dir = cache.knowledgeMapDirectory(reportId: "wp_1", variantId: "km_a")
         #expect(ParallaxStoryWebPolicy.isAllowedFileNavigation(url: url, bundleRoot: dir))
     }
+
+    @Test("ParallaxStoryCache clearAll wipes all 5 studio roots and LRU enforces budget across non-story studios")
+    func clearAllAndCrossStudioLRU() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meeker-cache-all5-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let cache = ParallaxStoryCache(rootDirectory: tempRoot, maxDiskBytes: 2_200)
+        let payload = Data(repeating: 0x41, count: 900)
+
+        _ = try cache.writeSlidesHTML(reportId: "wp_1", variantId: "s1", data: payload)
+        _ = try cache.writeExplainerHTML(reportId: "wp_1", variantId: "e1", data: payload)
+        _ = try cache.writeKnowledgeMapHTML(reportId: "wp_1", variantId: "k1", data: payload)
+        // Third write pushed total > 2,200 bytes; oldest bundle should be LRU-evicted while newest survives
+        #expect(cache.cachedKnowledgeMapHTMLURL(reportId: "wp_1", variantId: "k1") != nil)
+        let survivingCount = [
+            cache.cachedSlidesHTMLURL(reportId: "wp_1", variantId: "s1"),
+            cache.cachedExplainerHTMLURL(reportId: "wp_1", variantId: "e1"),
+            cache.cachedKnowledgeMapHTMLURL(reportId: "wp_1", variantId: "k1"),
+        ].compactMap { $0 }.count
+        #expect(survivingCount <= 2)
+
+        // Populate all 5 cache roots and verify clearAll() wipes every single one on sign-out
+        let bigCache = ParallaxStoryCache(rootDirectory: tempRoot, maxDiskBytes: 10 * 1024 * 1024)
+        _ = try bigCache.writeParallaxStoryBundle(
+            reportId: "wp_2",
+            variantId: "p1",
+            htmlData: Data("<html>story</html>".utf8),
+            layers: [(fileName: "s1.jpg", data: Data(repeating: 0x55, count: 64))]
+        )
+        _ = try bigCache.writeTutorialFile(reportId: "wp_2", variantId: "t1", ext: "html", data: Data("<html>tut</html>".utf8))
+        _ = try bigCache.writeExplainerHTML(reportId: "wp_2", variantId: "e2", data: Data("<html>exp</html>".utf8))
+        _ = try bigCache.writeSlidesHTML(reportId: "wp_2", variantId: "s2", data: Data("<html>slides</html>".utf8))
+        _ = try bigCache.writeKnowledgeMapHTML(reportId: "wp_2", variantId: "k2", data: Data("<html>kmap</html>".utf8))
+
+        bigCache.clearAll()
+        for root in bigCache.allCacheRootDirectories {
+            #expect(!FileManager.default.fileExists(atPath: root.path))
+        }
+    }
 }

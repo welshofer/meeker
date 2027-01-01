@@ -1077,9 +1077,7 @@ async function runInfographicPipeline(opts: {
   ): Promise<boolean> => {
     if (isSuperseded()) return false;
     reg.touch();
-    const latest = await store.getWhitePaperReport(userId, current.id);
-    if (!latest) return false;
-    current = {
+    const saved = await store.updateWhitePaperReport(userId, current.id, latest => ({
       ...latest,
       ...extra,
       infographicStatus: status,
@@ -1088,8 +1086,9 @@ async function runInfographicPipeline(opts: {
       infographicOrientation: orientation,
       infographicStyle: style,
       updatedAt: new Date().toISOString(),
-    };
-    await store.upsertWhitePaperReport(current);
+    }));
+    if (!saved) return false;
+    current = saved;
     emitUserSyncEvent(userId, { type: "report_update", report: current });
 
     await mirrorInfographicStateToActionItem(store, userId, current.actionItemId, {
@@ -1145,8 +1144,7 @@ async function runInfographicPipeline(opts: {
       const workingAbstract = condensed || workingMarkdown.slice(0, 480);
       const wc = Math.max(1, workingMarkdown.trim().split(/\s+/).filter(Boolean).length);
 
-      const latestForGrounding = (await store.getWhitePaperReport(userId, current.id)) || current;
-      current = {
+      const savedGrounding = await store.updateWhitePaperReport(userId, current.id, latestForGrounding => ({
         ...latestForGrounding,
         abstract: workingAbstract,
         markdown: workingMarkdown,
@@ -1154,8 +1152,8 @@ async function runInfographicPipeline(opts: {
         wordCount: wc,
         estimatedReadMinutes: Math.max(1, Math.ceil(wc / 220)),
         updatedAt: new Date().toISOString(),
-      };
-      await store.upsertWhitePaperReport(current);
+      }));
+      if (savedGrounding) current = savedGrounding;
       emitUserSyncEvent(userId, { type: "report_update", report: current });
 
       if (current.actionItemId) {
@@ -1215,18 +1213,20 @@ async function runInfographicPipeline(opts: {
             8,
           );
           if (supText.length >= 50 || supSources.length > 0) {
-            const mergedSources = Array.from(
-              new Map([...(current.sources || []), ...supSources].map(s => [s.uri, s])).values(),
-            );
-            current = {
-              ...current,
-              markdown: supText.length >= 50
-                ? `${current.markdown || ""}\n\n---\n\n## Infographic Refinement Data (${dateCtx.fullDate})\n\n${supText}`.trim()
-                : current.markdown,
-              sources: mergedSources,
-              updatedAt: new Date().toISOString(),
-            };
-            await store.upsertWhitePaperReport(current);
+            const savedSup = await store.updateWhitePaperReport(userId, current.id, latest => {
+              const mergedSources = Array.from(
+                new Map([...(latest.sources || []), ...supSources].map(s => [s.uri, s])).values(),
+              );
+              return {
+                ...latest,
+                markdown: supText.length >= 50
+                  ? `${latest.markdown || ""}\n\n---\n\n## Infographic Refinement Data (${dateCtx.fullDate})\n\n${supText}`.trim()
+                  : latest.markdown,
+                sources: mergedSources,
+                updatedAt: new Date().toISOString(),
+              };
+            });
+            if (savedSup) current = savedSup;
           }
         } catch (supErr: any) {
           console.warn("[infographic-studio] Refinement supplemental search skipped:", supErr?.message || supErr);
@@ -1626,23 +1626,25 @@ export async function startWhitePaperInfographic(opts: {
         }
         const matchedTheme = resolveVisualTheme(matched.visualThemeId, matched.style);
         const matchedOrientLabel = matched.orientation === "landscape" ? "16:9 widescreen" : "3:4 poster";
-        const seededVariants = ensureLegacyVariantSeeded(report);
-        const switched = await store.upsertWhitePaperReport({
-          ...report,
-          infographicStatus: "completed",
-          infographicProgress: 100,
-          infographicStage: `${matchedTheme.shortName} ${matchedOrientLabel} infographic ready`,
-          infographicAssetId: matched.assetId,
-          infographicThemeId: matched.visualThemeId,
-          infographicOrientation: matched.orientation,
-          infographicStyle: matched.style,
-          infographicTitle: matched.title,
-          infographicCaption: matched.caption,
-          infographicDriveUrl: matched.driveUrl,
-          infographicVariants: seededVariants.length > 0 ? seededVariants : report.infographicVariants,
-          infographicError: undefined,
-          updatedAt: new Date().toISOString(),
-        });
+        const switched = (await store.updateWhitePaperReport(userId, reportId, cur => {
+          const seededVariants = ensureLegacyVariantSeeded(cur);
+          return {
+            ...cur,
+            infographicStatus: "completed",
+            infographicProgress: 100,
+            infographicStage: `${matchedTheme.shortName} ${matchedOrientLabel} infographic ready`,
+            infographicAssetId: matched.assetId,
+            infographicThemeId: matched.visualThemeId,
+            infographicOrientation: matched.orientation,
+            infographicStyle: matched.style,
+            infographicTitle: matched.title,
+            infographicCaption: matched.caption,
+            infographicDriveUrl: matched.driveUrl,
+            infographicVariants: seededVariants.length > 0 ? seededVariants : cur.infographicVariants,
+            infographicError: undefined,
+            updatedAt: new Date().toISOString(),
+          };
+        })) || report;
         emitUserSyncEvent(userId, { type: "report_update", report: switched });
         await mirrorInfographicStateToActionItem(store, userId, switched.actionItemId, {
           infographicStatus: "completed",
@@ -1666,20 +1668,22 @@ export async function startWhitePaperInfographic(opts: {
   const now = new Date().toISOString();
   const orientationLabel = orientation === "landscape" ? "16:9 widescreen" : "3:4 poster";
   // Preserve any pre-existing legacy single-asset render before overwriting orientation/style/theme while queued
-  const preservedVariants = ensureLegacyVariantSeeded(report);
-  const queued = await store.upsertWhitePaperReport({
-    ...report,
-    ...(preservedVariants.length > 0 ? { infographicVariants: preservedVariants } : {}),
-    infographicStatus: "queued",
-    infographicProgress: 5,
-    infographicStage: cleanInstructions
-      ? `Designing ${theme.shortName} ${orientationLabel} infographic...`
-      : `Queued ${theme.shortName} ${orientationLabel} infographic...`,
-    infographicOrientation: orientation,
-    infographicStyle: style,
-    infographicError: undefined,
-    updatedAt: now,
-  });
+  const queued = (await store.updateWhitePaperReport(userId, reportId, cur => {
+    const preservedVariants = ensureLegacyVariantSeeded(cur);
+    return {
+      ...cur,
+      ...(preservedVariants.length > 0 ? { infographicVariants: preservedVariants } : {}),
+      infographicStatus: "queued",
+      infographicProgress: 5,
+      infographicStage: cleanInstructions
+        ? `Designing ${theme.shortName} ${orientationLabel} infographic...`
+        : `Queued ${theme.shortName} ${orientationLabel} infographic...`,
+      infographicOrientation: orientation,
+      infographicStyle: style,
+      infographicError: undefined,
+      updatedAt: now,
+    };
+  })) || report;
 
   emitUserSyncEvent(userId, { type: "report_update", report: queued });
   await mirrorInfographicStateToActionItem(store, userId, queued.actionItemId, {
@@ -1949,17 +1953,20 @@ export async function refineWhitePaperInfographic(opts: {
     || (!brandKit?.enabled ? visualThemeId : undefined);
 
   const now = new Date().toISOString();
-  const queued = await store.upsertWhitePaperReport({
-    ...report,
-    ...(existingVariants.length > 0 ? { infographicVariants: existingVariants } : {}),
-    infographicStatus: "planning",
-    infographicProgress: 8,
-    infographicStage: `Refining infographic: "${cleanInstructions.slice(0, 48)}"...`,
-    infographicOrientation: orientation,
-    infographicStyle: style,
-    infographicError: undefined,
-    updatedAt: now,
-  });
+  const queued = (await store.updateWhitePaperReport(userId, reportId, cur => {
+    const curVariants = ensureLegacyVariantSeeded(cur);
+    return {
+      ...cur,
+      ...(curVariants.length > 0 ? { infographicVariants: curVariants } : {}),
+      infographicStatus: "planning",
+      infographicProgress: 8,
+      infographicStage: `Refining infographic: "${cleanInstructions.slice(0, 48)}"...`,
+      infographicOrientation: orientation,
+      infographicStyle: style,
+      infographicError: undefined,
+      updatedAt: now,
+    };
+  })) || report;
 
   emitUserSyncEvent(userId, { type: "report_update", report: queued });
   await mirrorInfographicStateToActionItem(store, userId, queued.actionItemId, {
@@ -2044,72 +2051,73 @@ export async function deleteInfographicVariant(opts: {
     blobsToDelete.map(aid => store.deleteWhitePaperAssetBlob(userId, reportId, aid).catch(() => {})),
   );
 
-  const remaining = currentVariants.filter((_, i) => i !== targetIndex);
+  let actionPatch: Partial<ActionItemRecord> = {};
   const now = new Date().toISOString();
-  let updatedReport: WhitePaperReport;
-  let actionPatch: Partial<ActionItemRecord>;
-
-  if (remaining.length === 0) {
-    updatedReport = {
-      ...report,
-      infographicVariants: [],
-      infographicStatus: undefined,
-      infographicProgress: undefined,
-      infographicStage: undefined,
-      infographicAssetId: undefined,
-      infographicThemeId: undefined,
-      infographicOrientation: undefined,
-      infographicStyle: undefined,
-      infographicTitle: undefined,
-      infographicCaption: undefined,
-      infographicDriveUrl: undefined,
-      infographicError: undefined,
-      exportedInfographicAt: undefined,
-      updatedAt: now,
-    };
-    actionPatch = {
-      infographicStatus: undefined,
-      infographicProgress: undefined,
-      infographicOrientation: undefined,
-      infographicDriveUrl: undefined,
-      infographicVariantCount: 0,
-    };
-  } else if (report.infographicAssetId === target.assetId) {
-    const fallback = remaining[remaining.length - 1];
-    const fallbackTheme = resolveVisualTheme(fallback.visualThemeId, fallback.style);
-    const fallbackOrientLabel = fallback.orientation === "landscape" ? "16:9 widescreen" : "3:4 poster";
-    updatedReport = {
-      ...report,
-      infographicVariants: remaining,
-      infographicAssetId: fallback.assetId,
-      infographicThemeId: fallback.visualThemeId,
-      infographicOrientation: fallback.orientation,
-      infographicStyle: fallback.style,
-      infographicTitle: fallback.title,
-      infographicCaption: fallback.caption,
-      infographicDriveUrl: fallback.driveUrl,
-      ...(report.infographicStatus === "completed"
-        ? { infographicStage: `${fallbackTheme.shortName} ${fallbackOrientLabel} infographic ready` }
-        : {}),
-      updatedAt: now,
-    };
-    actionPatch = {
-      infographicOrientation: fallback.orientation,
-      infographicDriveUrl: fallback.driveUrl,
-      infographicVariantCount: remaining.length,
-    };
-  } else {
-    updatedReport = {
-      ...report,
-      infographicVariants: remaining,
-      updatedAt: now,
-    };
+  const saved = (await store.updateWhitePaperReport(userId, reportId, latest => {
+    const latestVariants = ensureLegacyVariantSeeded(latest);
+    const remaining = latestVariants.filter(
+      v => v.id !== target.id && v.assetId !== target.assetId,
+    );
+    if (remaining.length === 0) {
+      actionPatch = {
+        infographicStatus: undefined,
+        infographicProgress: undefined,
+        infographicOrientation: undefined,
+        infographicDriveUrl: undefined,
+        infographicVariantCount: 0,
+      };
+      return {
+        ...latest,
+        infographicVariants: [],
+        infographicStatus: undefined,
+        infographicProgress: undefined,
+        infographicStage: undefined,
+        infographicAssetId: undefined,
+        infographicThemeId: undefined,
+        infographicOrientation: undefined,
+        infographicStyle: undefined,
+        infographicTitle: undefined,
+        infographicCaption: undefined,
+        infographicDriveUrl: undefined,
+        infographicError: undefined,
+        exportedInfographicAt: undefined,
+        updatedAt: now,
+      };
+    }
+    if (latest.infographicAssetId === target.assetId) {
+      const fallback = remaining[remaining.length - 1];
+      const fallbackTheme = resolveVisualTheme(fallback.visualThemeId, fallback.style);
+      const fallbackOrientLabel = fallback.orientation === "landscape" ? "16:9 widescreen" : "3:4 poster";
+      actionPatch = {
+        infographicOrientation: fallback.orientation,
+        infographicDriveUrl: fallback.driveUrl,
+        infographicVariantCount: remaining.length,
+      };
+      return {
+        ...latest,
+        infographicVariants: remaining,
+        infographicAssetId: fallback.assetId,
+        infographicThemeId: fallback.visualThemeId,
+        infographicOrientation: fallback.orientation,
+        infographicStyle: fallback.style,
+        infographicTitle: fallback.title,
+        infographicCaption: fallback.caption,
+        infographicDriveUrl: fallback.driveUrl,
+        ...(latest.infographicStatus === "completed"
+          ? { infographicStage: `${fallbackTheme.shortName} ${fallbackOrientLabel} infographic ready` }
+          : {}),
+        updatedAt: now,
+      };
+    }
     actionPatch = {
       infographicVariantCount: remaining.length,
     };
-  }
-
-  const saved = await store.upsertWhitePaperReport(updatedReport);
+    return {
+      ...latest,
+      infographicVariants: remaining,
+      updatedAt: now,
+    };
+  })) || report;
   emitUserSyncEvent(userId, { type: "report_update", report: saved });
   await mirrorInfographicStateToActionItem(store, userId, saved.actionItemId, actionPatch);
   return saved;
@@ -2220,26 +2228,28 @@ export async function patchInfographicVariantText(opts: {
   );
   await Promise.all(writes);
 
-  const nextVariants = (report.infographicVariants || []).map(v =>
-    v.id === variant.id
-      ? {
-          ...v,
-          title: nextPlan.title,
-          caption: nextPlan.subtitle || v.caption,
-          renderMode: "hybrid_vector" as const,
-          svgAssetId,
-          planAssetId,
-          ...(nextCarouselAssetIds ? { carouselAssetIds: nextCarouselAssetIds } : {}),
-        }
-      : v,
-  );
-  const saved = await store.upsertWhitePaperReport({
-    ...report,
-    infographicTitle: report.infographicAssetId === variant.assetId ? nextPlan.title : report.infographicTitle,
-    infographicCaption: report.infographicAssetId === variant.assetId ? nextPlan.subtitle : report.infographicCaption,
-    infographicVariants: nextVariants,
-    updatedAt: new Date().toISOString(),
-  });
+  const saved = (await store.updateWhitePaperReport(userId, reportId, latest => {
+    const nextVariants = (latest.infographicVariants || []).map(v =>
+      v.id === variant.id
+        ? {
+            ...v,
+            title: nextPlan.title,
+            caption: nextPlan.subtitle || v.caption,
+            renderMode: "hybrid_vector" as const,
+            svgAssetId,
+            planAssetId,
+            ...(nextCarouselAssetIds ? { carouselAssetIds: nextCarouselAssetIds } : {}),
+          }
+        : v,
+    );
+    return {
+      ...latest,
+      infographicTitle: latest.infographicAssetId === variant.assetId ? nextPlan.title : latest.infographicTitle,
+      infographicCaption: latest.infographicAssetId === variant.assetId ? nextPlan.subtitle : latest.infographicCaption,
+      infographicVariants: nextVariants,
+      updatedAt: new Date().toISOString(),
+    };
+  })) || report;
   emitUserSyncEvent(userId, { type: "report_update", report: saved });
   return { report: saved, plan: nextPlan };
 }

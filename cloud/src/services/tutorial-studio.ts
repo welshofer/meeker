@@ -5111,8 +5111,8 @@ export async function generateTutorialForReport(
   const runId = `tut_${crypto.randomUUID().slice(0, 10)}`;
   const now = new Date().toISOString();
 
-  const queuedReport = await store.upsertWhitePaperReport({
-    ...existing,
+  const queuedReport = (await store.updateWhitePaperReport(userId, reportId, cur => ({
+    ...cur,
     tutorialStatus: "queued",
     tutorialProgress: 5,
     tutorialStage: learnerName
@@ -5125,7 +5125,7 @@ export async function generateTutorialForReport(
     tutorialCoachingMode: coachingMode,
     tutorialError: undefined,
     updatedAt: now,
-  });
+  }))) || existing;
 
   if (queuedReport.actionItemId) {
     await store.updateActionItem(userId, queuedReport.actionItemId, {
@@ -5199,15 +5199,14 @@ async function runTutorialPipeline(params: {
     stage: string,
   ): Promise<WhitePaperReport | null> => {
     reg.touch();
-    const cur = await store.getWhitePaperReport(userId, reportId);
-    if (!cur) return null;
-    const updated = await store.upsertWhitePaperReport({
+    const updated = await store.updateWhitePaperReport(userId, reportId, cur => ({
       ...cur,
       tutorialStatus: status,
       tutorialProgress: progress,
       tutorialStage: stage,
       updatedAt: new Date().toISOString(),
-    });
+    }));
+    if (!updated) return null;
     if (updated.actionItemId) {
       await store.updateActionItem(userId, updated.actionItemId, {
         tutorialStatus: status,
@@ -5427,39 +5426,41 @@ async function runTutorialPipeline(params: {
         createdAt,
       };
 
-      const latest = await store.getWhitePaperReport(userId, reportId);
-      if (!latest) return;
-      const nextVariants = [...(latest.tutorialVariants || []), variant].slice(-MAX_TUTORIAL_VARIANTS);
       const stageSummary = [
         `${guide.problems.length} ${guide.problems.length === 1 ? "problem" : "problems"}`,
         plotCount > 0 ? `${plotCount} ${plotCount === 1 ? "graph" : "graphs"}` : "",
         compiledPdf ? `${compiledPdf.pageCount}p PDF` : "Interactive guide",
       ].filter(Boolean).join(" · ");
 
-      const finalReport = await store.upsertWhitePaperReport({
-        ...latest,
-        tutorialStatus: "completed",
-        tutorialProgress: 100,
-        tutorialStage: `Tutorial ready (${stageSummary})`,
-        tutorialStyle: style,
-        tutorialThemeId: theme.id,
-        tutorialTitle: guide.title,
-        ...(guide.learnerName ? { tutorialLearnerName: guide.learnerName } : {}),
-        tutorialSubject: guide.subject,
-        tutorialCoachingMode: guide.coachingMode,
-        tutorialProblemCount: guide.problems.length,
-        ...(compiledPdf ? { tutorialPageCount: compiledPdf.pageCount } : {}),
-        ...(pdfAssetId ? { tutorialPdfAssetId: pdfAssetId } : {}),
-        tutorialHtmlAssetId: htmlAssetId,
-        tutorialTexAssetId: texAssetId,
-        tutorialThumbnailAssetId: thumbnailAssetId,
-        ...(driveUrl ? { tutorialDriveUrl: driveUrl } : {}),
-        tutorialActiveVariantId: variant.id,
-        tutorialError: undefined,
-        tutorialVariants: nextVariants,
-        exportedTutorialAt: createdAt,
-        updatedAt: createdAt,
+      let nextVariants: TutorialVariant[] = [];
+      const finalReport = await store.updateWhitePaperReport(userId, reportId, latest => {
+        nextVariants = [...(latest.tutorialVariants || []), variant].slice(-MAX_TUTORIAL_VARIANTS);
+        return {
+          ...latest,
+          tutorialStatus: "completed",
+          tutorialProgress: 100,
+          tutorialStage: `Tutorial ready (${stageSummary})`,
+          tutorialStyle: style,
+          tutorialThemeId: theme.id,
+          tutorialTitle: guide.title,
+          ...(guide.learnerName ? { tutorialLearnerName: guide.learnerName } : {}),
+          tutorialSubject: guide.subject,
+          tutorialCoachingMode: guide.coachingMode,
+          tutorialProblemCount: guide.problems.length,
+          ...(compiledPdf ? { tutorialPageCount: compiledPdf.pageCount } : {}),
+          ...(pdfAssetId ? { tutorialPdfAssetId: pdfAssetId } : {}),
+          tutorialHtmlAssetId: htmlAssetId,
+          tutorialTexAssetId: texAssetId,
+          tutorialThumbnailAssetId: thumbnailAssetId,
+          ...(driveUrl ? { tutorialDriveUrl: driveUrl } : {}),
+          tutorialActiveVariantId: variant.id,
+          tutorialError: undefined,
+          tutorialVariants: nextVariants,
+          exportedTutorialAt: createdAt,
+          updatedAt: createdAt,
+        };
       });
+      if (!finalReport) return;
 
       let updatedItem: ActionItemRecord | null = null;
       if (finalReport.actionItemId) {
@@ -5500,15 +5501,14 @@ async function runTutorialPipeline(params: {
   } catch (err: any) {
     const errMsg = String(err?.message || "Tutorial generation failed").slice(0, 260);
     console.warn(`[tutorial-studio] Failed for ${reportId} (user=${userId}):`, errMsg);
-    const cur = await store.getWhitePaperReport(userId, reportId).catch(() => null);
-    if (cur) {
-      const failed = await store.upsertWhitePaperReport({
-        ...cur,
-        tutorialStatus: "failed",
-        tutorialStage: "Tutorial generation failed",
-        tutorialError: errMsg,
-        updatedAt: new Date().toISOString(),
-      });
+    const failed = await store.updateWhitePaperReport(userId, reportId, cur => ({
+      ...cur,
+      tutorialStatus: "failed",
+      tutorialStage: "Tutorial generation failed",
+      tutorialError: errMsg,
+      updatedAt: new Date().toISOString(),
+    })).catch(() => null);
+    if (failed) {
       if (failed.actionItemId) {
         await store.updateActionItem(userId, failed.actionItemId, {
           tutorialStatus: "failed",
@@ -5724,37 +5724,38 @@ export async function retypesetTutorialVariant(
   delete updatedVariant.driveUrl;
   delete updatedVariant.worksheetDriveUrl;
 
-  const latest = (await store.getWhitePaperReport(userId, reportId)) || report;
-  const nextVariants = (latest.tutorialVariants || []).map(v =>
-    v.id === existingVariant.id ? updatedVariant : v,
-  );
-  const isActive = !latest.tutorialActiveVariantId || latest.tutorialActiveVariantId === existingVariant.id;
   const stageSummary = [
     `${updatedVariant.problemCount} ${updatedVariant.problemCount === 1 ? "problem" : "problems"}`,
     updatedVariant.plotCount > 0 ? `${updatedVariant.plotCount} ${updatedVariant.plotCount === 1 ? "graph" : "graphs"}` : "",
     compiledPdf ? `${compiledPdf.pageCount}p PDF` : "Interactive guide",
   ].filter(Boolean).join(" · ");
 
-  const updatedReport = await store.upsertWhitePaperReport({
-    ...latest,
-    ...(isActive
-      ? {
-          tutorialStyle: nextStyle,
-          tutorialThemeId: nextTheme.id,
-          tutorialLearnerName: nextLearnerName,
-          tutorialCoachingMode: nextCoachingMode,
-          tutorialStage: `Re-typeset ready (${stageSummary})`,
-          ...(compiledPdf ? { tutorialPageCount: compiledPdf.pageCount } : {}),
-          ...(pdfAssetId ? { tutorialPdfAssetId: pdfAssetId } : {}),
-          tutorialHtmlAssetId: htmlAssetId,
-          tutorialTexAssetId: texAssetId,
-          tutorialThumbnailAssetId: thumbnailAssetId,
-          tutorialDriveUrl: undefined,
-        }
-      : {}),
-    tutorialVariants: nextVariants,
-    updatedAt: now,
-  });
+  const updatedReport = (await store.updateWhitePaperReport(userId, reportId, latest => {
+    const nextVariants = (latest.tutorialVariants || []).map(v =>
+      v.id === existingVariant.id ? updatedVariant : v,
+    );
+    const isActive = !latest.tutorialActiveVariantId || latest.tutorialActiveVariantId === existingVariant.id;
+    return {
+      ...latest,
+      ...(isActive
+        ? {
+            tutorialStyle: nextStyle,
+            tutorialThemeId: nextTheme.id,
+            tutorialLearnerName: nextLearnerName,
+            tutorialCoachingMode: nextCoachingMode,
+            tutorialStage: `Re-typeset ready (${stageSummary})`,
+            ...(compiledPdf ? { tutorialPageCount: compiledPdf.pageCount } : {}),
+            ...(pdfAssetId ? { tutorialPdfAssetId: pdfAssetId } : {}),
+            tutorialHtmlAssetId: htmlAssetId,
+            tutorialTexAssetId: texAssetId,
+            tutorialThumbnailAssetId: thumbnailAssetId,
+            tutorialDriveUrl: undefined,
+          }
+        : {}),
+      tutorialVariants: nextVariants,
+      updatedAt: now,
+    };
+  })) || report;
 
   emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
   return {
@@ -5933,22 +5934,29 @@ export async function ensureTutorialWorksheetPdf(opts: {
       }),
     ]);
 
-    const latestAfter = (await store.getWhitePaperReport(userId, reportId)) || latestBefore;
-    const latestVariantAfter = getTutorialVariant(latestAfter, latestVariantBefore.id) || latestVariantBefore;
-    const updatedVariant: TutorialVariant = {
-      ...latestVariantAfter,
+    let updatedVariant: TutorialVariant = {
+      ...latestVariantBefore,
       worksheetPdfAssetId,
       worksheetTexAssetId,
       worksheetPageCount: compiled.pageCount,
     };
-    const nextVariants = (latestAfter.tutorialVariants || []).map(v =>
-      v.id === latestVariantBefore.id ? updatedVariant : v,
-    );
-    const updatedReport = await store.upsertWhitePaperReport({
-      ...latestAfter,
-      tutorialVariants: nextVariants,
-      updatedAt: new Date().toISOString(),
-    });
+    const updatedReport = (await store.updateWhitePaperReport(userId, reportId, latestAfter => {
+      const latestVariantAfter = getTutorialVariant(latestAfter, latestVariantBefore.id) || latestVariantBefore;
+      updatedVariant = {
+        ...latestVariantAfter,
+        worksheetPdfAssetId,
+        worksheetTexAssetId,
+        worksheetPageCount: compiled.pageCount,
+      };
+      const nextVariants = (latestAfter.tutorialVariants || []).map(v =>
+        v.id === latestVariantBefore.id ? updatedVariant : v,
+      );
+      return {
+        ...latestAfter,
+        tutorialVariants: nextVariants,
+        updatedAt: new Date().toISOString(),
+      };
+    })) || latestBefore;
     emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
     return {
       assetId: worksheetPdfAssetId,
@@ -6632,8 +6640,8 @@ export async function generatePracticeTwinTutorial(
   const isTargeted = Boolean(requestedSet && chosenProblems.length < sourceGuide.problems.length);
 
   const now = new Date().toISOString();
-  const queuedReport = await store.upsertWhitePaperReport({
-    ...report,
+  const queuedReport = (await store.updateWhitePaperReport(userId, reportId, cur => ({
+    ...cur,
     tutorialStatus: "queued",
     tutorialProgress: 8,
     tutorialStage: isTargeted
@@ -6641,7 +6649,7 @@ export async function generatePracticeTwinTutorial(
       : `Drafting full practice exam twin (${chosenProblems.length} problems)...`,
     tutorialError: undefined,
     updatedAt: now,
-  });
+  }))) || report;
   if (queuedReport.actionItemId) {
     await store.updateActionItem(userId, queuedReport.actionItemId, {
       tutorialStatus: "queued",
@@ -6659,15 +6667,14 @@ export async function generatePracticeTwinTutorial(
     });
     const updateProgress = async (status: WhitePaperTutorialStatus, progress: number, stage: string) => {
       reg.touch();
-      const cur = await store.getWhitePaperReport(userId, reportId);
-      if (!cur) return;
-      const next = await store.upsertWhitePaperReport({
+      const next = await store.updateWhitePaperReport(userId, reportId, cur => ({
         ...cur,
         tutorialStatus: status,
         tutorialProgress: progress,
         tutorialStage: stage,
         updatedAt: new Date().toISOString(),
-      });
+      }));
+      if (!next) return;
       if (next.actionItemId) {
         await store.updateActionItem(userId, next.actionItemId, {
           tutorialStatus: status,
@@ -6936,20 +6943,22 @@ export async function generatePracticeTwinTutorial(
           createdAt,
         };
 
-        const latest = await store.getWhitePaperReport(userId, reportId);
-        if (!latest) return;
-        const nextVariants = [...(latest.tutorialVariants || []), variant].slice(-MAX_TUTORIAL_VARIANTS);
         const stageSummary = `${guide.problems.length} practice ${guide.problems.length === 1 ? "problem" : "problems"}${compiledWorksheetPdf ? ` · ${compiledWorksheetPdf.pageCount}p worksheet` : ""}`;
-        const finalReport = await store.upsertWhitePaperReport({
-          ...latest,
-          tutorialStatus: "completed",
-          tutorialProgress: 100,
-          tutorialStage: `Practice set ready (${stageSummary})`,
-          tutorialActiveVariantId: variant.id,
-          tutorialVariants: nextVariants,
-          tutorialError: undefined,
-          updatedAt: createdAt,
+        let nextVariants: TutorialVariant[] = [];
+        const finalReport = await store.updateWhitePaperReport(userId, reportId, latest => {
+          nextVariants = [...(latest.tutorialVariants || []), variant].slice(-MAX_TUTORIAL_VARIANTS);
+          return {
+            ...latest,
+            tutorialStatus: "completed",
+            tutorialProgress: 100,
+            tutorialStage: `Practice set ready (${stageSummary})`,
+            tutorialActiveVariantId: variant.id,
+            tutorialVariants: nextVariants,
+            tutorialError: undefined,
+            updatedAt: createdAt,
+          };
         });
+        if (!finalReport) return;
         if (finalReport.actionItemId) {
           const updatedItem = await store.updateActionItem(userId, finalReport.actionItemId, {
             tutorialStatus: "completed",
@@ -6970,16 +6979,15 @@ export async function generatePracticeTwinTutorial(
     } catch (err: any) {
       const errMsg = String(err?.message || "Practice set generation failed").slice(0, 260);
       console.warn(`[tutorial-studio] Practice twin failed for ${reportId}:`, errMsg);
-      const cur = await store.getWhitePaperReport(userId, reportId).catch(() => null);
-      if (cur) {
-        const failed = await store.upsertWhitePaperReport({
-          ...cur,
-          tutorialStatus: "completed",
-          tutorialProgress: 100,
-          tutorialStage: "Practice generation failed — original tutorial intact",
-          tutorialError: errMsg,
-          updatedAt: new Date().toISOString(),
-        });
+      const failed = await store.updateWhitePaperReport(userId, reportId, cur => ({
+        ...cur,
+        tutorialStatus: "completed",
+        tutorialProgress: 100,
+        tutorialStage: "Practice generation failed — original tutorial intact",
+        tutorialError: errMsg,
+        updatedAt: new Date().toISOString(),
+      })).catch(() => null);
+      if (failed) {
         emitUserSyncEvent(userId, { type: "report_update", report: failed });
       }
     } finally {
@@ -7197,14 +7205,14 @@ export async function generateWeakSpotsDrillTutorial(
   const drillSourceSummary = `${candidates.length} weak ${candidates.length === 1 ? "spot" : "spots"} across ${sourceTutorialCount} ${sourceTutorialCount === 1 ? "tutorial" : "tutorials"}`;
 
   const now = new Date().toISOString();
-  const queuedReport = await store.upsertWhitePaperReport({
-    ...report,
+  const queuedReport = (await store.updateWhitePaperReport(userId, reportId, cur => ({
+    ...cur,
     tutorialStatus: "queued",
     tutorialProgress: 8,
     tutorialStage: `Building ${targetMinutes}-min Weak-Spot Drill (${drillSourceSummary})...`,
     tutorialError: undefined,
     updatedAt: now,
-  });
+  }))) || report;
   if (queuedReport.actionItemId) {
     await store.updateActionItem(userId, queuedReport.actionItemId, {
       tutorialStatus: "queued",
@@ -7222,15 +7230,14 @@ export async function generateWeakSpotsDrillTutorial(
     });
     const updateProgress = async (status: WhitePaperTutorialStatus, progress: number, stage: string) => {
       reg.touch();
-      const cur = await store.getWhitePaperReport(userId, reportId);
-      if (!cur) return;
-      const next = await store.upsertWhitePaperReport({
+      const next = await store.updateWhitePaperReport(userId, reportId, cur => ({
         ...cur,
         tutorialStatus: status,
         tutorialProgress: progress,
         tutorialStage: stage,
         updatedAt: new Date().toISOString(),
-      });
+      }));
+      if (!next) return;
       if (next.actionItemId) {
         await store.updateActionItem(userId, next.actionItemId, {
           tutorialStatus: status,
@@ -7518,20 +7525,22 @@ export async function generateWeakSpotsDrillTutorial(
           createdAt,
         };
 
-        const latest = await store.getWhitePaperReport(userId, reportId);
-        if (!latest) return;
-        const nextVariants = [...(latest.tutorialVariants || []), variant].slice(-MAX_TUTORIAL_VARIANTS);
         const stageSummary = `${guide.problems.length} drill ${guide.problems.length === 1 ? "problem" : "problems"}${compiledWorksheetPdf ? ` · ${compiledWorksheetPdf.pageCount}p worksheet` : ""}`;
-        const finalReport = await store.upsertWhitePaperReport({
-          ...latest,
-          tutorialStatus: "completed",
-          tutorialProgress: 100,
-          tutorialStage: `Weak-Spot Drill ready (${stageSummary})`,
-          tutorialActiveVariantId: variant.id,
-          tutorialVariants: nextVariants,
-          tutorialError: undefined,
-          updatedAt: createdAt,
+        let nextVariants: TutorialVariant[] = [];
+        const finalReport = await store.updateWhitePaperReport(userId, reportId, latest => {
+          nextVariants = [...(latest.tutorialVariants || []), variant].slice(-MAX_TUTORIAL_VARIANTS);
+          return {
+            ...latest,
+            tutorialStatus: "completed",
+            tutorialProgress: 100,
+            tutorialStage: `Weak-Spot Drill ready (${stageSummary})`,
+            tutorialActiveVariantId: variant.id,
+            tutorialVariants: nextVariants,
+            tutorialError: undefined,
+            updatedAt: createdAt,
+          };
         });
+        if (!finalReport) return;
         if (finalReport.actionItemId) {
           const updatedItem = await store.updateActionItem(userId, finalReport.actionItemId, {
             tutorialStatus: "completed",
@@ -7552,16 +7561,15 @@ export async function generateWeakSpotsDrillTutorial(
     } catch (err: any) {
       const errMsg = String(err?.message || "Weak-spot drill generation failed").slice(0, 260);
       console.warn(`[tutorial-studio] Weak-spot drill failed for ${reportId}:`, errMsg);
-      const cur = await store.getWhitePaperReport(userId, reportId).catch(() => null);
-      if (cur) {
-        const failed = await store.upsertWhitePaperReport({
-          ...cur,
-          tutorialStatus: "completed",
-          tutorialProgress: 100,
-          tutorialStage: "Weak-spot drill failed — original tutorial intact",
-          tutorialError: errMsg,
-          updatedAt: new Date().toISOString(),
-        });
+      const failed = await store.updateWhitePaperReport(userId, reportId, cur => ({
+        ...cur,
+        tutorialStatus: "completed",
+        tutorialProgress: 100,
+        tutorialStage: "Weak-spot drill failed — original tutorial intact",
+        tutorialError: errMsg,
+        updatedAt: new Date().toISOString(),
+      })).catch(() => null);
+      if (failed) {
         emitUserSyncEvent(userId, { type: "report_update", report: failed });
       }
     } finally {
@@ -7752,25 +7760,26 @@ export async function regenerateTutorialDiagram(opts: {
   };
   delete updatedVariant.driveUrl;
 
-  const latest = (await store.getWhitePaperReport(userId, reportId)) || report;
-  const nextVariants = (latest.tutorialVariants || []).map(v =>
-    v.id === existingVariant.id ? updatedVariant : v,
-  );
-  const isActive = !latest.tutorialActiveVariantId || latest.tutorialActiveVariantId === existingVariant.id;
-  const updatedReport = await store.upsertWhitePaperReport({
-    ...latest,
-    ...(isActive
-      ? {
-          ...(compiledPdf ? { tutorialPageCount: compiledPdf.pageCount } : {}),
-          ...(pdfAssetId ? { tutorialPdfAssetId: pdfAssetId } : {}),
-          tutorialHtmlAssetId: htmlAssetId,
-          tutorialTexAssetId: texAssetId,
-          tutorialDriveUrl: undefined,
-        }
-      : {}),
-    tutorialVariants: nextVariants,
-    updatedAt: now,
-  });
+  const updatedReport = (await store.updateWhitePaperReport(userId, reportId, latest => {
+    const nextVariants = (latest.tutorialVariants || []).map(v =>
+      v.id === existingVariant.id ? updatedVariant : v,
+    );
+    const isActive = !latest.tutorialActiveVariantId || latest.tutorialActiveVariantId === existingVariant.id;
+    return {
+      ...latest,
+      ...(isActive
+        ? {
+            ...(compiledPdf ? { tutorialPageCount: compiledPdf.pageCount } : {}),
+            ...(pdfAssetId ? { tutorialPdfAssetId: pdfAssetId } : {}),
+            tutorialHtmlAssetId: htmlAssetId,
+            tutorialTexAssetId: texAssetId,
+            tutorialDriveUrl: undefined,
+          }
+        : {}),
+      tutorialVariants: nextVariants,
+      updatedAt: now,
+    };
+  })) || report;
   emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
 
   return {
@@ -8059,14 +8068,14 @@ export async function generateExamCramSheet(opts: {
   const theme = resolveVisualTheme(normalizeVisualThemeId(opts.visualThemeId || baseVariant.visualThemeId), style);
   const now = new Date().toISOString();
 
-  const queuedReport = await store.upsertWhitePaperReport({
-    ...report,
+  const queuedReport = (await store.updateWhitePaperReport(userId, reportId, cur => ({
+    ...cur,
     tutorialStatus: "queued",
     tutorialProgress: 10,
     tutorialStage: "Distilling formulas, theorems & weak-spot traps into Exam Cram Sheet...",
     tutorialError: undefined,
     updatedAt: now,
-  });
+  }))) || report;
   if (queuedReport.actionItemId) {
     await store.updateActionItem(userId, queuedReport.actionItemId, {
       tutorialStatus: "queued",
@@ -8084,15 +8093,14 @@ export async function generateExamCramSheet(opts: {
     });
     const updateProgress = async (status: WhitePaperTutorialStatus, progress: number, stage: string) => {
       reg.touch();
-      const cur = await store.getWhitePaperReport(userId, reportId);
-      if (!cur) return;
-      const next = await store.upsertWhitePaperReport({
+      const next = await store.updateWhitePaperReport(userId, reportId, cur => ({
         ...cur,
         tutorialStatus: status,
         tutorialProgress: progress,
         tutorialStage: stage,
         updatedAt: new Date().toISOString(),
-      });
+      }));
+      if (!next) return;
       emitUserSyncEvent(userId, { type: "report_update", report: next });
     };
 
@@ -8395,20 +8403,22 @@ export async function generateExamCramSheet(opts: {
           createdAt,
         };
 
-        const latest = await store.getWhitePaperReport(userId, reportId);
-        if (!latest) return;
-        const nextVariants = [...(latest.tutorialVariants || []), variant].slice(-MAX_TUTORIAL_VARIANTS);
         const stageSummary = compiledPdf ? `${compiledPdf.pageCount}p Cram Sheet PDF` : "Exam Cram Sheet";
-        const finalReport = await store.upsertWhitePaperReport({
-          ...latest,
-          tutorialStatus: "completed",
-          tutorialProgress: 100,
-          tutorialStage: `Exam Cram Sheet ready (${stageSummary})`,
-          tutorialActiveVariantId: variant.id,
-          tutorialVariants: nextVariants,
-          tutorialError: undefined,
-          updatedAt: createdAt,
+        let nextVariants: TutorialVariant[] = [];
+        const finalReport = await store.updateWhitePaperReport(userId, reportId, latest => {
+          nextVariants = [...(latest.tutorialVariants || []), variant].slice(-MAX_TUTORIAL_VARIANTS);
+          return {
+            ...latest,
+            tutorialStatus: "completed",
+            tutorialProgress: 100,
+            tutorialStage: `Exam Cram Sheet ready (${stageSummary})`,
+            tutorialActiveVariantId: variant.id,
+            tutorialVariants: nextVariants,
+            tutorialError: undefined,
+            updatedAt: createdAt,
+          };
         });
+        if (!finalReport) return;
         if (finalReport.actionItemId) {
           const updatedItem = await store.updateActionItem(userId, finalReport.actionItemId, {
             tutorialStatus: "completed",
@@ -8429,16 +8439,15 @@ export async function generateExamCramSheet(opts: {
     } catch (err: any) {
       const errMsg = String(err?.message || "Exam Cram Sheet generation failed").slice(0, 260);
       console.warn(`[tutorial-studio] Exam Cram Sheet failed for ${reportId}:`, errMsg);
-      const cur = await store.getWhitePaperReport(userId, reportId).catch(() => null);
-      if (cur) {
-        const failed = await store.upsertWhitePaperReport({
-          ...cur,
-          tutorialStatus: "completed",
-          tutorialProgress: 100,
-          tutorialStage: "Cram sheet generation failed — existing tutorials intact",
-          tutorialError: errMsg,
-          updatedAt: new Date().toISOString(),
-        });
+      const failed = await store.updateWhitePaperReport(userId, reportId, cur => ({
+        ...cur,
+        tutorialStatus: "completed",
+        tutorialProgress: 100,
+        tutorialStage: "Cram sheet generation failed — existing tutorials intact",
+        tutorialError: errMsg,
+        updatedAt: new Date().toISOString(),
+      })).catch(() => null);
+      if (failed) {
         emitUserSyncEvent(userId, { type: "report_update", report: failed });
       }
     } finally {
@@ -8661,15 +8670,16 @@ export async function generateTutorialAudioWalkthrough(opts: {
     audioWalkthroughAssetId: audioAssetId,
     audioWalkthroughDurationSeconds: encoded.durationSeconds,
   };
-  const latest = (await store.getWhitePaperReport(userId, reportId)) || report;
-  const nextVariants = (latest.tutorialVariants || []).map(v =>
-    v.id === variant.id ? updatedVariant : v,
-  );
-  const updatedReport = await store.upsertWhitePaperReport({
-    ...latest,
-    tutorialVariants: nextVariants,
-    updatedAt: new Date().toISOString(),
-  });
+  const updatedReport = (await store.updateWhitePaperReport(userId, reportId, latest => {
+    const nextVariants = (latest.tutorialVariants || []).map(v =>
+      v.id === variant.id ? updatedVariant : v,
+    );
+    return {
+      ...latest,
+      tutorialVariants: nextVariants,
+      updatedAt: new Date().toISOString(),
+    };
+  })) || report;
   emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
 
   return {
@@ -8737,23 +8747,24 @@ export async function exportTutorialPdfToGoogleDrive(opts: {
     folderId,
   });
 
-  const latest = (await store.getWhitePaperReport(userId, reportId)) || report;
-  const nextVariants = (latest.tutorialVariants || []).map(v =>
-    v.id === variant.id
-      ? {
-          ...v,
-          ...(documentKind === "worksheet"
-            ? { worksheetDriveUrl: uploaded.webViewLink }
-            : { driveUrl: uploaded.webViewLink }),
-        }
-      : v,
-  );
-  const updated = await store.upsertWhitePaperReport({
-    ...latest,
-    ...(documentKind === "tutor" ? { tutorialDriveUrl: uploaded.webViewLink } : {}),
-    tutorialVariants: nextVariants,
-    updatedAt: new Date().toISOString(),
-  });
+  const updated = (await store.updateWhitePaperReport(userId, reportId, latest => {
+    const nextVariants = (latest.tutorialVariants || []).map(v =>
+      v.id === variant.id
+        ? {
+            ...v,
+            ...(documentKind === "worksheet"
+              ? { worksheetDriveUrl: uploaded.webViewLink }
+              : { driveUrl: uploaded.webViewLink }),
+          }
+        : v,
+    );
+    return {
+      ...latest,
+      ...(documentKind === "tutor" ? { tutorialDriveUrl: uploaded.webViewLink } : {}),
+      tutorialVariants: nextVariants,
+      updatedAt: new Date().toISOString(),
+    };
+  })) || report;
   if (documentKind === "tutor" && updated.actionItemId) {
     await store.updateActionItem(userId, updated.actionItemId, {
       tutorialDriveUrl: uploaded.webViewLink,

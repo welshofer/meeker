@@ -2951,7 +2951,7 @@ async function runWhitePaperPipeline(opts: {
   instructions?: string;
 }): Promise<void> {
   const { store, userId, item, style, editorialVoice, instructions } = opts;
-  let current = { ...opts.report, editorialVoice };
+  let current: WhitePaperReport = { ...opts.report, editorialVoice };
   const reg = registerStudioJob({
     kind: "whitepaper",
     userId,
@@ -2973,11 +2973,10 @@ async function runWhitePaperPipeline(opts: {
   ) => {
     if (await isAborted()) return false;
     reg.touch();
-    // Re-read the latest stored report so concurrent userSources or sibling Studio job updates
-    // are never clobbered by a stale in-memory snapshot.
-    const latest = await store.getWhitePaperReport(userId, current.id).catch(() => null);
-    current = {
-      ...(latest ?? current),
+    // Transactionally merge into the latest stored report so concurrent userSources or sibling
+    // Studio job updates are never clobbered by a stale in-memory snapshot.
+    const saved = (await store.updateWhitePaperReport(userId, current.id, latest => ({
+      ...latest,
       title: current.title,
       ...(current.subtitle !== undefined ? { subtitle: current.subtitle } : {}),
       abstract: current.abstract,
@@ -2992,8 +2991,15 @@ async function runWhitePaperPipeline(opts: {
       stageLabel,
       progressPercent,
       updatedAt: new Date().toISOString(),
-    };
-    await store.upsertWhitePaperReport(current);
+    }))) || await store.upsertWhitePaperReport({
+      ...current,
+      ...extra,
+      status,
+      stageLabel,
+      progressPercent,
+      updatedAt: new Date().toISOString(),
+    });
+    current = saved;
     const updatedItem = await store.updateActionItem(userId, item.id, {
       whitePaperId: current.id,
       whitePaperStatus: status,
@@ -3245,15 +3251,41 @@ async function runWhitePaperPipeline(opts: {
       markdownAssetId: primaryAssetId,
       createdAt: completedAt,
     };
-    // Re-read latest report right before committing so any concurrent userSources, variants,
-    // or sibling Studio artifacts written during the pipeline run are preserved.
-    const latestBeforeCommit = await store.getWhitePaperReport(userId, current.id).catch(() => null);
-    const baseReport = latestBeforeCommit ?? current;
-    const existingOtherVariants = (baseReport.whitePaperVariants || []).filter(v => v.id !== "wpv_primary");
-    const nextOriginKind: ProjectOriginKind = (baseReport.userSources?.length ?? 0) > 0 ? "hybrid" : "web_research";
-
-    current = {
-      ...baseReport,
+    // Transactionally commit final paper so concurrent userSources, variants, or sibling Studio
+    // artifacts written during the pipeline run are preserved.
+    const savedCompleted = (await store.updateWhitePaperReport(userId, current.id, baseReport => {
+      const existingOtherVariants = (baseReport.whitePaperVariants || []).filter(v => v.id !== "wpv_primary");
+      const nextOriginKind: ProjectOriginKind = (baseReport.userSources?.length ?? 0) > 0 ? "hybrid" : "web_research";
+      return {
+        ...baseReport,
+        title: draft.title,
+        subtitle: draft.subtitle,
+        abstract: draft.abstract,
+        keyMetrics: draft.keyMetrics,
+        markdown: finalMarkdown,
+        sources,
+        assets,
+        editorialVoice,
+        originKind: nextOriginKind,
+        whitePaperVariants: [primaryVariant, ...existingOtherVariants].slice(-MAX_WHITEPAPER_VARIANTS),
+        whitePaperActiveVariantId: primaryVariant.id,
+        whitePaperVariantStatus: "completed",
+        whitePaperVariantProgress: 100,
+        whitePaperVariantStage: "White paper ready",
+        whitePaperVariantError: undefined,
+        citationCoverage: review.citationCoverage,
+        qualityScore: review.qualityScore,
+        engine,
+        status: "completed",
+        stageLabel: "White paper ready",
+        progressPercent: 100,
+        wordCount,
+        estimatedReadMinutes,
+        error: undefined,
+        updatedAt: completedAt,
+      };
+    })) || await store.upsertWhitePaperReport({
+      ...current,
       title: draft.title,
       subtitle: draft.subtitle,
       abstract: draft.abstract,
@@ -3262,8 +3294,8 @@ async function runWhitePaperPipeline(opts: {
       sources,
       assets,
       editorialVoice,
-      originKind: nextOriginKind,
-      whitePaperVariants: [primaryVariant, ...existingOtherVariants].slice(-MAX_WHITEPAPER_VARIANTS),
+      originKind: (current.userSources?.length ?? 0) > 0 ? "hybrid" : "web_research",
+      whitePaperVariants: [primaryVariant, ...(current.whitePaperVariants || []).filter(v => v.id !== "wpv_primary")].slice(-MAX_WHITEPAPER_VARIANTS),
       whitePaperActiveVariantId: primaryVariant.id,
       whitePaperVariantStatus: "completed",
       whitePaperVariantProgress: 100,
@@ -3279,8 +3311,8 @@ async function runWhitePaperPipeline(opts: {
       estimatedReadMinutes,
       error: undefined,
       updatedAt: completedAt,
-    };
-    await store.upsertWhitePaperReport(current);
+    });
+    current = savedCompleted;
 
     notifyUserJobCompletePush(store, userId, {
       title: "White Paper Ready",
@@ -3340,14 +3372,20 @@ async function runWhitePaperPipeline(opts: {
     const msg = String(err?.message || err).slice(0, 300);
     console.error("[whitepaper] Pipeline failed:", msg);
     if (await isAborted()) return;
-    current = {
+    const savedFailed = (await store.updateWhitePaperReport(userId, current.id, latest => ({
+      ...latest,
+      status: "failed",
+      stageLabel: "Generation failed",
+      error: msg,
+      updatedAt: new Date().toISOString(),
+    }))) || await store.upsertWhitePaperReport({
       ...current,
       status: "failed",
       stageLabel: "Generation failed",
       error: msg,
       updatedAt: new Date().toISOString(),
-    };
-    await store.upsertWhitePaperReport(current);
+    });
+    current = savedFailed;
     const failedItem = await store.updateActionItem(userId, item.id, {
       whitePaperId: current.id,
       whitePaperStatus: "failed",
@@ -3453,20 +3491,28 @@ export async function regenerateSingleWhitePaperAsset(opts: {
     createdAt: new Date().toISOString(),
   };
 
-  const nextAssets = [...report.assets];
-  nextAssets[idx] = nextAsset;
-  const nextMarkdown = oldFileName !== newFileName
-    ? report.markdown.split(`assets/${oldFileName}`).join(`assets/${newFileName}`)
-    : report.markdown;
+  let finalMarkdown = report.markdown;
+  const updatedReport = (await store.updateWhitePaperReport(userId, reportId, latest => {
+    const latestAssets = [...(latest.assets || [])];
+    const latestIdx = latestAssets.findIndex(a => a.id === assetId);
+    if (latestIdx >= 0) {
+      latestAssets[latestIdx] = nextAsset;
+    } else {
+      latestAssets.push(nextAsset);
+    }
+    finalMarkdown = oldFileName !== newFileName
+      ? (latest.markdown || "").split(`assets/${oldFileName}`).join(`assets/${newFileName}`)
+      : latest.markdown;
+    return {
+      ...latest,
+      assets: latestAssets,
+      markdown: finalMarkdown,
+      updatedAt: new Date().toISOString(),
+    };
+  })) || report;
 
-  const updatedReport = await store.upsertWhitePaperReport({
-    ...report,
-    assets: nextAssets,
-    markdown: nextMarkdown,
-  });
-
-  await store.updateActionItem(userId, report.actionItemId, {
-    detailedAnswer: nextMarkdown,
+  await store.updateActionItem(userId, updatedReport.actionItemId, {
+    detailedAnswer: finalMarkdown,
   });
 
   return { report: updatedReport, asset: nextAsset };
@@ -3504,17 +3550,17 @@ export async function refineWhitePaperJob(opts: {
   if (activeJobs.has(jobKey)) return existing;
 
   const nowStart = new Date().toISOString();
-  const queued: WhitePaperReport = {
-    ...existing,
+  const refineStageLabel = `Refining paper: "${cleanInstructions.slice(0, 52)}"...`;
+  const queued = (await store.updateWhitePaperReport(userId, reportId, cur => ({
+    ...cur,
     style: chosenStyle,
     editorialVoice: chosenVoice,
     status: "writing",
-    stageLabel: `Refining paper: "${cleanInstructions.slice(0, 52)}"...`,
+    stageLabel: refineStageLabel,
     progressPercent: 15,
     error: undefined,
     updatedAt: nowStart,
-  };
-  await store.upsertWhitePaperReport(queued);
+  }))) || existing;
   emitUserSyncEvent(userId, { type: "report_update", report: queued });
   if (queued.actionItemId) {
     const updatedAction = await store.updateActionItem(userId, queued.actionItemId, {
@@ -3541,9 +3587,7 @@ export async function refineWhitePaperJob(opts: {
       extra: Partial<WhitePaperReport> = {},
     ) => {
       reg.touch();
-      const latest = await store.getWhitePaperReport(userId, current.id);
-      if (!latest) return false;
-      current = {
+      const saved = await store.updateWhitePaperReport(userId, current.id, latest => ({
         ...latest,
         ...extra,
         style: chosenStyle,
@@ -3551,8 +3595,9 @@ export async function refineWhitePaperJob(opts: {
         stageLabel,
         progressPercent,
         updatedAt: new Date().toISOString(),
-      };
-      await store.upsertWhitePaperReport(current);
+      }));
+      if (!saved) return false;
+      current = saved;
       emitUserSyncEvent(userId, { type: "report_update", report: current });
       if (current.actionItemId) {
         const updatedAction = await store.updateActionItem(userId, current.actionItemId, {
@@ -4172,24 +4217,24 @@ export async function generateWhitePaperVariantForReport(opts: {
           return { report, status: "completed", variantId: matched.id, cached: true };
         }
         const snapshotted = await snapshotLegacyPrimaryVariantIfNeeded(store, userId, report);
-        const switched = await store.upsertWhitePaperReport({
-          ...report,
-          title: matched.title || report.title,
-          subtitle: matched.subtitle ?? report.subtitle,
-          abstract: matched.abstract || report.abstract,
+        const switched = (await store.updateWhitePaperReport(userId, reportId, cur => ({
+          ...cur,
+          title: matched.title || cur.title,
+          subtitle: matched.subtitle ?? cur.subtitle,
+          abstract: matched.abstract || cur.abstract,
           markdown: cachedMarkdown,
           style: matched.style,
           editorialVoice: matched.editorialVoice || editorialVoice,
           wordCount: matched.wordCount || countWords(cachedMarkdown),
           estimatedReadMinutes: matched.estimatedReadMinutes || Math.max(1, Math.ceil(countWords(cachedMarkdown) / 220)),
-          whitePaperVariants: snapshotted.length > 0 ? snapshotted : existingVariants,
+          whitePaperVariants: snapshotted.length > 0 ? snapshotted : (cur.whitePaperVariants || existingVariants),
           whitePaperActiveVariantId: matched.id,
           whitePaperVariantStatus: "completed",
           whitePaperVariantProgress: 100,
           whitePaperVariantStage: `${theme.shortName} white paper ready`,
           whitePaperVariantError: undefined,
           updatedAt: new Date().toISOString(),
-        });
+        }))) || report;
         emitUserSyncEvent(userId, { type: "report_update", report: switched });
         return { report: switched, status: "completed", variantId: matched.id, cached: true };
       }
@@ -4207,11 +4252,10 @@ export async function generateWhitePaperVariantForReport(opts: {
   // 3. Snapshot legacy wpv_primary BEFORE overwriting anything so prior White Paper text is never lost
   const preservedVariants = await snapshotLegacyPrimaryVariantIfNeeded(store, userId, report);
 
-  // 4. Persist immediate queued status and return non-blocking response (re-read latest to avoid clobbering concurrent studio updates)
-  const latestForQueue = (await store.getWhitePaperReport(userId, reportId)) || report;
+  // 4. Persist immediate queued status transactionally so concurrent studio updates are never clobbered
   const lengthLabel = lengthPreset === "brief" ? "Executive Brief" : "Comprehensive Edition";
   const now = new Date().toISOString();
-  const queued = await store.upsertWhitePaperReport({
+  const queued = (await store.updateWhitePaperReport(userId, reportId, latestForQueue => ({
     ...latestForQueue,
     ...(preservedVariants.length > 0 ? { whitePaperVariants: preservedVariants } : {}),
     whitePaperVariantStatus: "queued",
@@ -4219,7 +4263,7 @@ export async function generateWhitePaperVariantForReport(opts: {
     whitePaperVariantStage: `Queued ${theme.shortName} ${lengthLabel}...`,
     whitePaperVariantError: undefined,
     updatedAt: now,
-  });
+  }))) || report;
   emitUserSyncEvent(userId, { type: "report_update", report: queued });
 
   const runId = crypto.randomBytes(6).toString("hex");
@@ -4247,17 +4291,16 @@ export async function generateWhitePaperVariantForReport(opts: {
     ): Promise<boolean> => {
       if (isSuperseded()) return false;
       reg.touch();
-      const latest = await store.getWhitePaperReport(userId, current.id);
-      if (!latest) return false;
-      current = {
+      const saved = await store.updateWhitePaperReport(userId, current.id, latest => ({
         ...latest,
         ...extra,
         whitePaperVariantStatus: status,
         whitePaperVariantStage: stage,
         whitePaperVariantProgress: progress,
         updatedAt: new Date().toISOString(),
-      };
-      await store.upsertWhitePaperReport(current);
+      }));
+      if (!saved) return false;
+      current = saved;
       emitUserSyncEvent(userId, { type: "report_update", report: current });
       return true;
     };
@@ -4674,13 +4717,13 @@ export async function enrichProjectWithWebResearch(opts: {
     return { report, status: report.enrichStatus || "running" };
   }
 
-  const running = await store.upsertWhitePaperReport({
-    ...report,
+  const running = (await store.updateWhitePaperReport(userId, reportId, cur => ({
+    ...cur,
     enrichStatus: "running",
     enrichStage: "Searching live web sources to enrich project knowledge...",
     enrichError: undefined,
     updatedAt: new Date().toISOString(),
-  });
+  }))) || report;
   emitUserSyncEvent(userId, { type: "report_update", report: running });
 
   const reg = registerStudioJob({
@@ -4694,16 +4737,14 @@ export async function enrichProjectWithWebResearch(opts: {
   const run = (async () => {
     const updateEnrichStage = async (stage: string): Promise<void> => {
       reg.touch();
-      const latest = await store.getWhitePaperReport(userId, reportId).catch(() => null);
-      if (!latest) return;
-      const next = await store.upsertWhitePaperReport({
+      const next = await store.updateWhitePaperReport(userId, reportId, latest => ({
         ...latest,
         enrichStatus: "running",
         enrichStage: stage,
         enrichError: undefined,
         updatedAt: new Date().toISOString(),
-      });
-      emitUserSyncEvent(userId, { type: "report_update", report: next });
+      })).catch(() => null);
+      if (next) emitUserSyncEvent(userId, { type: "report_update", report: next });
     };
 
     try {
@@ -4851,60 +4892,68 @@ export async function enrichProjectWithWebResearch(opts: {
         }
       }
 
-      // Re-read latest right before committing so zero concurrent userSources or Studio artifacts are ever clobbered
-      const latest = await store.getWhitePaperReport(userId, reportId);
-      if (!latest) return;
+      // Snapshot any legacy primary White Paper before transactionally appending enrichment notes
+      const latestForSnapshot = await store.getWhitePaperReport(userId, reportId);
+      if (!latestForSnapshot) return;
+      const snapshottedVariants = await snapshotLegacyPrimaryVariantIfNeeded(store, userId, latestForSnapshot);
 
-      // Preserve any legacy primary White Paper before appending enrichment notes to report.markdown
-      const snapshottedVariants = await snapshotLegacyPrimaryVariantIfNeeded(store, userId, latest);
+      let finalAddedSources: GroundingSource[] = [];
+      let finalMergedSources: GroundingSource[] = [];
+      let nextMarkdown = "";
+      let nextWordCount = 1;
+      let nextOriginKind: ProjectOriginKind = "web_research";
+      let completedStage = "";
 
-      // Re-merge sources against the freshest `latest.sources` in case another source was attached concurrently
-      const freshExistingSources = Array.isArray(latest.sources) ? [...latest.sources] : [];
-      const freshSeen = new Set(freshExistingSources.map(s => s.uri.replace(/\/+$/, "").toLowerCase()));
-      const finalAddedSources: GroundingSource[] = [];
-      for (const s of addedSources) {
-        const canonical = s.uri.replace(/\/+$/, "").toLowerCase();
-        if (freshSeen.has(canonical)) continue;
-        freshSeen.add(canonical);
-        finalAddedSources.push(s);
-      }
-      const finalMergedSources = [...freshExistingSources, ...finalAddedSources];
+      const saved = await store.updateWhitePaperReport(userId, reportId, latest => {
+        // Re-merge sources against the freshest `latest.sources` inside the transaction
+        const freshExistingSources = Array.isArray(latest.sources) ? [...latest.sources] : [];
+        const freshSeen = new Set(freshExistingSources.map(s => s.uri.replace(/\/+$/, "").toLowerCase()));
+        finalAddedSources = [];
+        for (const s of addedSources) {
+          const canonical = s.uri.replace(/\/+$/, "").toLowerCase();
+          if (freshSeen.has(canonical)) continue;
+          freshSeen.add(canonical);
+          finalAddedSources.push(s);
+        }
+        finalMergedSources = [...freshExistingSources, ...finalAddedSources];
 
-      const enrichmentSection = synthesisMarkdown
-        ? [
-            `## Web Research Enrichment (${dateCtx.monthYear})`,
-            "",
-            `> **Live Grounding Added:** ${finalAddedSources.length} verified web source${finalAddedSources.length === 1 ? "" : "s"} merged with project knowledge on ${dateCtx.fullDate}.`,
-            "",
-            synthesisMarkdown,
-          ].join("\n")
-        : "";
+        const enrichmentSection = synthesisMarkdown
+          ? [
+              `## Web Research Enrichment (${dateCtx.monthYear})`,
+              "",
+              `> **Live Grounding Added:** ${finalAddedSources.length} verified web source${finalAddedSources.length === 1 ? "" : "s"} merged with project knowledge on ${dateCtx.fullDate}.`,
+              "",
+              synthesisMarkdown,
+            ].join("\n")
+          : "";
 
-      const nextMarkdown = enrichmentSection
-        ? upsertWebEnrichmentSection(latest.markdown || "", enrichmentSection)
-        : latest.markdown;
-      const nextWordCount = Math.max(1, countWords(nextMarkdown));
-      const nextReadMinutes = Math.max(1, Math.ceil(nextWordCount / 220));
-      const nextOriginKind: ProjectOriginKind = (latest.userSources?.length ?? 0) > 0 ? "hybrid" : "web_research";
-      const nextMetrics = mergeKeyMetricsPreservingUser(latest.keyMetrics, discoveredMetrics);
-      const completedStage = finalAddedSources.length > 0
-        ? `Enriched with ${finalAddedSources.length} verified web source${finalAddedSources.length === 1 ? "" : "s"}`
-        : "Web research enrichment verified (project already current)";
+        nextMarkdown = enrichmentSection
+          ? upsertWebEnrichmentSection(latest.markdown || "", enrichmentSection)
+          : latest.markdown;
+        nextWordCount = Math.max(1, countWords(nextMarkdown));
+        const nextReadMinutes = Math.max(1, Math.ceil(nextWordCount / 220));
+        nextOriginKind = (latest.userSources?.length ?? 0) > 0 ? "hybrid" : "web_research";
+        const nextMetrics = mergeKeyMetricsPreservingUser(latest.keyMetrics, discoveredMetrics);
+        completedStage = finalAddedSources.length > 0
+          ? `Enriched with ${finalAddedSources.length} verified web source${finalAddedSources.length === 1 ? "" : "s"}`
+          : "Web research enrichment verified (project already current)";
 
-      const saved = await store.upsertWhitePaperReport({
-        ...latest,
-        ...(snapshottedVariants.length > 0 ? { whitePaperVariants: snapshottedVariants } : {}),
-        sources: finalMergedSources,
-        keyMetrics: nextMetrics,
-        markdown: nextMarkdown,
-        wordCount: nextWordCount,
-        estimatedReadMinutes: nextReadMinutes,
-        originKind: nextOriginKind,
-        enrichStatus: "completed",
-        enrichStage: completedStage,
-        enrichError: undefined,
-        updatedAt: new Date().toISOString(),
+        return {
+          ...latest,
+          ...(snapshottedVariants.length > 0 ? { whitePaperVariants: snapshottedVariants } : {}),
+          sources: finalMergedSources,
+          keyMetrics: nextMetrics,
+          markdown: nextMarkdown,
+          wordCount: nextWordCount,
+          estimatedReadMinutes: nextReadMinutes,
+          originKind: nextOriginKind,
+          enrichStatus: "completed",
+          enrichStage: completedStage,
+          enrichError: undefined,
+          updatedAt: new Date().toISOString(),
+        };
       });
+      if (!saved) return;
       emitUserSyncEvent(userId, { type: "report_update", report: saved });
 
       if (saved.actionItemId && typeof store.updateActionItem === "function") {
@@ -4950,15 +4999,14 @@ export async function enrichProjectWithWebResearch(opts: {
     } catch (err: any) {
       const msg = String(err?.message || "Web research enrichment failed").slice(0, 280);
       console.warn(`[whitepaper] Enrichment failed for ${reportId}:`, msg);
-      const latest = await store.getWhitePaperReport(userId, reportId).catch(() => null);
-      if (latest) {
-        const failed = await store.upsertWhitePaperReport({
-          ...latest,
-          enrichStatus: "failed",
-          enrichStage: "Web enrichment failed",
-          enrichError: msg,
-          updatedAt: new Date().toISOString(),
-        });
+      const failed = await store.updateWhitePaperReport(userId, reportId, latest => ({
+        ...latest,
+        enrichStatus: "failed",
+        enrichStage: "Web enrichment failed",
+        enrichError: msg,
+        updatedAt: new Date().toISOString(),
+      })).catch(() => null);
+      if (failed) {
         emitUserSyncEvent(userId, { type: "report_update", report: failed });
       }
     }

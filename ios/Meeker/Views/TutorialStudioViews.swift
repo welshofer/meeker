@@ -2078,6 +2078,7 @@ private struct TutorialInteractiveWebView: UIViewRepresentable {
         var lastJumpNonce: Int = 0
         private var hasTriggeredInitialLoad = false
         private var pendingLoadTask: Task<Void, Never>?
+        private var onSecurityPolicyFailed: ((String) -> Void)?
 
         init(allowedFileURL: URL, lastReloadToken: Int) {
             self.allowedFileURL = allowedFileURL
@@ -2090,6 +2091,7 @@ private struct TutorialInteractiveWebView: UIViewRepresentable {
             in webView: WKWebView,
             onSecurityPolicyFailed: ((String) -> Void)?
         ) {
+            self.onSecurityPolicyFailed = onSecurityPolicyFailed
             if hasTriggeredInitialLoad && allowedFileURL == fileURL && lastReloadToken == reloadToken {
                 return
             }
@@ -2148,9 +2150,20 @@ private struct TutorialInteractiveWebView: UIViewRepresentable {
         func teardown(webView: WKWebView) {
             pendingLoadTask?.cancel()
             pendingLoadTask = nil
+            onSecurityPolicyFailed = nil
             webView.stopLoading()
             webView.navigationDelegate = nil
             webView.configuration.userContentController.removeAllContentRuleLists()
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            guard hasTriggeredInitialLoad else { return }
+            pendingLoadTask?.cancel()
+            loadWithOfflineRules(
+                fileURL: allowedFileURL,
+                in: webView,
+                onSecurityPolicyFailed: onSecurityPolicyFailed
+            )
         }
 
         func webView(

@@ -494,6 +494,26 @@ private final class KnowledgeMapOfflineWebCoordinator: NSObject, WKNavigationDel
         }
     }
 
+    func teardown(webView: WKWebView) {
+        pendingTask?.cancel()
+        pendingTask = nil
+        onNodeSelected = nil
+        onSecurityPolicyFailed = nil
+        loadedIndexURL = nil
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "meekerKnowledgeNodeSelected")
+        webView.configuration.userContentController.removeAllContentRuleLists()
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard let url = loadedIndexURL,
+              let root = allowedReadRoot,
+              let onFail = onSecurityPolicyFailed else { return }
+        loadedIndexURL = nil
+        loadIfNeeded(indexURL: url, bundleDir: root, in: webView, onSecurityPolicyFailed: onFail)
+    }
+
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
@@ -537,6 +557,7 @@ private struct KnowledgeMapOfflineWebView: UIViewRepresentable {
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear
         webView.scrollView.contentInsetAdjustmentBehavior = .automatic
+        webView.isInspectable = false
         return webView
     }
 
@@ -548,5 +569,9 @@ private struct KnowledgeMapOfflineWebView: UIViewRepresentable {
             in: webView,
             onSecurityPolicyFailed: onSecurityPolicyFailed
         )
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: KnowledgeMapOfflineWebCoordinator) {
+        coordinator.teardown(webView: uiView)
     }
 }

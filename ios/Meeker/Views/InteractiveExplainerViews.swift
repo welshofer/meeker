@@ -295,6 +295,24 @@ private final class ExplainerOfflineWebCoordinator: NSObject, WKNavigationDelega
         }
     }
 
+    func teardown(webView: WKWebView) {
+        pendingTask?.cancel()
+        pendingTask = nil
+        onSecurityPolicyFailed = nil
+        loadedIndexURL = nil
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.configuration.userContentController.removeAllContentRuleLists()
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard let url = loadedIndexURL,
+              let root = allowedReadRoot,
+              let onFail = onSecurityPolicyFailed else { return }
+        loadedIndexURL = nil
+        loadIfNeeded(indexURL: url, bundleDir: root, in: webView, onSecurityPolicyFailed: onFail)
+    }
+
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
@@ -331,6 +349,7 @@ private struct InteractiveExplainerOfflineWebView: UIViewRepresentable {
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear
         webView.scrollView.contentInsetAdjustmentBehavior = .automatic
+        webView.isInspectable = false
         return webView
     }
 
@@ -341,5 +360,9 @@ private struct InteractiveExplainerOfflineWebView: UIViewRepresentable {
             in: webView,
             onSecurityPolicyFailed: onSecurityPolicyFailed
         )
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: ExplainerOfflineWebCoordinator) {
+        coordinator.teardown(webView: uiView)
     }
 }

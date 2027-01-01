@@ -945,9 +945,7 @@ async function runParallaxStoryPipeline(opts: {
   ): Promise<boolean> => {
     if (isSuperseded()) return false;
     reg.touch();
-    const latest = await store.getWhitePaperReport(userId, current.id);
-    if (!latest) return false;
-    current = {
+    const saved = await store.updateWhitePaperReport(userId, current.id, latest => ({
       ...latest,
       ...extra,
       parallaxStoryStatus: status,
@@ -956,8 +954,9 @@ async function runParallaxStoryPipeline(opts: {
       parallaxStoryStyle: style,
       parallaxStoryThemeId: theme.id,
       updatedAt: new Date().toISOString(),
-    };
-    await store.upsertWhitePaperReport(current);
+    }));
+    if (!saved) return false;
+    current = saved;
     emitUserSyncEvent(userId, { type: "report_update", report: current });
     await mirrorParallaxStoryStateToActionItem(store, userId, current.actionItemId, {
       parallaxStoryStatus: status,
@@ -1357,8 +1356,8 @@ export async function generateParallaxStoryForReport(opts: {
           return { report, status: "completed", variantId: matched.id, cached: true };
         }
         const matchedTheme = resolveVisualTheme(matched.visualThemeId, matched.style);
-        const switched = await store.upsertWhitePaperReport({
-          ...report,
+        const switched = (await store.updateWhitePaperReport(userId, reportId, cur => ({
+          ...cur,
           parallaxStoryStatus: "completed",
           parallaxStoryProgress: 100,
           parallaxStoryStage: `${matchedTheme.shortName} 2.5D story ready (${matched.sceneCount} scenes · ${matched.layerCount} depth planes)`,
@@ -1371,7 +1370,7 @@ export async function generateParallaxStoryForReport(opts: {
           parallaxStoryActiveVariantId: matched.id,
           parallaxStoryError: undefined,
           updatedAt: new Date().toISOString(),
-        });
+        }))) || report;
         emitUserSyncEvent(userId, { type: "report_update", report: switched });
         await mirrorParallaxStoryStateToActionItem(store, userId, switched.actionItemId, {
           parallaxStoryStatus: "completed",
@@ -1392,8 +1391,8 @@ export async function generateParallaxStoryForReport(opts: {
 
   // 3. Persist initial queued state immediately and launch background work
   const now = new Date().toISOString();
-  const queued = await store.upsertWhitePaperReport({
-    ...report,
+  const queued = (await store.updateWhitePaperReport(userId, reportId, cur => ({
+    ...cur,
     parallaxStoryStatus: "queued",
     parallaxStoryProgress: 5,
     parallaxStoryStage: `Queued ${theme.shortName} 2.5D parallax story (${sceneCount} scenes)...`,
@@ -1401,7 +1400,7 @@ export async function generateParallaxStoryForReport(opts: {
     parallaxStoryThemeId: theme.id,
     parallaxStoryError: undefined,
     updatedAt: now,
-  });
+  }))) || report;
 
   emitUserSyncEvent(userId, { type: "report_update", report: queued });
   await mirrorParallaxStoryStateToActionItem(store, userId, queued.actionItemId, {

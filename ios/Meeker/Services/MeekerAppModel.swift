@@ -389,22 +389,34 @@ final class MeekerAppModel {
         return URLSession(configuration: cfg)
     }()
     @ObservationIgnored private let initializedAt = Date()
-    @ObservationIgnored private var whitePaperPollTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var liveResearchPollTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var fullAudioPollTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var googleSlidesPollTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var googleSheetPollTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var infographicPollTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var videoPollTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var parallaxStoryPollTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var tutorialPollTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var studyDeckPollTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var explainerPollTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var knowledgeMapPollTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var practiceExamPollTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var decisionMatrixPollTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var whitePaperVariantPollTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var enrichResearchPollTasks: [String: Task<Void, Never>] = [:]
+    private enum PollChannel: String, CaseIterable, Hashable {
+        case whitePaper = "meeker-whitepaper"
+        case liveResearch = "meeker-live-research"
+        case fullAudio = "meeker-full-audio"
+        case googleSlides = "meeker-google-slides"
+        case googleSheet = "meeker-google-sheet"
+        case infographic = "meeker-infographic"
+        case video = "meeker-video"
+        case parallaxStory = "meeker-pstory"
+        case tutorial = "meeker-tutorial"
+        case studyDeck = "meeker-studydeck"
+        case explainer = "meeker-explainer"
+        case knowledgeMap = "meeker-kmap"
+        case practiceExam = "meeker-exam"
+        case decisionMatrix = "meeker-decision"
+        case whitePaperVariant = "meeker-wp-variant"
+        case enrichResearch = "meeker-enrich"
+
+        var isReportScoped: Bool { self != .liveResearch }
+        func bgKey(for targetId: String) -> String { "\(rawValue)-\(targetId)" }
+    }
+
+    private struct PollTaskKey: Hashable {
+        let channel: PollChannel
+        let targetId: String
+    }
+
+    @ObservationIgnored private var pollTasks: [PollTaskKey: Task<Void, Never>] = [:]
     @ObservationIgnored private var pollTokens: [String: UUID] = [:]
     private static let recentOpenedArtifactIdsKey = "meeker.recentOpenedArtifactIds"
     private static let maxRecentOpenedArtifacts = 16
@@ -903,21 +915,9 @@ final class MeekerAppModel {
 
     private func activeProtectedWhitePaperReportIds(including extra: Set<String> = []) -> Set<String> {
         var protected = extra
-        protected.formUnion(whitePaperPollTasks.keys)
-        protected.formUnion(whitePaperVariantPollTasks.keys)
-        protected.formUnion(enrichResearchPollTasks.keys)
-        protected.formUnion(fullAudioPollTasks.keys)
-        protected.formUnion(googleSlidesPollTasks.keys)
-        protected.formUnion(googleSheetPollTasks.keys)
-        protected.formUnion(infographicPollTasks.keys)
-        protected.formUnion(videoPollTasks.keys)
-        protected.formUnion(parallaxStoryPollTasks.keys)
-        protected.formUnion(tutorialPollTasks.keys)
-        protected.formUnion(studyDeckPollTasks.keys)
-        protected.formUnion(explainerPollTasks.keys)
-        protected.formUnion(knowledgeMapPollTasks.keys)
-        protected.formUnion(practiceExamPollTasks.keys)
-        protected.formUnion(decisionMatrixPollTasks.keys)
+        for key in pollTasks.keys where key.channel.isReportScoped {
+            protected.insert(key.targetId)
+        }
         if let visibleItemId = MeekerNotificationManager.shared.activeVisibleResearchItemId {
             protected.insert(Self.briefSlidesReportId(for: visibleItemId))
             protected.insert(Self.briefSheetReportId(for: visibleItemId))
@@ -1415,37 +1415,37 @@ final class MeekerAppModel {
             refreshLocalConflicts()
             syncLocalBriefingWithCurrentActions()
             persistAndReloadWidgets()
-            if merged.isWhitePaperGenerating, let wpId = merged.whitePaperId, whitePaperPollTasks[wpId] == nil {
+            if merged.isWhitePaperGenerating, let wpId = merged.whitePaperId, !isPolling(.whitePaper, id: wpId) {
                 startPollingWhitePaper(reportId: wpId, itemId: merged.id)
             }
-            if merged.isGeneratingFullAudio, let wpId = merged.whitePaperId, fullAudioPollTasks[wpId] == nil {
+            if merged.isGeneratingFullAudio, let wpId = merged.whitePaperId, !isPolling(.fullAudio, id: wpId) {
                 startPollingFullAudio(reportId: wpId, itemId: merged.id)
             }
             if merged.isGeneratingGoogleSheet {
                 let isStandalone = !merged.hasCompletedWhitePaper
                 let targetId = isStandalone ? Self.briefSheetReportId(for: merged.id) : (merged.whitePaperId ?? Self.briefSheetReportId(for: merged.id))
-                if googleSheetPollTasks[targetId] == nil {
+                if !isPolling(.googleSheet, id: targetId) {
                     startPollingGoogleSheet(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
             }
             if merged.isGeneratingGoogleSlides {
                 let isStandalone = !merged.hasCompletedWhitePaper
                 let targetId = isStandalone ? Self.briefSlidesReportId(for: merged.id) : (merged.whitePaperId ?? Self.briefSlidesReportId(for: merged.id))
-                if googleSlidesPollTasks[targetId] == nil {
+                if !isPolling(.googleSlides, id: targetId) {
                     startPollingGoogleSlides(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
             }
             if merged.isGeneratingInfographic {
                 let isStandalone = !merged.hasCompletedWhitePaper
                 let targetId = isStandalone ? Self.briefInfographicReportId(for: merged.id) : (merged.whitePaperId ?? Self.briefInfographicReportId(for: merged.id))
-                if infographicPollTasks[targetId] == nil {
+                if !isPolling(.infographic, id: targetId) {
                     startPollingInfographic(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
             }
             if merged.isGeneratingVideo {
                 let isStandalone = !merged.hasCompletedWhitePaper
                 let targetId = isStandalone ? Self.briefVideoReportId(for: merged.id) : (merged.whitePaperId ?? Self.briefVideoReportId(for: merged.id))
-                if videoPollTasks[targetId] == nil {
+                if !isPolling(.video, id: targetId) {
                     startPollingVideo(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
             }
@@ -1453,46 +1453,46 @@ final class MeekerAppModel {
                 let targetId = resolveParallaxStoryReportId(for: merged)
                     ?? merged.whitePaperId
                     ?? Self.briefVideoReportId(for: merged.id)
-                if parallaxStoryPollTasks[targetId] == nil {
+                if !isPolling(.parallaxStory, id: targetId) {
                     let isStandalone = Self.isStandaloneArtifactReportId(targetId, itemId: merged.id)
                     startPollingParallaxStory(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
             }
             if merged.isGeneratingTutorial {
                 let targetId = merged.whitePaperId ?? Self.briefTutorialReportId(for: merged.id)
-                if tutorialPollTasks[targetId] == nil {
+                if !isPolling(.tutorial, id: targetId) {
                     let isStandalone = Self.isStandaloneArtifactReportId(targetId, itemId: merged.id)
                     startPollingTutorial(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
             }
             if merged.isGeneratingStudyDeck {
                 let targetId = merged.whitePaperId ?? Self.briefStudyDeckReportId(for: merged.id)
-                if studyDeckPollTasks[targetId] == nil {
+                if !isPolling(.studyDeck, id: targetId) {
                     let isStandalone = Self.isStandaloneArtifactReportId(targetId, itemId: merged.id)
                     startPollingStudyDeck(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
             }
             if merged.isGeneratingInteractiveExplainer {
                 let targetId = merged.whitePaperId ?? Self.briefExplainerReportId(for: merged.id)
-                if explainerPollTasks[targetId] == nil {
+                if !isPolling(.explainer, id: targetId) {
                     let isStandalone = Self.isStandaloneArtifactReportId(targetId, itemId: merged.id)
                     startPollingExplainer(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
             }
             if merged.isGeneratingKnowledgeMap, let wpId = merged.whitePaperId, !wpId.isEmpty {
-                if knowledgeMapPollTasks[wpId] == nil {
+                if !isPolling(.knowledgeMap, id: wpId) {
                     let isStandalone = Self.isStandaloneArtifactReportId(wpId, itemId: merged.id)
                     startPollingKnowledgeMap(reportId: wpId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
             }
             if merged.isGeneratingPracticeExam, let wpId = merged.whitePaperId, !wpId.isEmpty {
-                if practiceExamPollTasks[wpId] == nil {
+                if !isPolling(.practiceExam, id: wpId) {
                     let isStandalone = Self.isStandaloneArtifactReportId(wpId, itemId: merged.id)
                     startPollingPracticeExam(reportId: wpId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
             }
             if merged.isGeneratingDecisionMatrix, let wpId = merged.whitePaperId, !wpId.isEmpty {
-                if decisionMatrixPollTasks[wpId] == nil {
+                if !isPolling(.decisionMatrix, id: wpId) {
                     let isStandalone = Self.isStandaloneArtifactReportId(wpId, itemId: merged.id)
                     startPollingDecisionMatrix(reportId: wpId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
@@ -1541,26 +1541,22 @@ final class MeekerAppModel {
                     applyFetchedWhitePaper(report, itemId: itemId)
                 }
                 if report.status == .completed || report.status == .failed {
-                    whitePaperPollTasks[report.id]?.cancel()
-                    whitePaperPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.whitePaper, id: report.id)
                 }
                 if !report.isGeneratingGoogleSlides,
                    let slidesStatus = report.googleSlidesStatus,
                    slidesStatus == .completed || slidesStatus == .failed {
-                    googleSlidesPollTasks[report.id]?.cancel()
-                    googleSlidesPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.googleSlides, id: report.id)
                 }
                 if !report.isGeneratingGoogleSheet,
                    let sheetStatus = report.googleSheetStatus,
                    sheetStatus == .completed || sheetStatus == .failed {
-                    googleSheetPollTasks[report.id]?.cancel()
-                    googleSheetPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.googleSheet, id: report.id)
                 }
                 if !report.isGeneratingFullAudio,
                    let audioStatus = report.fullAudioStatus,
                    audioStatus == .completed || audioStatus == .failed {
-                    fullAudioPollTasks[report.id]?.cancel()
-                    fullAudioPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.fullAudio, id: report.id)
                 }
                 let infographicJustCompleted = report.hasCompletedInfographic && (
                     !prevMeta.wasCompletedInfographic
@@ -1568,8 +1564,7 @@ final class MeekerAppModel {
                         || report.resolvedInfographicVariants.count > prevMeta.infographicVariantCount
                 )
                 if infographicJustCompleted {
-                    infographicPollTasks[report.id]?.cancel()
-                    infographicPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.infographic, id: report.id)
                     let completedReportId = report.id
                     let completedInfoAssetId = report.infographicAssetId
                     Task { [weak self] in
@@ -1594,8 +1589,7 @@ final class MeekerAppModel {
                         || report.resolvedVideoVariants.count > prevMeta.videoVariantCount
                 )
                 if videoJustCompleted {
-                    videoPollTasks[report.id]?.cancel()
-                    videoPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.video, id: report.id)
                     let completedReportId = report.id
                     let completedThumbAssetId = report.videoThumbnailAssetId
                     Task { [weak self] in
@@ -1627,13 +1621,11 @@ final class MeekerAppModel {
                             || (report.parallaxStoryVariants?.count ?? 0) > prevMeta.parallaxVariantCount
                     )
                 if parallaxJustCompleted {
-                    parallaxStoryPollTasks[report.id]?.cancel()
-                    parallaxStoryPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.parallaxStory, id: report.id)
                     MeekerHaptics.actionApproved()
                     showToast("2.5D Parallax Story ready!")
                 } else if report.parallaxStoryStatus == WhitePaperParallaxStoryStatus.failed.rawValue {
-                    parallaxStoryPollTasks[report.id]?.cancel()
-                    parallaxStoryPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.parallaxStory, id: report.id)
                 }
                 let tutorialJustCompleted = !report.isTutorialRunning
                     && report.tutorialStatus == WhitePaperTutorialStatus.completed.rawValue
@@ -1644,13 +1636,11 @@ final class MeekerAppModel {
                             || (report.tutorialVariants?.count ?? 0) > prevMeta.tutorialVariantCount
                     )
                 if tutorialJustCompleted {
-                    tutorialPollTasks[report.id]?.cancel()
-                    tutorialPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.tutorial, id: report.id)
                     MeekerHaptics.actionApproved()
                     showToast("Tutorial Guide ready!")
                 } else if report.tutorialStatus == WhitePaperTutorialStatus.failed.rawValue {
-                    tutorialPollTasks[report.id]?.cancel()
-                    tutorialPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.tutorial, id: report.id)
                 }
                 let studyDeckJustCompleted = !report.isStudyDeckRunning
                     && report.studyDeckStatus == WhitePaperStudyDeckStatus.completed.rawValue
@@ -1661,16 +1651,14 @@ final class MeekerAppModel {
                             || (report.studyDeckVariants?.count ?? 0) > prevMeta.studyDeckVariantCount
                     )
                 if studyDeckJustCompleted {
-                    studyDeckPollTasks[report.id]?.cancel()
-                    studyDeckPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.studyDeck, id: report.id)
                     MeekerHaptics.actionApproved()
                     showToast("Study Deck ready!")
                     Task { [weak self] in
                         await self?.refreshDueStudyDecksSummary()
                     }
                 } else if report.studyDeckStatus == WhitePaperStudyDeckStatus.failed.rawValue {
-                    studyDeckPollTasks[report.id]?.cancel()
-                    studyDeckPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.studyDeck, id: report.id)
                 }
                 let explainerJustCompleted = !report.isInteractiveExplainerRunning
                     && report.explainerStatus == WhitePaperExplainerStatus.completed.rawValue
@@ -1681,13 +1669,11 @@ final class MeekerAppModel {
                             || (report.explainerVariants?.count ?? 0) > prevMeta.explainerVariantCount
                     )
                 if explainerJustCompleted {
-                    explainerPollTasks[report.id]?.cancel()
-                    explainerPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.explainer, id: report.id)
                     MeekerHaptics.actionApproved()
                     showToast("Interactive Explainer ready!")
                 } else if report.explainerStatus == WhitePaperExplainerStatus.failed.rawValue {
-                    explainerPollTasks[report.id]?.cancel()
-                    explainerPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.explainer, id: report.id)
                 }
                 let knowledgeMapJustCompleted = !report.isKnowledgeMapRunning
                     && report.knowledgeMapStatus == WhitePaperKnowledgeMapStatus.completed.rawValue
@@ -1698,13 +1684,11 @@ final class MeekerAppModel {
                             || (report.knowledgeMapVariants?.count ?? 0) > prevMeta.knowledgeMapVariantCount
                     )
                 if knowledgeMapJustCompleted {
-                    knowledgeMapPollTasks[report.id]?.cancel()
-                    knowledgeMapPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.knowledgeMap, id: report.id)
                     MeekerHaptics.actionApproved()
                     showToast("Knowledge Map ready!")
                 } else if report.knowledgeMapStatus == WhitePaperKnowledgeMapStatus.failed.rawValue {
-                    knowledgeMapPollTasks[report.id]?.cancel()
-                    knowledgeMapPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.knowledgeMap, id: report.id)
                 }
                 let practiceExamJustCompleted = !report.isPracticeExamRunning
                     && report.practiceExamStatus == WhitePaperPracticeExamStatus.completed.rawValue
@@ -1715,13 +1699,11 @@ final class MeekerAppModel {
                             || (report.practiceExamVariants?.count ?? 0) > prevMeta.practiceExamVariantCount
                     )
                 if practiceExamJustCompleted {
-                    practiceExamPollTasks[report.id]?.cancel()
-                    practiceExamPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.practiceExam, id: report.id)
                     MeekerHaptics.actionApproved()
                     showToast("Practice Exam ready!")
                 } else if report.practiceExamStatus == WhitePaperPracticeExamStatus.failed.rawValue {
-                    practiceExamPollTasks[report.id]?.cancel()
-                    practiceExamPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.practiceExam, id: report.id)
                 }
                 let decisionMatrixJustCompleted = !report.isDecisionMatrixRunning
                     && report.decisionMatrixStatus == WhitePaperDecisionMatrixStatus.completed.rawValue
@@ -1732,13 +1714,11 @@ final class MeekerAppModel {
                             || (report.decisionMatrixVariants?.count ?? 0) > prevMeta.decisionMatrixVariantCount
                     )
                 if decisionMatrixJustCompleted {
-                    decisionMatrixPollTasks[report.id]?.cancel()
-                    decisionMatrixPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.decisionMatrix, id: report.id)
                     MeekerHaptics.actionApproved()
                     showToast("Decision Matrix ready!")
                 } else if report.decisionMatrixStatus == WhitePaperDecisionMatrixStatus.failed.rawValue {
-                    decisionMatrixPollTasks[report.id]?.cancel()
-                    decisionMatrixPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.decisionMatrix, id: report.id)
                 }
                 let wpVariantCount = report.whitePaperVariants?.count ?? 0
                 let wpVariantJustCompleted = !report.isWhitePaperVariantRunning
@@ -1750,25 +1730,21 @@ final class MeekerAppModel {
                             || wpVariantCount > prevMeta.wpVariantCount
                     )
                 if wpVariantJustCompleted {
-                    whitePaperVariantPollTasks[report.id]?.cancel()
-                    whitePaperVariantPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.whitePaperVariant, id: report.id)
                     MeekerHaptics.actionApproved()
                     showToast("White Paper ready!")
                 } else if report.whitePaperVariantStatus == "failed" {
-                    whitePaperVariantPollTasks[report.id]?.cancel()
-                    whitePaperVariantPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.whitePaperVariant, id: report.id)
                 }
                 let enrichJustCompleted = !report.isEnrichingResearch
                     && report.enrichStatus == "completed"
                     && prevMeta.wasEnrichingResearch
                 if enrichJustCompleted {
-                    enrichResearchPollTasks[report.id]?.cancel()
-                    enrichResearchPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.enrichResearch, id: report.id)
                     MeekerHaptics.actionApproved()
                     showToast("Web research added to project!")
                 } else if report.enrichStatus == "failed" {
-                    enrichResearchPollTasks[report.id]?.cancel()
-                    enrichResearchPollTasks.removeValue(forKey: report.id)
+                    cancelPoll(.enrichResearch, id: report.id)
                 }
             } else {
                 whitePaperReports[report.id] = report
@@ -4864,82 +4840,33 @@ final class MeekerAppModel {
         updated.condensedAnswer = nil
         updated.detailedAnswer = nil
         updated.sources = nil
-        liveResearchPollTasks[item.id]?.cancel()
-        liveResearchPollTasks.removeValue(forKey: item.id)
+        cancelLiveResearchPollTask(itemId: item.id)
         var dismissedReportIds: [String] = []
         if let wpId = item.whitePaperId {
             dismissedReportIds.append(wpId)
-            whitePaperPollTasks[wpId]?.cancel()
-            whitePaperPollTasks.removeValue(forKey: wpId)
-            whitePaperVariantPollTasks[wpId]?.cancel()
-            whitePaperVariantPollTasks.removeValue(forKey: wpId)
-            enrichResearchPollTasks[wpId]?.cancel()
-            enrichResearchPollTasks.removeValue(forKey: wpId)
-            fullAudioPollTasks[wpId]?.cancel()
-            fullAudioPollTasks.removeValue(forKey: wpId)
-            googleSlidesPollTasks[wpId]?.cancel()
-            googleSlidesPollTasks.removeValue(forKey: wpId)
-            googleSheetPollTasks[wpId]?.cancel()
-            googleSheetPollTasks.removeValue(forKey: wpId)
-            infographicPollTasks[wpId]?.cancel()
-            infographicPollTasks.removeValue(forKey: wpId)
+            cancelAllPollTasks(forReportId: wpId)
             invalidateAllCachedInfographicImages(for: wpId)
-            videoPollTasks[wpId]?.cancel()
-            videoPollTasks.removeValue(forKey: wpId)
             invalidateAllCachedVideos(for: wpId)
-            parallaxStoryPollTasks[wpId]?.cancel()
-            parallaxStoryPollTasks.removeValue(forKey: wpId)
             whitePaperReports.removeValue(forKey: wpId)
             wpCache.removeReport(reportId: wpId)
         }
-        let briefSlidesId = Self.briefSlidesReportId(for: item.id)
-        dismissedReportIds.append(briefSlidesId)
-        googleSlidesPollTasks[briefSlidesId]?.cancel()
-        googleSlidesPollTasks.removeValue(forKey: briefSlidesId)
-        parallaxStoryPollTasks[briefSlidesId]?.cancel()
-        parallaxStoryPollTasks.removeValue(forKey: briefSlidesId)
-        whitePaperVariantPollTasks[briefSlidesId]?.cancel()
-        whitePaperVariantPollTasks.removeValue(forKey: briefSlidesId)
-        enrichResearchPollTasks[briefSlidesId]?.cancel()
-        enrichResearchPollTasks.removeValue(forKey: briefSlidesId)
-        whitePaperReports.removeValue(forKey: briefSlidesId)
-        wpCache.removeReport(reportId: briefSlidesId)
-        let briefSheetId = Self.briefSheetReportId(for: item.id)
-        dismissedReportIds.append(briefSheetId)
-        googleSheetPollTasks[briefSheetId]?.cancel()
-        googleSheetPollTasks.removeValue(forKey: briefSheetId)
-        whitePaperVariantPollTasks[briefSheetId]?.cancel()
-        whitePaperVariantPollTasks.removeValue(forKey: briefSheetId)
-        enrichResearchPollTasks[briefSheetId]?.cancel()
-        enrichResearchPollTasks.removeValue(forKey: briefSheetId)
-        whitePaperReports.removeValue(forKey: briefSheetId)
-        wpCache.removeReport(reportId: briefSheetId)
-        let briefInfoId = Self.briefInfographicReportId(for: item.id)
-        dismissedReportIds.append(briefInfoId)
-        infographicPollTasks[briefInfoId]?.cancel()
-        infographicPollTasks.removeValue(forKey: briefInfoId)
-        parallaxStoryPollTasks[briefInfoId]?.cancel()
-        parallaxStoryPollTasks.removeValue(forKey: briefInfoId)
-        whitePaperVariantPollTasks[briefInfoId]?.cancel()
-        whitePaperVariantPollTasks.removeValue(forKey: briefInfoId)
-        enrichResearchPollTasks[briefInfoId]?.cancel()
-        enrichResearchPollTasks.removeValue(forKey: briefInfoId)
-        invalidateAllCachedInfographicImages(for: briefInfoId)
-        whitePaperReports.removeValue(forKey: briefInfoId)
-        wpCache.removeReport(reportId: briefInfoId)
-        let briefVideoId = Self.briefVideoReportId(for: item.id)
-        dismissedReportIds.append(briefVideoId)
-        videoPollTasks[briefVideoId]?.cancel()
-        videoPollTasks.removeValue(forKey: briefVideoId)
-        parallaxStoryPollTasks[briefVideoId]?.cancel()
-        parallaxStoryPollTasks.removeValue(forKey: briefVideoId)
-        whitePaperVariantPollTasks[briefVideoId]?.cancel()
-        whitePaperVariantPollTasks.removeValue(forKey: briefVideoId)
-        enrichResearchPollTasks[briefVideoId]?.cancel()
-        enrichResearchPollTasks.removeValue(forKey: briefVideoId)
-        invalidateAllCachedVideos(for: briefVideoId)
-        whitePaperReports.removeValue(forKey: briefVideoId)
-        wpCache.removeReport(reportId: briefVideoId)
+        let briefIds = [
+            Self.briefSlidesReportId(for: item.id),
+            Self.briefSheetReportId(for: item.id),
+            Self.briefInfographicReportId(for: item.id),
+            Self.briefVideoReportId(for: item.id),
+            Self.briefTutorialReportId(for: item.id),
+            Self.briefStudyDeckReportId(for: item.id),
+            Self.briefExplainerReportId(for: item.id),
+        ]
+        for briefId in briefIds {
+            dismissedReportIds.append(briefId)
+            cancelAllPollTasks(forReportId: briefId)
+            whitePaperReports.removeValue(forKey: briefId)
+            wpCache.removeReport(reportId: briefId)
+        }
+        invalidateAllCachedInfographicImages(for: Self.briefInfographicReportId(for: item.id))
+        invalidateAllCachedVideos(for: Self.briefVideoReportId(for: item.id))
         pruneRecentOpenedArtifactIds(forReportIds: dismissedReportIds)
         updated.clearResearchArtifacts()
         updated.error = nil
@@ -5914,37 +5841,49 @@ final class MeekerAppModel {
                 let itemId = actionItems[idx].id
                 actionItems[idx].applyArtifactMetadata(from: report, isStandaloneBrief: isStandaloneBrief)
 
-                if !isStandaloneBrief && report.status.isInProgress && whitePaperPollTasks[report.id] == nil {
+                if !isStandaloneBrief && report.status.isInProgress && !isPolling(.whitePaper, id: report.id) {
                     startPollingWhitePaper(reportId: report.id, itemId: itemId)
                 }
-                if report.isGeneratingGoogleSlides && googleSlidesPollTasks[report.id] == nil {
+                if report.isGeneratingGoogleSlides && !isPolling(.googleSlides, id: report.id) {
                     startPollingGoogleSlides(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
                 }
-                if report.isGeneratingGoogleSheet && googleSheetPollTasks[report.id] == nil {
+                if report.isGeneratingGoogleSheet && !isPolling(.googleSheet, id: report.id) {
                     startPollingGoogleSheet(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
                 }
-                if report.isGeneratingInfographic && infographicPollTasks[report.id] == nil {
+                if report.isGeneratingInfographic && !isPolling(.infographic, id: report.id) {
                     startPollingInfographic(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
                 }
-                if report.isGeneratingVideo && videoPollTasks[report.id] == nil {
+                if report.isGeneratingVideo && !isPolling(.video, id: report.id) {
                     startPollingVideo(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
                 }
-                if report.isParallaxStoryRunning && parallaxStoryPollTasks[report.id] == nil {
+                if report.isParallaxStoryRunning && !isPolling(.parallaxStory, id: report.id) {
                     startPollingParallaxStory(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
                 }
-                if report.isTutorialRunning && tutorialPollTasks[report.id] == nil {
+                if report.isTutorialRunning && !isPolling(.tutorial, id: report.id) {
                     startPollingTutorial(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
                 }
-                if report.isStudyDeckRunning && studyDeckPollTasks[report.id] == nil {
+                if report.isStudyDeckRunning && !isPolling(.studyDeck, id: report.id) {
                     startPollingStudyDeck(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
                 }
-                if report.isWhitePaperVariantRunning && whitePaperVariantPollTasks[report.id] == nil {
+                if report.isInteractiveExplainerRunning && !isPolling(.explainer, id: report.id) {
+                    startPollingExplainer(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+                }
+                if report.isKnowledgeMapRunning && !isPolling(.knowledgeMap, id: report.id) {
+                    startPollingKnowledgeMap(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+                }
+                if report.isPracticeExamRunning && !isPolling(.practiceExam, id: report.id) {
+                    startPollingPracticeExam(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+                }
+                if report.isDecisionMatrixRunning && !isPolling(.decisionMatrix, id: report.id) {
+                    startPollingDecisionMatrix(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+                }
+                if report.isWhitePaperVariantRunning && !isPolling(.whitePaperVariant, id: report.id) {
                     startPollingWhitePaperVariant(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
                 }
-                if report.isEnrichingResearch && enrichResearchPollTasks[report.id] == nil {
+                if report.isEnrichingResearch && !isPolling(.enrichResearch, id: report.id) {
                     startPollingEnrichResearch(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
                 }
-                if !isStandaloneBrief && report.isGeneratingFullAudio && fullAudioPollTasks[report.id] == nil {
+                if !isStandaloneBrief && report.isGeneratingFullAudio && !isPolling(.fullAudio, id: report.id) {
                     startPollingFullAudio(reportId: report.id, itemId: itemId)
                 }
             }
@@ -7451,20 +7390,8 @@ final class MeekerAppModel {
     }
 
     private func startPollingInfographic(reportId: String, itemId: String, isStandaloneBrief: Bool) {
-        let bgKey = "meeker-infographic-\(reportId)"
-        let token = UUID()
-        infographicPollTasks[reportId]?.cancel()
-        pollTokens[bgKey] = token
-        beginManagedBackgroundTask(key: bgKey)
-        infographicPollTasks[reportId] = Task { [weak self] in
+        registerPollTask(channel: .infographic, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
-            defer {
-                if self.pollTokens[bgKey] == token {
-                    self.pollTokens.removeValue(forKey: bgKey)
-                    self.infographicPollTasks.removeValue(forKey: reportId)
-                    self.endManagedBackgroundTask(key: bgKey)
-                }
-            }
             let deadline = Date().addingTimeInterval(1800)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -8918,20 +8845,8 @@ final class MeekerAppModel {
     }
 
     private func startPollingVideo(reportId: String, itemId: String, isStandaloneBrief: Bool) {
-        let bgKey = "meeker-video-\(reportId)"
-        let token = UUID()
-        videoPollTasks[reportId]?.cancel()
-        pollTokens[bgKey] = token
-        beginManagedBackgroundTask(key: bgKey)
-        videoPollTasks[reportId] = Task { [weak self] in
+        registerPollTask(channel: .video, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
-            defer {
-                if self.pollTokens[bgKey] == token {
-                    self.pollTokens.removeValue(forKey: bgKey)
-                    self.videoPollTasks.removeValue(forKey: reportId)
-                    self.endManagedBackgroundTask(key: bgKey)
-                }
-            }
             // Poll for up to 15 minutes (adaptive: 15s when SSE live, 3s fallback) to accommodate Veo 3.1 Cinematic renders.
             let deadline = Date().addingTimeInterval(900)
             while Date() < deadline {
@@ -9033,18 +8948,7 @@ final class MeekerAppModel {
                 return true
             }
         }
-        return !liveResearchPollTasks.isEmpty
-            || !whitePaperPollTasks.isEmpty
-            || !whitePaperVariantPollTasks.isEmpty
-            || !enrichResearchPollTasks.isEmpty
-            || !fullAudioPollTasks.isEmpty
-            || !googleSlidesPollTasks.isEmpty
-            || !googleSheetPollTasks.isEmpty
-            || !infographicPollTasks.isEmpty
-            || !videoPollTasks.isEmpty
-            || !parallaxStoryPollTasks.isEmpty
-            || !tutorialPollTasks.isEmpty
-            || !studyDeckPollTasks.isEmpty
+        return !pollTasks.isEmpty
     }
 
     @inline(never)
@@ -9254,20 +9158,8 @@ final class MeekerAppModel {
     }
 
     private func startPollingParallaxStory(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
-        let bgKey = "meeker-pstory-\(reportId)"
-        let token = UUID()
-        parallaxStoryPollTasks[reportId]?.cancel()
-        pollTokens[bgKey] = token
-        beginManagedBackgroundTask(key: bgKey)
-        parallaxStoryPollTasks[reportId] = Task { [weak self] in
+        registerPollTask(channel: .parallaxStory, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
-            defer {
-                if self.pollTokens[bgKey] == token {
-                    self.pollTokens.removeValue(forKey: bgKey)
-                    self.parallaxStoryPollTasks.removeValue(forKey: reportId)
-                    self.endManagedBackgroundTask(key: bgKey)
-                }
-            }
             let deadline = Date().addingTimeInterval(1800)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
@@ -9549,20 +9441,8 @@ final class MeekerAppModel {
     }
 
     private func startPollingTutorial(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
-        let bgKey = "meeker-tutorial-\(reportId)"
-        let token = UUID()
-        tutorialPollTasks[reportId]?.cancel()
-        pollTokens[bgKey] = token
-        beginManagedBackgroundTask(key: bgKey)
-        tutorialPollTasks[reportId] = Task { [weak self] in
+        registerPollTask(channel: .tutorial, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
-            defer {
-                if self.pollTokens[bgKey] == token {
-                    self.pollTokens.removeValue(forKey: bgKey)
-                    self.tutorialPollTasks.removeValue(forKey: reportId)
-                    self.endManagedBackgroundTask(key: bgKey)
-                }
-            }
             let deadline = Date().addingTimeInterval(1800)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
@@ -10346,20 +10226,8 @@ final class MeekerAppModel {
     }
 
     private func startPollingExplainer(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
-        let bgKey = "meeker-explainer-\(reportId)"
-        let token = UUID()
-        explainerPollTasks[reportId]?.cancel()
-        pollTokens[bgKey] = token
-        beginManagedBackgroundTask(key: bgKey)
-        explainerPollTasks[reportId] = Task { [weak self] in
+        registerPollTask(channel: .explainer, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
-            defer {
-                if self.pollTokens[bgKey] == token {
-                    self.pollTokens.removeValue(forKey: bgKey)
-                    self.explainerPollTasks.removeValue(forKey: reportId)
-                    self.endManagedBackgroundTask(key: bgKey)
-                }
-            }
             let deadline = Date().addingTimeInterval(900)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
@@ -10477,20 +10345,8 @@ final class MeekerAppModel {
     }
 
     private func startPollingKnowledgeMap(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
-        let bgKey = "meeker-kmap-\(reportId)"
-        let token = UUID()
-        knowledgeMapPollTasks[reportId]?.cancel()
-        pollTokens[bgKey] = token
-        beginManagedBackgroundTask(key: bgKey)
-        knowledgeMapPollTasks[reportId] = Task { [weak self] in
+        registerPollTask(channel: .knowledgeMap, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
-            defer {
-                if self.pollTokens[bgKey] == token {
-                    self.pollTokens.removeValue(forKey: bgKey)
-                    self.knowledgeMapPollTasks.removeValue(forKey: reportId)
-                    self.endManagedBackgroundTask(key: bgKey)
-                }
-            }
             let deadline = Date().addingTimeInterval(900)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
@@ -10671,20 +10527,8 @@ final class MeekerAppModel {
     }
 
     private func startPollingPracticeExam(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
-        let bgKey = "meeker-exam-\(reportId)"
-        let token = UUID()
-        practiceExamPollTasks[reportId]?.cancel()
-        pollTokens[bgKey] = token
-        beginManagedBackgroundTask(key: bgKey)
-        practiceExamPollTasks[reportId] = Task { [weak self] in
+        registerPollTask(channel: .practiceExam, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
-            defer {
-                if self.pollTokens[bgKey] == token {
-                    self.pollTokens.removeValue(forKey: bgKey)
-                    self.practiceExamPollTasks.removeValue(forKey: reportId)
-                    self.endManagedBackgroundTask(key: bgKey)
-                }
-            }
             let deadline = Date().addingTimeInterval(900)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
@@ -10893,20 +10737,8 @@ final class MeekerAppModel {
     }
 
     private func startPollingDecisionMatrix(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
-        let bgKey = "meeker-decision-\(reportId)"
-        let token = UUID()
-        decisionMatrixPollTasks[reportId]?.cancel()
-        pollTokens[bgKey] = token
-        beginManagedBackgroundTask(key: bgKey)
-        decisionMatrixPollTasks[reportId] = Task { [weak self] in
+        registerPollTask(channel: .decisionMatrix, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
-            defer {
-                if self.pollTokens[bgKey] == token {
-                    self.pollTokens.removeValue(forKey: bgKey)
-                    self.decisionMatrixPollTasks.removeValue(forKey: reportId)
-                    self.endManagedBackgroundTask(key: bgKey)
-                }
-            }
             let deadline = Date().addingTimeInterval(900)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
@@ -11150,20 +10982,8 @@ final class MeekerAppModel {
     }
 
     private func startPollingStudyDeck(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
-        let bgKey = "meeker-studydeck-\(reportId)"
-        let token = UUID()
-        studyDeckPollTasks[reportId]?.cancel()
-        pollTokens[bgKey] = token
-        beginManagedBackgroundTask(key: bgKey)
-        studyDeckPollTasks[reportId] = Task { [weak self] in
+        registerPollTask(channel: .studyDeck, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
-            defer {
-                if self.pollTokens[bgKey] == token {
-                    self.pollTokens.removeValue(forKey: bgKey)
-                    self.studyDeckPollTasks.removeValue(forKey: reportId)
-                    self.endManagedBackgroundTask(key: bgKey)
-                }
-            }
             let deadline = Date().addingTimeInterval(900)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
@@ -11708,20 +11528,8 @@ final class MeekerAppModel {
     }
 
     private func startPollingWhitePaperVariant(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
-        let bgKey = "meeker-wp-variant-\(reportId)"
-        let token = UUID()
-        whitePaperVariantPollTasks[reportId]?.cancel()
-        pollTokens[bgKey] = token
-        beginManagedBackgroundTask(key: bgKey)
-        whitePaperVariantPollTasks[reportId] = Task { [weak self] in
+        registerPollTask(channel: .whitePaperVariant, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
-            defer {
-                if self.pollTokens[bgKey] == token {
-                    self.pollTokens.removeValue(forKey: bgKey)
-                    self.whitePaperVariantPollTasks.removeValue(forKey: reportId)
-                    self.endManagedBackgroundTask(key: bgKey)
-                }
-            }
             let deadline = Date().addingTimeInterval(1800)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
@@ -11883,20 +11691,8 @@ final class MeekerAppModel {
     }
 
     private func startPollingEnrichResearch(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
-        let bgKey = "meeker-enrich-\(reportId)"
-        let token = UUID()
-        enrichResearchPollTasks[reportId]?.cancel()
-        pollTokens[bgKey] = token
-        beginManagedBackgroundTask(key: bgKey)
-        enrichResearchPollTasks[reportId] = Task { [weak self] in
+        registerPollTask(channel: .enrichResearch, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
-            defer {
-                if self.pollTokens[bgKey] == token {
-                    self.pollTokens.removeValue(forKey: bgKey)
-                    self.enrichResearchPollTasks.removeValue(forKey: reportId)
-                    self.endManagedBackgroundTask(key: bgKey)
-                }
-            }
             let deadline = Date().addingTimeInterval(300)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
@@ -13016,20 +12812,8 @@ final class MeekerAppModel {
     }
 
     private func startPollingGoogleSheet(reportId: String, itemId: String, isStandaloneBrief: Bool) {
-        let bgKey = "meeker-google-sheet-\(reportId)"
-        let token = UUID()
-        googleSheetPollTasks[reportId]?.cancel()
-        pollTokens[bgKey] = token
-        beginManagedBackgroundTask(key: bgKey)
-        googleSheetPollTasks[reportId] = Task { [weak self] in
+        registerPollTask(channel: .googleSheet, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
-            defer {
-                if self.pollTokens[bgKey] == token {
-                    self.pollTokens.removeValue(forKey: bgKey)
-                    self.googleSheetPollTasks.removeValue(forKey: reportId)
-                    self.endManagedBackgroundTask(key: bgKey)
-                }
-            }
             let deadline = Date().addingTimeInterval(250)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -13238,20 +13022,8 @@ final class MeekerAppModel {
     }
 
     private func startPollingGoogleSlides(reportId: String, itemId: String, isStandaloneBrief: Bool) {
-        let bgKey = "meeker-google-slides-\(reportId)"
-        let token = UUID()
-        googleSlidesPollTasks[reportId]?.cancel()
-        pollTokens[bgKey] = token
-        beginManagedBackgroundTask(key: bgKey)
-        googleSlidesPollTasks[reportId] = Task { [weak self] in
+        registerPollTask(channel: .googleSlides, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
-            defer {
-                if self.pollTokens[bgKey] == token {
-                    self.pollTokens.removeValue(forKey: bgKey)
-                    self.googleSlidesPollTasks.removeValue(forKey: reportId)
-                    self.endManagedBackgroundTask(key: bgKey)
-                }
-            }
             let deadline = Date().addingTimeInterval(1800)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -13909,53 +13681,55 @@ final class MeekerAppModel {
         }
     }
 
-    private func cancelLiveResearchPollTask(itemId: String) {
-        let bgKey = "meeker-live-research-\(itemId)"
-        liveResearchPollTasks.removeValue(forKey: itemId)?.cancel()
+    private func isPolling(_ channel: PollChannel, id: String) -> Bool {
+        pollTasks[PollTaskKey(channel: channel, targetId: id)] != nil
+    }
+
+    private func cancelPoll(_ channel: PollChannel, id: String) {
+        let key = PollTaskKey(channel: channel, targetId: id)
+        let bgKey = channel.bgKey(for: id)
+        pollTasks.removeValue(forKey: key)?.cancel()
         pollTokens.removeValue(forKey: bgKey)
         endManagedBackgroundTask(key: bgKey)
     }
 
-    private func cancelAllPollTasks(forReportId reportId: String) {
-        let entries: [(bgKey: String, cancel: () -> Void)] = [
-            ("meeker-whitepaper-\(reportId)", { self.whitePaperPollTasks.removeValue(forKey: reportId)?.cancel() }),
-            ("meeker-full-audio-\(reportId)", { self.fullAudioPollTasks.removeValue(forKey: reportId)?.cancel() }),
-            ("meeker-google-slides-\(reportId)", { self.googleSlidesPollTasks.removeValue(forKey: reportId)?.cancel() }),
-            ("meeker-google-sheet-\(reportId)", { self.googleSheetPollTasks.removeValue(forKey: reportId)?.cancel() }),
-            ("meeker-infographic-\(reportId)", { self.infographicPollTasks.removeValue(forKey: reportId)?.cancel() }),
-            ("meeker-video-\(reportId)", { self.videoPollTasks.removeValue(forKey: reportId)?.cancel() }),
-            ("meeker-pstory-\(reportId)", { self.parallaxStoryPollTasks.removeValue(forKey: reportId)?.cancel() }),
-            ("meeker-tutorial-\(reportId)", { self.tutorialPollTasks.removeValue(forKey: reportId)?.cancel() }),
-            ("meeker-studydeck-\(reportId)", { self.studyDeckPollTasks.removeValue(forKey: reportId)?.cancel() }),
-            ("meeker-explainer-\(reportId)", { self.explainerPollTasks.removeValue(forKey: reportId)?.cancel() }),
-            ("meeker-kmap-\(reportId)", { self.knowledgeMapPollTasks.removeValue(forKey: reportId)?.cancel() }),
-            ("meeker-exam-\(reportId)", { self.practiceExamPollTasks.removeValue(forKey: reportId)?.cancel() }),
-            ("meeker-decision-\(reportId)", { self.decisionMatrixPollTasks.removeValue(forKey: reportId)?.cancel() }),
-            ("meeker-wp-variant-\(reportId)", { self.whitePaperVariantPollTasks.removeValue(forKey: reportId)?.cancel() }),
-            ("meeker-enrich-\(reportId)", { self.enrichResearchPollTasks.removeValue(forKey: reportId)?.cancel() }),
-        ]
-        for entry in entries {
-            entry.cancel()
-            pollTokens.removeValue(forKey: entry.bgKey)
-            endManagedBackgroundTask(key: entry.bgKey)
-        }
-    }
-
-    private func startPollingFullAudio(reportId: String, itemId: String) {
-        let bgKey = "meeker-full-audio-\(reportId)"
+    private func registerPollTask(
+        channel: PollChannel,
+        targetId: String,
+        body: @escaping @MainActor (UUID, String) async -> Void
+    ) {
+        let key = PollTaskKey(channel: channel, targetId: targetId)
+        let bgKey = channel.bgKey(for: targetId)
         let token = UUID()
-        fullAudioPollTasks[reportId]?.cancel()
+        pollTasks[key]?.cancel()
         pollTokens[bgKey] = token
         beginManagedBackgroundTask(key: bgKey)
-        fullAudioPollTasks[reportId] = Task { [weak self] in
+        pollTasks[key] = Task { [weak self] in
             guard let self else { return }
             defer {
                 if self.pollTokens[bgKey] == token {
                     self.pollTokens.removeValue(forKey: bgKey)
-                    self.fullAudioPollTasks.removeValue(forKey: reportId)
+                    self.pollTasks.removeValue(forKey: key)
                     self.endManagedBackgroundTask(key: bgKey)
                 }
             }
+            await body(token, bgKey)
+        }
+    }
+
+    private func cancelLiveResearchPollTask(itemId: String) {
+        cancelPoll(.liveResearch, id: itemId)
+    }
+
+    private func cancelAllPollTasks(forReportId reportId: String) {
+        for channel in PollChannel.allCases where channel.isReportScoped {
+            cancelPoll(channel, id: reportId)
+        }
+    }
+
+    private func startPollingFullAudio(reportId: String, itemId: String) {
+        registerPollTask(channel: .fullAudio, targetId: reportId) { [weak self] token, bgKey in
+            guard let self else { return }
             let deadline = Date().addingTimeInterval(1800)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -14000,20 +13774,8 @@ final class MeekerAppModel {
     }
 
     private func startPollingWhitePaper(reportId: String, itemId: String) {
-        let bgKey = "meeker-whitepaper-\(reportId)"
-        let token = UUID()
-        whitePaperPollTasks[reportId]?.cancel()
-        pollTokens[bgKey] = token
-        beginManagedBackgroundTask(key: bgKey)
-        whitePaperPollTasks[reportId] = Task { [weak self] in
+        registerPollTask(channel: .whitePaper, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
-            defer {
-                if self.pollTokens[bgKey] == token {
-                    self.pollTokens.removeValue(forKey: bgKey)
-                    self.whitePaperPollTasks.removeValue(forKey: reportId)
-                    self.endManagedBackgroundTask(key: bgKey)
-                }
-            }
             let deadline = Date().addingTimeInterval(1800)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -14956,40 +14718,10 @@ final class MeekerAppModel {
     /// Cancels all account-scoped pollers & background tasks and wipes every in-memory and on-disk
     /// confidential cache so sign-out and direct Google-to-Google account switches leave zero residual data.
     private func clearAccountScopedCachesAndTasks() {
-        // 1. Cancel all 10 poll task dictionaries, tokens, and managed UIKit background tasks.
+        // 1. Cancel all studio poll tasks, tokens, and managed UIKit background tasks via unified registry.
         accountBoundaryToken = UUID()
-        whitePaperPollTasks.values.forEach { $0.cancel() }
-        whitePaperPollTasks.removeAll()
-        liveResearchPollTasks.values.forEach { $0.cancel() }
-        liveResearchPollTasks.removeAll()
-        fullAudioPollTasks.values.forEach { $0.cancel() }
-        fullAudioPollTasks.removeAll()
-        googleSlidesPollTasks.values.forEach { $0.cancel() }
-        googleSlidesPollTasks.removeAll()
-        googleSheetPollTasks.values.forEach { $0.cancel() }
-        googleSheetPollTasks.removeAll()
-        infographicPollTasks.values.forEach { $0.cancel() }
-        infographicPollTasks.removeAll()
-        videoPollTasks.values.forEach { $0.cancel() }
-        videoPollTasks.removeAll()
-        parallaxStoryPollTasks.values.forEach { $0.cancel() }
-        parallaxStoryPollTasks.removeAll()
-        tutorialPollTasks.values.forEach { $0.cancel() }
-        tutorialPollTasks.removeAll()
-        studyDeckPollTasks.values.forEach { $0.cancel() }
-        studyDeckPollTasks.removeAll()
-        explainerPollTasks.values.forEach { $0.cancel() }
-        explainerPollTasks.removeAll()
-        knowledgeMapPollTasks.values.forEach { $0.cancel() }
-        knowledgeMapPollTasks.removeAll()
-        practiceExamPollTasks.values.forEach { $0.cancel() }
-        practiceExamPollTasks.removeAll()
-        decisionMatrixPollTasks.values.forEach { $0.cancel() }
-        decisionMatrixPollTasks.removeAll()
-        whitePaperVariantPollTasks.values.forEach { $0.cancel() }
-        whitePaperVariantPollTasks.removeAll()
-        enrichResearchPollTasks.values.forEach { $0.cancel() }
-        enrichResearchPollTasks.removeAll()
+        pollTasks.values.forEach { $0.cancel() }
+        pollTasks.removeAll()
         pollTokens.removeAll()
         endAllManagedBackgroundTasks()
 
@@ -15055,6 +14787,7 @@ final class MeekerAppModel {
         let audioDir = fullAudioRootDirectoryURL()
         let infographicDir = infographicImageDirectoryURL()
         let exportsDir = TemporaryExport.exportsRootDirectory
+        let pptxExportsDir = FileManager.default.temporaryDirectory.appendingPathComponent("MeekerPPTXExports", isDirectory: true)
         let backupsDir = MeekerBackupCodec.backupsRootDirectory
         mediaDiskQueue.async {
             let fm = FileManager.default
@@ -15063,6 +14796,7 @@ final class MeekerAppModel {
             try? fm.removeItem(at: audioDir)
             try? fm.removeItem(at: infographicDir)
             try? fm.removeItem(at: exportsDir)
+            try? fm.removeItem(at: pptxExportsDir)
             try? fm.removeItem(at: backupsDir)
             _ = AccountBoundaryCleanup.purgeTransientAudioFiles(in: fm.temporaryDirectory, fileManager: fm)
         }
@@ -15668,36 +15402,36 @@ final class MeekerAppModel {
 
     private func resumeBackgroundResearchPollersIfNeeded() {
         for item in actionItems where item.status != .dismissed && item.status != .undone {
-            if item.isBackgroundResearching && liveResearchPollTasks[item.id] == nil {
+            if item.isBackgroundResearching && !isPolling(.liveResearch, id: item.id) {
                 startPollingLiveResearch(itemId: item.id)
-            } else if item.isWhitePaperGenerating, let wpId = item.whitePaperId, whitePaperPollTasks[wpId] == nil {
+            } else if item.isWhitePaperGenerating, let wpId = item.whitePaperId, !isPolling(.whitePaper, id: wpId) {
                 startPollingWhitePaper(reportId: wpId, itemId: item.id)
             }
             if item.isGeneratingGoogleSlides {
                 let targetId = item.whitePaperId ?? Self.briefSlidesReportId(for: item.id)
                 let isBrief = item.whitePaperId == nil
-                if googleSlidesPollTasks[targetId] == nil {
+                if !isPolling(.googleSlides, id: targetId) {
                     startPollingGoogleSlides(reportId: targetId, itemId: item.id, isStandaloneBrief: isBrief)
                 }
             }
             if item.isGeneratingGoogleSheet {
                 let targetId = item.whitePaperId ?? Self.briefSheetReportId(for: item.id)
                 let isBrief = item.whitePaperId == nil
-                if googleSheetPollTasks[targetId] == nil {
+                if !isPolling(.googleSheet, id: targetId) {
                     startPollingGoogleSheet(reportId: targetId, itemId: item.id, isStandaloneBrief: isBrief)
                 }
             }
             if item.isGeneratingInfographic {
                 let isStandalone = !item.hasCompletedWhitePaper
                 let targetId = isStandalone ? Self.briefInfographicReportId(for: item.id) : (item.whitePaperId ?? Self.briefInfographicReportId(for: item.id))
-                if infographicPollTasks[targetId] == nil {
+                if !isPolling(.infographic, id: targetId) {
                     startPollingInfographic(reportId: targetId, itemId: item.id, isStandaloneBrief: isStandalone)
                 }
             }
             if item.isGeneratingVideo {
                 let isStandalone = !item.hasCompletedWhitePaper
                 let targetId = isStandalone ? Self.briefVideoReportId(for: item.id) : (item.whitePaperId ?? Self.briefVideoReportId(for: item.id))
-                if videoPollTasks[targetId] == nil {
+                if !isPolling(.video, id: targetId) {
                     startPollingVideo(reportId: targetId, itemId: item.id, isStandaloneBrief: isStandalone)
                 }
             }
@@ -15705,93 +15439,93 @@ final class MeekerAppModel {
                 let targetId = resolveParallaxStoryReportId(for: item)
                     ?? item.whitePaperId
                     ?? Self.briefVideoReportId(for: item.id)
-                if parallaxStoryPollTasks[targetId] == nil {
+                if !isPolling(.parallaxStory, id: targetId) {
                     let isStandalone = Self.isStandaloneArtifactReportId(targetId, itemId: item.id)
                     startPollingParallaxStory(reportId: targetId, itemId: item.id, isStandaloneBrief: isStandalone)
                 }
             }
             if item.isGeneratingTutorial {
                 let targetId = item.whitePaperId ?? Self.briefTutorialReportId(for: item.id)
-                if tutorialPollTasks[targetId] == nil {
+                if !isPolling(.tutorial, id: targetId) {
                     let isStandalone = Self.isStandaloneArtifactReportId(targetId, itemId: item.id)
                     startPollingTutorial(reportId: targetId, itemId: item.id, isStandaloneBrief: isStandalone)
                 }
             }
             if item.isGeneratingStudyDeck {
                 let targetId = item.whitePaperId ?? Self.briefStudyDeckReportId(for: item.id)
-                if studyDeckPollTasks[targetId] == nil {
+                if !isPolling(.studyDeck, id: targetId) {
                     let isStandalone = Self.isStandaloneArtifactReportId(targetId, itemId: item.id)
                     startPollingStudyDeck(reportId: targetId, itemId: item.id, isStandaloneBrief: isStandalone)
                 }
             }
             if item.isGeneratingInteractiveExplainer {
                 let targetId = item.whitePaperId ?? Self.briefExplainerReportId(for: item.id)
-                if explainerPollTasks[targetId] == nil {
+                if !isPolling(.explainer, id: targetId) {
                     let isStandalone = Self.isStandaloneArtifactReportId(targetId, itemId: item.id)
                     startPollingExplainer(reportId: targetId, itemId: item.id, isStandaloneBrief: isStandalone)
                 }
             }
             if item.isGeneratingKnowledgeMap, let wpId = item.whitePaperId, !wpId.isEmpty {
-                if knowledgeMapPollTasks[wpId] == nil {
+                if !isPolling(.knowledgeMap, id: wpId) {
                     let isStandalone = Self.isStandaloneArtifactReportId(wpId, itemId: item.id)
                     startPollingKnowledgeMap(reportId: wpId, itemId: item.id, isStandaloneBrief: isStandalone)
                 }
             }
             if item.isGeneratingPracticeExam, let wpId = item.whitePaperId, !wpId.isEmpty {
-                if practiceExamPollTasks[wpId] == nil {
+                if !isPolling(.practiceExam, id: wpId) {
                     let isStandalone = Self.isStandaloneArtifactReportId(wpId, itemId: item.id)
                     startPollingPracticeExam(reportId: wpId, itemId: item.id, isStandaloneBrief: isStandalone)
                 }
             }
             if item.isGeneratingDecisionMatrix, let wpId = item.whitePaperId, !wpId.isEmpty {
-                if decisionMatrixPollTasks[wpId] == nil {
+                if !isPolling(.decisionMatrix, id: wpId) {
                     let isStandalone = Self.isStandaloneArtifactReportId(wpId, itemId: item.id)
                     startPollingDecisionMatrix(reportId: wpId, itemId: item.id, isStandaloneBrief: isStandalone)
                 }
             }
         }
         for reportId in Array(whitePaperReports.keys) {
-            if parallaxStoryPollTasks[reportId] == nil && reportIsParallaxStoryRunning(id: reportId) {
+            if !isPolling(.parallaxStory, id: reportId) && reportIsParallaxStoryRunning(id: reportId) {
                 let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
                 let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
                 startPollingParallaxStory(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
             }
-            if tutorialPollTasks[reportId] == nil && reportIsTutorialRunning(id: reportId) {
+            if !isPolling(.tutorial, id: reportId) && reportIsTutorialRunning(id: reportId) {
                 let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
                 let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
                 startPollingTutorial(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
             }
-            if studyDeckPollTasks[reportId] == nil && reportIsStudyDeckRunning(id: reportId) {
+            if !isPolling(.studyDeck, id: reportId) && reportIsStudyDeckRunning(id: reportId) {
                 let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
                 let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
                 startPollingStudyDeck(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
             }
-            if explainerPollTasks[reportId] == nil && (whitePaperReports[reportId]?.isInteractiveExplainerRunning == true) {
+            if !isPolling(.explainer, id: reportId) && (whitePaperReports[reportId]?.isInteractiveExplainerRunning == true) {
                 let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
                 let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
                 startPollingExplainer(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
             }
-            if knowledgeMapPollTasks[reportId] == nil && (whitePaperReports[reportId]?.isKnowledgeMapRunning == true) {
+            if !isPolling(.knowledgeMap, id: reportId) && (whitePaperReports[reportId]?.isKnowledgeMapRunning == true) {
                 let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
                 let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
                 startPollingKnowledgeMap(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
             }
-            if practiceExamPollTasks[reportId] == nil && (whitePaperReports[reportId]?.isPracticeExamRunning == true) {
+            if !isPolling(.practiceExam, id: reportId) && (whitePaperReports[reportId]?.isPracticeExamRunning == true) {
                 let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
                 let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
                 startPollingPracticeExam(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
             }
-            if decisionMatrixPollTasks[reportId] == nil && (whitePaperReports[reportId]?.isDecisionMatrixRunning == true) {
+            if !isPolling(.decisionMatrix, id: reportId) && (whitePaperReports[reportId]?.isDecisionMatrixRunning == true) {
                 let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
                 let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
                 startPollingDecisionMatrix(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
             }
-            if whitePaperVariantPollTasks[reportId] == nil && reportIsWhitePaperVariantRunning(id: reportId) {
+            if !isPolling(.whitePaperVariant, id: reportId) && reportIsWhitePaperVariantRunning(id: reportId) {
                 let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
                 let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
                 startPollingWhitePaperVariant(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
             }
-            if enrichResearchPollTasks[reportId] == nil && reportIsEnrichingResearch(id: reportId) {
+            if !isPolling(.enrichResearch, id: reportId) && reportIsEnrichingResearch(id: reportId) {
                 let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
                 let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
                 startPollingEnrichResearch(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
@@ -15800,20 +15534,8 @@ final class MeekerAppModel {
     }
 
     private func startPollingLiveResearch(itemId: String) {
-        let bgKey = "meeker-live-research-\(itemId)"
-        let token = UUID()
-        liveResearchPollTasks[itemId]?.cancel()
-        pollTokens[bgKey] = token
-        beginManagedBackgroundTask(key: bgKey)
-        liveResearchPollTasks[itemId] = Task { [weak self] in
+        registerPollTask(channel: .liveResearch, targetId: itemId) { [weak self] token, bgKey in
             guard let self else { return }
-            defer {
-                if self.pollTokens[bgKey] == token {
-                    self.pollTokens.removeValue(forKey: bgKey)
-                    self.liveResearchPollTasks.removeValue(forKey: itemId)
-                    self.endManagedBackgroundTask(key: bgKey)
-                }
-            }
             for _ in 0..<60 {
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: .seconds(2.5))
@@ -15873,20 +15595,21 @@ final class MeekerAppModel {
                 invalidateAllCachedInfographicImages(for: wpId)
                 invalidateAllCachedVideos(for: wpId)
             }
-            let briefSlidesId = Self.briefSlidesReportId(for: item.id)
-            dismissedIds.append(briefSlidesId)
-            cancelAllPollTasks(forReportId: briefSlidesId)
-            let briefSheetId = Self.briefSheetReportId(for: item.id)
-            dismissedIds.append(briefSheetId)
-            cancelAllPollTasks(forReportId: briefSheetId)
-            let briefInfoId = Self.briefInfographicReportId(for: item.id)
-            dismissedIds.append(briefInfoId)
-            cancelAllPollTasks(forReportId: briefInfoId)
-            invalidateAllCachedInfographicImages(for: briefInfoId)
-            let briefVideoId = Self.briefVideoReportId(for: item.id)
-            dismissedIds.append(briefVideoId)
-            cancelAllPollTasks(forReportId: briefVideoId)
-            invalidateAllCachedVideos(for: briefVideoId)
+            let briefIds = [
+                Self.briefSlidesReportId(for: item.id),
+                Self.briefSheetReportId(for: item.id),
+                Self.briefInfographicReportId(for: item.id),
+                Self.briefVideoReportId(for: item.id),
+                Self.briefTutorialReportId(for: item.id),
+                Self.briefStudyDeckReportId(for: item.id),
+                Self.briefExplainerReportId(for: item.id),
+            ]
+            for briefId in briefIds {
+                dismissedIds.append(briefId)
+                cancelAllPollTasks(forReportId: briefId)
+            }
+            invalidateAllCachedInfographicImages(for: Self.briefInfographicReportId(for: item.id))
+            invalidateAllCachedVideos(for: Self.briefVideoReportId(for: item.id))
             pruneRecentOpenedArtifactIds(forReportIds: dismissedIds)
             if activeFocusSession?.itemId == item.id {
                 activeFocusSession = nil

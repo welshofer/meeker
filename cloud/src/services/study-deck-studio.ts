@@ -1133,24 +1133,25 @@ export async function recordStudyCardReview(params: {
       ),
     });
 
-    const latestReport = (await store.getWhitePaperReport(userId, reportId)) || report;
-    const variants = [...(latestReport.studyDeckVariants || [])];
-    const vIdx = variants.findIndex(v => v.id === updatedVariant.id);
-    if (vIdx >= 0) {
-      variants[vIdx] = updatedVariant;
-    } else {
-      variants.push(updatedVariant);
-    }
-
-    const totals = aggregateStudyDeckVariantTotals(variants);
-
-    const finalReport = await store.upsertWhitePaperReport({
-      ...latestReport,
-      studyDeckVariants: variants,
-      studyDeckCardCount: totals.cardCount,
-      studyDeckDueCount: totals.dueCount,
-      updatedAt: nowIso,
-    });
+    let variants: StudyDeckVariant[] = [];
+    let totals = { cardCount: 0, dueCount: 0 };
+    const finalReport = (await store.updateWhitePaperReport(userId, reportId, latestReport => {
+      variants = [...(latestReport.studyDeckVariants || [])];
+      const vIdx = variants.findIndex(v => v.id === updatedVariant.id);
+      if (vIdx >= 0) {
+        variants[vIdx] = updatedVariant;
+      } else {
+        variants.push(updatedVariant);
+      }
+      totals = aggregateStudyDeckVariantTotals(variants);
+      return {
+        ...latestReport,
+        studyDeckVariants: variants,
+        studyDeckCardCount: totals.cardCount,
+        studyDeckDueCount: totals.dueCount,
+        updatedAt: nowIso,
+      };
+    })) || report;
 
     let updatedItem: ActionItemRecord | null = null;
     if (finalReport.actionItemId) {
@@ -1682,31 +1683,33 @@ export async function restoreCompletedStudyDeckStatus(params: {
   variant: StudyDeckVariant;
 }): Promise<WhitePaperReport | null> {
   const { store, userId, reportId, variant } = params;
-  const latest = await store.getWhitePaperReport(userId, reportId);
-  if (!latest) return null;
-
-  const existingVariants = latest.studyDeckVariants || [];
-  const hasVariant = existingVariants.some(v => v.id === variant.id);
-  const nextVariants = hasVariant
-    ? existingVariants
-    : [...existingVariants, variant].slice(-MAX_STUDY_DECK_VARIANTS);
-  const totals = aggregateStudyDeckVariantTotals(nextVariants);
   const stageSummary = `${variant.cardCount} ${variant.cardCount === 1 ? "card" : "cards"} · ${variant.dueCount} due`;
   const nowIso = new Date().toISOString();
+  let nextVariants: StudyDeckVariant[] = [];
+  let totals = { cardCount: variant.cardCount, dueCount: variant.dueCount };
 
-  const finalReport = await store.upsertWhitePaperReport({
-    ...latest,
-    studyDeckStatus: "completed",
-    studyDeckProgress: 100,
-    studyDeckStage: `Study deck ready (${stageSummary})`,
-    studyDeckTitle: variant.title,
-    studyDeckCardCount: totals.cardCount,
-    studyDeckDueCount: totals.dueCount,
-    studyDeckActiveVariantId: variant.id,
-    studyDeckError: undefined,
-    studyDeckVariants: nextVariants,
-    updatedAt: nowIso,
+  const finalReport = await store.updateWhitePaperReport(userId, reportId, latest => {
+    const existingVariants = latest.studyDeckVariants || [];
+    const hasVariant = existingVariants.some(v => v.id === variant.id);
+    nextVariants = hasVariant
+      ? existingVariants
+      : [...existingVariants, variant].slice(-MAX_STUDY_DECK_VARIANTS);
+    totals = aggregateStudyDeckVariantTotals(nextVariants);
+    return {
+      ...latest,
+      studyDeckStatus: "completed",
+      studyDeckProgress: 100,
+      studyDeckStage: `Study deck ready (${stageSummary})`,
+      studyDeckTitle: variant.title,
+      studyDeckCardCount: totals.cardCount,
+      studyDeckDueCount: totals.dueCount,
+      studyDeckActiveVariantId: variant.id,
+      studyDeckError: undefined,
+      studyDeckVariants: nextVariants,
+      updatedAt: nowIso,
+    };
   });
+  if (!finalReport) return null;
 
   let updatedItem: ActionItemRecord | null = null;
   if (finalReport.actionItemId) {
@@ -1788,16 +1791,15 @@ export async function generateStudyDeckForReport(
       progress: number,
       stage: string,
     ): Promise<void> => {
-      const cur = await store.getWhitePaperReport(userId, reportId);
-      if (!cur) return;
-      const updated = await store.upsertWhitePaperReport({
+      const updated = await store.updateWhitePaperReport(userId, reportId, cur => ({
         ...cur,
         studyDeckStatus: status,
         studyDeckProgress: progress,
         studyDeckStage: stage,
         studyDeckError: undefined,
         updatedAt: new Date().toISOString(),
-      });
+      }));
+      if (!updated) return;
       if (updated.actionItemId) {
         await store
           .updateActionItem(userId, updated.actionItemId, {
@@ -1934,24 +1936,27 @@ export async function generateStudyDeckForReport(
         }),
       ]);
 
-      const latest = (await store.getWhitePaperReport(userId, reportId)) || existing;
-      const nextVariants = [...(latest.studyDeckVariants || []), variant].slice(-MAX_STUDY_DECK_VARIANTS);
-      const totals = aggregateStudyDeckVariantTotals(nextVariants);
       const stageSummary = `${stats.cardCount} ${stats.cardCount === 1 ? "card" : "cards"} · ${stats.dueCount} due`;
+      let nextVariants: StudyDeckVariant[] = [];
+      let totals = { cardCount: stats.cardCount, dueCount: stats.dueCount };
 
-      const finalReport = await store.upsertWhitePaperReport({
-        ...latest,
-        studyDeckStatus: "completed",
-        studyDeckProgress: 100,
-        studyDeckStage: `Study deck ready (${stageSummary})`,
-        studyDeckTitle: variant.title,
-        studyDeckCardCount: totals.cardCount,
-        studyDeckDueCount: totals.dueCount,
-        studyDeckActiveVariantId: variant.id,
-        studyDeckError: undefined,
-        studyDeckVariants: nextVariants,
-        updatedAt: nowIso,
-      });
+      const finalReport = (await store.updateWhitePaperReport(userId, reportId, latest => {
+        nextVariants = [...(latest.studyDeckVariants || []), variant].slice(-MAX_STUDY_DECK_VARIANTS);
+        totals = aggregateStudyDeckVariantTotals(nextVariants);
+        return {
+          ...latest,
+          studyDeckStatus: "completed",
+          studyDeckProgress: 100,
+          studyDeckStage: `Study deck ready (${stageSummary})`,
+          studyDeckTitle: variant.title,
+          studyDeckCardCount: totals.cardCount,
+          studyDeckDueCount: totals.dueCount,
+          studyDeckActiveVariantId: variant.id,
+          studyDeckError: undefined,
+          studyDeckVariants: nextVariants,
+          updatedAt: nowIso,
+        };
+      })) || existing;
 
       let updatedItem: ActionItemRecord | null = null;
       if (finalReport.actionItemId) {
@@ -1975,15 +1980,14 @@ export async function generateStudyDeckForReport(
     } catch (err: any) {
       const errMsg = String(err?.message || "Study deck generation failed").slice(0, 260);
       console.warn(`[study-deck-studio] Failed for ${reportId} (user=${userId}):`, errMsg);
-      const cur = await store.getWhitePaperReport(userId, reportId).catch(() => null);
-      if (cur) {
-        const failed = await store.upsertWhitePaperReport({
-          ...cur,
-          studyDeckStatus: "failed",
-          studyDeckStage: "Study deck generation failed",
-          studyDeckError: errMsg,
-          updatedAt: new Date().toISOString(),
-        });
+      const failed = await store.updateWhitePaperReport(userId, reportId, cur => ({
+        ...cur,
+        studyDeckStatus: "failed",
+        studyDeckStage: "Study deck generation failed",
+        studyDeckError: errMsg,
+        updatedAt: new Date().toISOString(),
+      })).catch(() => null);
+      if (failed) {
         if (failed.actionItemId) {
           await store
             .updateActionItem(userId, failed.actionItemId, {
