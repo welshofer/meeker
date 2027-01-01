@@ -246,6 +246,11 @@ struct KnowledgeMapReaderSheet: View {
                 } label: {
                     Label("Generate Flashcards", systemImage: "rectangle.on.rectangle.angled")
                 }
+                Button {
+                    drillNodeWithPracticeExam(node)
+                } label: {
+                    Label("Quiz This Concept", systemImage: "checklist.checked")
+                }
             } label: {
                 Label("Drill Branch", systemImage: "bolt.fill")
                     .font(.caption.weight(.bold))
@@ -303,6 +308,28 @@ struct KnowledgeMapReaderSheet: View {
                 visualThemeId: variant.visualThemeId,
                 instructions: focus,
                 protocolStandard: nil,
+                force: true
+            )
+        }
+    }
+
+    private func drillNodeWithPracticeExam(_ node: KnowledgeMapSelectedNode) {
+        guard let appModel else { return }
+        MeekerHaptics.actionApproved()
+        let focus = StudioChainPromptBuilder.knowledgeMapNodeToExamInstructions(
+            nodeLabel: node.label,
+            summary: node.summary,
+            masteryStatus: node.masteryStatus
+        )
+        dismiss()
+        Task { @MainActor in
+            _ = await appModel.generatePracticeExam(
+                for: reportId,
+                mode: .quiz,
+                subject: .auto,
+                questionCount: 8,
+                visualThemeId: variant.visualThemeId,
+                instructions: focus,
                 force: true
             )
         }

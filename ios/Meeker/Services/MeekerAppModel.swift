@@ -2916,23 +2916,7 @@ final class MeekerAppModel {
         }
 
         // Normalize HEIC/HEIF photos to JPEG off the main actor before upload.
-        let preparedAttachments: [CaptureStagedAttachment] = await Task.detached(priority: .userInitiated) {
-            attachments.map { item in
-                guard item.kind == .image, item.mimeType == "image/heic",
-                      let img = UIImage(data: item.data),
-                      let jpg = img.jpegData(compressionQuality: 0.85) else {
-                    return item
-                }
-                return CaptureStagedAttachment(
-                    id: item.id,
-                    kind: .image,
-                    fileName: item.fileName,
-                    mimeType: "image/jpeg",
-                    data: jpg,
-                    utf8Text: nil
-                )
-            }
-        }.value
+        let preparedAttachments = await Self.normalizeCaptureAttachmentsForUpload(attachments)
 
         guard accountSession.accepts(accountReq, in: cloudSettings) else { return }
 
@@ -2969,31 +2953,32 @@ final class MeekerAppModel {
         guard accountSession.accepts(accountReq, in: cloudSettings) else { return }
 
         var failedExtraFiles: [String] = []
-        if preparedAttachments.count > 1 {
-            for (offset, extra) in preparedAttachments.dropFirst().enumerated() {
-                if activeSessionId == sessionId {
-                    captureAssistantStatus = "Attaching \(offset + 2) of \(preparedAttachments.count) (\(extra.fileName))…"
-                }
-                let payload = extra.apiPayload
-                do {
-                    let attached = try await attachUserSource(
-                        to: createdItem,
-                        reportId: latestReport.id,
-                        kind: payload.kind,
-                        fileName: payload.fileName,
-                        mimeType: payload.mimeType,
-                        dataBase64: payload.dataBase64,
-                        text: payload.text,
-                        title: nil
-                    )
-                    latestReport = attached.report
-                    if let updated = actionItems.first(where: { $0.id == createdItem.id }) {
-                        createdItem = updated
-                    }
-                } catch {
-                    failedExtraFiles.append(extra.fileName)
+        let extraAttachments = Array(preparedAttachments.dropFirst())
+        if !extraAttachments.isEmpty {
+            if activeSessionId == sessionId {
+                captureAssistantStatus = extraAttachments.count == 1
+                    ? "Attaching 2 of \(preparedAttachments.count) (\(extraAttachments[0].fileName))…"
+                    : "Attaching \(extraAttachments.count) more files in parallel…"
+            }
+            let batch = await attachPreparedSourcesWithBoundedConcurrency(
+                extraAttachments,
+                to: createdItem,
+                reportId: latestReport.id,
+                maxConcurrent: 2
+            ) { [weak self] completed, total, upcoming in
+                guard let self, self.activeSessionId == sessionId else { return }
+                if completed < total {
+                    let suffix = upcoming.map { " (\($0))" } ?? ""
+                    self.captureAssistantStatus = "Attached \(completed + 1) of \(total + 1) files\(suffix)…"
                 }
             }
+            if let rep = batch.latestReport {
+                latestReport = rep
+            }
+            if let updated = actionItems.first(where: { $0.id == createdItem.id }) {
+                createdItem = updated
+            }
+            failedExtraFiles = batch.failedNames
         }
 
         // Anchor the newly created project to this Capture turn and session so it renders inline
@@ -7394,13 +7379,14 @@ final class MeekerAppModel {
         registerPollTask(channel: .infographic, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
             let deadline = Date().addingTimeInterval(1800)
+            var lastETag: String?
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
-                    let remote = try await self.performAuthedCloudCall {
-                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    guard let remote = try await self.pollWhitePaperReportIfModified(reportId: reportId, lastETag: &lastETag) else {
+                        continue
                     }
                     if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                     if isStandaloneBrief {
@@ -8851,13 +8837,14 @@ final class MeekerAppModel {
             guard let self else { return }
             // Poll for up to 15 minutes (adaptive: 15s when SSE live, 3s fallback) to accommodate Veo 3.1 Cinematic renders.
             let deadline = Date().addingTimeInterval(900)
+            var lastETag: String?
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(3)))
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
-                    let remote = try await self.performAuthedCloudCall {
-                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    guard let remote = try await self.pollWhitePaperReportIfModified(reportId: reportId, lastETag: &lastETag) else {
+                        continue
                     }
                     if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                     if isStandaloneBrief {
@@ -9163,6 +9150,7 @@ final class MeekerAppModel {
         registerPollTask(channel: .parallaxStory, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
             let deadline = Date().addingTimeInterval(1800)
+            var lastETag: String?
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -9170,8 +9158,8 @@ final class MeekerAppModel {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
-                    let remote = try await self.performAuthedCloudCall {
-                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    guard let remote = try await self.pollWhitePaperReportIfModified(reportId: reportId, lastETag: &lastETag) else {
+                        continue
                     }
                     if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                     if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -9446,6 +9434,7 @@ final class MeekerAppModel {
         registerPollTask(channel: .tutorial, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
             let deadline = Date().addingTimeInterval(1800)
+            var lastETag: String?
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -9453,8 +9442,8 @@ final class MeekerAppModel {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
-                    let remote = try await self.performAuthedCloudCall {
-                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    guard let remote = try await self.pollWhitePaperReportIfModified(reportId: reportId, lastETag: &lastETag) else {
+                        continue
                     }
                     if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                     if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -9747,149 +9736,230 @@ final class MeekerAppModel {
     }
 
     /// Imports external files (PDFs, PowerPoint, Word, Lecture Audio, images, Markdown/text) or web URLs
-    /// from macOS/iPadOS Drag-and-Drop or system-wide "Open In Meeker" directly into a new or existing Project.
+    /// Normalizes HEIC/HEIF images to JPEG off the main actor before uploading.
+    nonisolated static func normalizeCaptureAttachmentsForUpload(
+        _ attachments: [CaptureStagedAttachment]
+    ) async -> [CaptureStagedAttachment] {
+        await Task.detached(priority: .userInitiated) {
+            attachments.map { item in
+                guard item.kind == .image, item.mimeType == "image/heic",
+                      let img = UIImage(data: item.data),
+                      let jpg = img.jpegData(compressionQuality: 0.85) else {
+                    return item
+                }
+                return CaptureStagedAttachment(
+                    id: item.id,
+                    kind: .image,
+                    fileName: item.fileName,
+                    mimeType: "image/jpeg",
+                    data: jpg,
+                    utf8Text: nil
+                )
+            }
+        }.value
+    }
+
+    /// Attaches multiple prepared sources to an existing project with bounded concurrency so
+    /// Cloud Run runs source extractions concurrently while serializing report mutations safely.
+    func attachPreparedSourcesWithBoundedConcurrency(
+        _ files: [CaptureStagedAttachment],
+        to targetItem: ActionItem,
+        reportId: String,
+        maxConcurrent: Int = 2,
+        onProgress: (@MainActor (_ completed: Int, _ total: Int, _ nextFileName: String?) -> Void)? = nil
+    ) async -> (latestReport: WhitePaperReport?, attachedNames: [String], failedNames: [String]) {
+        struct BatchUploadOutcome: Sendable {
+            let index: Int
+            let report: WhitePaperReport?
+        }
+
+        guard !files.isEmpty else { return (nil, [], []) }
+        let limit = max(1, min(maxConcurrent, files.count))
+        var nextIndex = 0
+        var completed = 0
+        var latestReport: WhitePaperReport?
+        var attachedByIndex: [Int: String] = [:]
+        var failedByIndex: [Int: String] = [:]
+
+        await withTaskGroup(of: BatchUploadOutcome.self) { group in
+            for _ in 0..<limit {
+                let idx = nextIndex
+                nextIndex += 1
+                let file = files[idx]
+                let payload = file.apiPayload
+                let kind = payload.kind
+                let fileName = payload.fileName
+                let mimeType = payload.mimeType
+                let dataBase64 = payload.dataBase64
+                let text = payload.text
+                let rawTitle = URL(fileURLWithPath: file.fileName).deletingPathExtension().lastPathComponent
+                let cleanTitle = rawTitle.isEmpty ? nil : rawTitle
+                group.addTask { [weak self] in
+                    guard let self else { return BatchUploadOutcome(index: idx, report: nil) }
+                    let report = try? await self.attachUserSource(
+                        to: targetItem,
+                        reportId: reportId,
+                        kind: kind,
+                        fileName: fileName,
+                        mimeType: mimeType,
+                        dataBase64: dataBase64,
+                        text: text,
+                        title: cleanTitle
+                    ).report
+                    return BatchUploadOutcome(index: idx, report: report)
+                }
+            }
+
+            for await outcome in group {
+                completed += 1
+                if let report = outcome.report {
+                    attachedByIndex[outcome.index] = files[outcome.index].fileName
+                    latestReport = report
+                } else {
+                    failedByIndex[outcome.index] = files[outcome.index].fileName
+                }
+                let upcoming = nextIndex < files.count ? files[nextIndex].fileName : nil
+                onProgress?(completed, files.count, upcoming)
+                if nextIndex < files.count {
+                    let nextIdx = nextIndex
+                    nextIndex += 1
+                    let file = files[nextIdx]
+                    let payload = file.apiPayload
+                    let kind = payload.kind
+                    let fileName = payload.fileName
+                    let mimeType = payload.mimeType
+                    let dataBase64 = payload.dataBase64
+                    let text = payload.text
+                    let rawTitle = URL(fileURLWithPath: file.fileName).deletingPathExtension().lastPathComponent
+                    let cleanTitle = rawTitle.isEmpty ? nil : rawTitle
+                    group.addTask { [weak self] in
+                        guard let self else { return BatchUploadOutcome(index: nextIdx, report: nil) }
+                        let report = try? await self.attachUserSource(
+                            to: targetItem,
+                            reportId: reportId,
+                            kind: kind,
+                            fileName: fileName,
+                            mimeType: mimeType,
+                            dataBase64: dataBase64,
+                            text: text,
+                            title: cleanTitle
+                        ).report
+                        return BatchUploadOutcome(index: nextIdx, report: report)
+                    }
+                }
+            }
+        }
+
+        let attachedNames = attachedByIndex.keys.sorted().compactMap { attachedByIndex[$0] }
+        let failedNames = failedByIndex.keys.sorted().compactMap { failedByIndex[$0] }
+        return (latestReport, attachedNames, failedNames)
+    }
+
+    /// Imports one or more external URLs, files, or folders from macOS/iPadOS Drag-and-Drop
+    /// or system-wide "Open In Meeker" off the main actor into a new or existing Project.
     func importExternalFileURLs(_ urls: [URL], into targetItem: ActionItem? = nil) async {
         guard !urls.isEmpty else { return }
-        var importedProjectItem: ActionItem?
-        let audioExtensions: Set<String> = ["m4a", "mp3", "wav", "aac", "ogg", "flac", "webm"]
-        for url in urls.prefix(4) {
-            if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
-                do {
-                    if let target = targetItem, let rid = target.whitePaperId {
-                        _ = try await attachUserSource(to: target, reportId: rid, kind: .url, url: url.absoluteString)
-                        importedProjectItem = target
-                    } else {
-                        let res = try await ingestUserSource(kind: .url, url: url.absoluteString)
-                        importedProjectItem = res.item
-                    }
-                } catch {
-                    showToast("Import failed: \(error.localizedDescription)")
-                }
-                continue
-            }
+        let maxFiles = CaptureStagedAttachment.maxAttachments
+        let cappedURLs = Array(urls.prefix(maxFiles))
+        let webURLs = cappedURLs.filter { url in
+            let scheme = url.scheme?.lowercased()
+            return scheme == "http" || scheme == "https"
+        }
+        let fileURLs = cappedURLs.filter(\.isFileURL)
 
-            guard url.isFileURL else { continue }
-            let isTempDropCopy = url.lastPathComponent.hasPrefix("meeker-drop-")
-                && url.deletingLastPathComponent().standardizedFileURL == FileManager.default.temporaryDirectory.standardizedFileURL
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer {
-                if accessed { url.stopAccessingSecurityScopedResource() }
-                if isTempDropCopy { try? FileManager.default.removeItem(at: url) }
-            }
-            let ext = url.pathExtension.lowercased()
-            let maxBytes = audioExtensions.contains(ext) ? (24 * 1024 * 1024) : (18 * 1024 * 1024)
-            let maxLabel = audioExtensions.contains(ext) ? "24 MB" : "18 MB"
-            guard let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= maxBytes else {
-                showToast("Could not read file (max \(maxLabel)): \(url.lastPathComponent)")
-                continue
-            }
-            let fileName = url.lastPathComponent
-            let title = url.deletingPathExtension().lastPathComponent
-            let kind: UserSourceKind
-            let mimeType: String
-            var plainText: String? = nil
-            var base64Payload: String? = nil
+        var importedProjectItem: ActionItem? = targetItem
+        var activeReportId: String? = targetItem?.whitePaperId
 
-            switch ext {
-            case "pdf":
-                kind = .pdf
-                mimeType = "application/pdf"
-                base64Payload = data.base64EncodedString()
-            case "pptx":
-                kind = .pptx
-                mimeType = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-                base64Payload = data.base64EncodedString()
-            case "docx":
-                kind = .docx
-                mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                base64Payload = data.base64EncodedString()
-            case "m4a":
-                kind = .audio
-                mimeType = "audio/mp4"
-                base64Payload = data.base64EncodedString()
-            case "mp3":
-                kind = .audio
-                mimeType = "audio/mpeg"
-                base64Payload = data.base64EncodedString()
-            case "wav":
-                kind = .audio
-                mimeType = "audio/wav"
-                base64Payload = data.base64EncodedString()
-            case "aac":
-                kind = .audio
-                mimeType = "audio/aac"
-                base64Payload = data.base64EncodedString()
-            case "ogg":
-                kind = .audio
-                mimeType = "audio/ogg"
-                base64Payload = data.base64EncodedString()
-            case "flac":
-                kind = .audio
-                mimeType = "audio/flac"
-                base64Payload = data.base64EncodedString()
-            case "webm":
-                kind = .audio
-                mimeType = "audio/webm"
-                base64Payload = data.base64EncodedString()
-            case "png":
-                kind = .image
-                mimeType = "image/png"
-                base64Payload = data.base64EncodedString()
-            case "jpg", "jpeg":
-                kind = .image
-                mimeType = "image/jpeg"
-                base64Payload = data.base64EncodedString()
-            case "webp":
-                kind = .image
-                mimeType = "image/webp"
-                base64Payload = data.base64EncodedString()
-            case "heic", "heif":
-                kind = .image
-                if let img = UIImage(data: data), let jpg = img.jpegData(compressionQuality: 0.85) {
-                    mimeType = "image/jpeg"
-                    base64Payload = jpg.base64EncodedString()
-                } else {
-                    mimeType = "image/heic"
-                    base64Payload = data.base64EncodedString()
-                }
-            case "md", "markdown":
-                kind = .markdown
-                mimeType = "text/markdown"
-                plainText = String(data: data, encoding: .utf8)
-            default:
-                kind = .text
-                mimeType = "text/plain"
-                plainText = String(data: data, encoding: .utf8)
-            }
-
+        // 1. Ingest/attach web URLs cleanly.
+        for webURL in webURLs {
             do {
-                if let target = targetItem, let rid = target.whitePaperId {
-                    _ = try await attachUserSource(
-                        to: target,
-                        reportId: rid,
-                        kind: kind,
-                        fileName: fileName,
-                        mimeType: mimeType,
-                        dataBase64: base64Payload,
-                        text: plainText,
-                        title: title
-                    )
-                    importedProjectItem = target
+                if let target = importedProjectItem, let rid = activeReportId {
+                    _ = try await attachUserSource(to: target, reportId: rid, kind: .url, url: webURL.absoluteString)
                 } else {
-                    let res = try await ingestUserSource(
-                        kind: kind,
-                        fileName: fileName,
-                        mimeType: mimeType,
-                        dataBase64: base64Payload,
-                        text: plainText,
-                        title: title
-                    )
+                    let res = try await ingestUserSource(kind: .url, url: webURL.absoluteString)
                     importedProjectItem = res.item
+                    activeReportId = res.report.id
                 }
             } catch {
                 showToast("Import failed: \(error.localizedDescription)")
             }
         }
+
+        // 2. Read local files and expand dropped folders off the main actor, cleaning temp drop copies.
+        if !fileURLs.isEmpty {
+            let loadedBatch: (attachments: [CaptureStagedAttachment], errors: [String]) = await Task.detached(priority: .userInitiated) {
+                var collected: [CaptureStagedAttachment] = []
+                var errors: [String] = []
+                let tempDir = FileManager.default.temporaryDirectory.standardizedFileURL
+                for url in fileURLs {
+                    let remaining = maxFiles - collected.count
+                    let isTempDropCopy = url.lastPathComponent.hasPrefix("meeker-drop-")
+                        && url.deletingLastPathComponent().standardizedFileURL == tempDir
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer {
+                        if accessed { url.stopAccessingSecurityScopedResource() }
+                        if isTempDropCopy { try? FileManager.default.removeItem(at: url) }
+                    }
+                    guard remaining > 0 else { continue }
+                    do {
+                        let items = try CaptureStagedAttachmentLoader.loadMany(
+                            from: url,
+                            preferredFileName: nil,
+                            fallbackExtension: nil,
+                            maxCount: remaining
+                        )
+                        collected.append(contentsOf: items)
+                    } catch {
+                        errors.append(error.localizedDescription)
+                    }
+                }
+                return (collected, errors)
+            }.value
+
+            if let firstError = loadedBatch.errors.first, loadedBatch.attachments.isEmpty {
+                showToast(firstError)
+            }
+
+            if !loadedBatch.attachments.isEmpty {
+                let prepared = await Self.normalizeCaptureAttachmentsForUpload(loadedBatch.attachments)
+                var toAttach = prepared
+
+                // Create a single unified project from the first file when dropping onto Today/Projects.
+                if importedProjectItem == nil || activeReportId == nil, let first = toAttach.first {
+                    let payload = first.apiPayload
+                    let title = URL(fileURLWithPath: first.fileName).deletingPathExtension().lastPathComponent
+                    do {
+                        let res = try await ingestUserSource(
+                            kind: payload.kind,
+                            fileName: payload.fileName,
+                            mimeType: payload.mimeType,
+                            dataBase64: payload.dataBase64,
+                            text: payload.text,
+                            title: title.isEmpty ? nil : title
+                        )
+                        importedProjectItem = res.item
+                        activeReportId = res.report.id
+                        toAttach.removeFirst()
+                    } catch {
+                        showToast("Import failed: \(error.localizedDescription)")
+                        toAttach = []
+                    }
+                }
+
+                if !toAttach.isEmpty, let target = importedProjectItem, let rid = activeReportId {
+                    let batch = await attachPreparedSourcesWithBoundedConcurrency(
+                        toAttach,
+                        to: target,
+                        reportId: rid,
+                        maxConcurrent: 2
+                    )
+                    if !batch.failedNames.isEmpty {
+                        showToast("Couldn’t attach: \(batch.failedNames.joined(separator: ", "))")
+                    }
+                }
+            }
+        }
+
         if targetItem == nil, let opened = importedProjectItem {
             openProject(opened)
         }
@@ -10231,6 +10301,7 @@ final class MeekerAppModel {
         registerPollTask(channel: .explainer, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
             let deadline = Date().addingTimeInterval(900)
+            var lastETag: String?
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -10238,8 +10309,8 @@ final class MeekerAppModel {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
-                    let remote = try await self.performAuthedCloudCall {
-                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    guard let remote = try await self.pollWhitePaperReportIfModified(reportId: reportId, lastETag: &lastETag) else {
+                        continue
                     }
                     if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                     if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -10350,6 +10421,7 @@ final class MeekerAppModel {
         registerPollTask(channel: .knowledgeMap, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
             let deadline = Date().addingTimeInterval(900)
+            var lastETag: String?
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -10357,8 +10429,8 @@ final class MeekerAppModel {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
-                    let remote = try await self.performAuthedCloudCall {
-                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    guard let remote = try await self.pollWhitePaperReportIfModified(reportId: reportId, lastETag: &lastETag) else {
+                        continue
                     }
                     if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                     if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -10532,6 +10604,7 @@ final class MeekerAppModel {
         registerPollTask(channel: .practiceExam, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
             let deadline = Date().addingTimeInterval(900)
+            var lastETag: String?
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -10539,8 +10612,8 @@ final class MeekerAppModel {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
-                    let remote = try await self.performAuthedCloudCall {
-                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    guard let remote = try await self.pollWhitePaperReportIfModified(reportId: reportId, lastETag: &lastETag) else {
+                        continue
                     }
                     if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                     if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -10776,6 +10849,7 @@ final class MeekerAppModel {
         registerPollTask(channel: .decisionMatrix, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
             let deadline = Date().addingTimeInterval(900)
+            var lastETag: String?
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -10783,8 +10857,8 @@ final class MeekerAppModel {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
-                    let remote = try await self.performAuthedCloudCall {
-                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    guard let remote = try await self.pollWhitePaperReportIfModified(reportId: reportId, lastETag: &lastETag) else {
+                        continue
                     }
                     if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                     if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -11021,6 +11095,7 @@ final class MeekerAppModel {
         registerPollTask(channel: .studyDeck, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
             let deadline = Date().addingTimeInterval(900)
+            var lastETag: String?
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -11028,8 +11103,8 @@ final class MeekerAppModel {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
-                    let remote = try await self.performAuthedCloudCall {
-                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    guard let remote = try await self.pollWhitePaperReportIfModified(reportId: reportId, lastETag: &lastETag) else {
+                        continue
                     }
                     if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                     if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -11567,6 +11642,7 @@ final class MeekerAppModel {
         registerPollTask(channel: .whitePaperVariant, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
             let deadline = Date().addingTimeInterval(1800)
+            var lastETag: String?
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -11574,8 +11650,8 @@ final class MeekerAppModel {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
-                    let remote = try await self.performAuthedCloudCall {
-                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    guard let remote = try await self.pollWhitePaperReportIfModified(reportId: reportId, lastETag: &lastETag) else {
+                        continue
                     }
                     if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                     if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -11730,6 +11806,7 @@ final class MeekerAppModel {
         registerPollTask(channel: .enrichResearch, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
             let deadline = Date().addingTimeInterval(300)
+            var lastETag: String?
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -11737,8 +11814,8 @@ final class MeekerAppModel {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
-                    let remote = try await self.performAuthedCloudCall {
-                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    guard let remote = try await self.pollWhitePaperReportIfModified(reportId: reportId, lastETag: &lastETag) else {
+                        continue
                     }
                     if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                     if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -12851,13 +12928,14 @@ final class MeekerAppModel {
         registerPollTask(channel: .googleSheet, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
             let deadline = Date().addingTimeInterval(250)
+            var lastETag: String?
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
-                    let remote = try await self.performAuthedCloudCall {
-                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    guard let remote = try await self.pollWhitePaperReportIfModified(reportId: reportId, lastETag: &lastETag) else {
+                        continue
                     }
                     if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                     if isStandaloneBrief {
@@ -13061,13 +13139,14 @@ final class MeekerAppModel {
         registerPollTask(channel: .googleSlides, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
             let deadline = Date().addingTimeInterval(1800)
+            var lastETag: String?
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
-                    let remote = try await self.performAuthedCloudCall {
-                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    guard let remote = try await self.pollWhitePaperReportIfModified(reportId: reportId, lastETag: &lastETag) else {
+                        continue
                     }
                     if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                     if isStandaloneBrief {
@@ -13757,17 +13836,40 @@ final class MeekerAppModel {
         }
     }
 
+    /// Conditionally polls a report using the poller's own ETag so unchanged ticks return HTTP 304
+    /// with zero body transfer, zero JSON decoding, and zero SwiftUI `@Observable` redraw churn.
+    private func pollWhitePaperReportIfModified(
+        reportId: String,
+        lastETag: inout String?
+    ) async throws -> WhitePaperReport? {
+        let ifNoneMatch = lastETag
+        let response = try await performAuthedCloudCall {
+            try await self.api.fetchWhitePaperReportConditional(
+                reportId: reportId,
+                ifNoneMatch: ifNoneMatch
+            )
+        }
+        if let etag = response.etag {
+            lastETag = etag
+        }
+        if response.notModified {
+            return nil
+        }
+        return response.report
+    }
+
     private func startPollingFullAudio(reportId: String, itemId: String) {
         registerPollTask(channel: .fullAudio, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
             let deadline = Date().addingTimeInterval(1800)
+            var lastETag: String?
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
-                    let remote = try await self.performAuthedCloudCall {
-                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    guard let remote = try await self.pollWhitePaperReportIfModified(reportId: reportId, lastETag: &lastETag) else {
+                        continue
                     }
                     if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                     self.applyFetchedWhitePaper(remote, itemId: itemId)
@@ -13807,13 +13909,14 @@ final class MeekerAppModel {
         registerPollTask(channel: .whitePaper, targetId: reportId) { [weak self] token, bgKey in
             guard let self else { return }
             let deadline = Date().addingTimeInterval(1800)
+            var lastETag: String?
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
-                    let remote = try await self.performAuthedCloudCall {
-                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    guard let remote = try await self.pollWhitePaperReportIfModified(reportId: reportId, lastETag: &lastETag) else {
+                        continue
                     }
                     if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                     self.applyFetchedWhitePaper(remote, itemId: itemId)

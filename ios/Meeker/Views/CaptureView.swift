@@ -2181,19 +2181,28 @@ enum CaptureDropSupport {
             )
             if handled { return true }
         }
-        if let image = UIPasteboard.general.image, let jpeg = image.jpegData(compressionQuality: 0.85) {
-            do {
-                let attachment = try CaptureStagedAttachmentLoader.build(
-                    data: jpeg,
-                    fileName: "Pasted-Image.jpg",
-                    kind: .image,
-                    mimeType: "image/jpeg",
-                    isTextBased: false
-                )
-                onAttachments([attachment], [])
-                return true
-            } catch {
-                onAttachments([], [error.localizedDescription])
+        let pastedImages = UIPasteboard.general.images ?? []
+        if !pastedImages.isEmpty {
+            var built: [CaptureStagedAttachment] = []
+            var errors: [String] = []
+            for (idx, image) in pastedImages.prefix(CaptureStagedAttachment.maxAttachments).enumerated() {
+                guard let jpeg = image.jpegData(compressionQuality: 0.85) else { continue }
+                let name = pastedImages.count == 1 ? "Pasted-Image.jpg" : "Pasted-Image-\(idx + 1).jpg"
+                do {
+                    let attachment = try CaptureStagedAttachmentLoader.build(
+                        data: jpeg,
+                        fileName: name,
+                        kind: .image,
+                        mimeType: "image/jpeg",
+                        isTextBased: false
+                    )
+                    built.append(attachment)
+                } catch {
+                    errors.append(error.localizedDescription)
+                }
+            }
+            if !built.isEmpty || !errors.isEmpty {
+                onAttachments(built, errors)
                 return true
             }
         }

@@ -90,12 +90,15 @@ enum PeerArtifactPalette {
 }
 
 enum WorkspaceExternalDropSupport {
+    private static let extraExtensions = ["pptx", "docx", "md", "m4a", "aac", "ogg", "flac", "webm"]
+
     static let acceptedUTTypes: [UTType] = {
         var types: [UTType] = [
-            .fileURL, .url, .pdf, .image, .audio, .mpeg4Audio, .mp3, .wav, .plainText,
+            .fileURL, .url, .pdf, .image, .png, .jpeg, .heic, .webP, .audio, .mpeg4Audio, .mp3, .wav, .plainText,
         ]
-        if let pptx = UTType(filenameExtension: "pptx") { types.append(pptx) }
-        if let docx = UTType(filenameExtension: "docx") { types.append(docx) }
+        for ext in extraExtensions {
+            if let t = UTType(filenameExtension: ext), !types.contains(t) { types.append(t) }
+        }
         return types
     }()
 
@@ -111,9 +114,12 @@ enum WorkspaceExternalDropSupport {
             (.audio, "m4a"),
             (.png, "png"),
             (.jpeg, "jpg"),
+            (.heic, "heic"),
+            (.webP, "webp"),
             (.image, "jpg"),
-            (.plainText, "txt"),
         ])
+        if let md = UTType(filenameExtension: "md") { list.append((md, "md")) }
+        list.append((.plainText, "txt"))
         return list
     }()
 
@@ -124,7 +130,7 @@ enum WorkspaceExternalDropSupport {
     ) -> Bool {
         let handledDirect = MeekerDropReceiver.handleDrop(providers: providers, onURLs: onURLs)
         var handledTyped = false
-        for provider in providers.prefix(4) {
+        for provider in providers.prefix(CaptureStagedAttachment.maxAttachments) {
             if provider.hasItemConformingToTypeIdentifier("public.file-url")
                 || provider.hasItemConformingToTypeIdentifier("public.url") {
                 continue

@@ -121,4 +121,119 @@ struct StudioChainPromptBuilderTests {
             _ = try CaptureStagedAttachmentLoader.load(from: dir)
         }
     }
+
+    @Test("Knowledge Map node quiz prompt adapts difficulty guidance to node mastery status")
+    func knowledgeMapNodeToExamInstructionsAdaptsToMastery() {
+        let stuck = StudioChainPromptBuilder.knowledgeMapNodeToExamInstructions(
+            nodeLabel: "Electrochemical Potentials",
+            summary: "Nernst equation and cell spontaneity under non-standard conditions.",
+            masteryStatus: "stuck"
+        )
+        #expect(stuck.contains("Electrochemical Potentials"))
+        #expect(stuck.contains("foundational diagnostic questions"))
+        #expect(stuck.contains("Nernst equation"))
+
+        let mastered = StudioChainPromptBuilder.knowledgeMapNodeToExamInstructions(
+            nodeLabel: "Electrochemical Potentials",
+            summary: "",
+            masteryStatus: "mastered"
+        )
+        #expect(mastered.contains("stress-test mastery"))
+        #expect(!mastered.contains("Concept scope:"))
+    }
+
+    @Test("MeekerAPIClient.fetchWhitePaperReportConditional captures ETag on 200 and short-circuits 304 without JSON decode")
+    func apiClientConditionalWhitePaperReportETag() async throws {
+        final class ReportETagStubProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var records: [(path: String, ifNoneMatch: String?)] = []
+            nonisolated(unsafe) static var currentETag = #"W/"wp-v1-etag""#
+            nonisolated(unsafe) static var stageLabel = "Planning slides"
+
+            static func reset() {
+                lock.lock()
+                defer { lock.unlock() }
+                records = []
+                currentETag = #"W/"wp-v1-etag""#
+                stageLabel = "Planning slides"
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let url = request.url ?? URL(string: "https://meeker.example.run.app/api/research/reports/wp_etag_1")!
+                let inm = request.value(forHTTPHeaderField: "If-None-Match")
+
+                Self.lock.lock()
+                Self.records.append((url.path, inm))
+                let etag = Self.currentETag
+                let stage = Self.stageLabel
+                Self.lock.unlock()
+
+                if inm == etag {
+                    let resp = HTTPURLResponse(
+                        url: url,
+                        statusCode: 304,
+                        httpVersion: nil,
+                        headerFields: ["ETag": etag]
+                    )!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                let json = """
+                {"report":{"id":"wp_etag_1","userId":"u1","actionItemId":"act_1","query":"Battery chemistry","title":"Battery Chemistry","abstract":"Overview","markdown":"# Battery Chemistry","sources":[],"assets":[],"style":"editorial","engine":"gemini","status":"completed","stageLabel":"\(stage)","progressPercent":100,"wordCount":120,"estimatedReadMinutes":1,"createdAt":"2026-12-31T00:00:00Z","updatedAt":"2026-12-31T00:01:00Z"}}
+                """
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: [
+                        "Content-Type": "application/json",
+                        "ETag": etag,
+                    ]
+                )!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(json.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        ReportETagStubProtocol.reset()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [ReportETagStubProtocol.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok", sandboxMode: false),
+            session: URLSession(configuration: cfg)
+        )
+
+        // 1. Initial fetch: 200 OK with ETag
+        let first = try await client.fetchWhitePaperReportConditional(reportId: "wp_etag_1", ifNoneMatch: nil)
+        #expect(first.notModified == false)
+        #expect(first.etag == #"W/"wp-v1-etag""#)
+        #expect(first.report?.id == "wp_etag_1")
+        #expect(first.report?.stageLabel == "Planning slides")
+
+        // 2. Unchanged poll: 304 Not Modified with nil report & preserved ETag
+        let second = try await client.fetchWhitePaperReportConditional(reportId: "wp_etag_1", ifNoneMatch: first.etag)
+        #expect(second.notModified == true)
+        #expect(second.report == nil)
+        #expect(second.etag == #"W/"wp-v1-etag""#)
+
+        // 3. Server updates report -> new ETag returns 200 OK with fresh payload
+        ReportETagStubProtocol.currentETag = #"W/"wp-v2-etag""#
+        ReportETagStubProtocol.stageLabel = "Complete"
+        let third = try await client.fetchWhitePaperReportConditional(reportId: "wp_etag_1", ifNoneMatch: second.etag)
+        #expect(third.notModified == false)
+        #expect(third.etag == #"W/"wp-v2-etag""#)
+        #expect(third.report?.stageLabel == "Complete")
+        #expect(ReportETagStubProtocol.records.count == 3)
+        #expect(ReportETagStubProtocol.records[0].ifNoneMatch == nil)
+        #expect(ReportETagStubProtocol.records[1].ifNoneMatch == #"W/"wp-v1-etag""#)
+        #expect(ReportETagStubProtocol.records[2].ifNoneMatch == #"W/"wp-v1-etag""#)
+    }
 }

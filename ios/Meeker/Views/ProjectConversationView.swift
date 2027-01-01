@@ -264,6 +264,25 @@ struct ProjectConversationView: View {
             of: CaptureDropSupport.acceptedUTTypes,
             delegate: makeDropDelegate(targeted: $isPaneDropTargeted, acceptText: true)
         )
+        .background {
+            Group {
+                if active && !focused && !session.isAttachingSources && editing == nil {
+                    Button("Paste into Project Chat") {
+                        pasteIntoProjectChat(allowPlainText: true)
+                    }
+                    .keyboardShortcut("v", modifiers: .command)
+                }
+                if active && !session.isAttachingSources && editing == nil {
+                    Button("Paste file or image into Project Chat") {
+                        pasteIntoProjectChat(allowPlainText: false)
+                    }
+                    .keyboardShortcut("v", modifiers: [.command, .option])
+                }
+            }
+            .frame(width: 0, height: 0)
+            .opacity(0.001)
+            .accessibilityHidden(true)
+        }
         .sheet(item: $editing) { draft in
             ProjectDeckEditor(title: title, draft: draft) { approved in
                 editing = nil
@@ -482,6 +501,23 @@ struct ProjectConversationView: View {
                     in: Capsule()
                 )
                 Spacer(minLength: 4)
+                if session.stagedAttachments.count < CaptureStagedAttachment.maxAttachments {
+                    PasteButton(supportedContentTypes: CaptureDropSupport.fileOnlyUTTypes) { providers in
+                        _ = CaptureDropSupport.handleDrop(
+                            providers: providers,
+                            acceptText: false,
+                            onAttachments: { incoming, errors in
+                                stageIncomingProjectAttachments(incoming, errors: errors)
+                            },
+                            onText: { _ in }
+                        )
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.mini)
+                    .disabled(session.isAttachingSources)
+                    .accessibilityLabel("Paste file or image")
+                }
                 Button("Clear") {
                     session.stagedAttachments = []
                     MeekerHaptics.lightTap()
@@ -536,27 +572,51 @@ struct ProjectConversationView: View {
         }
     }
 
+    private func stageIncomingProjectAttachments(_ incoming: [CaptureStagedAttachment], errors: [String]) {
+        let outcome = CaptureStagedAttachmentLoader.merge(
+            existing: session.stagedAttachments,
+            incoming: incoming
+        )
+        session.stagedAttachments = outcome.merged
+        if outcome.addedCount > 0 {
+            MeekerHaptics.lightTap()
+            focused = true
+        }
+        if let firstError = errors.first {
+            MeekerHaptics.warning()
+            model.showToast(firstError)
+        } else if outcome.droppedForCap > 0 {
+            model.showToast("Attached up to \(CaptureStagedAttachment.maxAttachments) files per message.")
+        }
+    }
+
+    private func pasteIntoProjectChat(allowPlainText: Bool) {
+        let handled = CaptureDropSupport.pasteFromClipboard(
+            allowPlainText: allowPlainText,
+            onAttachments: { incoming, errors in
+                stageIncomingProjectAttachments(incoming, errors: errors)
+            },
+            onText: { droppedStrings in
+                guard let merged = AppleDropPayload.merge(existingDraft: session.draft, droppedStrings: droppedStrings) else {
+                    return
+                }
+                session.draft = merged
+                focused = true
+                MeekerHaptics.lightTap()
+            }
+        )
+        if !handled && !allowPlainText {
+            model.showToast("Copy a PDF, file, or screenshot first to attach it.")
+        }
+    }
+
     private func makeDropDelegate(targeted: Binding<Bool>, acceptText: Bool) -> CaptureDropDelegate {
         CaptureDropDelegate(
             isTargeted: targeted,
             isFileDrop: $isFileDropTargeted,
             acceptText: acceptText,
             onAttachments: { incoming, errors in
-                let outcome = CaptureStagedAttachmentLoader.merge(
-                    existing: session.stagedAttachments,
-                    incoming: incoming
-                )
-                session.stagedAttachments = outcome.merged
-                if outcome.addedCount > 0 {
-                    MeekerHaptics.lightTap()
-                    focused = true
-                }
-                if let firstError = errors.first {
-                    MeekerHaptics.warning()
-                    model.showToast(firstError)
-                } else if outcome.droppedForCap > 0 {
-                    model.showToast("Attached up to \(CaptureStagedAttachment.maxAttachments) files per message.")
-                }
+                stageIncomingProjectAttachments(incoming, errors: errors)
             },
             onText: { droppedStrings in
                 guard let merged = AppleDropPayload.merge(existingDraft: session.draft, droppedStrings: droppedStrings) else {
@@ -652,47 +712,22 @@ struct ProjectConversationView: View {
 
         Task {
             defer { session.isAttachingSources = false }
-            let prepared: [CaptureStagedAttachment] = await Task.detached(priority: .userInitiated) {
-                attachments.map { file in
-                    guard file.kind == .image, file.mimeType == "image/heic",
-                          let img = UIImage(data: file.data),
-                          let jpg = img.jpegData(compressionQuality: 0.85) else {
-                        return file
-                    }
-                    return CaptureStagedAttachment(
-                        id: file.id,
-                        kind: .image,
-                        fileName: file.fileName,
-                        mimeType: "image/jpeg",
-                        data: jpg,
-                        utf8Text: nil
-                    )
-                }
-            }.value
-
-            var attachedNames: [String] = []
-            var failedNames: [String] = []
-            for (idx, file) in prepared.enumerated() {
-                if prepared.count > 1 {
-                    update(turnId, .loading("Attaching \(idx + 1) of \(prepared.count) (\(file.fileName))…"))
-                }
-                let payload = file.apiPayload
-                do {
-                    _ = try await model.attachUserSource(
-                        to: item,
-                        reportId: reportId,
-                        kind: payload.kind,
-                        fileName: payload.fileName,
-                        mimeType: payload.mimeType,
-                        dataBase64: payload.dataBase64,
-                        text: payload.text,
-                        title: nil
-                    )
-                    attachedNames.append(file.fileName)
-                } catch {
-                    failedNames.append(file.fileName)
-                }
+            let prepared = await MeekerAppModel.normalizeCaptureAttachmentsForUpload(attachments)
+            if prepared.count > 1 {
+                update(turnId, .loading("Attaching \(prepared.count) files in parallel…"))
             }
+            let batch = await model.attachPreparedSourcesWithBoundedConcurrency(
+                prepared,
+                to: item,
+                reportId: reportId,
+                maxConcurrent: 2
+            ) { completed, total, upcoming in
+                guard total > 1, completed < total else { return }
+                let suffix = upcoming.map { " (\($0))" } ?? ""
+                update(turnId, .loading("Attached \(completed) of \(total) files\(suffix)…"))
+            }
+            let attachedNames = batch.attachedNames
+            let failedNames = batch.failedNames
 
             guard !attachedNames.isEmpty else {
                 session.stagedAttachments = attachments

@@ -1015,6 +1015,78 @@ function isJobActiveLocallyForItem(
   return false;
 }
 
+const PROJECTED_REPORT_SUMMARY_MARKER = Symbol.for("meeker.projectedReportSummary");
+
+/**
+ * Atomically heals specified studio job kinds on a persisted WhitePaperReport using
+ * transactional `store.updateWhitePaperReport` when available (preventing lost sibling
+ * studio completions during concurrent writes), with a safe fallback for minimal test stores.
+ */
+async function persistHealedReportKinds(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  kinds: Iterable<StudioJobKind>;
+  message: string;
+  nowIso: string;
+  onlyIfActiveAndNotLocal: boolean;
+  skipCompleted?: boolean;
+  fallbackHealedReport?: WhitePaperReport;
+}): Promise<WhitePaperReport | null> {
+  const {
+    store,
+    userId,
+    reportId,
+    message,
+    nowIso,
+    onlyIfActiveAndNotLocal,
+    skipCompleted,
+    fallbackHealedReport,
+  } = opts;
+  const kindList = Array.from(opts.kinds);
+  if (kindList.length === 0) return null;
+
+  const applyToSnapshot = (current: WhitePaperReport): { next: WhitePaperReport; changed: boolean } => {
+    let next = current;
+    let changed = false;
+    for (const kind of kindList) {
+      if (onlyIfActiveAndNotLocal) {
+        if (!isReportKindActive(next, kind) || isStudioJobActiveLocally(kind, userId, next.id)) {
+          continue;
+        }
+      } else if (skipCompleted && isReportKindCompleted(next, kind)) {
+        continue;
+      }
+      next = applyFailureToReport(next, kind, message, nowIso);
+      changed = true;
+    }
+    return { next, changed };
+  };
+
+  if (typeof store.updateWhitePaperReport === "function") {
+    let didChange = false;
+    const updated = await store.updateWhitePaperReport(userId, reportId, cur => {
+      const { next, changed } = applyToSnapshot(cur);
+      didChange = changed;
+      return changed ? next : cur;
+    });
+    return didChange ? updated : null;
+  }
+
+  if (typeof store.getWhitePaperReport === "function") {
+    const found = await store.getWhitePaperReport(userId, reportId);
+    if (found) {
+      const { next, changed } = applyToSnapshot(found);
+      if (!changed) return null;
+      return store.upsertWhitePaperReport(next);
+    }
+  }
+  if (fallbackHealedReport) {
+    return store.upsertWhitePaperReport(fallbackHealedReport);
+  }
+  return null;
+}
+
 export async function interruptActiveStudioJobsOnShutdown(
   store: DataStore,
   timeoutMs = 5_000,
@@ -1044,24 +1116,62 @@ export async function interruptActiveStudioJobsOnShutdown(
     await Promise.all(
       Array.from(byReport.values()).map(async group => {
         try {
-          const existingReport = await store.getWhitePaperReport(group.userId, group.reportId).catch(() => null);
-          let nextReport = existingReport;
-          let reportChanged = false;
-
+          const jobsToInterrupt: RegisteredStudioJob[] = [];
           for (const [jobKey, job] of group.entries) {
             if (activeStudioJobs.get(jobKey) === job) {
               activeStudioJobs.delete(jobKey);
             }
-            if (nextReport && isReportKindCompleted(nextReport, job.kind)) {
-              continue;
-            }
-            if (nextReport) {
-              nextReport = applyFailureToReport(nextReport, job.kind, SHUTDOWN_INTERRUPT_MESSAGE, nowIso);
-              reportChanged = true;
-            }
-            interruptedCount++;
+            jobsToInterrupt.push(job);
+          }
 
-            const linkedActionItemId = job.actionItemId || nextReport?.actionItemId;
+          let savedReport: WhitePaperReport | null = null;
+          const interruptedKinds = new Set<StudioJobKind>();
+
+          if (typeof store.updateWhitePaperReport === "function") {
+            let changed = false;
+            const updated = await store
+              .updateWhitePaperReport(group.userId, group.reportId, cur => {
+                let next = cur;
+                changed = false;
+                interruptedKinds.clear();
+                for (const job of jobsToInterrupt) {
+                  if (isReportKindCompleted(next, job.kind)) continue;
+                  next = applyFailureToReport(next, job.kind, SHUTDOWN_INTERRUPT_MESSAGE, nowIso);
+                  interruptedKinds.add(job.kind);
+                  changed = true;
+                }
+                return changed ? next : cur;
+              })
+              .catch(() => null);
+            if (updated && changed) {
+              savedReport = updated;
+            } else if (!updated) {
+              // Report wasn't stored yet; still interrupt linked action items below.
+              for (const job of jobsToInterrupt) interruptedKinds.add(job.kind);
+            }
+          } else {
+            const existingReport = await store.getWhitePaperReport(group.userId, group.reportId).catch(() => null);
+            let nextReport = existingReport;
+            let reportChanged = false;
+            for (const job of jobsToInterrupt) {
+              if (nextReport && isReportKindCompleted(nextReport, job.kind)) {
+                continue;
+              }
+              if (nextReport) {
+                nextReport = applyFailureToReport(nextReport, job.kind, SHUTDOWN_INTERRUPT_MESSAGE, nowIso);
+                reportChanged = true;
+              }
+              interruptedKinds.add(job.kind);
+            }
+            if (nextReport && reportChanged) {
+              savedReport = await store.upsertWhitePaperReport(nextReport).catch(() => nextReport);
+            }
+          }
+
+          for (const job of jobsToInterrupt) {
+            if (!interruptedKinds.has(job.kind)) continue;
+            interruptedCount++;
+            const linkedActionItemId = job.actionItemId || savedReport?.actionItemId;
             if (linkedActionItemId) {
               const failurePatch = buildActionItemFailurePatch(job.kind, SHUTDOWN_INTERRUPT_MESSAGE);
               if (Object.keys(failurePatch).length > 0) {
@@ -1076,8 +1186,7 @@ export async function interruptActiveStudioJobsOnShutdown(
             }
           }
 
-          if (nextReport && reportChanged) {
-            const savedReport = await store.upsertWhitePaperReport(nextReport).catch(() => nextReport);
+          if (savedReport) {
             emitUserSyncEvent(group.userId, { type: "report_update", report: savedReport });
           }
         } catch (err) {
@@ -1116,8 +1225,6 @@ export async function interruptActiveStudioJobsOnShutdown(
   return interruptedCount;
 }
 
-const PROJECTED_REPORT_SUMMARY_MARKER = Symbol.for("meeker.projectedReportSummary");
-
 export async function reapStaleStudioReport(opts: {
   store: DataStore;
   userId: string;
@@ -1152,29 +1259,20 @@ export async function reapStaleStudioReport(opts: {
 
   if (healedKinds.length === 0) return report;
 
-  // Persist healed state asynchronously without blocking the caller.
-  // If a projected summary stub was somehow supplied, re-fetch the full report first so we never clobber report content.
-  if ((report as unknown as Record<symbol, unknown>)[PROJECTED_REPORT_SUMMARY_MARKER] === true) {
-    if (typeof store.getWhitePaperReport === "function") {
-      void store
-        .getWhitePaperReport(userId, report.id)
-        .then(found => {
-          if (!found) return undefined;
-          let fullNext = found;
-          let changed = false;
-          for (const kind of healedKinds) {
-            if (isReportKindActive(fullNext, kind) && !isStudioJobActiveLocally(kind, userId, fullNext.id)) {
-              fullNext = applyFailureToReport(fullNext, kind, STALE_JOB_REAP_MESSAGE, nowIso);
-              changed = true;
-            }
-          }
-          return changed ? store.upsertWhitePaperReport(fullNext) : undefined;
-        })
-        .catch(() => {});
-    }
-  } else {
-    void store.upsertWhitePaperReport(healed).catch(() => {});
-  }
+  // Persist healed state asynchronously via transactional updateWhitePaperReport so concurrent
+  // sibling studio completions are never clobbered and projected summary stubs can never overwrite content.
+  const isProjectedStub =
+    (report as unknown as Record<symbol, unknown>)[PROJECTED_REPORT_SUMMARY_MARKER] === true;
+  void persistHealedReportKinds({
+    store,
+    userId,
+    reportId: report.id,
+    kinds: healedKinds,
+    message: STALE_JOB_REAP_MESSAGE,
+    nowIso,
+    onlyIfActiveAndNotLocal: true,
+    fallbackHealedReport: isProjectedStub ? undefined : healed,
+  }).catch(() => {});
   if (healed.actionItemId && typeof store.updateActionItem === "function") {
     const itemPatch: Partial<ActionItemRecord> = {};
     for (const kind of healedKinds) {
@@ -1286,8 +1384,8 @@ export async function reapStaleStudioJobsForItems(opts: {
     if (Object.keys(itemPatch).length > 0) {
       void store.updateActionItem(userId, item.id, itemPatch).catch(() => {});
 
-      // If reports weren't supplied by caller, best-effort heal any matching report in background
-      if (reports.length === 0 && typeof store.getWhitePaperReport === "function") {
+      // If reports weren't supplied by caller, best-effort heal any matching report transactionally in background
+      if (reports.length === 0) {
         const bgCandidateIds = new Set<string>();
         for (const kind of itemReapedKinds) {
           for (const cid of candidateReportIdsForItemKind(item, kind)) {
@@ -1295,24 +1393,15 @@ export async function reapStaleStudioJobsForItems(opts: {
           }
         }
         for (const rid of bgCandidateIds) {
-          void store
-            .getWhitePaperReport(userId, rid)
-            .then(found => {
-              if (!found) return;
-              let next = found;
-              let changed = false;
-              for (const kind of itemReapedKinds) {
-                if (isReportKindActive(next, kind) && !isStudioJobActiveLocally(kind, userId, next.id)) {
-                  next = applyFailureToReport(next, kind, STALE_JOB_REAP_MESSAGE, nowIso);
-                  changed = true;
-                }
-              }
-              if (changed) {
-                return store.upsertWhitePaperReport(next);
-              }
-              return undefined;
-            })
-            .catch(() => {});
+          void persistHealedReportKinds({
+            store,
+            userId,
+            reportId: rid,
+            kinds: itemReapedKinds,
+            message: STALE_JOB_REAP_MESSAGE,
+            nowIso,
+            onlyIfActiveAndNotLocal: true,
+          }).catch(() => {});
         }
       }
 
@@ -1344,29 +1433,18 @@ export async function reapStaleStudioJobsForItems(opts: {
     }
   }
 
-  // Persist all healed reports asynchronously by re-fetching each full report from the store first.
-  // NEVER call full-document upsertWhitePaperReport directly on field-projected summary stubs from opts.reports!
-  if (typeof store.getWhitePaperReport === "function") {
-    for (const [rid, kinds] of reapedKindsByReportId.entries()) {
-      void store
-        .getWhitePaperReport(userId, rid)
-        .then(found => {
-          if (!found) return undefined;
-          let next = found;
-          let changed = false;
-          for (const kind of kinds) {
-            if (isReportKindActive(next, kind) && !isStudioJobActiveLocally(kind, userId, next.id)) {
-              next = applyFailureToReport(next, kind, STALE_JOB_REAP_MESSAGE, nowIso);
-              changed = true;
-            }
-          }
-          if (changed) {
-            return store.upsertWhitePaperReport(next);
-          }
-          return undefined;
-        })
-        .catch(() => {});
-    }
+  // Persist all healed reports asynchronously via transactional updateWhitePaperReport so concurrent
+  // sibling studio writes are preserved and field-projected summary stubs never overwrite report content.
+  for (const [rid, kinds] of reapedKindsByReportId.entries()) {
+    void persistHealedReportKinds({
+      store,
+      userId,
+      reportId: rid,
+      kinds,
+      message: STALE_JOB_REAP_MESSAGE,
+      nowIso,
+      onlyIfActiveAndNotLocal: true,
+    }).catch(() => {});
   }
 
   return { items: healedItems, reapedCount };
@@ -1867,6 +1945,56 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.deepEqual(savedFull.keyMetrics, fullBackedReport.keyMetrics);
     assert.equal(savedFull.shareUrl, fullBackedReport.shareUrl);
     assert.equal(savedFull.shareToken, fullBackedReport.shareToken);
+
+    // Verify transactional updateWhitePaperReport preserves concurrent sibling studio completion during stale reap
+    let txCalls = 0;
+    let txBlindUpserts = 0;
+    let latestPersisted: WhitePaperReport = makeReport("wp_tx_reap", {
+      status: "completed",
+      videoStatus: "rendering",
+      googleSlidesStatus: "completed",
+      googleSlidesUrl: "https://docs.google.com/presentation/d/fresh-sibling",
+      updatedAt: stale15mIso,
+    });
+    const staleCallerSnapshot = makeReport("wp_tx_reap", {
+      status: "completed",
+      videoStatus: "rendering",
+      googleSlidesStatus: "building", // stale caller view before sibling finished!
+      updatedAt: stale15mIso,
+    });
+    const txStore = {
+      getWhitePaperReport: async (_uid: string, rid: string) =>
+        rid === "wp_tx_reap" ? latestPersisted : null,
+      upsertWhitePaperReport: async (r: WhitePaperReport) => {
+        txBlindUpserts++;
+        latestPersisted = r;
+        return r;
+      },
+      updateWhitePaperReport: async (
+        _uid: string,
+        rid: string,
+        updater: (cur: WhitePaperReport) => WhitePaperReport,
+      ) => {
+        txCalls++;
+        if (rid !== "wp_tx_reap") return null;
+        latestPersisted = updater(latestPersisted);
+        return latestPersisted;
+      },
+      updateActionItem: async () => null,
+    } as unknown as DataStore;
+
+    await reapStaleStudioReport({
+      store: txStore,
+      userId: "u_res",
+      report: staleCallerSnapshot,
+      nowMs,
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(txCalls, 1, "reapStaleStudioReport must prefer transactional updateWhitePaperReport");
+    assert.equal(txBlindUpserts, 0, "reapStaleStudioReport must not blind-upsert when updateWhitePaperReport exists");
+    assert.equal(latestPersisted.videoStatus, "failed");
+    assert.equal(latestPersisted.googleSlidesStatus, "completed");
+    assert.equal(latestPersisted.googleSlidesUrl, "https://docs.google.com/presentation/d/fresh-sibling");
 
     activeLocalReg.finish();
     assert.equal(activeStudioJobSummary().total, 0);

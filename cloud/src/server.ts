@@ -2321,7 +2321,15 @@ api.get("/research/reports/:reportId", asyncHandler(async (req, res) => {
     return;
   }
   const healed = await reapStaleStudioReport({ store, userId, report });
-  res.json({ report: withSynthesizedWhitePaperVariants(healed) });
+  const payload = JSON.stringify({ report: withSynthesizedWhitePaperVariants(healed) });
+  const etag = computeWeakETag(payload);
+  res.setHeader("ETag", etag);
+  res.setHeader("Cache-Control", "private, no-cache");
+  if (matchesIfNoneMatch(req.headers["if-none-match"], etag)) {
+    res.status(304).end();
+    return;
+  }
+  res.type("application/json").status(200).send(payload);
 }));
 
 api.get("/research/reports/:reportId/assets/:assetId", asyncHandler(async (req, res) => {
@@ -7049,8 +7057,7 @@ api.get("/actions", asyncHandler(async (req, res) => {
   const etag = computeWeakETag(payload);
   res.setHeader("ETag", etag);
   res.setHeader("Cache-Control", "private, no-cache");
-  const ifNoneMatch = String(req.headers["if-none-match"] || "").trim();
-  if (ifNoneMatch && ifNoneMatch === etag) {
+  if (matchesIfNoneMatch(req.headers["if-none-match"], etag)) {
     res.status(304).end();
     return;
   }

@@ -127,6 +127,38 @@ public enum StudioChainPromptBuilder: Sendable {
         return parts.joined(separator: "\n\n")
     }
 
+    /// Builds targeted Practice Exam instructions when drilling a specific Knowledge Map concept node.
+    public static func knowledgeMapNodeToExamInstructions(
+        nodeLabel: String,
+        summary: String,
+        masteryStatus: String
+    ) -> String {
+        let cleanLabel = nodeLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanStatus = masteryStatus.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let difficultyNote: String
+        switch cleanStatus {
+        case "stuck":
+            difficultyNote = "Start with foundational diagnostic questions to uncover prerequisite gaps before escalating to exam-level application."
+        case "revisit":
+            difficultyNote = "Focus on common misconceptions, subtle edge cases, and multi-step problems to solidify retention."
+        case "mastered":
+            difficultyNote = "Use challenging synthesis, transfer, and edge-case questions to stress-test mastery."
+        default:
+            difficultyNote = "Progress from conceptual checks to applied problem-solving questions."
+        }
+
+        var parts = [
+            "Generate a focused concept quiz testing \"\(cleanLabel)\" and its immediate prerequisites.",
+            difficultyNote,
+        ]
+        if !cleanSummary.isEmpty {
+            parts.append("Concept scope: \(cleanSummary)")
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
     // MARK: - Private Formatting
 
     private static func formatDecisionContext(

@@ -131,6 +131,18 @@ public struct ConditionalActionsResponse: Equatable, Sendable {
     }
 }
 
+public struct ConditionalWhitePaperReportResponse: Equatable, Sendable {
+    public let report: WhitePaperReport? // nil when server responded 304 Not Modified
+    public let etag: String?
+    public let notModified: Bool
+
+    public init(report: WhitePaperReport?, etag: String?, notModified: Bool) {
+        self.report = report
+        self.etag = etag
+        self.notModified = notModified
+    }
+}
+
 public struct RefreshedFirebaseToken: Equatable, Sendable {
     public let idToken: String
     public let refreshToken: String
@@ -507,9 +519,78 @@ public struct MeekerAPIClient: Sendable {
     }
 
     public func fetchWhitePaperReport(reportId: String) async throws -> WhitePaperReport {
+        let result = try await fetchWhitePaperReportConditional(reportId: reportId, ifNoneMatch: nil)
+        guard let report = result.report else {
+            throw MeekerAPIError.decodingError("Empty white paper report response")
+        }
+        return report
+    }
+
+    public func fetchWhitePaperReportConditional(
+        reportId: String,
+        ifNoneMatch: String? = nil
+    ) async throws -> ConditionalWhitePaperReportResponse {
         struct Res: Decodable { let report: WhitePaperReport }
-        let req = try makeRequest(path: "/api/research/reports/\(encodePathSegment(reportId))", timeout: 25)
-        return try await perform(req, as: Res.self).report
+        var req = try makeRequest(path: "/api/research/reports/\(encodePathSegment(reportId))", timeout: 25)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let cleanIfNoneMatch = cleanOptionalString(ifNoneMatch)
+        if let cleanIfNoneMatch {
+            req.setValue(cleanIfNoneMatch, forHTTPHeaderField: "If-None-Match")
+        }
+
+        let attemptsAllowed = 1 + maxGetRetries
+        var lastError: Error = MeekerAPIError.offline
+        for attempt in 0..<attemptsAllowed {
+            try Task.checkCancellation()
+            do {
+                let (data, response) = try await requestData(for: req)
+                guard let http = response as? HTTPURLResponse else {
+                    throw MeekerAPIError.offline
+                }
+                if http.statusCode == 304 {
+                    let respETag = cleanOptionalString(Self.headerValue("ETag", in: http))
+                    return ConditionalWhitePaperReportResponse(
+                        report: nil,
+                        etag: respETag ?? cleanIfNoneMatch,
+                        notModified: true
+                    )
+                }
+                if http.statusCode == 429 {
+                    throw rateLimitError(http, data: data)
+                }
+                if !(200..<300).contains(http.statusCode) {
+                    let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
+                        ?? String(data: data, encoding: .utf8)
+                        ?? "Unknown error"
+                    let apiErr = MeekerAPIError.httpError(http.statusCode, msg)
+                    if Self.retryableStatusCodes.contains(http.statusCode) && attempt + 1 < attemptsAllowed {
+                        lastError = apiErr
+                        try await sleepRetryBackoff(attempt: attempt)
+                        continue
+                    }
+                    throw apiErr
+                }
+                let respETag = cleanOptionalString(Self.headerValue("ETag", in: http))
+                do {
+                    let decoded = try JSONDecoder().decode(Res.self, from: data)
+                    return ConditionalWhitePaperReportResponse(
+                        report: decoded.report,
+                        etag: respETag,
+                        notModified: false
+                    )
+                } catch {
+                    throw MeekerAPIError.decodingError(error.localizedDescription)
+                }
+            } catch let urlErr as URLError {
+                if shouldRetry(urlError: urlErr) && attempt + 1 < attemptsAllowed {
+                    lastError = urlErr
+                    try await sleepRetryBackoff(attempt: attempt)
+                    continue
+                }
+                throw urlErr
+            }
+        }
+        throw lastError
     }
 
     public func fetchWhitePaperAssetData(reportId: String, assetId: String) async throws -> (data: Data, contentType: String) {
