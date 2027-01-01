@@ -1604,6 +1604,111 @@ export async function previewImmersivePodcast(opts: {
   });
 }
 
+export async function commitCompletedAudioVariant(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  runId: string;
+  newVariant: AudioVariant;
+  readyLabel: string;
+  voiceName: string;
+  format: AudioProductionFormat;
+  podcastStyle?: PodcastStyle;
+  cohostVoiceName?: string;
+  isSuperseded?: () => boolean;
+  onBeforeCommit?: () => void;
+  maxVariants?: number;
+}): Promise<WhitePaperReport | null> {
+  const {
+    store,
+    userId,
+    reportId,
+    runId,
+    newVariant,
+    readyLabel,
+    voiceName,
+    format,
+    podcastStyle,
+    cohostVoiceName,
+    onBeforeCommit,
+    maxVariants = MAX_AUDIO_VARIANTS,
+  } = opts;
+  const isSuperseded = opts.isSuperseded ?? (() => false);
+
+  if (isSuperseded()) return null;
+  onBeforeCommit?.();
+
+  let nextVariants: AudioVariant[] = [];
+  let evictedAssetIds: string[] = [];
+
+  const saved = await store.updateWhitePaperReport(userId, reportId, latest => {
+    nextVariants = [];
+    evictedAssetIds = [];
+    if (latest.fullAudioRunId !== runId || isSuperseded()) return null;
+    const built = buildNextAudioVariants(latest, newVariant, maxVariants);
+    nextVariants = built.variants;
+    evictedAssetIds = built.evictedAssetIds;
+    return {
+      ...latest,
+      fullAudioAssetId: newVariant.assetId,
+      fullAudioFileName: newVariant.fileName,
+      fullAudioMimeType: newVariant.mimeType,
+      fullAudioDurationSeconds: newVariant.durationSeconds,
+      fullAudioByteSize: newVariant.byteSize,
+      fullAudioStatus: "completed",
+      fullAudioStage: readyLabel,
+      fullAudioProgress: 100,
+      fullAudioVoiceName: voiceName,
+      fullAudioFormat: format,
+      fullAudioPodcastStyle: podcastStyle,
+      fullAudioCohostVoiceName: cohostVoiceName,
+      fullAudioError: undefined,
+      audioVariants: nextVariants,
+      audioActiveVariantId: newVariant.id,
+      updatedAt: new Date().toISOString(),
+    };
+  });
+  if (!saved) return null;
+
+  const retainedAssetIds = new Set<string>();
+  if (saved.fullAudioAssetId) retainedAssetIds.add(saved.fullAudioAssetId);
+  for (const variant of saved.audioVariants || []) {
+    if (variant.assetId) retainedAssetIds.add(variant.assetId);
+    if (variant.transcriptAssetId) retainedAssetIds.add(variant.transcriptAssetId);
+  }
+  const safeEvictedAssetIds = [...new Set(evictedAssetIds)].filter(
+    aid => Boolean(aid) && !retainedAssetIds.has(aid),
+  );
+  if (safeEvictedAssetIds.length > 0) {
+    await Promise.all(
+      safeEvictedAssetIds.map(aid =>
+        store.deleteWhitePaperAssetBlob(userId, saved.id, aid).catch(() => {}),
+      ),
+    );
+  }
+
+  emitUserSyncEvent(userId, { type: "report_update", report: saved });
+
+  const committedVariantCount = Array.isArray(saved.audioVariants)
+    ? saved.audioVariants.length
+    : nextVariants.length;
+  if (saved.actionItemId) {
+    const linked = await store.getActionItem(userId, saved.actionItemId).catch(() => null);
+    if (linked && linked.status !== "dismissed" && linked.status !== "undone") {
+      const updated = await store.updateActionItem(userId, saved.actionItemId, {
+        fullAudioStatus: "completed",
+        fullAudioProgress: 100,
+        fullAudioFormat: format,
+        fullAudioDurationSeconds: newVariant.durationSeconds,
+        audioVariantCount: committedVariantCount,
+      }).catch(() => null);
+      if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
+    }
+  }
+
+  return saved;
+}
+
 async function runFullAudioPipeline(opts: {
   store: DataStore;
   userId: string;
@@ -1863,40 +1968,28 @@ async function runFullAudioPipeline(opts: {
       updatedAt: completedAt,
     };
 
-    const { variants: nextVariants, evictedAssetIds } = buildNextAudioVariants(current, newVariant);
-    if (evictedAssetIds.length > 0) {
-      await Promise.all(
-        evictedAssetIds.map(aid => store.deleteWhitePaperAssetBlob(userId, current.id, aid).catch(() => {})),
-      );
-    }
-
     const mins = Math.floor(encoded.durationSeconds / 60);
     const secs = String(encoded.durationSeconds % 60).padStart(2, "0");
     const readyLabel = immersive ? `Immersive Podcast ready · ${mins}:${secs}` : format === "podcast"
       ? `Two-host podcast ready · ${mins}:${secs}`
       : `Full audio ready · ${mins}:${secs}`;
 
-    const completed = await checkpoint("completed", readyLabel, 100, {
-      fullAudioAssetId: audioAssetId,
-      fullAudioFileName: encoded.fileName,
-      fullAudioMimeType: encoded.mimeType,
-      fullAudioDurationSeconds: encoded.durationSeconds,
-      fullAudioByteSize: encoded.data.length,
-      fullAudioFormat: format,
-      fullAudioPodcastStyle: podcastStyle,
-      fullAudioCohostVoiceName: cohostVoiceName,
-      fullAudioError: undefined,
-      audioVariants: nextVariants,
-      audioActiveVariantId: variantId,
+    const saved = await commitCompletedAudioVariant({
+      store,
+      userId,
+      reportId: current.id,
+      runId,
+      newVariant,
+      readyLabel,
+      voiceName,
+      format,
+      podcastStyle,
+      cohostVoiceName,
+      isSuperseded,
+      onBeforeCommit: () => reg.touch(),
     });
-    if (!completed) return;
-
-    if (current.actionItemId) {
-      const updated = await store.updateActionItem(userId, current.actionItemId, {
-        audioVariantCount: nextVariants.length,
-      }).catch(() => null);
-      if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
-    }
+    if (!saved) return;
+    current = saved;
 
     console.log(
       `[whitepaper-extras] Completed full ${format} for ${current.id}: ${segmentCount} segments, ${mins}:${secs}, ${(encoded.data.length / 1024 / 1024).toFixed(2)} MB (${encoded.mimeType})`,
@@ -2204,8 +2297,494 @@ if (import.meta.url && process.argv[1] && process.argv[1] === fileURLToPath(impo
     assert.equal(rollingAudio[5].id, "aud_8");
     assert.ok(evictedTotal.includes("audio-aud_1") && evictedTotal.includes("audio-meta-aud_2"));
 
+    // 9. REL-1: Transactional audio variant commit before post-commit blob eviction
+    {
+      const { subscribeToUserSyncEvents } = await import("./sync-events");
+      const makeVariant = (idx: number, overrides: Partial<AudioVariant> = {}): AudioVariant => ({
+        id: `aud_${idx}`,
+        title: `Edition ${idx}`,
+        format: "audiobook",
+        voiceName: "Aoede",
+        assetId: `audio-aud_${idx}`,
+        transcriptAssetId: `audio-meta-aud_${idx}`,
+        fileName: `edition-${idx}.m4a`,
+        mimeType: "audio/mp4",
+        durationSeconds: 60 * idx,
+        byteSize: 1024 * idx,
+        createdAt: `2026-12-31T00:0${idx}:00Z`,
+        updatedAt: `2026-12-31T00:0${idx}:00Z`,
+        ...overrides,
+      });
+
+      const seedSixVariantReport = async (
+        targetStore: InstanceType<typeof InMemoryStore>,
+        uid: string,
+        rid: string,
+        aid: string,
+        runIdValue: string,
+        variants: AudioVariant[] = [1, 2, 3, 4, 5, 6].map(n => makeVariant(n)),
+      ) => {
+        const report: WhitePaperReport = {
+          id: rid,
+          userId: uid,
+          actionItemId: aid,
+          query: "REL-1 test",
+          title: "REL-1 Audio Commit Test",
+          abstract: "Abstract",
+          markdown: "## Section\nBody.",
+          sources: [],
+          assets: [],
+          style: "editorial",
+          engine: "test",
+          status: "completed",
+          stageLabel: "Complete",
+          progressPercent: 100,
+          wordCount: 20,
+          estimatedReadMinutes: 1,
+          fullAudioStatus: "encoding",
+          fullAudioProgress: 95,
+          fullAudioRunId: runIdValue,
+          fullAudioAssetId: variants[variants.length - 1]?.assetId,
+          fullAudioFormat: "audiobook",
+          fullAudioVoiceName: "Aoede",
+          audioVariants: variants,
+          audioActiveVariantId: variants[variants.length - 1]?.id,
+          createdAt: "2026-12-31T00:00:00Z",
+          updatedAt: "2026-12-31T00:00:00Z",
+        };
+        await targetStore.upsertWhitePaperReport(report);
+        await targetStore.upsertActionItem({
+          id: aid,
+          userId: uid,
+          sessionId: "sess_rel1",
+          kind: "searchQuery",
+          title: "REL-1 Action",
+          notes: "",
+          status: "completed",
+          uncertain: false,
+          explicitCommand: true,
+          whitePaperId: rid,
+          fullAudioStatus: "encoding",
+          fullAudioProgress: 95,
+          audioVariantCount: variants.length,
+          createdAt: "2026-12-31T00:00:00Z",
+          updatedAt: "2026-12-31T00:00:00Z",
+        });
+        for (const v of variants) {
+          await targetStore.saveWhitePaperAssetBlob(uid, rid, {
+            assetId: v.assetId,
+            fileName: v.fileName || `${v.id}.m4a`,
+            mimeType: v.mimeType || "audio/mp4",
+            data: Buffer.from(`audio-bytes-${v.id}`),
+          });
+          if (v.transcriptAssetId) {
+            await targetStore.saveWhitePaperAssetBlob(uid, rid, {
+              assetId: v.transcriptAssetId,
+              fileName: `${v.id}-transcript.json`,
+              mimeType: "application/json",
+              data: Buffer.from(`{"variantId":"${v.id}"}`),
+            });
+          }
+        }
+        return report;
+      };
+
+      const spyStore = (
+        base: InstanceType<typeof InMemoryStore>,
+        overrides: Partial<DataStore>,
+      ): DataStore => Object.assign(Object.create(Object.getPrototypeOf(base)), base, overrides);
+
+      // 9a. Superseded job (fullAudioRunId replaced by run_2, AND isSuperseded() true both pre-entry and in-tx)
+      {
+        const s = new InMemoryStore();
+        const uid = "u_rel1_superseded";
+        const rid = "wp_rel1_superseded";
+        const aid = "act_rel1_superseded";
+        await seedSixVariantReport(s, uid, rid, aid, "run_2");
+        let deleteCalls = 0;
+        let updateReturns: Array<WhitePaperReport | null> = [];
+        const wrapped = spyStore(s, {
+          updateWhitePaperReport: async (u, r, mutator) => {
+            const res = await s.updateWhitePaperReport(u, r, mutator);
+            updateReturns.push(res);
+            return res;
+          },
+          deleteWhitePaperAssetBlob: async (u, r, assetId) => {
+            deleteCalls++;
+            return s.deleteWhitePaperAssetBlob(u, r, assetId);
+          },
+        });
+        const syncEvents: string[] = [];
+        const unsub = subscribeToUserSyncEvents(uid, ev => syncEvents.push(ev.type));
+        try {
+          // Case i: fullAudioRunId was replaced by run_2
+          const resMismatch = await commitCompletedAudioVariant({
+            store: wrapped,
+            userId: uid,
+            reportId: rid,
+            runId: "run_1",
+            newVariant: makeVariant(7),
+            readyLabel: "Full audio ready · 7:00",
+            voiceName: "Aoede",
+            format: "audiobook",
+            isSuperseded: () => false,
+          });
+          assert.equal(resMismatch, null, "superseded runId mismatch must return null");
+          assert.equal(updateReturns.length, 1);
+          assert.equal(updateReturns[0], null, "updateWhitePaperReport must return null when fullAudioRunId mismatches");
+          assert.equal(deleteCalls, 0, "superseded run_1 must never delete evicted blobs");
+          assert.equal(syncEvents.length, 0, "superseded commit must not emit sync events");
+
+          // Case ii: isSuperseded() returns true before commit even when runId matches
+          await s.updateWhitePaperReport(uid, rid, cur => ({ ...cur, fullAudioRunId: "run_1" }));
+          const resPreSuperseded = await commitCompletedAudioVariant({
+            store: wrapped,
+            userId: uid,
+            reportId: rid,
+            runId: "run_1",
+            newVariant: makeVariant(7),
+            readyLabel: "Full audio ready · 7:00",
+            voiceName: "Aoede",
+            format: "audiobook",
+            isSuperseded: () => true,
+          });
+          assert.equal(resPreSuperseded, null, "pre-entry isSuperseded() must return null");
+          assert.equal(deleteCalls, 0, "pre-entry isSuperseded() must not delete blobs");
+
+          // Case iii: isSuperseded() flips true inside the transaction mutator
+          let checkCount = 0;
+          const resInTxSuperseded = await commitCompletedAudioVariant({
+            store: wrapped,
+            userId: uid,
+            reportId: rid,
+            runId: "run_1",
+            newVariant: makeVariant(7),
+            readyLabel: "Full audio ready · 7:00",
+            voiceName: "Aoede",
+            format: "audiobook",
+            isSuperseded: () => ++checkCount >= 2,
+          });
+          assert.equal(resInTxSuperseded, null, "in-transaction isSuperseded() must abort commit");
+          assert.equal(updateReturns[updateReturns.length - 1], null);
+          assert.equal(deleteCalls, 0, "in-transaction isSuperseded() must not delete blobs");
+          assert.equal(syncEvents.length, 0);
+
+          const aud1Blob = await s.getWhitePaperAssetBlob(uid, rid, "audio-aud_1");
+          const aud1Meta = await s.getWhitePaperAssetBlob(uid, rid, "audio-meta-aud_1");
+          assert.ok(aud1Blob && aud1Blob.data.toString() === "audio-bytes-aud_1", "aud_1 audio blob must remain intact");
+          assert.ok(aud1Meta && aud1Meta.data.toString().includes("aud_1"), "aud_1 transcript blob must remain intact");
+          const stored = await s.getWhitePaperReport(uid, rid);
+          assert.deepEqual(stored?.audioVariants?.map(v => v.id), ["aud_1", "aud_2", "aud_3", "aud_4", "aud_5", "aud_6"]);
+        } finally {
+          unsub();
+        }
+      }
+
+      // 9b. updateWhitePaperReport throws transient error OR returns null
+      {
+        const s = new InMemoryStore();
+        const uid = "u_rel1_fail";
+        const rid = "wp_rel1_fail";
+        const aid = "act_rel1_fail";
+        await seedSixVariantReport(s, uid, rid, aid, "run_1");
+        let deleteCalls = 0;
+        const throwingStore = spyStore(s, {
+          updateWhitePaperReport: async () => {
+            throw new Error("Simulated Firestore ABORTED");
+          },
+          deleteWhitePaperAssetBlob: async (u, r, assetId) => {
+            deleteCalls++;
+            return s.deleteWhitePaperAssetBlob(u, r, assetId);
+          },
+        });
+        await assert.rejects(
+          commitCompletedAudioVariant({
+            store: throwingStore,
+            userId: uid,
+            reportId: rid,
+            runId: "run_1",
+            newVariant: makeVariant(7),
+            readyLabel: "Full audio ready · 7:00",
+            voiceName: "Aoede",
+            format: "audiobook",
+          }),
+          /Simulated Firestore ABORTED/,
+        );
+        assert.equal(deleteCalls, 0, "throwing commit must call deleteWhitePaperAssetBlob 0 times");
+
+        const nullStore = spyStore(s, {
+          updateWhitePaperReport: async () => null,
+          deleteWhitePaperAssetBlob: async (u, r, assetId) => {
+            deleteCalls++;
+            return s.deleteWhitePaperAssetBlob(u, r, assetId);
+          },
+        });
+        const nullRes = await commitCompletedAudioVariant({
+          store: nullStore,
+          userId: uid,
+          reportId: rid,
+          runId: "run_1",
+          newVariant: makeVariant(7),
+          readyLabel: "Full audio ready · 7:00",
+          voiceName: "Aoede",
+          format: "audiobook",
+        });
+        assert.equal(nullRes, null, "null-returning updateWhitePaperReport must return null");
+        assert.equal(deleteCalls, 0, "null-returning commit must call deleteWhitePaperAssetBlob 0 times");
+        assert.ok(await s.getWhitePaperAssetBlob(uid, rid, "audio-aud_1"), "aud_1 audio blob must remain intact on failure");
+        assert.ok(await s.getWhitePaperAssetBlob(uid, rid, "audio-meta-aud_1"), "aud_1 transcript blob must remain intact on failure");
+      }
+
+      // 9c. Concurrent user deletion of aud_3 before aud_7 commits
+      {
+        const s = new InMemoryStore();
+        const uid = "u_rel1_concurrent_del";
+        const rid = "wp_rel1_concurrent_del";
+        const aid = "act_rel1_concurrent_del";
+        // Outer stale snapshot captured when synthesis started with 6 variants
+        const staleCurrent = await seedSixVariantReport(s, uid, rid, aid, "run_1");
+        assert.equal(staleCurrent.audioVariants?.length, 6);
+
+        // Concurrent deletion removes aud_3 from stored report (leaving 5 variants)
+        await s.updateWhitePaperReport(uid, rid, latest => ({
+          ...latest,
+          audioVariants: (latest.audioVariants || []).filter(v => v.id !== "aud_3"),
+        }));
+        await s.deleteWhitePaperAssetBlob(uid, rid, "audio-aud_3");
+        await s.deleteWhitePaperAssetBlob(uid, rid, "audio-meta-aud_3");
+
+        let deleteCalls = 0;
+        const wrapped = spyStore(s, {
+          deleteWhitePaperAssetBlob: async (u, r, assetId) => {
+            deleteCalls++;
+            return s.deleteWhitePaperAssetBlob(u, r, assetId);
+          },
+        });
+        const committed = await commitCompletedAudioVariant({
+          store: wrapped,
+          userId: uid,
+          reportId: staleCurrent.id,
+          runId: "run_1",
+          newVariant: makeVariant(7),
+          readyLabel: "Full audio ready · 7:00",
+          voiceName: "Aoede",
+          format: "audiobook",
+        });
+        assert.ok(committed, "commit must succeed against latest 5-variant state");
+        assert.deepEqual(
+          committed.audioVariants?.map(v => v.id),
+          ["aud_1", "aud_2", "aud_4", "aud_5", "aud_6", "aud_7"],
+          "deleted aud_3 must NOT be resurrected and aud_1 must NOT be evicted",
+        );
+        assert.equal(committed.audioActiveVariantId, "aud_7");
+        assert.equal(deleteCalls, 0, "no eviction should occur when latest only had 5 variants");
+        assert.ok(await s.getWhitePaperAssetBlob(uid, rid, "audio-aud_1"), "aud_1 audio blob must remain intact");
+        assert.ok(await s.getWhitePaperAssetBlob(uid, rid, "audio-meta-aud_1"), "aud_1 transcript blob must remain intact");
+        const updatedAction = await s.getActionItem(uid, aid);
+        assert.equal(updatedAction?.audioVariantCount, 6, "actionItem.audioVariantCount must match saved.audioVariants.length");
+        assert.equal(updatedAction?.fullAudioStatus, "completed");
+      }
+
+      // 9d. Healthy normal commit ordering (commit strictly before deletes) + sync events
+      {
+        const s = new InMemoryStore();
+        const uid = "u_rel1_normal";
+        const rid = "wp_rel1_normal";
+        const aid = "act_rel1_normal";
+        await seedSixVariantReport(s, uid, rid, aid, "run_1");
+        const eventLog: string[] = [];
+        const wrapped = spyStore(s, {
+          updateWhitePaperReport: async (u, r, mutator) => {
+            const res = await s.updateWhitePaperReport(u, r, mutator);
+            eventLog.push("commit");
+            return res;
+          },
+          deleteWhitePaperAssetBlob: async (u, r, assetId) => {
+            eventLog.push(`delete:${assetId}`);
+            return s.deleteWhitePaperAssetBlob(u, r, assetId);
+          },
+        });
+        const syncEvents: string[] = [];
+        const unsub = subscribeToUserSyncEvents(uid, ev => syncEvents.push(ev.type));
+        try {
+          const committed = await commitCompletedAudioVariant({
+            store: wrapped,
+            userId: uid,
+            reportId: rid,
+            runId: "run_1",
+            newVariant: makeVariant(7),
+            readyLabel: "Full audio ready · 7:00",
+            voiceName: "Aoede",
+            format: "audiobook",
+          });
+          assert.ok(committed);
+          assert.equal(eventLog[0], "commit", "updateWhitePaperReport must complete strictly before first blob delete");
+          const deletedIds = eventLog.slice(1).sort();
+          assert.deepEqual(deletedIds, ["delete:audio-aud_1", "delete:audio-meta-aud_1"]);
+          assert.deepEqual(committed.audioVariants?.map(v => v.id), ["aud_2", "aud_3", "aud_4", "aud_5", "aud_6", "aud_7"]);
+          assert.equal(committed.audioVariants?.length, 6);
+          assert.equal(await s.getWhitePaperAssetBlob(uid, rid, "audio-aud_1"), null, "evicted aud_1 audio blob must be deleted");
+          assert.equal(await s.getWhitePaperAssetBlob(uid, rid, "audio-meta-aud_1"), null, "evicted aud_1 transcript blob must be deleted");
+          assert.ok(await s.getWhitePaperAssetBlob(uid, rid, "audio-aud_2"), "retained aud_2 audio blob must stay intact");
+          const updatedAction = await s.getActionItem(uid, aid);
+          assert.equal(updatedAction?.audioVariantCount, 6);
+          assert.ok(syncEvents.includes("report_update") && syncEvents.includes("action_upsert"), "sync events must remain intact");
+        } finally {
+          unsub();
+        }
+      }
+
+      // 9e. Simulated Firestore 2-attempt transaction retry idempotency (concurrent delete between attempt 1 and 2)
+      {
+        const s = new InMemoryStore();
+        const uid = "u_rel1_retry_del";
+        const rid = "wp_rel1_retry_del";
+        const aid = "act_rel1_retry_del";
+        await seedSixVariantReport(s, uid, rid, aid, "run_1");
+        const eventLog: string[] = [];
+        let mutatorAttempts = 0;
+        const retryStore = spyStore(s, {
+          updateWhitePaperReport: async (u, r, mutator) => {
+            const firstSnapshot = await s.getWhitePaperReport(u, r);
+            assert.ok(firstSnapshot);
+            // Attempt 1 sees older 6-variant list [aud_1..aud_6] (would evict aud_1), then conflicts
+            mutatorAttempts++;
+            mutator(firstSnapshot);
+            // Concurrent delete removes aud_3 before Attempt 2
+            await s.updateWhitePaperReport(u, r, cur => ({
+              ...cur,
+              audioVariants: (cur.audioVariants || []).filter(v => v.id !== "aud_3"),
+            }));
+            // Attempt 2 runs against the fresh 5-variant snapshot and commits
+            mutatorAttempts++;
+            const committed = await s.updateWhitePaperReport(u, r, mutator);
+            eventLog.push("commit");
+            return committed;
+          },
+          deleteWhitePaperAssetBlob: async (u, r, assetId) => {
+            eventLog.push(`delete:${assetId}`);
+            return s.deleteWhitePaperAssetBlob(u, r, assetId);
+          },
+        });
+        const committed = await commitCompletedAudioVariant({
+          store: retryStore,
+          userId: uid,
+          reportId: rid,
+          runId: "run_1",
+          newVariant: makeVariant(7),
+          readyLabel: "Full audio ready · 7:00",
+          voiceName: "Aoede",
+          format: "audiobook",
+        });
+        assert.ok(committed);
+        assert.equal(mutatorAttempts, 2);
+        assert.deepEqual(eventLog, ["commit"], "retry must reset evictedAssetIds so attempt-1 evictions are NOT deleted");
+        assert.deepEqual(committed.audioVariants?.map(v => v.id), ["aud_1", "aud_2", "aud_4", "aud_5", "aud_6", "aud_7"]);
+        assert.ok(await s.getWhitePaperAssetBlob(uid, rid, "audio-aud_1"), "aud_1 must remain intact after retry");
+      }
+
+      // 9f. Simulated 2-attempt retry where attempt 1 evicts aud_0 and attempt 2 evicts aud_1 (only final eviction deleted)
+      {
+        const s = new InMemoryStore();
+        const uid = "u_rel1_retry_swap";
+        const rid = "wp_rel1_retry_swap";
+        const aid = "act_rel1_retry_swap";
+        await seedSixVariantReport(
+          s,
+          uid,
+          rid,
+          aid,
+          "run_1",
+          [0, 1, 2, 3, 4, 5].map(n => makeVariant(n)),
+        );
+        await s.saveWhitePaperAssetBlob(uid, rid, {
+          assetId: "audio-aud_6",
+          fileName: "edition-6.m4a",
+          mimeType: "audio/mp4",
+          data: Buffer.from("audio-bytes-aud_6"),
+        });
+        const eventLog: string[] = [];
+        const retryStore = spyStore(s, {
+          updateWhitePaperReport: async (u, r, mutator) => {
+            const snap1 = await s.getWhitePaperReport(u, r);
+            assert.ok(snap1);
+            // Attempt 1 sees [aud_0..aud_5] -> would evict aud_0
+            mutator(snap1);
+            // Before Attempt 2, stored list advances to [aud_1..aud_6] -> should evict only aud_1
+            await s.updateWhitePaperReport(u, r, cur => ({
+              ...cur,
+              audioVariants: [1, 2, 3, 4, 5, 6].map(n => makeVariant(n)),
+            }));
+            const committed = await s.updateWhitePaperReport(u, r, mutator);
+            eventLog.push("commit");
+            return committed;
+          },
+          deleteWhitePaperAssetBlob: async (u, r, assetId) => {
+            eventLog.push(`delete:${assetId}`);
+            return s.deleteWhitePaperAssetBlob(u, r, assetId);
+          },
+        });
+        const committed = await commitCompletedAudioVariant({
+          store: retryStore,
+          userId: uid,
+          reportId: rid,
+          runId: "run_1",
+          newVariant: makeVariant(7),
+          readyLabel: "Full audio ready · 7:00",
+          voiceName: "Aoede",
+          format: "audiobook",
+        });
+        assert.ok(committed);
+        assert.equal(eventLog[0], "commit");
+        assert.deepEqual(
+          eventLog.slice(1).sort(),
+          ["delete:audio-aud_1", "delete:audio-meta-aud_1"],
+          "only assets evicted on the final successful mutator attempt may be deleted",
+        );
+        assert.ok(await s.getWhitePaperAssetBlob(uid, rid, "audio-aud_0"), "attempt-1 evicted aud_0 must NOT be deleted");
+      }
+
+      // 9g. Retained-asset exclusion guard + best-effort delete error swallowing
+      {
+        const s = new InMemoryStore();
+        const uid = "u_rel1_retained";
+        const rid = "wp_rel1_retained";
+        const aid = "act_rel1_retained";
+        const variants = [
+          makeVariant(1, { transcriptAssetId: "shared-meta" }),
+          makeVariant(2, { transcriptAssetId: "shared-meta" }),
+          makeVariant(3),
+          makeVariant(4),
+          makeVariant(5),
+          makeVariant(6),
+        ];
+        await seedSixVariantReport(s, uid, rid, aid, "run_1", variants);
+        const attemptedDeletes: string[] = [];
+        const flakyDeleteStore = spyStore(s, {
+          deleteWhitePaperAssetBlob: async (_u, _r, assetId) => {
+            attemptedDeletes.push(assetId);
+            throw new Error("Transient GCS 503");
+          },
+        });
+        const committed = await commitCompletedAudioVariant({
+          store: flakyDeleteStore,
+          userId: uid,
+          reportId: rid,
+          runId: "run_1",
+          newVariant: makeVariant(7),
+          readyLabel: "Full audio ready · 7:00",
+          voiceName: "Aoede",
+          format: "audiobook",
+        });
+        assert.ok(committed, "transient post-commit blob delete errors must never fail a committed recording");
+        assert.deepEqual(attemptedDeletes, ["audio-aud_1"], "asset still referenced by a retained variant must never be deleted");
+        assert.ok(await s.getWhitePaperAssetBlob(uid, rid, "shared-meta"), "shared retained asset must remain intact");
+        assert.equal((await s.getActionItem(uid, aid))?.audioVariantCount, 6);
+      }
+    }
+
     console.log(
-      `whitepaper-extras self-check ✓ (${stitched.mimeType}, ${stitched.data.length} bytes, audio v2 timeline + 6-variant cap + podcast + strict TTS scrubbing + zero-copy audio cache probe verified)`,
+      `whitepaper-extras self-check ✓ (${stitched.mimeType}, ${stitched.data.length} bytes, audio v2 timeline + 6-variant cap + transactional commit/eviction + podcast + strict TTS scrubbing + zero-copy audio cache probe verified)`,
     );
   })().catch(err => {
     console.error(err);
