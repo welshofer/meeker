@@ -6,6 +6,7 @@
 // Self-check: npx tsx src/services/slides-native.ts
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 import type {
   DeckStoryboard,
   SlideBullet,
@@ -948,6 +949,153 @@ const EMU_PER_INCH = 914400;
 const PPTX_W = 10 * EMU_PER_INCH; // 9144000 (16:9 widescreen 10 x 5.625 in)
 const PPTX_H = 5143500;           // 5.625 in
 
+interface PptxBoxEmu {
+  x: number;
+  y: number;
+  cx: number;
+  cy: number;
+}
+
+interface RasterDimensions {
+  width: number;
+  height: number;
+}
+
+const PPTX_VISUAL_SLOT: PptxBoxEmu = {
+  x: 5029200,
+  y: 1371600,
+  cx: 3657600,
+  cy: 3017520,
+};
+
+function isValidPositiveDimension(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+function parsePngDimensions(buf: Buffer): RasterDimensions | null {
+  if (
+    buf.length < 24
+    || buf[0] !== 0x89
+    || buf[1] !== 0x50
+    || buf[2] !== 0x4e
+    || buf[3] !== 0x47
+    || buf[4] !== 0x0d
+    || buf[5] !== 0x0a
+    || buf[6] !== 0x1a
+    || buf[7] !== 0x0a
+    || buf.readUInt32BE(8) !== 13
+    || buf[12] !== 0x49 // 'I'
+    || buf[13] !== 0x48 // 'H'
+    || buf[14] !== 0x44 // 'D'
+    || buf[15] !== 0x52 // 'R'
+  ) {
+    return null;
+  }
+  const width = buf.readUInt32BE(16);
+  const height = buf.readUInt32BE(20);
+  if (width > 0 && height > 0 && width <= 0x7fffffff && height <= 0x7fffffff) {
+    return { width, height };
+  }
+  return null;
+}
+
+function parseJpegDimensions(buf: Buffer): RasterDimensions | null {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) {
+    return null;
+  }
+  let offset = 2;
+  while (offset + 1 < buf.length) {
+    if (buf[offset] !== 0xff) {
+      break;
+    }
+    while (offset < buf.length && buf[offset] === 0xff) {
+      offset++;
+    }
+    if (offset >= buf.length) break;
+    const marker = buf[offset++];
+    // Standalone markers without length payload (TEM, RST0..RST7, SOI)
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+      continue;
+    }
+    // Stuffed zero, EOI, or SOS (SOF must precede entropy-coded scan data)
+    if (marker === 0x00 || marker === 0xd9 || marker === 0xda) {
+      break;
+    }
+    if (offset + 2 > buf.length) break;
+    const segLen = buf.readUInt16BE(offset);
+    if (segLen < 2) break;
+    // Start of Frame markers (excludes 0xC4 DHT, 0xC8 JPG, 0xCC DAC)
+    const isSof =
+      (marker >= 0xc0 && marker <= 0xc3)
+      || (marker >= 0xc5 && marker <= 0xc7)
+      || (marker >= 0xc9 && marker <= 0xcb)
+      || (marker >= 0xcd && marker <= 0xcf);
+    if (isSof) {
+      if (segLen >= 7 && offset + 7 <= buf.length) {
+        const height = buf.readUInt16BE(offset + 3);
+        const width = buf.readUInt16BE(offset + 5);
+        if (width > 0 && height > 0) {
+          return { width, height };
+        }
+      }
+      break;
+    }
+    if (offset + segLen > buf.length) break;
+    offset += segLen;
+  }
+  return null;
+}
+
+function resolveEmbeddedRasterDimensions(
+  rawImg: EmbeddedSlideImage,
+  imgBuf: Buffer,
+): RasterDimensions | null {
+  if (isValidPositiveDimension(rawImg.width) && isValidPositiveDimension(rawImg.height)) {
+    return { width: rawImg.width, height: rawImg.height };
+  }
+  return parsePngDimensions(imgBuf) ?? parseJpegDimensions(imgBuf);
+}
+
+function fitPptxPictureBox(
+  slot: PptxBoxEmu,
+  dims: RasterDimensions | null,
+): PptxBoxEmu {
+  if (!dims || !isValidPositiveDimension(dims.width) || !isValidPositiveDimension(dims.height)) {
+    return { ...slot };
+  }
+  const imgRatio = dims.width / dims.height;
+  if (!Number.isFinite(imgRatio) || imgRatio <= 0) {
+    return { ...slot };
+  }
+  const slotRatio = slot.cx / slot.cy;
+  let cx: number;
+  let cy: number;
+  if (imgRatio > slotRatio) {
+    cx = slot.cx;
+    cy = Math.max(1, Math.min(slot.cy, Math.round(slot.cx / imgRatio)));
+  } else {
+    cy = slot.cy;
+    cx = Math.max(1, Math.min(slot.cx, Math.round(slot.cy * imgRatio)));
+  }
+  const x = slot.x + Math.round((slot.cx - cx) / 2);
+  const y = slot.y + Math.round((slot.cy - cy) / 2);
+  if (
+    !Number.isSafeInteger(x)
+    || !Number.isSafeInteger(y)
+    || !Number.isSafeInteger(cx)
+    || !Number.isSafeInteger(cy)
+    || cx < 1
+    || cy < 1
+    || x < slot.x
+    || y < slot.y
+    || x + cx > slot.x + slot.cx
+    || y + cy > slot.y + slot.cy
+  ) {
+    return { ...slot };
+  }
+  return { x, y, cx, cy };
+}
+
 function slideBodyLinesForPptx(slide: SlideSpec): string[] {
   const out: string[] = [];
   if (slide.subtitle) out.push(slide.subtitle);
@@ -1081,10 +1229,14 @@ export function buildEditablePptxBuffer(opts: {
         const mediaName = `image${mediaCounter}.${ext}`;
         entries.push({ name: `ppt/media/${mediaName}`, data: imgBuf });
         imageRelXml = `<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/${mediaName}"/>`;
+        const picBox = fitPptxPictureBox(
+          PPTX_VISUAL_SLOT,
+          resolveEmbeddedRasterDimensions(rawImg, imgBuf),
+        );
         picXml = `<p:pic>
           <p:nvPicPr><p:cNvPr id="10" name="Visual ${slideNum}"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>
           <p:blipFill><a:blip r:embed="rId3"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>
-          <p:spPr><a:xfrm><a:off x="5029200" y="1371600"/><a:ext cx="3657600" cy="3017520"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
+          <p:spPr><a:xfrm><a:off x="${picBox.x}" y="${picBox.y}"/><a:ext cx="${picBox.cx}" cy="${picBox.cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
         </p:pic>`;
       }
     }
@@ -1390,5 +1542,206 @@ if (import.meta.url && process.argv[1] && fileURLToPath(import.meta.url) === pro
   assert.ok(pptx.includes(Buffer.from("ppt/notesSlides/notesSlide1.xml")));
   assert.ok(pptx.includes(Buffer.from("ppt/media/image1.png")));
 
-  console.log(`slides-native self-check ✓ (HTML5 16:9 player, 2-up handout, SVG cover & ${pptx.length}-byte editable .pptx verified)`);
+  // Parse ZIP entries out of generated .pptx buffers and verify aspect-ratio preservation
+  const readZipEntries = (zipBuf: Buffer): Map<string, Buffer> => {
+    const out = new Map<string, Buffer>();
+    let eocdOffset = -1;
+    for (let i = zipBuf.length - 22; i >= Math.max(0, zipBuf.length - 65557); i--) {
+      if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+        eocdOffset = i;
+        break;
+      }
+    }
+    assert.ok(eocdOffset >= 0, "ZIP EOCD signature not found");
+    const totalEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+    const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+    let cursor = cdOffset;
+    for (let i = 0; i < totalEntries; i++) {
+      assert.equal(zipBuf.readUInt32LE(cursor), 0x02014b50, "ZIP central directory header signature");
+      const method = zipBuf.readUInt16LE(cursor + 10);
+      const compSize = zipBuf.readUInt32LE(cursor + 20);
+      const uncompSize = zipBuf.readUInt32LE(cursor + 24);
+      const nameLen = zipBuf.readUInt16LE(cursor + 28);
+      const extraLen = zipBuf.readUInt16LE(cursor + 30);
+      const commentLen = zipBuf.readUInt16LE(cursor + 32);
+      const localOffset = zipBuf.readUInt32LE(cursor + 42);
+      const name = zipBuf.toString("utf8", cursor + 46, cursor + 46 + nameLen);
+      cursor += 46 + nameLen + extraLen + commentLen;
+
+      assert.equal(zipBuf.readUInt32LE(localOffset), 0x04034b50, "ZIP local file header signature");
+      const localNameLen = zipBuf.readUInt16LE(localOffset + 26);
+      const localExtraLen = zipBuf.readUInt16LE(localOffset + 28);
+      const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+      const raw = zipBuf.subarray(dataStart, dataStart + compSize);
+      const data = method === 8 ? zlib.inflateRawSync(raw) : Buffer.from(raw);
+      assert.equal(data.length, uncompSize, `ZIP entry ${name} inflated length mismatch`);
+      out.set(name, data);
+    }
+    return out;
+  };
+
+  const parseSlidePicTransform = (slideXml: string): { x: number; y: number; cx: number; cy: number } => {
+    const picMatch = slideXml.match(/<p:pic>[\s\S]*?<\/p:pic>/);
+    assert.ok(picMatch, "slide XML must contain a <p:pic> element");
+    const picBlock = picMatch[0];
+    assert.ok(picBlock.includes('r:embed="rId3"'), "pic must reference rId3");
+    assert.ok(picBlock.includes('noChangeAspect="1"'), "pic must preserve noChangeAspect=1");
+    const xfrmMatch = picBlock.match(
+      /<a:xfrm><a:off x="([^"]+)" y="([^"]+)"\/><a:ext cx="([^"]+)" cy="([^"]+)"\/><\/a:xfrm>/,
+    );
+    assert.ok(xfrmMatch, "pic must contain <a:xfrm> with <a:off> and <a:ext>");
+    const [, rawX, rawY, rawCx, rawCy] = xfrmMatch;
+    for (const [label, rawVal] of [["x", rawX], ["y", rawY], ["cx", rawCx], ["cy", rawCy]] as const) {
+      assert.match(rawVal, /^\d+$/, `${label} must be a non-negative integer EMU string, got "${rawVal}"`);
+    }
+    const box = {
+      x: Number(rawX),
+      y: Number(rawY),
+      cx: Number(rawCx),
+      cy: Number(rawCy),
+    };
+    assert.ok(box.cx > 0 && box.cy > 0, "picture extents must be strictly positive EMUs");
+    assert.ok(box.x >= 5029200 && box.x + box.cx <= 5029200 + 3657600, "picture x/cx must fit inside visual slot");
+    assert.ok(box.y >= 1371600 && box.y + box.cy <= 1371600 + 3017520, "picture y/cy must fit inside visual slot");
+    assert.ok(box.x + box.cx <= PPTX_W && box.y + box.cy <= PPTX_H, "picture must stay inside PPTX canvas");
+    return box;
+  };
+
+  const makePngStub = (width: number, height: number): Buffer => {
+    const buf = Buffer.alloc(48, 0);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+    buf.writeUInt32BE(13, 8);
+    buf.write("IHDR", 12, "ascii");
+    buf.writeUInt32BE(width, 16);
+    buf.writeUInt32BE(height, 20);
+    buf[24] = 8;
+    buf[25] = 6;
+    return buf;
+  };
+
+  const makeJpegStub = (width: number, height: number, sofMarker = 0xc0): Buffer => {
+    const app0 = Buffer.alloc(18, 0);
+    app0[0] = 0xff;
+    app0[1] = 0xe0;
+    app0.writeUInt16BE(16, 2);
+    app0.write("JFIF\0", 4, "ascii");
+    app0[9] = 1;
+    app0[10] = 1;
+
+    const dht = Buffer.alloc(10, 0);
+    dht[0] = 0xff;
+    dht[1] = 0xc4; // DHT marker (must be skipped, not misread as SOF)
+    dht.writeUInt16BE(8, 2);
+
+    const sof = Buffer.alloc(20, 0);
+    sof[0] = 0xff;
+    sof[1] = 0xff; // JPEG fill byte before marker
+    sof[2] = sofMarker;
+    sof.writeUInt16BE(17, 3);
+    sof[5] = 8;
+    sof.writeUInt16BE(height, 6);
+    sof.writeUInt16BE(width, 8);
+    sof[10] = 3;
+
+    return Buffer.concat([
+      Buffer.from([0xff, 0xd8]),
+      app0,
+      dht,
+      sof,
+      Buffer.from([0xff, 0xd9]),
+    ]);
+  };
+
+  // Existing sampleStoryboard slide 1 embeds 1x1 tinyPng (omitted dimensions -> PNG IHDR 1:1 square)
+  const sampleEntries = readZipEntries(pptx);
+  const sampleSlide1Xml = sampleEntries.get("ppt/slides/slide1.xml")?.toString("utf8") || "";
+  assert.deepEqual(parseSlidePicTransform(sampleSlide1Xml), {
+    x: 5349240,
+    y: 1371600,
+    cx: 3017520,
+    cy: 3017520,
+  });
+
+  // Aspect-ratio preservation matrix: explicit 16:9, explicit 3:4, omitted PNG IHDR, omitted JPEG SOF0,
+  // invalid+unparseable fallback, NaN/Infinity+JPEG SOF2 fallback, and extreme aspect positive-EMU clamp.
+  const png16x9 = makePngStub(1600, 900);
+  const png3x4 = makePngStub(1200, 1600);
+  const jpeg3x4Sof0 = makeJpegStub(1200, 1600, 0xc0);
+  const jpeg16x9Sof2 = makeJpegStub(1600, 900, 0xc2);
+  const unparseableBytes = Buffer.alloc(64, 0x42);
+
+  const aspectStoryboard: DeckStoryboard = {
+    deckTitle: "PPTX Aspect Ratio Verification",
+    deckSubtitle: "Exact EMU contain-fit checks",
+    deckMode: "strategy",
+    visualArtBible: "Clean test palette",
+    narrativeArcName: "Verification",
+    slides: [
+      { id: "a1", layout: "split_visual_right", title: "16:9 Explicit PNG", speakerNotes: "16:9 chart" },
+      { id: "a2", layout: "cover", title: "3:4 Explicit PNG", speakerNotes: "3:4 artwork" },
+      { id: "a3", layout: "split_visual_right", title: "16:9 PNG IHDR Omitted Dims", speakerNotes: "PNG header fallback" },
+      { id: "a4", layout: "section_divider", title: "3:4 JPEG SOF0 Omitted Dims", speakerNotes: "JPEG SOF0 fallback" },
+      { id: "a5", layout: "split_visual_right", title: "Invalid Dims & Unparseable Bytes", speakerNotes: "Slot fallback" },
+      { id: "a6", layout: "split_visual_right", title: "Non-Finite Dims with JPEG SOF2", speakerNotes: "JPEG SOF2 fallback" },
+      { id: "a7", layout: "split_visual_right", title: "Extreme Aspect Clamp", speakerNotes: "Positive EMU clamp" },
+    ],
+  };
+
+  const aspectImages = new Map<string, EmbeddedSlideImage>([
+    ["a1", { mimeType: "image/png", base64: png16x9.toString("base64"), data: png16x9, width: 1600, height: 900 }],
+    ["a2", { mimeType: "image/png", base64: png3x4.toString("base64"), data: png3x4, width: 1200, height: 1600 }],
+    ["a3", { mimeType: "image/png", base64: png16x9.toString("base64"), data: png16x9 }],
+    ["a4", { mimeType: "image/jpeg", base64: jpeg3x4Sof0.toString("base64"), data: jpeg3x4Sof0 }],
+    ["a5", { mimeType: "image/png", base64: unparseableBytes.toString("base64"), data: unparseableBytes, width: 0, height: -5 }],
+    ["a6", { mimeType: "image/jpg", base64: jpeg16x9Sof2.toString("base64"), width: Number.NaN, height: Number.POSITIVE_INFINITY }],
+    ["a7", { mimeType: "image/png", base64: tinyPng.toString("base64"), data: tinyPng, width: 10_000_000, height: 1 }],
+  ]);
+
+  const aspectPptx = buildEditablePptxBuffer({
+    storyboard: aspectStoryboard,
+    theme: sampleTheme,
+    imagesBySlideId: aspectImages,
+  });
+  const aspectEntries = readZipEntries(aspectPptx);
+  const getSlideBox = (slideNum: number) => {
+    const xml = aspectEntries.get(`ppt/slides/slide${slideNum}.xml`)?.toString("utf8");
+    assert.ok(xml, `missing ppt/slides/slide${slideNum}.xml`);
+    return parseSlidePicTransform(xml);
+  };
+
+  // Slide 1: 16:9 explicit PNG -> exact centered vertical contain fit
+  const s1Box = getSlideBox(1);
+  assert.deepEqual(s1Box, { x: 5029200, y: 1851660, cx: 3657600, cy: 2057400 });
+  assert.ok(Math.abs(s1Box.cx / s1Box.cy - 16 / 9) < 0.01, "16:9 explicit PNG ratio within 0.01");
+
+  // Slide 2: 3:4 explicit PNG -> exact centered horizontal contain fit
+  const s2Box = getSlideBox(2);
+  assert.deepEqual(s2Box, { x: 5726430, y: 1371600, cx: 2263140, cy: 3017520 });
+  assert.ok(Math.abs(s2Box.cx / s2Box.cy - 0.75) < 0.01, "3:4 explicit PNG ratio within 0.01");
+
+  // Slide 3: omitted-dimension PNG IHDR 1600x900
+  const s3Box = getSlideBox(3);
+  assert.deepEqual(s3Box, { x: 5029200, y: 1851660, cx: 3657600, cy: 2057400 });
+  assert.ok(Math.abs(s3Box.cx / s3Box.cy - 16 / 9) < 0.01, "16:9 PNG IHDR ratio within 0.01");
+
+  // Slide 4: omitted-dimension JPEG SOF0 1200x1600
+  const s4Box = getSlideBox(4);
+  assert.deepEqual(s4Box, { x: 5726430, y: 1371600, cx: 2263140, cy: 3017520 });
+  assert.ok(Math.abs(s4Box.cx / s4Box.cy - 0.75) < 0.01, "3:4 JPEG SOF0 ratio within 0.01");
+
+  // Slide 5: invalid explicit dimensions (width=0, height=-5) + unparseable bytes -> slot fallback unchanged
+  const s5Box = getSlideBox(5);
+  assert.deepEqual(s5Box, { x: 5029200, y: 1371600, cx: 3657600, cy: 3017520 });
+
+  // Slide 6: NaN/Infinity explicit dims fall back to JPEG SOF2 header 1600x900
+  const s6Box = getSlideBox(6);
+  assert.deepEqual(s6Box, { x: 5029200, y: 1851660, cx: 3657600, cy: 2057400 });
+
+  // Slide 7: extreme aspect ratio clamps cy >= 1 (strictly positive integer EMU)
+  const s7Box = getSlideBox(7);
+  assert.equal(s7Box.cx, 3657600);
+  assert.equal(s7Box.cy, 1);
+  assert.equal(s7Box.x, 5029200);
+
+  console.log(`slides-native self-check ✓ (HTML5 16:9 player, 2-up handout, SVG cover & ${pptx.length}-byte editable .pptx + aspect-ratio EMU checks verified)`);
 }
