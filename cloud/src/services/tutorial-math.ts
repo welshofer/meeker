@@ -787,6 +787,13 @@ function sanitizePlotMathSpan(raw: string): string {
   return s;
 }
 
+// Matches an unbraced exponent: either a trailing ionic charge (e.g. 2-, 3+, +, - before a
+// boundary or chemistry phase tag) or an optional leading sign plus alphanumeric exponent
+// (e.g. -x, +2, -14, x, 2) without absorbing binary +/- terms that continue an expression.
+const UNBRACED_PLOT_EXPONENT_PATTERN =
+  "(?:\\d*[+-](?=$|[\\s,.;:!?)\\]}>\"']|\\((?:aq|s|l|g)\\))|[+-]?[a-zA-Z0-9]+)";
+const UNBRACED_PLOT_EXPONENT_RE = new RegExp(`\\^(?!\\{)(${UNBRACED_PLOT_EXPONENT_PATTERN})`, "g");
+
 /**
  * Safely renders plot titles, legends, captions, and point labels for pgfplots/XeLaTeX.
  * Preserves explicit `$...$` / `\(...\)` math spans, upgrades bare LaTeX commands (`\times`,
@@ -810,7 +817,7 @@ export function escapeTexPlotText(raw: string, opts?: { preferFullMath?: boolean
       .replace(/(?<!\\)\blog_([a-zA-Z0-9]+)/g, "\\log_{$1}")
       .replace(/(?<!\\)\bln(?=\s*\()/g, "\\ln")
       .replace(/(?<!\\)\b(sin|cos|tan|csc|sec|cot)\b/g, "\\$1")
-      .replace(/\^([a-zA-Z0-9+-]+)(?![{])/g, "^{$1}");
+      .replace(UNBRACED_PLOT_EXPONENT_RE, "^{$1}");
     return `$${sanitizePlotMathSpan(mathBody)}$`;
   }
 
@@ -843,7 +850,7 @@ function renderUnwrappedPlotSegmentToTex(segment: string): string {
       // Full equation containing a bare LaTeX command (e.g. "y = \left(\dfrac{1}{4}\right)^x", "y = \dfrac{1}{x - 1} - 3", "y = \log_{1/4}(x)", "x = \pi/2")
       "(?:\\b[a-zA-Z](?:\\([a-zA-Z]\\))?\\s*=\\s*[^,;.\n]*\\\\(?:left|d?frac|t?frac|log|ln|sqrt|sin|cos|tan|pi)[^,;.\n]*?(?=\\s+(?:with|and|from|for|showing|where|shifted|on)\\b|[.,;]|$))",
       // Bare LaTeX fraction, log, sqrt, or \left...\right
-      "(?:\\\\left\\([^\\n]*?\\\\right\\)(?:\\^\\{[^}]+\\}|\\^[a-zA-Z0-9+-]+)?)",
+      `(?:\\\\left\\([^\\n]*?\\\\right\\)(?:\\^\\{[^}]+\\}|\\^${UNBRACED_PLOT_EXPONENT_PATTERN})?)`,
       "(?:\\\\(?:d?frac|t?frac)\\{[^{}]+\\}\\{[^{}]+\\})",
       "(?:\\\\(?:log|ln)(?:_\\{[^}]+\\}|_[a-zA-Z0-9]+)?\\([^)]*\\))",
       "(?:\\\\sqrt\\{[^{}]+\\})",
@@ -858,7 +865,7 @@ function renderUnwrappedPlotSegmentToTex(segment: string): string {
       "(?:\\blog_\\{[^}]+\\}\\([^)]*\\))",
       "(?:\\blog_[a-zA-Z0-9]+\\([^)]*\\))",
       "(?:(?:\\([^()\\s]+\\)|[a-zA-Z0-9]+)\\^\\{[^}]+\\})",
-      "(?:(?:\\([^()\\s]+\\)|[a-zA-Z0-9]+)\\^[a-zA-Z0-9+-]+)",
+      `(?:(?:\\([^()\\s]+\\)|[a-zA-Z0-9]+)\\^${UNBRACED_PLOT_EXPONENT_PATTERN})`,
     ].join("|"),
     "g",
   );
@@ -897,7 +904,7 @@ function renderUnwrappedPlotSegmentToTex(segment: string): string {
     const mathFrag = tok
       .replace(/(?<!\\)\blog_\{([^}]+)\}/g, "\\log_{$1}")
       .replace(/(?<!\\)\blog_([a-zA-Z0-9]+)/g, "\\log_{$1}")
-      .replace(/\^([a-zA-Z0-9+-]+)(?![{])/g, "^{$1}");
+      .replace(UNBRACED_PLOT_EXPONENT_RE, "^{$1}");
     out += `$${sanitizePlotMathSpan(mathFrag)}$`;
     last = tokenRe.lastIndex;
   }
@@ -5937,6 +5944,42 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
 
   const bareLogPlotTex = escapeTexPlotText("Part (c): y = \\log_{1/4}(x) on [-1, 6] \\times [-3, 3]");
   assert.ok(bareLogPlotTex.includes("$y = \\log_{1/4}(x)$") && bareLogPlotTex.includes("$\\times$") && !bareLogPlotTex.includes("\\textbackslash"), "Bare \\log and \\times in plot text must convert cleanly to math mode");
+
+  // Regression tests for unbraced exponent escaping in pgfplots text (compact equations vs ionic charges):
+  assert.equal(escapeTexPlotText("y = x^2-4", { preferFullMath: true }), "$y = x^{2}-4$");
+  assert.equal(escapeTexPlotText("y = 2^x+1", { preferFullMath: true }), "$y = 2^{x}+1$");
+  assert.equal(escapeTexPlotText("y = e^-x+2", { preferFullMath: true }), "$y = e^{-x}+2$");
+  assert.equal(escapeTexPlotText("f(x) = -x^3+3x", { preferFullMath: true }), "$f(x) = -x^{3}+3x$");
+  assert.equal(escapeTexPlotText("y = 3x^2-6x+1", { preferFullMath: true }), "$y = 3x^{2}-6x+1$");
+  assert.equal(escapeTexPlotText("y = \\dfrac{1}{2}x^2-4"), "$y = \\tfrac{1}{2}x^{2}-4$");
+  assert.equal(escapeTexPlotText("Graph of y = 2^x+1"), "Graph of y = $2^{x}$+1");
+  assert.equal(escapeTexPlotText("\\left(\\dfrac{1}{4}\\right)^x+1"), "$\\left(\\tfrac{1}{4}\\right)^{x}$+1");
+  const compactLegendTex = renderPlotToPgfplotsTex({
+    kind: "coordinate",
+    title: "Graph of y = 2^x+1",
+    xMin: -4,
+    xMax: 4,
+    yMin: -6,
+    yMax: 10,
+    curves: [{ expr: "x^2 - 4", label: "y = x^2-4" }],
+  });
+  assert.ok(compactLegendTex.includes("\\addlegendentry{$y = x^{2}-4$}"), "Compact equation legend must keep binary minus outside superscript braces");
+  assert.ok(!compactLegendTex.includes("x^{2-4}") && !compactLegendTex.includes("2^{x+1}"), "Compact plot title/legend must never absorb binary +/- terms into superscripts");
+
+  // Preserve braced exponents, signed exponents, spaced operators, parenthesized terms, and unbraced ionic charges:
+  assert.equal(escapeTexPlotText("y = 2^{x+1}", { preferFullMath: true }), "$y = 2^{x+1}$");
+  assert.equal(escapeTexPlotText("y = x^{2}-4", { preferFullMath: true }), "$y = x^{2}-4$");
+  assert.equal(escapeTexPlotText("y = 10^-14", { preferFullMath: true }), "$y = 10^{-14}$");
+  assert.equal(escapeTexPlotText("y = 2^x - 3", { preferFullMath: true }), "$y = 2^{x} - 3$");
+  assert.equal(escapeTexPlotText("y = x^2+(x-1)", { preferFullMath: true }), "$y = x^{2}+(x-1)$");
+  assert.equal(escapeTexPlotText("SO4^2-"), "$SO4^{2-}$");
+  assert.equal(escapeTexPlotText("SO4^2-(aq)"), "$SO4^{2-}$(aq)");
+  assert.equal(escapeTexPlotText("SO4^2-(s), H^+(g), Na^+(l)"), "$SO4^{2-}$(s), $H^{+}$(g), $Na^{+}$(l)");
+  assert.equal(escapeTexPlotText("Ca^2+ + CO3^2-"), "$Ca^{2+}$ + $CO3^{2-}$");
+  assert.equal(escapeTexPlotText("NH4^+"), "$NH4^{+}$");
+  assert.equal(escapeTexPlotText("OH^-"), "$OH^{-}$");
+  assert.equal(escapeTexPlotText("Fe^3+ + e^-"), "$Fe^{3+}$ + $e^{-}$");
+  assert.equal(escapeTexPlotText("[Fe^3+] and (SO4^2-)"), "[$Fe^{3+}$] and ($SO4^{2-}$)");
 
   // Multi-subject MathML & Trig/Calculus/Physics/CS stress assertions:
   const calcMl = renderLatexToMathML("\\int_{0}^{\\pi} \\sin(x)\\,dx = 2, \\quad \\lim_{x \\to 0} \\frac{\\sin x}{x} = 1, \\quad \\oint_C \\vec{F} \\cdot d\\vec{r}", true);
