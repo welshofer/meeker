@@ -2800,8 +2800,39 @@ export class FirestoreStore implements DataStore {
           }
         }
       }
-      await targetAssetRef.set(assetData);
       const chunksSnap = await aDoc.ref.collection("chunks").get();
+      const expectedChunkCount = Number(assetData.chunkCount);
+      if (assetData.storageBackend === "firestore_chunked" && expectedChunkCount > 0) {
+        const presentChunkIndices = new Set<number>();
+        for (const cDoc of chunksSnap.docs) {
+          const cData = cDoc.data();
+          const idx =
+            typeof cData?.index === "number" && Number.isInteger(cData.index)
+              ? cData.index
+              : /^\d+$/.test(cDoc.id)
+                ? Number.parseInt(cDoc.id, 10)
+                : -1;
+          if (idx >= 0 && cData?.data !== undefined && cData?.data !== null) {
+            presentChunkIndices.add(idx);
+          }
+        }
+        let hasAllExpectedChunks =
+          Number.isInteger(expectedChunkCount) && chunksSnap.docs.length >= expectedChunkCount;
+        if (hasAllExpectedChunks) {
+          for (let i = 0; i < expectedChunkCount; i++) {
+            if (!presentChunkIndices.has(i)) {
+              hasAllExpectedChunks = false;
+              break;
+            }
+          }
+        }
+        if (!hasAllExpectedChunks) {
+          console.warn(
+            `[firebase] Incomplete chunked asset during merge (${reportId}/${aDoc.id}: expected ${expectedChunkCount} chunks, found ${chunksSnap.docs.length}); skipping asset to avoid truncated copy.`,
+          );
+          return false;
+        }
+      }
       const chunkRanges = planChunkBatchRanges(chunksSnap.docs.length, 4);
       for (const { start, end } of chunkRanges) {
         await Promise.all(
@@ -2810,6 +2841,9 @@ export class FirestoreStore implements DataStore {
           ),
         );
       }
+      // Write target asset metadata LAST (matching saveWhitePaperAssetBlob) so transient chunk read/write
+      // failures never publish a partial asset or block subsequent merge retries via existingAsset.exists.
+      await targetAssetRef.set(assetData);
       return true;
     };
 
@@ -4039,6 +4073,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       const docs = new Map<string, Record<string, any>>();
       const setCalls: Array<{ path: string; merge?: boolean; data: Record<string, any> }> = [];
       const orderByCalls: Array<{ path: string; field: string; dir: string; filters: string[]; limit?: number }> = [];
+      let onBeforeSet: ((path: string, data: Record<string, any>) => void) | null = null;
       const clone = <T>(v: T): T => {
         if (Buffer.isBuffer(v)) return Buffer.from(v) as unknown as T;
         if (Array.isArray(v)) return v.map(clone) as unknown as T;
@@ -4064,6 +4099,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
           };
         },
         set: async (data: Record<string, any>, opts?: { merge?: boolean }) => {
+          if (onBeforeSet) onBeforeSet(docPath, data);
           // Simulate Firestore ignoreUndefinedProperties: true
           const cleaned: Record<string, any> = {};
           for (const [k, v] of Object.entries(data)) {
@@ -4099,15 +4135,27 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         filters: Array<{ field: string; val: any }> = [],
         order?: { field: any; dir: string },
         lim?: number,
-        afterDocId?: string,
+        afterCursor?: { kind: "docId"; id: string } | { kind: "number"; value: number },
       ): any => ({
         where: (field: string, _op: string, val: any) =>
-          makeQuery(colPath, [...filters, { field, val }], order, lim, afterDocId),
+          makeQuery(colPath, [...filters, { field, val }], order, lim, afterCursor),
         orderBy: (field: any, dir = "asc") =>
-          makeQuery(colPath, filters, { field, dir }, lim, afterDocId),
-        startAfter: (docSnap: any) =>
-          makeQuery(colPath, filters, order, lim, typeof docSnap === "string" ? docSnap : docSnap?.id),
-        limit: (n: number) => makeQuery(colPath, filters, order, n, afterDocId),
+          makeQuery(colPath, filters, { field, dir }, lim, afterCursor),
+        startAfter: (cursor: any) =>
+          makeQuery(
+            colPath,
+            filters,
+            order,
+            lim,
+            typeof cursor === "number"
+              ? { kind: "number", value: cursor }
+              : typeof cursor === "string"
+                ? { kind: "docId", id: cursor }
+                : typeof cursor?.id === "string"
+                  ? { kind: "docId", id: cursor.id }
+                  : undefined,
+          ),
+        limit: (n: number) => makeQuery(colPath, filters, order, n, afterCursor),
         get: async () => {
           const isDocIdOrder =
             order &&
@@ -4133,14 +4181,26 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
           }
           if (order) {
             rows.sort((a, b) => {
-              const av = isDocIdOrder ? a.id : String(a.data[order.field] || "");
-              const bv = isDocIdOrder ? b.id : String(b.data[order.field] || "");
+              if (!isDocIdOrder && typeof a.data[order.field] === "number" && typeof b.data[order.field] === "number") {
+                return order.dir === "desc"
+                  ? b.data[order.field] - a.data[order.field]
+                  : a.data[order.field] - b.data[order.field];
+              }
+              const av = isDocIdOrder ? a.id : String(a.data[order.field] ?? "");
+              const bv = isDocIdOrder ? b.id : String(b.data[order.field] ?? "");
               return order.dir === "desc" ? bv.localeCompare(av) : av.localeCompare(bv);
             });
           }
-          if (afterDocId !== undefined) {
-            const idx = rows.findIndex(r => r.id === afterDocId);
-            rows = idx >= 0 ? rows.slice(idx + 1) : rows.filter(r => r.id > afterDocId);
+          if (afterCursor !== undefined) {
+            if (afterCursor.kind === "number" && order && !isDocIdOrder) {
+              rows = rows.filter(r => {
+                const v = r.data[order.field];
+                return typeof v === "number" && (order.dir === "desc" ? v < afterCursor.value : v > afterCursor.value);
+              });
+            } else if (afterCursor.kind === "docId") {
+              const idx = rows.findIndex(r => r.id === afterCursor.id);
+              rows = idx >= 0 ? rows.slice(idx + 1) : rows.filter(r => r.id > afterCursor.id);
+            }
           }
           if (lim !== undefined) rows = rows.slice(0, lim);
           return {
@@ -4499,6 +4559,201 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         const failMerge = await failingFsStore.mergeAccountData("anon_fail", "google_fail");
         assert.equal(failMerge.assetsMerged, 0);
         assert.equal(docs.get("users/google_fail/researchReports/sess_vis_gcs_fail/assets/vis-fail-1"), undefined);
+
+        // 5d. STAB-1: Chunked asset merge writes chunks before metadata, recovers cleanly on retry,
+        // preserves repeat-merge idempotency, skips incomplete chunked sources, and copies non-chunked subcollection chunks first.
+        {
+          // (i) Transient chunk-write failure on chunk '0001' leaves target metadata absent; retry recovers full blob; third merge is idempotent
+          const stabAnon = "anon_stab1";
+          const stabGoogle = "google_stab1";
+          const stabReportId = "wp_stab1_chunked";
+          const stabAssetId = "audio-chunked-1";
+          const chunk0 = Buffer.from("STAB1-CHUNK-0000-HEADER-BYTES-");
+          const chunk1 = Buffer.from("STAB1-CHUNK-0001-TAIL-BYTES-END");
+          const expectedFullBytes = Buffer.concat([chunk0, chunk1]);
+          const srcAssetBase = `users/${stabAnon}/researchReports/${stabReportId}/assets/${stabAssetId}`;
+          const dstAssetBase = `users/${stabGoogle}/researchReports/${stabReportId}/assets/${stabAssetId}`;
+
+          await fsStore.upsertWhitePaperReport({
+            ...wpReport,
+            id: stabReportId,
+            userId: stabAnon,
+            updatedAt: "2026-12-22T10:00:00.000Z",
+          });
+          docs.set(srcAssetBase, {
+            assetId: stabAssetId,
+            fileName: "podcast.m4a",
+            mimeType: "audio/mp4",
+            storageBackend: "firestore_chunked",
+            chunkCount: 2,
+            byteSize: expectedFullBytes.length,
+            updatedAt: "2026-12-22T10:00:00.000Z",
+          });
+          docs.set(`${srcAssetBase}/chunks/0000`, { index: 0, data: chunk0 });
+          docs.set(`${srcAssetBase}/chunks/0001`, { index: 1, data: chunk1 });
+
+          let failChunk1Once = true;
+          onBeforeSet = path => {
+            if (failChunk1Once && path === `${dstAssetBase}/chunks/0001`) {
+              failChunk1Once = false;
+              throw new Error("simulated transient chunk write error");
+            }
+          };
+          try {
+            await assert.rejects(
+              () => fsStore.mergeAccountData(stabAnon, stabGoogle),
+              /simulated transient chunk write error/,
+              "First mergeAccountData must reject when chunk '0001' write fails transiently",
+            );
+          } finally {
+            onBeforeSet = null;
+          }
+          assert.equal(failChunk1Once, false, "Simulated transient chunk write fault must have triggered");
+          assert.equal(
+            docs.get(dstAssetBase),
+            undefined,
+            "Failed chunked asset copy must leave target asset metadata doc absent so retry can repair it",
+          );
+          assert.equal(
+            await fsStore.getWhitePaperAssetBlob(stabGoogle, stabReportId, stabAssetId),
+            null,
+            "Target asset must remain unreadable until all chunks and metadata are committed",
+          );
+
+          const setCallsBeforeRetry = setCalls.length;
+          const retryMerge = await fsStore.mergeAccountData(stabAnon, stabGoogle);
+          assert.equal(retryMerge.assetsMerged, 1, "Retry after transient chunk error must merge the chunked asset");
+          const retryWritePaths = setCalls.slice(setCallsBeforeRetry).map(c => c.path);
+          const chunk0WriteIdx = retryWritePaths.indexOf(`${dstAssetBase}/chunks/0000`);
+          const chunk1WriteIdx = retryWritePaths.indexOf(`${dstAssetBase}/chunks/0001`);
+          const metaWriteIdx = retryWritePaths.indexOf(dstAssetBase);
+          assert.ok(chunk0WriteIdx >= 0 && chunk1WriteIdx >= 0 && metaWriteIdx >= 0, "Retry must write both chunks and target metadata");
+          assert.ok(
+            metaWriteIdx > chunk0WriteIdx && metaWriteIdx > chunk1WriteIdx,
+            "Target asset metadata must be committed strictly after all chunk writes",
+          );
+
+          const mergedBlob = await fsStore.getWhitePaperAssetBlob(stabGoogle, stabReportId, stabAssetId);
+          assert.ok(mergedBlob, "Merged chunked asset must be readable via getWhitePaperAssetBlob");
+          assert.ok(
+            mergedBlob.data.equals(expectedFullBytes),
+            "Merged chunked asset must reconstruct exact concatenated original bytes",
+          );
+
+          const setCallsBeforeIdempotent = setCalls.length;
+          const thirdMerge = await fsStore.mergeAccountData(stabAnon, stabGoogle);
+          assert.equal(thirdMerge.assetsMerged, 0, "Third merge must be idempotent with assetsMerged: 0");
+          assert.equal(
+            setCalls.length,
+            setCallsBeforeIdempotent,
+            "Idempotent third merge must perform zero duplicate Firestore writes",
+          );
+
+          // (ii) Incomplete source firestore_chunked assets (missing trailing chunk or index gap) are skipped with a warning
+          const incAnon = "anon_stab1_inc";
+          const incGoogle = "google_stab1_inc";
+          const incReportId = "wp_stab1_incomplete";
+          const incAssetBase = `users/${incAnon}/researchReports/${incReportId}/assets/audio-incomplete`;
+          const incDstAssetBase = `users/${incGoogle}/researchReports/${incReportId}/assets/audio-incomplete`;
+          const gapAssetBase = `users/${incAnon}/researchReports/${incReportId}/assets/audio-gap`;
+          const gapDstAssetBase = `users/${incGoogle}/researchReports/${incReportId}/assets/audio-gap`;
+
+          await fsStore.upsertWhitePaperReport({
+            ...wpReport,
+            id: incReportId,
+            userId: incAnon,
+            updatedAt: "2026-12-22T11:00:00.000Z",
+          });
+          docs.set(incAssetBase, {
+            assetId: "audio-incomplete",
+            fileName: "broken.m4a",
+            mimeType: "audio/mp4",
+            storageBackend: "firestore_chunked",
+            chunkCount: 2,
+            byteSize: 1024,
+            updatedAt: "2026-12-22T11:00:00.000Z",
+          });
+          docs.set(`${incAssetBase}/chunks/0000`, { index: 0, data: Buffer.from("ONLY-FIRST-CHUNK") });
+
+          docs.set(gapAssetBase, {
+            assetId: "audio-gap",
+            fileName: "gap.m4a",
+            mimeType: "audio/mp4",
+            storageBackend: "firestore_chunked",
+            chunkCount: 2,
+            byteSize: 1024,
+            updatedAt: "2026-12-22T11:00:00.000Z",
+          });
+          docs.set(`${gapAssetBase}/chunks/0000`, { index: 0, data: Buffer.from("GAP-CHUNK-0") });
+          docs.set(`${gapAssetBase}/chunks/0002`, { index: 2, data: Buffer.from("GAP-CHUNK-2") });
+
+          const capturedWarnings: string[] = [];
+          const origWarn = console.warn;
+          console.warn = (...args: unknown[]) => {
+            capturedWarnings.push(args.map(a => String(a)).join(" "));
+          };
+          let incMerge: AccountMergeResult;
+          try {
+            incMerge = await fsStore.mergeAccountData(incAnon, incGoogle);
+          } finally {
+            console.warn = origWarn;
+          }
+          assert.equal(incMerge.assetsMerged, 0, "Incomplete source chunked assets must not be counted as merged");
+          assert.equal(
+            docs.get(incDstAssetBase),
+            undefined,
+            "Incomplete source asset (missing chunk 0001) must not write target metadata",
+          );
+          assert.equal(
+            docs.get(`${incDstAssetBase}/chunks/0000`),
+            undefined,
+            "Incomplete source asset must not stage partial target chunks",
+          );
+          assert.equal(
+            docs.get(gapDstAssetBase),
+            undefined,
+            "Chunked source asset with missing index gap must not write target metadata",
+          );
+          assert.ok(
+            capturedWarnings.some(w => w.includes("audio-incomplete")),
+            "Skipping incomplete source chunked asset must log a warning",
+          );
+          assert.ok(
+            capturedWarnings.some(w => w.includes("audio-gap")),
+            "Skipping gapped source chunked asset must log a warning",
+          );
+
+          // (iii) Non-chunked asset carrying subcollection chunks also copies chunks before committing target metadata
+          const ncAnon = "anon_stab1_nc";
+          const ncGoogle = "google_stab1_nc";
+          const ncReportId = "wp_stab1_nonchunk";
+          const ncSrcBase = `users/${ncAnon}/researchReports/${ncReportId}/assets/legacy-subchunk`;
+          const ncDstBase = `users/${ncGoogle}/researchReports/${ncReportId}/assets/legacy-subchunk`;
+          await fsStore.upsertWhitePaperReport({
+            ...wpReport,
+            id: ncReportId,
+            userId: ncAnon,
+            updatedAt: "2026-12-22T12:00:00.000Z",
+          });
+          docs.set(ncSrcBase, {
+            assetId: "legacy-subchunk",
+            fileName: "legacy.bin",
+            mimeType: "application/octet-stream",
+            storageBackend: "firestore",
+            data: Buffer.from("inline-data"),
+            byteSize: 11,
+          });
+          docs.set(`${ncSrcBase}/chunks/0000`, { index: 0, data: Buffer.from("legacy-extra-chunk") });
+          const setCallsBeforeNc = setCalls.length;
+          const ncMerge = await fsStore.mergeAccountData(ncAnon, ncGoogle);
+          assert.equal(ncMerge.assetsMerged, 1);
+          const ncWritePaths = setCalls.slice(setCallsBeforeNc).map(c => c.path);
+          const ncChunkIdx = ncWritePaths.indexOf(`${ncDstBase}/chunks/0000`);
+          const ncMetaIdx = ncWritePaths.indexOf(ncDstBase);
+          assert.ok(ncChunkIdx >= 0 && ncMetaIdx > ncChunkIdx, "Non-chunked asset subcollection chunks must be copied before target metadata");
+          assert.ok(docs.get(`${ncDstBase}/chunks/0000`));
+          assert.ok(docs.get(ncDstBase));
+        }
 
         // 6. SEC-9: Collision-resistant briefingScheduleDocId, legacy ownership guard, and cursor pagination past 500
         assert.notEqual(briefingScheduleDocId("a__b", "c"), briefingScheduleDocId("a", "b__c"));
