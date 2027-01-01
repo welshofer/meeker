@@ -14,6 +14,7 @@ public enum AppleCommandRoute: String, CaseIterable, Codable, Sendable, Equatabl
     case openMeetingMode
     case toggleFocusTimer
     case searchMemory
+    case openQuickSwitcher
     case openSettings
 
     public var url: URL {
@@ -29,6 +30,7 @@ public enum AppleCommandRoute: String, CaseIterable, Codable, Sendable, Equatabl
         case .openMeetingMode: URL(string: "meeker://capture?action=meeting")!
         case .toggleFocusTimer: URL(string: "meeker://focus?action=toggle")!
         case .searchMemory: URL(string: "meeker://memory?focus=search")!
+        case .openQuickSwitcher: URL(string: "meeker://quick-switcher")!
         case .openSettings: URL(string: "meeker://settings")!
         }
     }
@@ -46,6 +48,7 @@ public enum AppleCommandRoute: String, CaseIterable, Codable, Sendable, Equatabl
         case .openMeetingMode: "Start Meeting Mode"
         case .toggleFocusTimer: "Pause or Resume Focus"
         case .searchMemory: "Search Memory"
+        case .openQuickSwitcher: "Quick Switcher…"
         case .openSettings: "Settings…"
         }
     }
@@ -54,7 +57,7 @@ public enum AppleCommandRoute: String, CaseIterable, Codable, Sendable, Equatabl
     /// project sheet, etc.). Toggling the Focus timer (`Cmd+Shift+F` / Control Center) is a
     /// background state toggle and must preserve whatever screen the user is actively viewing.
     public var clearsPresentedContext: Bool {
-        self != .toggleFocusTimer
+        self != .toggleFocusTimer && self != .openQuickSwitcher
     }
 
     /// Resolves whether a `meeker://` deep link URL should clear presented modals/project context.
@@ -89,6 +92,8 @@ public enum AppleCommandRoute: String, CaseIterable, Codable, Sendable, Equatabl
             return focus == "search" ? .searchMemory : (id == nil ? .openMemory : nil)
         case "focus":
             return action == "toggle" ? .toggleFocusTimer : nil
+        case "quick-switcher":
+            return .openQuickSwitcher
         case "settings":
             return .openSettings
         default:

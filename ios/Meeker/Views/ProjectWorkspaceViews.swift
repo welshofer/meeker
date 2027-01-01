@@ -575,6 +575,7 @@ private struct WorkspaceRunningJob: Identifiable, Sendable {
     let title: String
     let stage: String
     let progress: Int
+    var reportId: String? = nil
 
     var accent: Color {
         if let kind {
@@ -585,6 +586,29 @@ private struct WorkspaceRunningJob: Identifiable, Sendable {
 
     var iconName: String {
         kind?.iconName ?? "sparkles"
+    }
+
+    var cancelServerKind: String? {
+        if id.hasSuffix("-wpv") { return "whitepaper_variant" }
+        if id.hasSuffix("-wp") { return "whitepaper" }
+        if id.hasSuffix("-enrich") { return "enrich" }
+        guard let kind else { return nil }
+        switch kind {
+        case .whitePaper: return "whitepaper"
+        case .slides: return "slides"
+        case .googleSheet: return "sheet"
+        case .infographic: return "infographic"
+        case .video: return "video"
+        case .audio: return "audio"
+        case .parallaxStory: return "parallax_story"
+        case .tutorial: return "tutorial"
+        case .studyDeck: return "study_deck"
+        case .interactiveExplainer: return "interactive_explainer"
+        case .knowledgeMap: return "knowledge_map"
+        case .practiceExam: return "practice_exam"
+        case .decisionMatrix: return "decision_matrix"
+        case .googleDoc: return nil
+        }
     }
 }
 
@@ -987,7 +1011,8 @@ private enum WorkspaceReportResolver {
                     kind: .whitePaper,
                     title: "Writing White Paper",
                     stage: (stage?.isEmpty == false) ? stage! : "Drafting illustrated White Paper...",
-                    progress: pct
+                    progress: pct,
+                    reportId: reportId
                 )
             )
         } else if r.status.isInProgress, seenKinds.insert("wp_primary").inserted {
@@ -999,7 +1024,8 @@ private enum WorkspaceReportResolver {
                     kind: .whitePaper,
                     title: "Researching & Writing",
                     stage: stage.isEmpty ? "Building grounded project brief..." : stage,
-                    progress: pct
+                    progress: pct,
+                    reportId: reportId
                 )
             )
         }
@@ -1013,7 +1039,8 @@ private enum WorkspaceReportResolver {
                     kind: .video,
                     title: "Rendering Video",
                     stage: (stage?.isEmpty == false) ? stage! : "Scripting & rendering video scenes...",
-                    progress: pct
+                    progress: pct,
+                    reportId: reportId
                 )
             )
         }
@@ -1027,7 +1054,8 @@ private enum WorkspaceReportResolver {
                     kind: .parallaxStory,
                     title: "Building 2.5D Story",
                     stage: (stage?.isEmpty == false) ? stage! : "Rendering 3-plane 4K RGBA depth layers...",
-                    progress: pct
+                    progress: pct,
+                    reportId: reportId
                 )
             )
         }
@@ -1041,7 +1069,8 @@ private enum WorkspaceReportResolver {
                     kind: .tutorial,
                     title: "Building Tutorial",
                     stage: (stage?.isEmpty == false) ? stage! : "Verifying solutions & compiling PDF...",
-                    progress: pct
+                    progress: pct,
+                    reportId: reportId
                 )
             )
         }
@@ -1055,7 +1084,8 @@ private enum WorkspaceReportResolver {
                     kind: .studyDeck,
                     title: "Building Study Deck",
                     stage: (stage?.isEmpty == false) ? stage! : "Crafting spaced-repetition flashcards & quizzes...",
-                    progress: pct
+                    progress: pct,
+                    reportId: reportId
                 )
             )
         }
@@ -1069,7 +1099,8 @@ private enum WorkspaceReportResolver {
                     kind: .interactiveExplainer,
                     title: "Building Interactive Explainer",
                     stage: (stage?.isEmpty == false) ? stage! : "Designing live levers, formulas & charts...",
-                    progress: pct
+                    progress: pct,
+                    reportId: reportId
                 )
             )
         }
@@ -1083,7 +1114,8 @@ private enum WorkspaceReportResolver {
                     kind: .knowledgeMap,
                     title: "Building Knowledge Map",
                     stage: (stage?.isEmpty == false) ? stage! : "Mapping concepts, prerequisites & citations...",
-                    progress: pct
+                    progress: pct,
+                    reportId: reportId
                 )
             )
         }
@@ -1097,7 +1129,8 @@ private enum WorkspaceReportResolver {
                     kind: .practiceExam,
                     title: "Building Practice Exam",
                     stage: (stage?.isEmpty == false) ? stage! : "Authoring timed exam questions & grading rubrics...",
-                    progress: pct
+                    progress: pct,
+                    reportId: reportId
                 )
             )
         }
@@ -1111,7 +1144,8 @@ private enum WorkspaceReportResolver {
                     kind: .decisionMatrix,
                     title: "Building Decision Matrix",
                     stage: (stage?.isEmpty == false) ? stage! : "Scoring options, criteria weights & trade-offs...",
-                    progress: pct
+                    progress: pct,
+                    reportId: reportId
                 )
             )
         }
@@ -1125,7 +1159,8 @@ private enum WorkspaceReportResolver {
                     kind: .infographic,
                     title: "Designing 4K Poster",
                     stage: (stage?.isEmpty == false) ? stage! : "Rendering 4K Nano Banana infographic...",
-                    progress: pct
+                    progress: pct,
+                    reportId: reportId
                 )
             )
         }
@@ -1139,7 +1174,8 @@ private enum WorkspaceReportResolver {
                     kind: .slides,
                     title: "Building Slides Deck",
                     stage: (stage?.isEmpty == false) ? stage! : "Designing slides & speaker notes...",
-                    progress: pct
+                    progress: pct,
+                    reportId: reportId
                 )
             )
         }
@@ -1157,7 +1193,8 @@ private enum WorkspaceReportResolver {
                     stage: (stage?.isEmpty == false)
                         ? stage!
                         : (isPodcast ? "Recording studio podcast hosts..." : "Narrating audio chapters..."),
-                    progress: pct
+                    progress: pct,
+                    reportId: reportId
                 )
             )
         }
@@ -1170,7 +1207,8 @@ private enum WorkspaceReportResolver {
                     kind: nil,
                     title: "Enriching with Web Research",
                     stage: (stage?.isEmpty == false) ? stage! : "Adding grounded Google Search citations...",
-                    progress: 38
+                    progress: 38,
+                    reportId: reportId
                 )
             )
         }
@@ -1184,7 +1222,8 @@ private enum WorkspaceReportResolver {
                     kind: .googleSheet,
                     title: "Building Google Sheet",
                     stage: (stage?.isEmpty == false) ? stage! : "Structuring workbook tabs & formulas...",
-                    progress: pct
+                    progress: pct,
+                    reportId: reportId
                 )
             )
         }
@@ -4496,6 +4535,10 @@ private struct WorkspaceArtifactsTabView: View {
         if item.parallaxStoryStatus == "failed" { failed.append(.parallaxStory) }
         if item.tutorialStatus == "failed" { failed.append(.tutorial) }
         if item.studyDeckStatus == "failed" { failed.append(.studyDeck) }
+        if item.explainerStatus == "failed" { failed.append(.interactiveExplainer) }
+        if item.knowledgeMapStatus == "failed" { failed.append(.knowledgeMap) }
+        if item.practiceExamStatus == "failed" { failed.append(.practiceExam) }
+        if item.decisionMatrixStatus == "failed" { failed.append(.decisionMatrix) }
         if item.fullAudioStatus == .failed { failed.append(.audio) }
         return failed.filter { kind in !snapshot.runningJobs.contains { $0.kind == kind } }
     }
@@ -4509,7 +4552,21 @@ private struct WorkspaceArtifactsTabView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if !snapshot.runningJobs.isEmpty {
-                    StudioLiveProgressStrip(jobs: snapshot.runningJobs)
+                    StudioLiveProgressStrip(jobs: snapshot.runningJobs) { job in
+                        guard let appModel = model,
+                              let serverKind = job.cancelServerKind,
+                              let rid = job.reportId ?? snapshot.reportId ?? item.whitePaperId else {
+                            return
+                        }
+                        Task {
+                            await appModel.cancelStudioJob(
+                                reportId: rid,
+                                kind: serverKind,
+                                actionItemId: item.id,
+                                label: job.title
+                            )
+                        }
+                    }
                 }
 
                 if let audioReportId = snapshot.fullAudioReportId,
@@ -4769,6 +4826,8 @@ private struct WorkspaceStudioTabView: View {
 private struct StudioLiveProgressStrip: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let jobs: [WorkspaceRunningJob]
+    var onCancel: ((WorkspaceRunningJob) -> Void)? = nil
+    @State private var cancellingJobIds: Set<String> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -4790,6 +4849,7 @@ private struct StudioLiveProgressStrip: View {
             }
 
             ForEach(jobs) { job in
+                let isCancelling = cancellingJobIds.contains(job.id)
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         Image(systemName: job.iconName)
@@ -4803,6 +4863,29 @@ private struct StudioLiveProgressStrip: View {
                         Text("\(job.progress)%")
                             .font(.caption2.monospacedDigit().weight(.bold))
                             .foregroundStyle(job.accent)
+                        if let onCancel, job.cancelServerKind != nil {
+                            Button {
+                                cancellingJobIds.insert(job.id)
+                                onCancel(job)
+                            } label: {
+                                if isCancelling {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .frame(width: 18, height: 18)
+                                } else {
+                                    Label("Cancel", systemImage: "xmark")
+                                        .labelStyle(.titleAndIcon)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(Color.secondary.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isCancelling)
+                            .accessibilityLabel("Cancel \(job.title)")
+                        }
                     }
 
                     ProgressView(value: Double(job.progress), total: 100)

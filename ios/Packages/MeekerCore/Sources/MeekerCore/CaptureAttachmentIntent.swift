@@ -2,7 +2,12 @@ import Foundation
 
 /// Parsed intent for a Capture message submitted alongside one or more attached files (e.g. PDFs).
 public struct CaptureAttachmentPlan: Equatable, Sendable {
-    public let artifact: PeerArtifactKind?
+    public static let maxArtifacts = 3
+
+    /// All requested Studio artifacts in prompt mention order (up to `maxArtifacts`).
+    public let artifacts: [PeerArtifactKind]
+    /// Primary requested Studio artifact (convenience alias for `artifacts.first`).
+    public var artifact: PeerArtifactKind? { artifacts.first }
     public let instructions: String?
     public let slideCount: Int?
     public let slideDeckMode: SlideDeckMode?
@@ -11,6 +16,29 @@ public struct CaptureAttachmentPlan: Equatable, Sendable {
     public let videoMode: VideoProductionMode?
     public let videoAspectRatio: VideoAspectRatio?
     public let documentTemplate: DocumentTemplateKind?
+
+    public init(
+        artifacts: [PeerArtifactKind],
+        instructions: String?,
+        slideCount: Int? = nil,
+        slideDeckMode: SlideDeckMode? = nil,
+        audioFormat: AudioProductionFormat? = nil,
+        infographicOrientation: InfographicOrientation? = nil,
+        videoMode: VideoProductionMode? = nil,
+        videoAspectRatio: VideoAspectRatio? = nil,
+        documentTemplate: DocumentTemplateKind? = nil
+    ) {
+        var seen = Set<PeerArtifactKind>()
+        self.artifacts = Array(artifacts.filter { seen.insert($0).inserted }.prefix(Self.maxArtifacts))
+        self.instructions = instructions
+        self.slideCount = slideCount
+        self.slideDeckMode = slideDeckMode
+        self.audioFormat = audioFormat
+        self.infographicOrientation = infographicOrientation
+        self.videoMode = videoMode
+        self.videoAspectRatio = videoAspectRatio
+        self.documentTemplate = documentTemplate
+    }
 
     public init(
         artifact: PeerArtifactKind?,
@@ -23,15 +51,17 @@ public struct CaptureAttachmentPlan: Equatable, Sendable {
         videoAspectRatio: VideoAspectRatio? = nil,
         documentTemplate: DocumentTemplateKind? = nil
     ) {
-        self.artifact = artifact
-        self.instructions = instructions
-        self.slideCount = slideCount
-        self.slideDeckMode = slideDeckMode
-        self.audioFormat = audioFormat
-        self.infographicOrientation = infographicOrientation
-        self.videoMode = videoMode
-        self.videoAspectRatio = videoAspectRatio
-        self.documentTemplate = documentTemplate
+        self.init(
+            artifacts: artifact.map { [$0] } ?? [],
+            instructions: instructions,
+            slideCount: slideCount,
+            slideDeckMode: slideDeckMode,
+            audioFormat: audioFormat,
+            infographicOrientation: infographicOrientation,
+            videoMode: videoMode,
+            videoAspectRatio: videoAspectRatio,
+            documentTemplate: documentTemplate
+        )
     }
 
     /// Maps the planned Studio artifact to a `RequestedArtifactKind` when one exists.
@@ -53,35 +83,47 @@ public struct CaptureAttachmentPlan: Equatable, Sendable {
         }
     }
 
-    /// Concise live status badge shown above staged files in the Capture composer.
-    public var composerBadgeLabel: String {
-        guard let artifact else { return "New project" }
-        switch artifact {
+    private func label(for kind: PeerArtifactKind, compact: Bool) -> String {
+        switch kind {
         case .slides:
             if let slideCount {
-                return "New project · \(slideCount)-slide deck"
+                return "\(slideCount)-slide deck"
             }
-            return "New project · Google Slides"
+            return compact ? "Slides" : "Google Slides"
         case .audio:
             switch audioFormat {
-            case .immersive: return "New project · Immersive Podcast"
-            case .podcast: return "New project · Podcast"
-            case .audiobook: return "New project · Audiobook"
-            case .none: return "New project · Audio"
+            case .immersive: return "Immersive Podcast"
+            case .podcast: return "Podcast"
+            case .audiobook: return "Audiobook"
+            case .none: return "Audio"
             }
         case .infographic:
             if let infographicOrientation {
-                return "New project · \(infographicOrientation == .landscape ? "Landscape" : "Portrait") Poster"
+                return "\(infographicOrientation == .landscape ? "Landscape" : "Portrait") Poster"
             }
-            return "New project · 4K Infographic"
+            return compact ? "Infographic" : "4K Infographic"
         case .googleDoc:
             if let documentTemplate {
-                return "New project · \(documentTemplate.displayName)"
+                return documentTemplate.displayName
             }
-            return "New project · Document Studio"
+            return compact ? "Document" : "Document Studio"
         default:
-            return "New project · \(artifact.displayName)"
+            return kind.displayName
         }
+    }
+
+    /// Concise live status badge shown above staged files in the Capture composer.
+    public var composerBadgeLabel: String {
+        guard !artifacts.isEmpty else { return "New project" }
+        if artifacts.count == 1 {
+            return "New project · \(label(for: artifacts[0], compact: false))"
+        }
+        let first = label(for: artifacts[0], compact: true)
+        let second = label(for: artifacts[1], compact: true)
+        if artifacts.count == 2 {
+            return "New project · \(first) + \(second)"
+        }
+        return "New project · \(first) + \(second) +\(artifacts.count - 2)"
     }
 }
 
@@ -145,21 +187,21 @@ public enum CaptureAttachmentIntent {
             return CaptureAttachmentPlan(artifact: nil, instructions: trimmed)
         }
 
-        let artifact = resolveTargetArtifact(normalized: normalized, stripped: stripped)
-        guard let artifact else {
-            return CaptureAttachmentPlan(artifact: nil, instructions: trimmed)
+        let artifacts = resolveTargetArtifacts(normalized: normalized, stripped: stripped)
+        guard !artifacts.isEmpty else {
+            return CaptureAttachmentPlan(artifacts: [], instructions: trimmed)
         }
 
-        let slideCount = artifact == .slides ? parseSlideCount(from: stripped) : nil
-        let slideDeckMode = artifact == .slides ? parseSlideDeckMode(from: stripped) : nil
-        let audioFormat = artifact == .audio ? parseAudioFormat(from: stripped) : nil
-        let infographicOrientation = artifact == .infographic ? parseInfographicOrientation(from: stripped) : nil
-        let videoMode = artifact == .video ? parseVideoMode(from: stripped) : nil
-        let videoAspectRatio = artifact == .video ? parseVideoAspectRatio(from: stripped) : nil
-        let documentTemplate = artifact == .googleDoc ? parseDocumentTemplate(from: stripped) : nil
+        let slideCount = artifacts.contains(.slides) ? parseSlideCount(from: stripped) : nil
+        let slideDeckMode = artifacts.contains(.slides) ? parseSlideDeckMode(from: stripped) : nil
+        let audioFormat = artifacts.contains(.audio) ? parseAudioFormat(from: stripped) : nil
+        let infographicOrientation = artifacts.contains(.infographic) ? parseInfographicOrientation(from: stripped) : nil
+        let videoMode = artifacts.contains(.video) ? parseVideoMode(from: stripped) : nil
+        let videoAspectRatio = artifacts.contains(.video) ? parseVideoAspectRatio(from: stripped) : nil
+        let documentTemplate = artifacts.contains(.googleDoc) ? parseDocumentTemplate(from: stripped) : nil
 
         return CaptureAttachmentPlan(
-            artifact: artifact,
+            artifacts: artifacts,
             instructions: trimmed,
             slideCount: slideCount,
             slideDeckMode: slideDeckMode,
@@ -234,12 +276,13 @@ public enum CaptureAttachmentIntent {
         return result
     }
 
-    private static func resolveTargetArtifact(normalized: String, stripped: String) -> PeerArtifactKind? {
+    private static func resolveTargetArtifacts(normalized: String, stripped: String) -> [PeerArtifactKind] {
         // 1. Explicit conversion destination: "... into <output>"
         if let intoRange = stripped.range(of: #"\binto\b"#, options: .regularExpression) {
             let afterInto = String(stripped[intoRange.upperBound...])
-            if let match = matchArtifactPhrase(in: afterInto) {
-                return match
+            let matches = matchArtifactPhrases(in: afterInto)
+            if !matches.isEmpty {
+                return matches
             }
         }
 
@@ -247,50 +290,56 @@ public enum CaptureAttachmentIntent {
         if stripped.range(of: #"\b(?:convert|transform|turn|export|save)\b"#, options: .regularExpression) != nil,
            let toRange = stripped.range(of: #"\bto\b"#, options: .regularExpression) {
             let afterTo = String(stripped[toRange.upperBound...])
-            if let match = matchArtifactPhrase(in: afterTo) {
-                return match
+            let matches = matchArtifactPhrases(in: afterTo)
+            if !matches.isEmpty {
+                return matches
             }
         }
 
-        // 3. Output before source preposition: "create a slide deck based on / from / using / out of ..."
+        // 3. Output before source preposition: "create a slide deck and a practice exam based on / from / using / out of ..."
         let sourcePrepositionPattern = #"\b(?:based\s+on|from|using|out\s+of)\b"#
         if let prepRange = stripped.range(of: sourcePrepositionPattern, options: .regularExpression) {
             let beforePrep = String(stripped[..<prepRange.lowerBound])
-            if let match = matchArtifactPhrase(in: beforePrep) {
-                return match
+            let beforeMatches = matchArtifactPhrases(in: beforePrep)
+            if !beforeMatches.isEmpty {
+                return beforeMatches
             }
             let afterPrep = String(stripped[prepRange.upperBound...])
-            if let match = matchArtifactPhrase(in: afterPrep) {
-                return match
+            let afterMatches = matchArtifactPhrases(in: afterPrep)
+            if !afterMatches.isEmpty {
+                return afterMatches
             }
         }
 
-        // 4. Full stripped prompt (handles direct phrases like "slide deck", "10 slides", "make flashcards",
-        //    "write a white paper", "create an infographic", "narrate this").
-        if let match = matchArtifactPhrase(in: stripped) {
-            return match
+        // 4. Full stripped prompt (handles direct phrases like "slide deck", "10 slides and flashcards",
+        //    "make flashcards, a study guide, and a podcast", "write a white paper", "narrate this").
+        let directMatches = matchArtifactPhrases(in: stripped)
+        if !directMatches.isEmpty {
+            return directMatches
         }
 
         // 5. Verb-only triggers that may have had their noun stripped (e.g. "narrate this pdf", "quiz me on this pdf", "tutor me on this pdf")
+        var verbMatches: [PeerArtifactKind] = []
         if normalized.range(of: #"\b(?:quiz\s+me|flash\s*cards?|spaced[- ]repetition|active[- ]recall)\b"#, options: .regularExpression) != nil {
-            return .studyDeck
+            verbMatches.append(.studyDeck)
         }
         if normalized.range(of: #"\b(?:tutor\s+me|tutor\s+(?:this|these)|walk\s+me\s+through)\b"#, options: .regularExpression) != nil {
-            return .tutorial
+            verbMatches.append(.tutorial)
         }
         if normalized.range(of: #"\b(?:narrate|read\s+aloud)\b"#, options: .regularExpression) != nil {
-            return .audio
+            verbMatches.append(.audio)
         }
 
-        return nil
+        return Array(verbMatches.prefix(CaptureAttachmentPlan.maxArtifacts))
     }
 
-    private static func matchArtifactPhrase(in clause: String) -> PeerArtifactKind? {
+    private static func matchArtifactPhrases(in clause: String) -> [PeerArtifactKind] {
         let s = clause.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty else { return nil }
+        guard !s.isEmpty else { return [] }
 
         // Check in specificity order so compound phrases like "study deck", "flashcard deck",
-        // "parallax story", "google doc", and "google sheet" always beat generic single words.
+        // "parallax story", "google doc", "lab report", and "google sheet" claim their spans
+        // before generic single words ("deck", "report", "slides").
         let orderedMatchers: [(PeerArtifactKind, String)] = [
             (
                 .interactiveExplainer,
@@ -350,22 +399,45 @@ public enum CaptureAttachmentIntent {
             ),
         ]
 
-        // Pick the earliest-appearing match when multiple formats are mentioned in the same clause,
-        // breaking ties by specificity order above.
-        var best: (kind: PeerArtifactKind, offset: Int, priority: Int)?
-        for (priority, entry) in orderedMatchers.enumerated() {
-            if let range = s.range(of: entry.1, options: .regularExpression) {
-                let offset = s.distance(from: s.startIndex, to: range.lowerBound)
-                if let current = best {
-                    if offset < current.offset || (offset == current.offset && priority < current.priority) {
-                        best = (entry.0, offset, priority)
-                    }
-                } else {
-                    best = (entry.0, offset, priority)
-                }
+        let ns = s as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        var claimedSpans: [NSRange] = []
+        var accepted: [(kind: PeerArtifactKind, location: Int, priority: Int)] = []
+
+        func overlapsClaimed(_ range: NSRange) -> Bool {
+            claimedSpans.contains { existing in
+                NSIntersectionRange(existing, range).length > 0
             }
         }
-        return best?.kind
+
+        for (priority, entry) in orderedMatchers.enumerated() {
+            guard let regex = try? NSRegularExpression(pattern: entry.1, options: [.caseInsensitive]) else {
+                continue
+            }
+            let matches = regex.matches(in: s, options: [], range: fullRange)
+            for match in matches {
+                let r = match.range
+                guard r.length > 0, !overlapsClaimed(r) else { continue }
+                claimedSpans.append(r)
+                accepted.append((entry.0, r.location, priority))
+                break // one match per artifact kind is enough
+            }
+        }
+
+        accepted.sort { lhs, rhs in
+            if lhs.location != rhs.location { return lhs.location < rhs.location }
+            return lhs.priority < rhs.priority
+        }
+
+        var seen = Set<PeerArtifactKind>()
+        var ordered: [PeerArtifactKind] = []
+        for item in accepted {
+            if seen.insert(item.kind).inserted {
+                ordered.append(item.kind)
+                if ordered.count >= CaptureAttachmentPlan.maxArtifacts { break }
+            }
+        }
+        return ordered
     }
 
     private static func parseSlideCount(from text: String) -> Int? {

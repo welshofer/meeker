@@ -20,11 +20,14 @@ struct AppleCommandRouteTests {
     }
 
     @Test func toggleFocusTimerPreservesPresentedContextWhileNavigationRoutesClearIt() {
-        #expect(AppleCommandRoute.toggleFocusTimer.clearsPresentedContext == false)
-        #expect(AppleCommandRoute.clearsPresentedContext(for: AppleCommandRoute.toggleFocusTimer.url) == false)
+        let preservingRoutes: Set<AppleCommandRoute> = [.toggleFocusTimer, .openQuickSwitcher]
+        for route in preservingRoutes {
+            #expect(route.clearsPresentedContext == false)
+            #expect(AppleCommandRoute.clearsPresentedContext(for: route.url) == false)
+        }
 
         // Negative controls: all navigation/capture/settings routes and item deep links still clear presented context.
-        for route in AppleCommandRoute.allCases where route != .toggleFocusTimer {
+        for route in AppleCommandRoute.allCases where !preservingRoutes.contains(route) {
             #expect(route.clearsPresentedContext == true)
             #expect(AppleCommandRoute.clearsPresentedContext(for: route.url) == true)
         }

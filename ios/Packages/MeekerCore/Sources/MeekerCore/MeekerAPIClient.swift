@@ -143,6 +143,48 @@ public struct ConditionalWhitePaperReportResponse: Equatable, Sendable {
     }
 }
 
+public struct ConditionalWhitePaperReportsResponse: Equatable, Sendable {
+    public let reports: [WhitePaperReport]? // nil when server responded 304 Not Modified
+    public let etag: String?
+    public let notModified: Bool
+
+    public init(reports: [WhitePaperReport]?, etag: String?, notModified: Bool) {
+        self.reports = reports
+        self.etag = etag
+        self.notModified = notModified
+    }
+}
+
+public struct ConditionalSessionsResponse: Equatable, Sendable {
+    public let sessions: [MeekerSession]? // nil when server responded 304 Not Modified
+    public let etag: String?
+    public let notModified: Bool
+
+    public init(sessions: [MeekerSession]?, etag: String?, notModified: Bool) {
+        self.sessions = sessions
+        self.etag = etag
+        self.notModified = notModified
+    }
+}
+
+public struct ConditionalPreferencesResponse: Equatable, Sendable {
+    public let preferences: UserPreferences? // nil when server responded 304 Not Modified
+    public let etag: String?
+    public let notModified: Bool
+
+    public init(preferences: UserPreferences?, etag: String?, notModified: Bool) {
+        self.preferences = preferences
+        self.etag = etag
+        self.notModified = notModified
+    }
+}
+
+public struct CancelStudioJobResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let cancelled: Bool
+    public let report: WhitePaperReport?
+}
+
 public struct RefreshedFirebaseToken: Equatable, Sendable {
     public let idToken: String
     public let refreshToken: String
@@ -511,27 +553,12 @@ public struct MeekerAPIClient: Sendable {
         }
     }
 
-    public func fetchWhitePaperReports(limit: Int = 50) async throws -> [WhitePaperReport] {
-        struct Res: Decodable { let reports: [LossyDecodableElement<WhitePaperReport>] }
-        let clamped = max(1, min(100, limit))
-        let req = try makeRequest(path: "/api/research/reports?limit=\(clamped)", timeout: 25)
-        return try await perform(req, as: Res.self).reports.compactMap(\.value)
-    }
-
-    public func fetchWhitePaperReport(reportId: String) async throws -> WhitePaperReport {
-        let result = try await fetchWhitePaperReportConditional(reportId: reportId, ifNoneMatch: nil)
-        guard let report = result.report else {
-            throw MeekerAPIError.decodingError("Empty white paper report response")
-        }
-        return report
-    }
-
-    public func fetchWhitePaperReportConditional(
-        reportId: String,
-        ifNoneMatch: String? = nil
-    ) async throws -> ConditionalWhitePaperReportResponse {
-        struct Res: Decodable { let report: WhitePaperReport }
-        var req = try makeRequest(path: "/api/research/reports/\(encodePathSegment(reportId))", timeout: 25)
+    private func performConditionalGet<Wire: Decodable>(
+        path: String,
+        timeout: TimeInterval = 25,
+        ifNoneMatch: String?
+    ) async throws -> (value: Wire?, etag: String?, notModified: Bool) {
+        var req = try makeRequest(path: path, timeout: timeout)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         let cleanIfNoneMatch = cleanOptionalString(ifNoneMatch)
         if let cleanIfNoneMatch {
@@ -549,11 +576,7 @@ public struct MeekerAPIClient: Sendable {
                 }
                 if http.statusCode == 304 {
                     let respETag = cleanOptionalString(Self.headerValue("ETag", in: http))
-                    return ConditionalWhitePaperReportResponse(
-                        report: nil,
-                        etag: respETag ?? cleanIfNoneMatch,
-                        notModified: true
-                    )
+                    return (nil, respETag ?? cleanIfNoneMatch, true)
                 }
                 if http.statusCode == 429 {
                     throw rateLimitError(http, data: data)
@@ -572,12 +595,8 @@ public struct MeekerAPIClient: Sendable {
                 }
                 let respETag = cleanOptionalString(Self.headerValue("ETag", in: http))
                 do {
-                    let decoded = try JSONDecoder().decode(Res.self, from: data)
-                    return ConditionalWhitePaperReportResponse(
-                        report: decoded.report,
-                        etag: respETag,
-                        notModified: false
-                    )
+                    let decoded = try JSONDecoder().decode(Wire.self, from: data)
+                    return (decoded, respETag, false)
                 } catch {
                     throw MeekerAPIError.decodingError(error.localizedDescription)
                 }
@@ -591,6 +610,73 @@ public struct MeekerAPIClient: Sendable {
             }
         }
         throw lastError
+    }
+
+    public func fetchWhitePaperReports(limit: Int = 50) async throws -> [WhitePaperReport] {
+        let result = try await fetchWhitePaperReportsConditional(limit: limit, ifNoneMatch: nil)
+        return result.reports ?? []
+    }
+
+    public func fetchWhitePaperReportsConditional(
+        limit: Int = 50,
+        ifNoneMatch: String? = nil
+    ) async throws -> ConditionalWhitePaperReportsResponse {
+        struct Res: Decodable { let reports: [LossyDecodableElement<WhitePaperReport>] }
+        let clamped = max(1, min(100, limit))
+        let raw: (value: Res?, etag: String?, notModified: Bool) = try await performConditionalGet(
+            path: "/api/research/reports?limit=\(clamped)",
+            timeout: 25,
+            ifNoneMatch: ifNoneMatch
+        )
+        return ConditionalWhitePaperReportsResponse(
+            reports: raw.value?.reports.compactMap(\.value),
+            etag: raw.etag,
+            notModified: raw.notModified
+        )
+    }
+
+    public func fetchWhitePaperReport(reportId: String) async throws -> WhitePaperReport {
+        let result = try await fetchWhitePaperReportConditional(reportId: reportId, ifNoneMatch: nil)
+        guard let report = result.report else {
+            throw MeekerAPIError.decodingError("Empty white paper report response")
+        }
+        return report
+    }
+
+    public func fetchWhitePaperReportConditional(
+        reportId: String,
+        ifNoneMatch: String? = nil
+    ) async throws -> ConditionalWhitePaperReportResponse {
+        struct Res: Decodable { let report: WhitePaperReport }
+        let raw: (value: Res?, etag: String?, notModified: Bool) = try await performConditionalGet(
+            path: "/api/research/reports/\(encodePathSegment(reportId))",
+            timeout: 25,
+            ifNoneMatch: ifNoneMatch
+        )
+        return ConditionalWhitePaperReportResponse(
+            report: raw.value?.report,
+            etag: raw.etag,
+            notModified: raw.notModified
+        )
+    }
+
+    public func cancelStudioJob(
+        reportId: String,
+        kind: String,
+        actionItemId: String? = nil
+    ) async throws -> CancelStudioJobResponse {
+        struct Req: Encodable {
+            let kind: String
+            let actionItemId: String?
+        }
+        let body = try JSONEncoder().encode(Req(kind: kind, actionItemId: actionItemId))
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/cancel",
+            method: "POST",
+            body: body,
+            timeout: 20
+        )
+        return try await perform(req, as: CancelStudioJobResponse.self)
     }
 
     public func fetchWhitePaperAssetData(reportId: String, assetId: String) async throws -> (data: Data, contentType: String) {
@@ -3608,10 +3694,26 @@ public struct MeekerAPIClient: Sendable {
     }
 
     public func fetchSessions(limit: Int = 100) async throws -> [MeekerSession] {
+        let result = try await fetchSessionsConditional(limit: limit, ifNoneMatch: nil)
+        return result.sessions ?? []
+    }
+
+    public func fetchSessionsConditional(
+        limit: Int = 100,
+        ifNoneMatch: String? = nil
+    ) async throws -> ConditionalSessionsResponse {
         struct Res: Decodable { let sessions: [MeekerSession] }
         let clamped = max(1, min(100, limit))
-        let req = try makeRequest(path: "/api/sessions?limit=\(clamped)")
-        return try await perform(req, as: Res.self).sessions
+        let raw: (value: Res?, etag: String?, notModified: Bool) = try await performConditionalGet(
+            path: "/api/sessions?limit=\(clamped)",
+            timeout: 25,
+            ifNoneMatch: ifNoneMatch
+        )
+        return ConditionalSessionsResponse(
+            sessions: raw.value?.sessions,
+            etag: raw.etag,
+            notModified: raw.notModified
+        )
     }
 
     public func fetchActions(
@@ -3710,8 +3812,26 @@ public struct MeekerAPIClient: Sendable {
     }
 
     public func fetchPreferences() async throws -> UserPreferences {
-        let req = try makeRequest(path: "/api/preferences")
-        return try await perform(req, as: UserPreferences.self)
+        let result = try await fetchPreferencesConditional(ifNoneMatch: nil)
+        guard let prefs = result.preferences else {
+            throw MeekerAPIError.decodingError("Empty preferences response")
+        }
+        return prefs
+    }
+
+    public func fetchPreferencesConditional(
+        ifNoneMatch: String? = nil
+    ) async throws -> ConditionalPreferencesResponse {
+        let raw: (value: UserPreferences?, etag: String?, notModified: Bool) = try await performConditionalGet(
+            path: "/api/preferences",
+            timeout: 25,
+            ifNoneMatch: ifNoneMatch
+        )
+        return ConditionalPreferencesResponse(
+            preferences: raw.value,
+            etag: raw.etag,
+            notModified: raw.notModified
+        )
     }
 
     struct PreferencesPatch: Encodable {

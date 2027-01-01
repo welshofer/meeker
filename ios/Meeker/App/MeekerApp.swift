@@ -780,6 +780,11 @@ struct MeekerApp: App {
                     .environment(model)
                     .modifier(WorkspaceStyle())
             }
+            .sheet(isPresented: $model.showQuickSwitcher) {
+                QuickSwitcherSheet(model: model)
+                    .environment(model)
+                    .modifier(WorkspaceStyle())
+            }
             .projectWorkspacePresentation(item: $model.deepLinkedResearchItem) { item in
                 ResearchReportSheet(item: item, initialLaunch: model.deepLinkedResearchLaunch) { depth in
                     await model.rerunResearch(item, depth: depth)
@@ -945,11 +950,236 @@ private struct MeekerMenuCommands: Commands {
 
             Divider()
 
+            Button(AppleCommandRoute.openQuickSwitcher.menuTitle) {
+                trigger(.openQuickSwitcher)
+            }
+            .keyboardShortcut("k", modifiers: .command)
+            .disabled(locked)
+
             Button(AppleCommandRoute.searchMemory.menuTitle) {
                 trigger(.searchMemory)
             }
             .keyboardShortcut("f", modifiers: .command)
             .disabled(locked)
+        }
+    }
+}
+
+/// ⌘K Global Quick Switcher / Command Palette for instant keyboard navigation across
+/// Projects, Studio artifacts, Capture sessions, and quick actions.
+private struct QuickSwitcherSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let model: MeekerAppModel
+
+    @State private var query = ""
+    @State private var selectedIndex = 0
+    @FocusState private var searchFocused: Bool
+
+    private var results: [QuickSwitcherItem] {
+        QuickSwitcherEngine.search(
+            query: query,
+            actionItems: model.actionItems,
+            reportsById: model.whitePaperReports,
+            sessions: model.sessions,
+            hasActiveFocus: model.activeFocusSession != nil,
+            limit: 24
+        )
+    }
+
+    var body: some View {
+        let items = results
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(MeekerTheme.amber)
+                TextField("Jump to project, studio artifact, or command…", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.body)
+                    .focused($searchFocused)
+                    .onSubmit {
+                        activateSelected(in: items)
+                    }
+                    .accessibilityIdentifier("quickSwitcher.search")
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                        selectedIndex = 0
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear search")
+                }
+                Button("Esc") {
+                    dismiss()
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(MeekerTheme.field, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+
+            Divider()
+
+            if items.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "sparkle.magnifyingglass")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                    Text("No matches for “\(query)”")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Try a project title, “slides”, “exam”, “study deck”, or a command like “live”.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(28)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(items.enumerated()), id: \.element.id) { idx, entry in
+                                let isSelected = idx == min(selectedIndex, items.count - 1)
+                                Button {
+                                    activate(entry)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: entry.iconName)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(isSelected ? MeekerTheme.amber : .secondary)
+                                            .frame(width: 28, height: 28)
+                                            .background(
+                                                (isSelected ? MeekerTheme.amber.opacity(0.16) : MeekerTheme.field),
+                                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            )
+
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(entry.title)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            Text(entry.subtitle)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+
+                                        Spacer(minLength: 8)
+
+                                        if let badge = entry.badge {
+                                            Text(badge)
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 3)
+                                                .background(MeekerTheme.amber.opacity(0.14), in: Capsule())
+                                                .foregroundStyle(MeekerTheme.amber)
+                                        }
+
+                                        if let hint = entry.shortcutHint {
+                                            Text(hint)
+                                                .font(.caption2.monospaced().weight(.semibold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 3)
+                                                .background(MeekerTheme.field, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                                .foregroundStyle(.secondary)
+                                        } else {
+                                            Text(entry.category.sectionTitle)
+                                                .font(.caption2)
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 9)
+                                    .background(
+                                        isSelected ? MeekerTheme.amber.opacity(0.10) : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    )
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .id(entry.id)
+                            }
+                        }
+                        .padding(10)
+                    }
+                    .onChange(of: selectedIndex) { _, newIdx in
+                        guard items.indices.contains(newIdx) else { return }
+                        proxy.scrollTo(items[newIdx].id, anchor: .center)
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 14) {
+                Label("↑↓ Navigate", systemImage: "arrow.up.arrow.down")
+                Label("⏎ Open", systemImage: "return")
+                Spacer()
+                Text("⌘K")
+                    .font(.caption2.monospaced().weight(.semibold))
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+        .frame(minWidth: 460, idealWidth: 580, minHeight: 380, idealHeight: 460)
+        .background {
+            Group {
+                Button("Move Down") {
+                    guard !items.isEmpty else { return }
+                    selectedIndex = (selectedIndex + 1) % items.count
+                }
+                .keyboardShortcut(.downArrow, modifiers: [])
+
+                Button("Move Up") {
+                    guard !items.isEmpty else { return }
+                    selectedIndex = (selectedIndex - 1 + items.count) % items.count
+                }
+                .keyboardShortcut(.upArrow, modifiers: [])
+            }
+            .frame(width: 0, height: 0)
+            .opacity(0.001)
+            .accessibilityHidden(true)
+        }
+        .onChange(of: query) { _, _ in
+            selectedIndex = 0
+        }
+        .onAppear {
+            searchFocused = true
+        }
+    }
+
+    private func activateSelected(in items: [QuickSwitcherItem]) {
+        guard !items.isEmpty else { return }
+        let clamped = min(max(0, selectedIndex), items.count - 1)
+        activate(items[clamped])
+    }
+
+    private func activate(_ entry: QuickSwitcherItem) {
+        MeekerHaptics.lightTap()
+        dismiss()
+        switch entry.destination {
+        case .command(let route):
+            model.handleDeepLink(route.url)
+        case .syncNow:
+            Task { await model.checkCloudHealthAndSync() }
+        case .project(let itemId, let openArtifactsTab):
+            if let item = model.actionItems.first(where: { $0.id == itemId }) {
+                model.openProject(item, initialLaunch: openArtifactsTab ? .tab(.artifacts) : .defaultTab)
+            }
+        case .session(let sessionId):
+            if let url = AppleCommandRoute.memorySessionURL(id: sessionId) {
+                model.handleDeepLink(url)
+            }
         }
     }
 }

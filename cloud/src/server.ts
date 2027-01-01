@@ -276,10 +276,13 @@ import {
   subscribeToUserSyncEvents,
 } from "./services/sync-events";
 import {
+  ALL_STUDIO_JOB_KINDS,
   activeStudioJobSummary,
+  cancelActiveStudioJob,
   interruptActiveStudioJobsOnShutdown,
   reapStaleStudioJobsForItems,
   reapStaleStudioReport,
+  type StudioJobKind,
 } from "./utils/resilience";
 import { sanitizeBrandKit } from "./services/brand-kit";
 import {
@@ -2306,7 +2309,39 @@ api.get("/research/reports", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
   const reports = (await store.listWhitePaperReports(userId, limit)).map(withSynthesizedWhitePaperVariants);
-  res.json({ reports });
+  const payload = JSON.stringify({ reports });
+  const etag = computeWeakETag(payload);
+  res.setHeader("ETag", etag);
+  res.setHeader("Cache-Control", "private, no-cache");
+  if (matchesIfNoneMatch(req.headers["if-none-match"], etag)) {
+    res.status(304).end();
+    return;
+  }
+  res.type("application/json").status(200).send(payload);
+}));
+
+const CancelStudioJobSchema = z.object({
+  kind: z.enum(ALL_STUDIO_JOB_KINDS as [StudioJobKind, ...StudioJobKind[]]),
+  actionItemId: z.string().max(120).optional(),
+});
+
+api.post("/research/reports/:reportId/cancel", asyncHandler(async (req, res) => {
+  const data = parseOr400(CancelStudioJobSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const result = await cancelActiveStudioJob({
+    store,
+    userId,
+    reportId,
+    kind: data.kind,
+    actionItemId: data.actionItemId,
+  });
+  res.json({
+    ok: true,
+    cancelled: result.cancelled,
+    report: result.report ? withSynthesizedWhitePaperVariants(result.report) : null,
+  });
 }));
 
 api.get("/research/reports/:reportId", asyncHandler(async (req, res) => {
@@ -6946,7 +6981,16 @@ api.post("/capture/respond", aiRateLimit, asyncHandler(async (req, res) => {
 api.get("/sessions", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const limit = Math.min(100, Number(req.query.limit) || 30);
-  res.json({ sessions: await store.listSessions(userId, limit) });
+  const sessions = await store.listSessions(userId, limit);
+  const payload = JSON.stringify({ sessions });
+  const etag = computeWeakETag(payload);
+  res.setHeader("ETag", etag);
+  res.setHeader("Cache-Control", "private, no-cache");
+  if (matchesIfNoneMatch(req.headers["if-none-match"], etag)) {
+    res.status(304).end();
+    return;
+  }
+  res.type("application/json").status(200).send(payload);
 }));
 
 api.get("/sessions/:id", asyncHandler(async (req, res) => {
@@ -7570,7 +7614,16 @@ api.post("/tts/speak", aiRateLimit, asyncHandler(async (req, res) => {
 // User Preferences (Autonomy Mode, Diarization, Apple Sync)
 api.get("/preferences", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
-  res.json(await store.getPreferences(userId));
+  const prefs = await store.getPreferences(userId);
+  const payload = JSON.stringify(prefs);
+  const etag = computeWeakETag(payload);
+  res.setHeader("ETag", etag);
+  res.setHeader("Cache-Control", "private, no-cache");
+  if (matchesIfNoneMatch(req.headers["if-none-match"], etag)) {
+    res.status(304).end();
+    return;
+  }
+  res.type("application/json").status(200).send(payload);
 }));
 
 const BrandKitSchema = z.object({

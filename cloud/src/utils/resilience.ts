@@ -17,6 +17,7 @@ import type {
   WhitePaperReport,
   WhitePaperSheetStatus,
   WhitePaperSlidesStatus,
+  WhitePaperStudyDeckStatus,
   WhitePaperTutorialStatus,
   WhitePaperVariantStatus,
   WhitePaperVideoStatus,
@@ -476,6 +477,7 @@ export type StudioJobKind =
   | "audio"
   | "parallax_story"
   | "tutorial"
+  | "study_deck"
   | "interactive_explainer"
   | "knowledge_map"
   | "practice_exam"
@@ -489,14 +491,16 @@ export interface RegisteredStudioJob {
   label?: string;
   startedAtMs: number;
   lastHeartbeatMs: number;
+  abortController: AbortController;
 }
 
 export const SHUTDOWN_INTERRUPT_MESSAGE = "Interrupted by server update — tap Retry to resume";
 export const STALE_JOB_REAP_MESSAGE = "Interrupted by server restart — tap Retry";
+export const USER_CANCEL_MESSAGE = "Cancelled by user";
 export const DEFAULT_STALE_JOB_MS = 12 * 60_000;
 export const DEFAULT_CINEMATIC_STALE_JOB_MS = 20 * 60_000;
 
-const ALL_STUDIO_JOB_KINDS: readonly StudioJobKind[] = [
+export const ALL_STUDIO_JOB_KINDS: readonly StudioJobKind[] = [
   "whitepaper",
   "whitepaper_variant",
   "enrich",
@@ -507,6 +511,7 @@ const ALL_STUDIO_JOB_KINDS: readonly StudioJobKind[] = [
   "audio",
   "parallax_story",
   "tutorial",
+  "study_deck",
   "interactive_explainer",
   "knowledge_map",
   "practice_exam",
@@ -525,11 +530,12 @@ export function registerStudioJob(opts: {
   reportId: string;
   actionItemId?: string;
   label?: string;
-}): { jobKey: string; touch: () => void; finish: () => void } {
+}): { jobKey: string; signal: AbortSignal; touch: () => void; finish: () => void } {
   const cleanUserId = opts.userId.trim();
   const cleanReportId = opts.reportId.trim();
   const jobKey = studioJobKey(opts.kind, cleanUserId, cleanReportId);
   const now = Date.now();
+  const abortController = new AbortController();
   const entry: RegisteredStudioJob = {
     kind: opts.kind,
     userId: cleanUserId,
@@ -538,12 +544,14 @@ export function registerStudioJob(opts: {
     label: opts.label?.trim() || undefined,
     startedAtMs: now,
     lastHeartbeatMs: now,
+    abortController,
   };
   activeStudioJobs.set(jobKey, entry);
 
   let finished = false;
   return {
     jobKey,
+    signal: abortController.signal,
     touch: () => {
       if (finished) return;
       entry.lastHeartbeatMs = Date.now();
@@ -578,6 +586,7 @@ export function activeStudioJobSummary(): {
     audio: 0,
     parallax_story: 0,
     tutorial: 0,
+    study_deck: 0,
     interactive_explainer: 0,
     knowledge_map: 0,
     practice_exam: 0,
@@ -659,6 +668,10 @@ function isActivePracticeExamStatus(s?: WhitePaperPracticeExamStatus): boolean {
   return s === "queued" || s === "authoring" || s === "rendering";
 }
 
+function isActiveStudyDeckStatus(s?: WhitePaperStudyDeckStatus): boolean {
+  return s === "queued" || s === "analyzing" || s === "generating";
+}
+
 function isActiveDecisionMatrixStatus(s?: WhitePaperDecisionMatrixStatus): boolean {
   return s === "queued" || s === "analyzing" || s === "rendering";
 }
@@ -685,6 +698,8 @@ function isReportKindActive(report: WhitePaperReport, kind: StudioJobKind): bool
       return isActiveParallaxStoryStatus(report.parallaxStoryStatus);
     case "tutorial":
       return isActiveTutorialStatus(report.tutorialStatus);
+    case "study_deck":
+      return isActiveStudyDeckStatus(report.studyDeckStatus);
     case "interactive_explainer":
       return isActiveExplainerStatus(report.explainerStatus);
     case "knowledge_map":
@@ -718,6 +733,8 @@ function isReportKindCompleted(report: WhitePaperReport, kind: StudioJobKind): b
       return report.parallaxStoryStatus === "completed";
     case "tutorial":
       return report.tutorialStatus === "completed";
+    case "study_deck":
+      return report.studyDeckStatus === "completed";
     case "interactive_explainer":
       return report.explainerStatus === "completed";
     case "knowledge_map":
@@ -750,6 +767,8 @@ function isItemKindActive(item: ActionItemRecord, kind: StudioJobKind): boolean 
       return isActiveParallaxStoryStatus(item.parallaxStoryStatus);
     case "tutorial":
       return isActiveTutorialStatus(item.tutorialStatus);
+    case "study_deck":
+      return isActiveStudyDeckStatus(item.studyDeckStatus);
     case "interactive_explainer":
       return isActiveExplainerStatus(item.explainerStatus);
     case "knowledge_map":
@@ -766,8 +785,8 @@ function applyFailureToReport(
   kind: StudioJobKind,
   errorMessage: string,
   nowIso: string,
+  stageLabel = "Interrupted",
 ): WhitePaperReport {
-  const stageLabel = "Interrupted";
   switch (kind) {
     case "whitepaper":
       return {
@@ -849,6 +868,14 @@ function applyFailureToReport(
         tutorialError: errorMessage,
         updatedAt: nowIso,
       };
+    case "study_deck":
+      return {
+        ...report,
+        studyDeckStatus: "failed",
+        studyDeckStage: stageLabel,
+        studyDeckError: errorMessage,
+        updatedAt: nowIso,
+      };
     case "interactive_explainer":
       return {
         ...report,
@@ -909,6 +936,8 @@ function buildActionItemFailurePatch(kind: StudioJobKind, errorMessage: string):
       return { parallaxStoryStatus: "failed" };
     case "tutorial":
       return { tutorialStatus: "failed" };
+    case "study_deck":
+      return { studyDeckStatus: "failed" };
     case "interactive_explainer":
       return { explainerStatus: "failed" };
     case "knowledge_map":
@@ -964,6 +993,11 @@ function candidateReportIdsForItemKind(item: ActionItemRecord, kind: StudioJobKi
       break;
     case "tutorial":
       ids.push(`wp_tut_${seg}`.slice(0, 64));
+      ids.push(`wp_src_${seg}`.slice(0, 64));
+      ids.push(`wp_${seg}`.slice(0, 64));
+      break;
+    case "study_deck":
+      ids.push(`wp_deck_${seg}`.slice(0, 64));
       ids.push(`wp_src_${seg}`.slice(0, 64));
       ids.push(`wp_${seg}`.slice(0, 64));
       break;
@@ -1085,6 +1119,83 @@ async function persistHealedReportKinds(opts: {
     return store.upsertWhitePaperReport(fallbackHealedReport);
   }
   return null;
+}
+
+/**
+ * User-initiated cancellation for an in-flight Studio job.
+ * Aborts any local AbortController on this instance and atomically marks the active studio
+ * status as cancelled via transactional `updateWhitePaperReport`, never overwriting a
+ * completed studio or sibling studio fields.
+ */
+export async function cancelActiveStudioJob(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  kind: StudioJobKind;
+  actionItemId?: string;
+}): Promise<{ cancelled: boolean; abortedLocally: boolean; report: WhitePaperReport | null }> {
+  const { store, kind } = opts;
+  const userId = opts.userId.trim();
+  const reportId = opts.reportId.trim();
+  const nowIso = new Date().toISOString();
+
+  // 1. Abort and unregister any local in-flight instance job immediately.
+  const key = studioJobKey(kind, userId, reportId);
+  const localJob = activeStudioJobs.get(key);
+  let abortedLocally = false;
+  if (localJob) {
+    activeStudioJobs.delete(key);
+    try {
+      localJob.abortController.abort(new Error(USER_CANCEL_MESSAGE));
+    } catch {
+      // Ignore abort listener errors
+    }
+    abortedLocally = true;
+  }
+
+  // 2. Atomically transition the report studio field from active -> failed("Cancelled by user").
+  let cancelledInStore = false;
+  let updatedReport: WhitePaperReport | null = null;
+  if (typeof store.updateWhitePaperReport === "function") {
+    updatedReport = await store.updateWhitePaperReport(userId, reportId, cur => {
+      if (isReportKindCompleted(cur, kind) || !isReportKindActive(cur, kind)) {
+        return cur;
+      }
+      cancelledInStore = true;
+      return applyFailureToReport(cur, kind, USER_CANCEL_MESSAGE, nowIso, "Cancelled");
+    });
+  } else if (typeof store.getWhitePaperReport === "function") {
+    const existing = await store.getWhitePaperReport(userId, reportId);
+    if (existing) {
+      if (!isReportKindCompleted(existing, kind) && isReportKindActive(existing, kind)) {
+        cancelledInStore = true;
+        updatedReport = await store.upsertWhitePaperReport(
+          applyFailureToReport(existing, kind, USER_CANCEL_MESSAGE, nowIso, "Cancelled"),
+        );
+      } else {
+        updatedReport = existing;
+      }
+    }
+  }
+
+  const cancelled = abortedLocally || cancelledInStore;
+
+  if (cancelled && updatedReport) {
+    emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
+  }
+
+  const linkedItemId = opts.actionItemId?.trim() || localJob?.actionItemId || updatedReport?.actionItemId;
+  if (cancelled && linkedItemId && typeof store.updateActionItem === "function") {
+    const patch = buildActionItemFailurePatch(kind, USER_CANCEL_MESSAGE);
+    if (Object.keys(patch).length > 0) {
+      const updatedItem = await store.updateActionItem(userId, linkedItemId, patch).catch(() => null);
+      if (updatedItem) {
+        emitUserSyncEvent(userId, { type: "action_upsert", item: updatedItem });
+      }
+    }
+  }
+
+  return { cancelled, abortedLocally, report: updatedReport };
 }
 
 export async function interruptActiveStudioJobsOnShutdown(
@@ -1995,6 +2106,58 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(latestPersisted.videoStatus, "failed");
     assert.equal(latestPersisted.googleSlidesStatus, "completed");
     assert.equal(latestPersisted.googleSlidesUrl, "https://docs.google.com/presentation/d/fresh-sibling");
+
+    // Verify user-initiated cancelActiveStudioJob aborts signal, persists transactional cancellation,
+    // preserves completed sibling studio, and refuses to cancel an already-completed studio.
+    let cancelReport: WhitePaperReport = makeReport("wp_cancel_1", {
+      status: "completed",
+      videoStatus: "rendering",
+      studyDeckStatus: "completed",
+      updatedAt: nowIso,
+    });
+    const cancelJob = registerStudioJob({
+      kind: "video",
+      userId: "u_cancel",
+      reportId: "wp_cancel_1",
+      actionItemId: "act_cancel_1",
+    });
+    assert.equal(cancelJob.signal.aborted, false);
+    const cancelStore = {
+      getWhitePaperReport: async (_uid: string, rid: string) => (rid === "wp_cancel_1" ? cancelReport : null),
+      updateWhitePaperReport: async (
+        _uid: string,
+        rid: string,
+        updater: (cur: WhitePaperReport) => WhitePaperReport,
+      ) => {
+        if (rid !== "wp_cancel_1") return null;
+        cancelReport = updater(cancelReport);
+        return cancelReport;
+      },
+      updateActionItem: async () => null,
+    } as unknown as DataStore;
+    const cancelRes = await cancelActiveStudioJob({
+      store: cancelStore,
+      userId: "u_cancel",
+      reportId: "wp_cancel_1",
+      kind: "video",
+    });
+    assert.equal(cancelRes.cancelled, true);
+    assert.equal(cancelRes.abortedLocally, true);
+    assert.equal(cancelJob.signal.aborted, true);
+    assert.equal(cancelReport.videoStatus, "failed");
+    assert.equal(cancelReport.videoStage, "Cancelled");
+    assert.equal(cancelReport.videoError, USER_CANCEL_MESSAGE);
+    assert.equal(cancelReport.studyDeckStatus, "completed");
+
+    // Refuses to cancel already-completed study_deck
+    const noOpCancel = await cancelActiveStudioJob({
+      store: cancelStore,
+      userId: "u_cancel",
+      reportId: "wp_cancel_1",
+      kind: "study_deck",
+    });
+    assert.equal(noOpCancel.cancelled, false);
+    assert.equal(cancelReport.studyDeckStatus, "completed");
 
     activeLocalReg.finish();
     assert.equal(activeStudioJobSummary().total, 0);

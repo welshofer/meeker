@@ -236,4 +236,186 @@ struct StudioChainPromptBuilderTests {
         #expect(ReportETagStubProtocol.records[1].ifNoneMatch == #"W/"wp-v1-etag""#)
         #expect(ReportETagStubProtocol.records[2].ifNoneMatch == #"W/"wp-v1-etag""#)
     }
+
+    @Test("CaptureAttachmentIntent parses multi-artifact prompts in mention order without compound overlap false positives")
+    func multiArtifactCaptureAttachmentParsing() {
+        let dual = CaptureAttachmentIntent.parse("create a slide deck and a practice exam from this pdf")
+        #expect(dual.artifacts == [.slides, .practiceExam])
+        #expect(dual.artifact == .slides)
+        #expect(dual.composerBadgeLabel == "New project · Slides + Practice Exam")
+
+        let triple = CaptureAttachmentIntent.parse("turn these notes into an 8-slide pitch deck, flashcards, and an immersive podcast")
+        #expect(triple.artifacts == [.slides, .studyDeck, .audio])
+        #expect(triple.slideCount == 8)
+        #expect(triple.slideDeckMode == .strategy)
+        #expect(triple.audioFormat == .immersive)
+        #expect(triple.composerBadgeLabel == "New project · 8-slide deck + Study Deck +1")
+
+        // Compound phrases ("study deck", "lab report") must NOT also trigger generic words ("deck", "report")
+        let studyOnly = CaptureAttachmentIntent.parse("create a study deck from this pdf")
+        #expect(studyOnly.artifacts == [.studyDeck])
+
+        let labOnly = CaptureAttachmentIntent.parse("draft a lab report from these notes")
+        #expect(labOnly.artifacts == [.googleDoc])
+        #expect(labOnly.documentTemplate == .labReport)
+    }
+
+    @Test("QuickSwitcherEngine ranks commands, projects, and studio artifacts cleanly and preserves quick-switcher route context")
+    func quickSwitcherSearchAndRoute() {
+        #expect(AppleCommandRoute.parse(AppleCommandRoute.openQuickSwitcher.url) == .openQuickSwitcher)
+        #expect(AppleCommandRoute.openQuickSwitcher.clearsPresentedContext == false)
+
+        var project = ActionItem(
+            id: "act_q4",
+            userId: "u1",
+            sessionId: "s1",
+            kind: .searchQuery,
+            title: "Q4 Battery Roadmap",
+            status: .created,
+            uncertain: false,
+            explicitCommand: true,
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-31T10:00:00Z"
+        )
+        project.whitePaperId = "wp_q4"
+        project.googleSlidesStatus = .completed
+        project.practiceExamStatus = "authoring"
+        let session = MeekerSession(
+            id: "sess_1",
+            userId: "u1",
+            title: "Lab Safety Debrief",
+            rawText: "Check fume hood airflow before titration.",
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-31T09:00:00Z"
+        )
+
+        let emptyResults = QuickSwitcherEngine.search(
+            query: "",
+            actionItems: [project],
+            reportsById: [:],
+            sessions: [session]
+        )
+        #expect(emptyResults.first?.id == "proj:act_q4")
+        #expect(emptyResults.first?.badge == "1 running")
+
+        let slidesResults = QuickSwitcherEngine.search(
+            query: "slides battery",
+            actionItems: [project],
+            reportsById: [:],
+            sessions: [session]
+        )
+        #expect(slidesResults.contains { $0.destination == .project(itemId: "act_q4", openArtifactsTab: true) })
+
+        let liveResults = QuickSwitcherEngine.search(
+            query: "live",
+            actionItems: [project],
+            reportsById: [:],
+            sessions: [session]
+        )
+        #expect(liveResults.first?.destination == .command(.openLiveCompanion))
+    }
+
+    @Test("Warm-sync conditional endpoints short-circuit 304 and cancelStudioJob posts cancellation payload")
+    func warmSyncETagsAndCancelStudioJob() async throws {
+        final class WarmSyncAndCancelStub: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var cancelBodies: [String] = []
+
+            static func reset() {
+                lock.lock()
+                defer { lock.unlock() }
+                cancelBodies = []
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let url = request.url!
+                let path = url.path
+                let inm = request.value(forHTTPHeaderField: "If-None-Match")
+
+                if request.httpMethod == "POST", path == "/api/research/reports/wp_c1/cancel" {
+                    var bodyData = request.httpBody ?? Data()
+                    if bodyData.isEmpty, let stream = request.httpBodyStream {
+                        stream.open()
+                        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+                        defer { buffer.deallocate(); stream.close() }
+                        while stream.hasBytesAvailable {
+                            let read = stream.read(buffer, maxLength: 4096)
+                            if read > 0 { bodyData.append(buffer, count: read) } else { break }
+                        }
+                    }
+                    Self.lock.lock()
+                    Self.cancelBodies.append(String(data: bodyData, encoding: .utf8) ?? "")
+                    Self.lock.unlock()
+
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: Data(#"{"ok":true,"cancelled":true,"report":null}"#.utf8))
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                let etagMap: [String: (etag: String, body: String)] = [
+                    "/api/research/reports": (#"W/"rep-1""#, #"{"reports":[]}"#),
+                    "/api/sessions": (#"W/"ses-1""#, #"{"sessions":[]}"#),
+                    "/api/preferences": (#"W/"prf-1""#, #"{"userId":"u1"}"#),
+                ]
+                guard let entry = etagMap[path] else {
+                    let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+                if inm == entry.etag {
+                    let resp = HTTPURLResponse(url: url, statusCode: 304, httpVersion: nil, headerFields: ["ETag": entry.etag])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json", "ETag": entry.etag]
+                )!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(entry.body.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        WarmSyncAndCancelStub.reset()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [WarmSyncAndCancelStub.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok", sandboxMode: false),
+            session: URLSession(configuration: cfg)
+        )
+
+        let r1 = try await client.fetchWhitePaperReportsConditional(limit: 50, ifNoneMatch: nil)
+        #expect(r1.notModified == false)
+        #expect(r1.etag == #"W/"rep-1""#)
+        let r2 = try await client.fetchWhitePaperReportsConditional(limit: 50, ifNoneMatch: r1.etag)
+        #expect(r2.notModified == true)
+        #expect(r2.reports == nil)
+
+        let s1 = try await client.fetchSessionsConditional(limit: 100, ifNoneMatch: nil)
+        #expect(s1.etag == #"W/"ses-1""#)
+        let s2 = try await client.fetchSessionsConditional(limit: 100, ifNoneMatch: s1.etag)
+        #expect(s2.notModified == true)
+
+        let p1 = try await client.fetchPreferencesConditional(ifNoneMatch: nil)
+        #expect(p1.etag == #"W/"prf-1""#)
+        let p2 = try await client.fetchPreferencesConditional(ifNoneMatch: p1.etag)
+        #expect(p2.notModified == true)
+
+        let cancelRes = try await client.cancelStudioJob(reportId: "wp_c1", kind: "video", actionItemId: "act_1")
+        #expect(cancelRes.ok == true)
+        #expect(cancelRes.cancelled == true)
+        #expect(WarmSyncAndCancelStub.cancelBodies.first?.contains("\"video\"") == true)
+    }
 }

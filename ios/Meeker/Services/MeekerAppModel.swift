@@ -423,6 +423,9 @@ final class MeekerAppModel {
     @ObservationIgnored private var liveSyncStreamTask: Task<Void, Never>?
     @ObservationIgnored private var liveSyncStreamGeneration: Int = 0
     @ObservationIgnored private var lastActionsETag: String?
+    @ObservationIgnored private var lastSessionsETag: String?
+    @ObservationIgnored private var lastReportsETag: String?
+    @ObservationIgnored private var lastPreferencesETag: String?
     private static let maxInfographicMemoryEntries = 12
     private static let maxInfographicMemoryBytes = 24 * 1024 * 1024
     private static let maxVideoThumbnailMemoryEntries = 20
@@ -2231,10 +2234,19 @@ final class MeekerAppModel {
                 actionsResult = nil
             }
             guard accountSession.accepts(syncRequest, in: cloudSettings) else { return }
-            async let remoteSessionsTask = fetchSyncSlice { try await self.api.fetchSessions(limit: 100) }
+            let sessionsETagToSend = sessions.isEmpty ? nil : lastSessionsETag
+            let reportsETagToSend = whitePaperReports.isEmpty ? nil : lastReportsETag
+            let prefsETagToSend = lastPreferencesETag
+            async let remoteSessionsTask = fetchSyncSlice {
+                try await self.api.fetchSessionsConditional(limit: 100, ifNoneMatch: sessionsETagToSend)
+            }
             async let remoteStatsTask = fetchSyncSlice { try await self.api.fetchMemoryStats() }
-            async let remoteReportsTask = fetchSyncSlice { try await self.api.fetchWhitePaperReports(limit: 50) }
-            async let remotePrefsTask = fetchSyncSlice { try await self.api.fetchPreferences() }
+            async let remoteReportsTask = fetchSyncSlice {
+                try await self.api.fetchWhitePaperReportsConditional(limit: 50, ifNoneMatch: reportsETagToSend)
+            }
+            async let remotePrefsTask = fetchSyncSlice {
+                try await self.api.fetchPreferencesConditional(ifNoneMatch: prefsETagToSend)
+            }
             var (sessionsRes, statsRes, reportsRes, prefsRes) = await (
                 remoteSessionsTask,
                 remoteStatsTask,
@@ -2246,22 +2258,28 @@ final class MeekerAppModel {
                 await ensureFirebaseAuthSession(forceRefresh: true)
                 guard accountSession.accepts(syncRequest, in: cloudSettings) else { return }
                 if sessionsRes.unauthorized {
-                    sessionsRes = await fetchSyncSlice { try await self.api.fetchSessions(limit: 100) }
+                    sessionsRes = await fetchSyncSlice {
+                        try await self.api.fetchSessionsConditional(limit: 100, ifNoneMatch: sessionsETagToSend)
+                    }
                 }
                 if statsRes.unauthorized {
                     statsRes = await fetchSyncSlice { try await self.api.fetchMemoryStats() }
                 }
                 if reportsRes.unauthorized {
-                    reportsRes = await fetchSyncSlice { try await self.api.fetchWhitePaperReports(limit: 50) }
+                    reportsRes = await fetchSyncSlice {
+                        try await self.api.fetchWhitePaperReportsConditional(limit: 50, ifNoneMatch: reportsETagToSend)
+                    }
                 }
                 if prefsRes.unauthorized {
-                    prefsRes = await fetchSyncSlice { try await self.api.fetchPreferences() }
+                    prefsRes = await fetchSyncSlice {
+                        try await self.api.fetchPreferencesConditional(ifNoneMatch: prefsETagToSend)
+                    }
                 }
             }
-            let remoteSessions = sessionsRes.value
+            let sessionsConditional = sessionsRes.value
             let remoteStats = statsRes.value
-            let remoteReports = reportsRes.value
-            let remotePrefs = prefsRes.value
+            let reportsConditional = reportsRes.value
+            let prefsConditional = prefsRes.value
 
             guard accountSession.accepts(syncRequest, in: cloudSettings) else { return }
             if userMutationRevision != preFetchUserRevision {
@@ -2371,26 +2389,48 @@ final class MeekerAppModel {
                 }
             }
             guard accountSession.accepts(syncRequest, in: cloudSettings) else { return }
-            if let remoteReports {
-                hydrateReportsFromCloud(remoteReports)
+            if let reportsConditional {
+                if reportsConditional.notModified {
+                    if let refreshedTag = reportsConditional.etag {
+                        lastReportsETag = refreshedTag
+                    }
+                } else if let remoteReports = reportsConditional.reports {
+                    lastReportsETag = reportsConditional.etag
+                    hydrateReportsFromCloud(remoteReports)
+                }
             }
-            if let remoteSessions {
-                let previous = sessions
-                sessions = ActionSyncMerger.mergeSessions(
-                    local: sessions,
-                    remote: remoteSessions,
-                    authoritativeRemote: true,
-                    protectedSessionIds: protectedSessionIds
-                )
-                for record in sessions {
-                    if let edited = record.memoryEditedAt, let old = previous.first(where: { $0.id == record.id }),
-                       edited > (old.memoryEditedAt ?? "") {
-                        applyCorrection(record)
+            resumeBackgroundResearchPollersIfNeeded()
+            if let sessionsConditional {
+                if sessionsConditional.notModified {
+                    if let refreshedTag = sessionsConditional.etag {
+                        lastSessionsETag = refreshedTag
+                    }
+                } else if let remoteSessions = sessionsConditional.sessions {
+                    lastSessionsETag = sessionsConditional.etag
+                    let previous = sessions
+                    sessions = ActionSyncMerger.mergeSessions(
+                        local: sessions,
+                        remote: remoteSessions,
+                        authoritativeRemote: true,
+                        protectedSessionIds: protectedSessionIds
+                    )
+                    for record in sessions {
+                        if let edited = record.memoryEditedAt, let old = previous.first(where: { $0.id == record.id }),
+                           edited > (old.memoryEditedAt ?? "") {
+                            applyCorrection(record)
+                        }
                     }
                 }
             }
-            if let remotePrefs {
-                mergeCloudPreferences(remotePrefs)
+            if let prefsConditional {
+                if prefsConditional.notModified {
+                    if let refreshedTag = prefsConditional.etag {
+                        lastPreferencesETag = refreshedTag
+                    }
+                } else if let remotePrefs = prefsConditional.preferences {
+                    lastPreferencesETag = prefsConditional.etag
+                    mergeCloudPreferences(remotePrefs)
+                }
             }
             let localStats = ActionSyncMerger.computeLocalMemoryStats(
                 sessions: sessions,
@@ -2789,6 +2829,8 @@ final class MeekerAppModel {
             } else if value("focus")?.lowercased() == "search" {
                 memorySearchFocusNonce &+= 1
             }
+        case "quick-switcher":
+            showQuickSwitcher = true
         case "settings":
             showSettings = true
         default:
@@ -3010,38 +3052,63 @@ final class MeekerAppModel {
             ? first.fileName
             : "\(attachedCount) files"
 
-        var artifactLaunchSucceeded = false
-        var artifactErrorMessage: String?
+        var launchedArtifacts: [PeerArtifactKind] = []
+        var failedArtifacts: [(kind: PeerArtifactKind, error: String)] = []
 
-        if let artifact = plan.artifact {
-            if activeSessionId == sessionId {
-                captureAssistantStatus = "Starting \(artifact.displayName)…"
+        if !plan.artifacts.isEmpty {
+            for (idx, artifact) in plan.artifacts.enumerated() {
+                if activeSessionId == sessionId {
+                    captureAssistantStatus = plan.artifacts.count == 1
+                        ? "Starting \(artifact.displayName)…"
+                        : "Starting \(idx + 1) of \(plan.artifacts.count): \(artifact.displayName)…"
+                }
+                do {
+                    let currentReport = whitePaperReports[latestReport.id] ?? latestReport
+                    let currentItem = actionItems.first(where: { $0.id == createdItem.id }) ?? createdItem
+                    try await launchCaptureAttachmentArtifact(
+                        plan: plan,
+                        artifact: artifact,
+                        item: currentItem,
+                        report: currentReport
+                    )
+                    launchedArtifacts.append(artifact)
+                } catch {
+                    failedArtifacts.append((artifact, error.localizedDescription))
+                }
             }
-            do {
-                try await launchCaptureAttachmentArtifact(
-                    plan: plan,
-                    artifact: artifact,
-                    item: createdItem,
-                    report: latestReport
-                )
-                artifactLaunchSucceeded = true
-            } catch {
-                artifactErrorMessage = error.localizedDescription
+            if !failedArtifacts.isEmpty {
                 MeekerHaptics.warning()
-                showToast("Project created, but couldn’t start \(artifact.displayName): \(error.localizedDescription)")
+                if launchedArtifacts.isEmpty, let firstFail = failedArtifacts.first {
+                    showToast("Project created, but couldn’t start \(firstFail.kind.displayName): \(firstFail.error)")
+                } else {
+                    let failedNames = failedArtifacts.map(\.kind.displayName).joined(separator: ", ")
+                    showToast("Project created, but couldn’t start: \(failedNames).")
+                }
             }
         }
+
+        let artifactLaunchSucceeded = !launchedArtifacts.isEmpty
 
         guard accountSession.accepts(accountReq, in: cloudSettings) else { return }
 
         if activeSessionId == sessionId {
             var summaryParts: [String] = []
-            if let artifact = plan.artifact {
-                if artifactLaunchSucceeded {
-                    let countNote = (artifact == .slides && plan.slideCount != nil) ? " (\(plan.slideCount!) slides)" : ""
-                    summaryParts.append("Created project “\(createdItem.title)” from \(sourceSummaryLabel) and started \(artifact.displayName)\(countNote).")
-                } else {
-                    summaryParts.append("Created project “\(createdItem.title)” from \(sourceSummaryLabel), but couldn’t start \(artifact.displayName): \(artifactErrorMessage ?? "please retry inside the project").")
+            if !plan.artifacts.isEmpty {
+                let launchedLabels = launchedArtifacts.map { kind -> String in
+                    let countNote = (kind == .slides && plan.slideCount != nil) ? " (\(plan.slideCount!) slides)" : ""
+                    return "\(kind.displayName)\(countNote)"
+                }
+                if !launchedLabels.isEmpty {
+                    let joined = launchedLabels.count == 2
+                        ? "\(launchedLabels[0]) & \(launchedLabels[1])"
+                        : launchedLabels.joined(separator: ", ")
+                    summaryParts.append("Created project “\(createdItem.title)” from \(sourceSummaryLabel) and started \(joined).")
+                } else if let firstFail = failedArtifacts.first {
+                    summaryParts.append("Created project “\(createdItem.title)” from \(sourceSummaryLabel), but couldn’t start \(firstFail.kind.displayName): \(firstFail.error).")
+                }
+                if !launchedLabels.isEmpty && !failedArtifacts.isEmpty {
+                    let failedList = failedArtifacts.map { "\($0.kind.displayName) (\($0.error))" }.joined(separator: ", ")
+                    summaryParts.append("Couldn’t start: \(failedList).")
                 }
             } else {
                 summaryParts.append("Created project “\(createdItem.title)” from \(sourceSummaryLabel).")
@@ -6239,8 +6306,32 @@ final class MeekerAppModel {
                         _ = try? await self?.loadVideoThumbnailData(reportId: remote.id, assetId: targetThumbId)
                     }
                 }
-                if remote.isParallaxStoryRunning {
+                if remote.isParallaxStoryRunning && !isPolling(.parallaxStory, id: remote.id) {
                     startPollingParallaxStory(reportId: remote.id, itemId: item.id, isStandaloneBrief: false)
+                }
+                if remote.isTutorialRunning && !isPolling(.tutorial, id: remote.id) {
+                    startPollingTutorial(reportId: remote.id, itemId: item.id, isStandaloneBrief: false)
+                }
+                if remote.isStudyDeckRunning && !isPolling(.studyDeck, id: remote.id) {
+                    startPollingStudyDeck(reportId: remote.id, itemId: item.id, isStandaloneBrief: false)
+                }
+                if remote.isInteractiveExplainerRunning && !isPolling(.explainer, id: remote.id) {
+                    startPollingExplainer(reportId: remote.id, itemId: item.id, isStandaloneBrief: false)
+                }
+                if remote.isKnowledgeMapRunning && !isPolling(.knowledgeMap, id: remote.id) {
+                    startPollingKnowledgeMap(reportId: remote.id, itemId: item.id, isStandaloneBrief: false)
+                }
+                if remote.isPracticeExamRunning && !isPolling(.practiceExam, id: remote.id) {
+                    startPollingPracticeExam(reportId: remote.id, itemId: item.id, isStandaloneBrief: false)
+                }
+                if remote.isDecisionMatrixRunning && !isPolling(.decisionMatrix, id: remote.id) {
+                    startPollingDecisionMatrix(reportId: remote.id, itemId: item.id, isStandaloneBrief: false)
+                }
+                if remote.isWhitePaperVariantRunning && !isPolling(.whitePaperVariant, id: remote.id) {
+                    startPollingWhitePaperVariant(reportId: remote.id, itemId: item.id, isStandaloneBrief: false)
+                }
+                if remote.isEnrichingResearch && !isPolling(.enrichResearch, id: remote.id) {
+                    startPollingEnrichResearch(reportId: remote.id, itemId: item.id, isStandaloneBrief: false)
                 }
             }
             // If standalone Slides/Sheets/Infographics/Videos exist alongside a White Paper, fetch them too when active.
@@ -14879,6 +14970,9 @@ final class MeekerAppModel {
         pendingActionWrites.removeAll()
 
         // 3. Clear in-memory account-scoped caches, telemetry, and navigation state.
+        lastSessionsETag = nil
+        lastReportsETag = nil
+        lastPreferencesETag = nil
         projectChats.reset()
         adkEvents = []
         memoryStats = nil
@@ -15422,6 +15516,7 @@ final class MeekerAppModel {
     }
 
     var showSettings = false
+    var showQuickSwitcher = false
     var memoryAnswerIsLocal = false
     var captureDraft = ""
     var requestedCaptureItemID: String?
@@ -15530,6 +15625,71 @@ final class MeekerAppModel {
             try? await Task.sleep(for: .milliseconds(1200))
             guard !Task.isCancelled else { return }
             await self.checkCloudHealthAndSync(forceIfInFlight: false)
+        }
+    }
+
+    /// Cancels an active Studio job on Cloud Run and stops its local polling task immediately.
+    func cancelStudioJob(
+        reportId: String,
+        kind: String,
+        actionItemId: String? = nil,
+        label: String? = nil
+    ) async {
+        let cleanReportId = reportId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanReportId.isEmpty else { return }
+
+        // Stop the matching local poller right away so it doesn't race with cancellation.
+        if let channel = Self.pollChannel(forServerJobKind: kind) {
+            cancelPoll(channel, id: cleanReportId)
+        }
+
+        await ensureFirebaseAuthSession()
+        do {
+            let res = try await performAuthedCloudCall {
+                try await self.api.cancelStudioJob(
+                    reportId: cleanReportId,
+                    kind: kind,
+                    actionItemId: actionItemId
+                )
+            }
+            lastActionsETag = nil
+            lastReportsETag = nil
+            let matchedItemId = actionItemId ?? actionItem(forReportId: cleanReportId, fallbackActionItemId: "")?.id
+            if let updatedReport = res.report {
+                let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(cleanReportId, itemId: $0) } ?? false
+                applyUnifiedReportUpdate(updatedReport, itemId: matchedItemId, isStandaloneBrief: isStandalone)
+            }
+            MeekerHaptics.lightTap()
+            let displayName = label ?? "Studio job"
+            if res.cancelled {
+                showToast("Cancelled \(displayName).")
+            } else {
+                showToast("\(displayName) had already finished.")
+            }
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Could not cancel job: \(error.localizedDescription)")
+        }
+    }
+
+    private static func pollChannel(forServerJobKind kind: String) -> PollChannel? {
+        switch kind {
+        case "whitepaper": return .whitePaper
+        case "whitepaper_variant": return .whitePaperVariant
+        case "enrich": return .enrichResearch
+        case "slides": return .googleSlides
+        case "sheet": return .googleSheet
+        case "infographic": return .infographic
+        case "video": return .video
+        case "audio": return .fullAudio
+        case "parallax_story": return .parallaxStory
+        case "tutorial": return .tutorial
+        case "study_deck": return .studyDeck
+        case "interactive_explainer": return .explainer
+        case "knowledge_map": return .knowledgeMap
+        case "practice_exam": return .practiceExam
+        case "decision_matrix": return .decisionMatrix
+        default: return nil
         }
     }
 
