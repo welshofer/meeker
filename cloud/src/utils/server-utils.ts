@@ -716,7 +716,7 @@ export function base64EncodedLength(byteLength: number): number {
 }
 
 export const LARGE_JSON_PATH_RE =
-  /^\/api\/(?:sources\/ingest|research\/reports\/[^/]+\/(?:sources|tutorial\/(?:drive|coach))|courses\/import-syllabus|transcribe-audio|meetings\/[^/]+\/chunk)\/?$/;
+  /^\/api\/(?:sources\/ingest|research\/reports\/[^/]+\/(?:sources|tutorial\/(?:drive|coach)|practice-exam\/[^/]+\/submit)|courses\/import-syllabus|transcribe-audio|meetings\/[^/]+\/chunk)\/?$/;
 
 export function isLargeJsonPath(pathOrUrl: string): boolean {
   const cleanPath = String(pathOrUrl || "").split("?")[0];
@@ -1786,6 +1786,9 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.equal(isLargeJsonPath("/api/research/reports/wp_1/tutorial/drive"), true);
   assert.equal(isLargeJsonPath("/api/research/reports/wp_1/tutorial/drive/"), true);
   assert.equal(isLargeJsonPath("/api/research/reports/wp_1/tutorial/coach"), true);
+  assert.equal(isLargeJsonPath("/api/research/reports/wp_1/practice-exam/ex_1/submit"), true);
+  assert.equal(isLargeJsonPath("/api/research/reports/wp_1/practice-exam/ex_1/submit/"), true);
+  assert.equal(isLargeJsonPath("/api/research/reports/wp_1/practice-exam/ex_1/submit?foo=1"), true);
   assert.equal(isLargeJsonPath("/api/research/reports/wp_1/sources"), true);
   assert.equal(isLargeJsonPath("/api/sources/ingest"), true);
   assert.equal(isLargeJsonPath("/api/sources/ingest?foo=1"), true);
@@ -1798,6 +1801,15 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.equal(isLargeJsonPath("/api/research/reports/wp_1/tutorial/progress"), false);
   assert.equal(isLargeJsonPath("/api/research/reports/wp_1/tutorial/drive/extra"), false);
   assert.equal(isLargeJsonPath("/api/research/reports//tutorial/drive"), false);
+  assert.equal(isLargeJsonPath("/api/research/reports/wp_1/practice-exam"), false);
+  assert.equal(isLargeJsonPath("/api/research/reports/wp_1/practice-exam/spec"), false);
+  assert.equal(isLargeJsonPath("/api/research/reports/wp_1/practice-exam/ex_1/remediate"), false);
+  assert.equal(isLargeJsonPath("/api/research/reports/wp_1/practice-exam/packet"), false);
+  assert.equal(isLargeJsonPath("/api/research/reports/wp_1/practice-exam/answer-key"), false);
+  assert.equal(isLargeJsonPath("/api/research/reports/wp_1/practice-exam/thumbnail"), false);
+  assert.equal(isLargeJsonPath("/api/research/reports/wp_1/practice-exam//submit"), false);
+  assert.equal(isLargeJsonPath("/api/research/reports//practice-exam/ex_1/submit"), false);
+  assert.equal(isLargeJsonPath("/api/research/reports/wp_1/practice-exam/ex_1/submit/extra"), false);
   assert.equal(base64EncodedLength(0), 0);
   assert.equal(base64EncodedLength(3), 4);
   assert.equal(base64EncodedLength(4), 8);
