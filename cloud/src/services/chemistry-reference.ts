@@ -914,7 +914,1570 @@ export function buildChemistryVerifierPreamblePython(): string {
   ].join("\n");
 }
 
-// ---- 11. Offline Self-Check ------------------------------------------------
+// ---- 11. Spoken Chemistry & SI Unit TTS Scrubber ---------------------------
+
+interface SiUnitLabel {
+  singular: string;
+  plural: string;
+}
+
+const SI_PREFIX_MACROS: Readonly<Record<string, string>> = {
+  yocto: "yocto",
+  zepto: "zepto",
+  atto: "atto",
+  femto: "femto",
+  pico: "pico",
+  nano: "nano",
+  micro: "micro",
+  milli: "milli",
+  centi: "centi",
+  deci: "deci",
+  deca: "deca",
+  deka: "deca",
+  hecto: "hecto",
+  kilo: "kilo",
+  mega: "mega",
+  giga: "giga",
+  tera: "tera",
+  peta: "peta",
+};
+
+const SI_UNIT_MACROS: Readonly<Record<string, SiUnitLabel>> = {
+  gram: { singular: "gram", plural: "grams" },
+  g: { singular: "gram", plural: "grams" },
+  kilogram: { singular: "kilogram", plural: "kilograms" },
+  kg: { singular: "kilogram", plural: "kilograms" },
+  mole: { singular: "mole", plural: "moles" },
+  mol: { singular: "mole", plural: "moles" },
+  meter: { singular: "meter", plural: "meters" },
+  metre: { singular: "meter", plural: "meters" },
+  m: { singular: "meter", plural: "meters" },
+  liter: { singular: "liter", plural: "liters" },
+  litre: { singular: "liter", plural: "liters" },
+  l: { singular: "liter", plural: "liters" },
+  L: { singular: "liter", plural: "liters" },
+  second: { singular: "second", plural: "seconds" },
+  s: { singular: "second", plural: "seconds" },
+  minute: { singular: "minute", plural: "minutes" },
+  min: { singular: "minute", plural: "minutes" },
+  hour: { singular: "hour", plural: "hours" },
+  h: { singular: "hour", plural: "hours" },
+  day: { singular: "day", plural: "days" },
+  kelvin: { singular: "kelvin", plural: "kelvin" },
+  K: { singular: "kelvin", plural: "kelvin" },
+  celsius: { singular: "degree Celsius", plural: "degrees Celsius" },
+  degreeCelsius: { singular: "degree Celsius", plural: "degrees Celsius" },
+  degree: { singular: "degree", plural: "degrees" },
+  joule: { singular: "joule", plural: "joules" },
+  J: { singular: "joule", plural: "joules" },
+  calorie: { singular: "calorie", plural: "calories" },
+  cal: { singular: "calorie", plural: "calories" },
+  watt: { singular: "watt", plural: "watts" },
+  W: { singular: "watt", plural: "watts" },
+  newton: { singular: "newton", plural: "newtons" },
+  N: { singular: "newton", plural: "newtons" },
+  pascal: { singular: "pascal", plural: "pascals" },
+  Pa: { singular: "pascal", plural: "pascals" },
+  bar: { singular: "bar", plural: "bar" },
+  atm: { singular: "atmosphere", plural: "atmospheres" },
+  torr: { singular: "torr", plural: "torr" },
+  mmHg: { singular: "millimeter of mercury", plural: "millimeters of mercury" },
+  volt: { singular: "volt", plural: "volts" },
+  V: { singular: "volt", plural: "volts" },
+  ampere: { singular: "ampere", plural: "amperes" },
+  A: { singular: "ampere", plural: "amperes" },
+  coulomb: { singular: "coulomb", plural: "coulombs" },
+  C: { singular: "coulomb", plural: "coulombs" },
+  ohm: { singular: "ohm", plural: "ohms" },
+  farad: { singular: "farad", plural: "farads" },
+  F: { singular: "farad", plural: "farads" },
+  hertz: { singular: "hertz", plural: "hertz" },
+  Hz: { singular: "hertz", plural: "hertz" },
+  molar: { singular: "molar", plural: "molar" },
+  M: { singular: "molar", plural: "molar" },
+  percent: { singular: "percent", plural: "percent" },
+  angstrom: { singular: "angstrom", plural: "angstroms" },
+  AA: { singular: "angstrom", plural: "angstroms" },
+  electronvolt: { singular: "electronvolt", plural: "electronvolts" },
+  eV: { singular: "electronvolt", plural: "electronvolts" },
+  dalton: { singular: "dalton", plural: "daltons" },
+  Da: { singular: "dalton", plural: "daltons" },
+  amu: { singular: "atomic mass unit", plural: "atomic mass units" },
+  ppm: { singular: "parts per million", plural: "parts per million" },
+  ppb: { singular: "parts per billion", plural: "parts per billion" },
+};
+
+const SI_SYMBOL_MAP: Readonly<Record<string, SiUnitLabel>> = {
+  // Mass
+  g: { singular: "gram", plural: "grams" },
+  kg: { singular: "kilogram", plural: "kilograms" },
+  mg: { singular: "milligram", plural: "milligrams" },
+  ug: { singular: "microgram", plural: "micrograms" },
+  "μg": { singular: "microgram", plural: "micrograms" },
+  "µg": { singular: "microgram", plural: "micrograms" },
+  ng: { singular: "nanogram", plural: "nanograms" },
+  amu: { singular: "atomic mass unit", plural: "atomic mass units" },
+  Da: { singular: "dalton", plural: "daltons" },
+  kDa: { singular: "kilodalton", plural: "kilodaltons" },
+  // Amount & concentration
+  mol: { singular: "mole", plural: "moles" },
+  mmol: { singular: "millimole", plural: "millimoles" },
+  umol: { singular: "micromole", plural: "micromoles" },
+  "μmol": { singular: "micromole", plural: "micromoles" },
+  "µmol": { singular: "micromole", plural: "micromoles" },
+  M: { singular: "molar", plural: "molar" },
+  mM: { singular: "millimolar", plural: "millimolar" },
+  uM: { singular: "micromolar", plural: "micromolar" },
+  "μM": { singular: "micromolar", plural: "micromolar" },
+  "µM": { singular: "micromolar", plural: "micromolar" },
+  nM: { singular: "nanomolar", plural: "nanomolar" },
+  ppm: { singular: "parts per million", plural: "parts per million" },
+  ppb: { singular: "parts per billion", plural: "parts per billion" },
+  // Volume
+  L: { singular: "liter", plural: "liters" },
+  l: { singular: "liter", plural: "liters" },
+  mL: { singular: "milliliter", plural: "milliliters" },
+  ml: { singular: "milliliter", plural: "milliliters" },
+  uL: { singular: "microliter", plural: "microliters" },
+  "μL": { singular: "microliter", plural: "microliters" },
+  "µL": { singular: "microliter", plural: "microliters" },
+  dL: { singular: "deciliter", plural: "deciliters" },
+  // Length
+  m: { singular: "meter", plural: "meters" },
+  km: { singular: "kilometer", plural: "kilometers" },
+  dm: { singular: "decimeter", plural: "decimeters" },
+  cm: { singular: "centimeter", plural: "centimeters" },
+  mm: { singular: "millimeter", plural: "millimeters" },
+  um: { singular: "micrometer", plural: "micrometers" },
+  "μm": { singular: "micrometer", plural: "micrometers" },
+  "µm": { singular: "micrometer", plural: "micrometers" },
+  nm: { singular: "nanometer", plural: "nanometers" },
+  pm: { singular: "picometer", plural: "picometers" },
+  "Å": { singular: "angstrom", plural: "angstroms" },
+  // Time
+  s: { singular: "second", plural: "seconds" },
+  sec: { singular: "second", plural: "seconds" },
+  ms: { singular: "millisecond", plural: "milliseconds" },
+  us: { singular: "microsecond", plural: "microseconds" },
+  "μs": { singular: "microsecond", plural: "microseconds" },
+  ns: { singular: "nanosecond", plural: "nanoseconds" },
+  min: { singular: "minute", plural: "minutes" },
+  h: { singular: "hour", plural: "hours" },
+  hr: { singular: "hour", plural: "hours" },
+  // Temperature
+  K: { singular: "kelvin", plural: "kelvin" },
+  "°C": { singular: "degree Celsius", plural: "degrees Celsius" },
+  "ºC": { singular: "degree Celsius", plural: "degrees Celsius" },
+  "°F": { singular: "degree Fahrenheit", plural: "degrees Fahrenheit" },
+  "°": { singular: "degree", plural: "degrees" },
+  // Energy & power
+  J: { singular: "joule", plural: "joules" },
+  kJ: { singular: "kilojoule", plural: "kilojoules" },
+  MJ: { singular: "megajoule", plural: "megajoules" },
+  mJ: { singular: "millijoule", plural: "millijoules" },
+  cal: { singular: "calorie", plural: "calories" },
+  kcal: { singular: "kilocalorie", plural: "kilocalories" },
+  eV: { singular: "electronvolt", plural: "electronvolts" },
+  keV: { singular: "kiloelectronvolt", plural: "kiloelectronvolts" },
+  MeV: { singular: "megaelectronvolt", plural: "megaelectronvolts" },
+  W: { singular: "watt", plural: "watts" },
+  kW: { singular: "kilowatt", plural: "kilowatts" },
+  MW: { singular: "megawatt", plural: "megawatts" },
+  mW: { singular: "milliwatt", plural: "milliwatts" },
+  // Pressure & force
+  Pa: { singular: "pascal", plural: "pascals" },
+  kPa: { singular: "kilopascal", plural: "kilopascals" },
+  MPa: { singular: "megapascal", plural: "megapascals" },
+  atm: { singular: "atmosphere", plural: "atmospheres" },
+  bar: { singular: "bar", plural: "bar" },
+  mbar: { singular: "millibar", plural: "millibar" },
+  torr: { singular: "torr", plural: "torr" },
+  mmHg: { singular: "millimeter of mercury", plural: "millimeters of mercury" },
+  N: { singular: "newton", plural: "newtons" },
+  kN: { singular: "kilonewton", plural: "kilonewtons" },
+  // Electrical & frequency
+  V: { singular: "volt", plural: "volts" },
+  mV: { singular: "millivolt", plural: "millivolts" },
+  kV: { singular: "kilovolt", plural: "kilovolts" },
+  A: { singular: "ampere", plural: "amperes" },
+  mA: { singular: "milliampere", plural: "milliamperes" },
+  C: { singular: "coulomb", plural: "coulombs" },
+  F: { singular: "farad", plural: "farads" },
+  "Ω": { singular: "ohm", plural: "ohms" },
+  "kΩ": { singular: "kiloohm", plural: "kiloohms" },
+  Hz: { singular: "hertz", plural: "hertz" },
+  kHz: { singular: "kilohertz", plural: "kilohertz" },
+  MHz: { singular: "megahertz", plural: "megahertz" },
+  GHz: { singular: "gigahertz", plural: "gigahertz" },
+  "%": { singular: "percent", plural: "percent" },
+};
+
+const SUPERSCRIPT_CHAR_MAP: Readonly<Record<string, string>> = {
+  "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4",
+  "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9",
+  "⁺": "+", "⁻": "-",
+};
+
+function readBracedArg(src: string, startIdx: number): { content: string; endIdx: number } | null {
+  if (src[startIdx] !== "{") return null;
+  let depth = 0;
+  for (let i = startIdx; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === "\\" && i + 1 < src.length) {
+      i++;
+      continue;
+    }
+    if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        return { content: src.slice(startIdx + 1, i), endIdx: i + 1 };
+      }
+    }
+  }
+  return null;
+}
+
+function readBracketedArg(src: string, startIdx: number): { content: string; endIdx: number } | null {
+  if (src[startIdx] !== "[") return null;
+  let depth = 0;
+  let braceDepth = 0;
+  for (let i = startIdx; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === "\\" && i + 1 < src.length) {
+      i++;
+      continue;
+    }
+    if (ch === "{") braceDepth++;
+    else if (ch === "}" && braceDepth > 0) braceDepth--;
+    else if (braceDepth === 0) {
+      if (ch === "[") depth++;
+      else if (ch === "]") {
+        depth--;
+        if (depth === 0) {
+          return { content: src.slice(startIdx + 1, i), endIdx: i + 1 };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function formatSiNumberForSpeech(rawNum: string): { spoken: string; singular: boolean } {
+  let s = String(rawNum || "")
+    .trim()
+    .replace(/\\[,;:!\s]/g, "")
+    .replace(/\\num\{([^{}]*)\}/g, "$1")
+    .replace(/[{}]/g, "")
+    .replace(/−/g, "-")
+    .replace(/\s+/g, " ");
+
+  // Handle +/- uncertainty (e.g. "25.0 \pm 0.1" or "25.0 +- 0.1")
+  const pmMatch = s.match(/^(.+?)\s*(?:\\pm|±|\+-)\s*(.+)$/);
+  if (pmMatch) {
+    const left = formatSiNumberForSpeech(pmMatch[1]);
+    const right = formatSiNumberForSpeech(pmMatch[2]);
+    return { spoken: `${left.spoken} plus or minus ${right.spoken}`, singular: false };
+  }
+
+  // Scientific notation: "7.9e3", "7.9e-4", "7.9 \times 10^3", "7.9 x 10^{-4}"
+  const sciE = s.match(/^([+-]?(?:\d+\.?\d*|\.\d+))?[eE]([+-]?\d+)$/);
+  if (sciE) {
+    const mantissa = sciE[1] ? sciE[1].replace(/^\+/, "") : "";
+    const expRaw = sciE[2];
+    const expSpoken = expRaw.startsWith("-")
+      ? `minus ${expRaw.slice(1)}`
+      : expRaw.replace(/^\+/, "");
+    const spoken = mantissa
+      ? `${mantissa} times 10 to the ${expSpoken}`
+      : `10 to the ${expSpoken}`;
+    return { spoken, singular: false };
+  }
+  const sciTimes = s.match(/^([+-]?(?:\d+\.?\d*|\.\d+))\s*(?:\\times|\\cdot|×|x)\s*10\^([+-]?\d+)$/i);
+  if (sciTimes) {
+    const mantissa = sciTimes[1].replace(/^\+/, "");
+    const expRaw = sciTimes[2];
+    const expSpoken = expRaw.startsWith("-")
+      ? `minus ${expRaw.slice(1)}`
+      : expRaw.replace(/^\+/, "");
+    return { spoken: `${mantissa} times 10 to the ${expSpoken}`, singular: false };
+  }
+
+  const numeric = Number(s.replace(/,/g, "").replace(/\s+/g, ""));
+  const singular = Number.isFinite(numeric) && Math.abs(numeric) === 1;
+  return { spoken: s, singular };
+}
+
+interface ParsedUnitAtom {
+  singular: string;
+  plural: string;
+  power: number;
+}
+
+function renderUnitAtom(atom: ParsedUnitAtom, usePlural: boolean): string {
+  const base = usePlural ? atom.plural : atom.singular;
+  if (atom.power === 2) return `square ${base}`;
+  if (atom.power === 3) return `cubic ${base}`;
+  if (atom.power > 3) return `${base} to the ${atom.power}`;
+  return base;
+}
+
+function formatSiUnitForSpeech(rawUnit: string, singular: boolean): string {
+  const s = String(rawUnit || "")
+    .trim()
+    .replace(/−/g, "-")
+    .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+/g, m => `^{${m.replace(/./g, c => SUPERSCRIPT_CHAR_MAP[c] ?? c)}}`)
+    .replace(/\\text\{([^{}]*)\}/g, "$1")
+    .replace(/\\mathrm\{([^{}]*)\}/g, "$1")
+    .replace(/\\degree\s*C\b/g, "°C")
+    .replace(/\\circ\s*C\b/g, "°C");
+
+  if (!s) return "";
+
+  const numUnits: ParsedUnitAtom[] = [];
+  const denUnits: ParsedUnitAtom[] = [];
+  let inDenominator = false;
+  let parenDenomDepth = 0;
+  let pendingPrefix = "";
+  let pendingPower: number | null = null;
+
+  const pushUnit = (label: SiUnitLabel) => {
+    const atom: ParsedUnitAtom = {
+      singular: `${pendingPrefix}${label.singular}`,
+      plural: `${pendingPrefix}${label.plural}`,
+      power: pendingPower ?? 1,
+    };
+    pendingPrefix = "";
+    pendingPower = null;
+    if (inDenominator || parenDenomDepth > 0) {
+      denUnits.push(atom);
+    } else {
+      numUnits.push(atom);
+    }
+  };
+
+  const applyPostfixPower = (exp: number) => {
+    const targetList = (inDenominator || parenDenomDepth > 0) ? denUnits : numUnits;
+    const last = targetList[targetList.length - 1];
+    if (!last || !Number.isFinite(exp) || exp === 0) return;
+    if (exp < 0) {
+      targetList.pop();
+      const absPow = Math.abs(exp);
+      if (targetList === numUnits) {
+        denUnits.push({ ...last, power: absPow });
+      } else {
+        numUnits.push({ ...last, power: absPow });
+      }
+    } else {
+      last.power = exp;
+    }
+  };
+
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (/\s|[·•*~.,;]/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === "/") {
+      inDenominator = true;
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      if (inDenominator) parenDenomDepth++;
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      if (parenDenomDepth > 0) parenDenomDepth--;
+      i++;
+      continue;
+    }
+    if (ch === "^") {
+      i++;
+      let expStr = "";
+      if (s[i] === "{") {
+        const arg = readBracedArg(s, i);
+        if (arg) {
+          expStr = arg.content.trim();
+          i = arg.endIdx;
+        }
+      } else {
+        const m = s.slice(i).match(/^([+-]?\d+)/);
+        if (m) {
+          expStr = m[1];
+          i += m[1].length;
+        }
+      }
+      const expVal = Number(expStr);
+      if (Number.isFinite(expVal)) applyPostfixPower(expVal);
+      continue;
+    }
+    if (ch === "\\") {
+      if (s[i + 1] === "%") {
+        pushUnit({ singular: "percent", plural: "percent" });
+        i += 2;
+        continue;
+      }
+      const cmdMatch = s.slice(i + 1).match(/^([A-Za-z]+)/);
+      if (!cmdMatch) {
+        i++;
+        continue;
+      }
+      const cmd = cmdMatch[1];
+      i += 1 + cmd.length;
+      if (cmd === "per") {
+        inDenominator = true;
+        continue;
+      }
+      if (cmd === "cdot" || cmd === "times" || cmd === "quad" || cmd === "qquad") {
+        continue;
+      }
+      if (cmd === "square") {
+        pendingPower = 2;
+        continue;
+      }
+      if (cmd === "cubic") {
+        pendingPower = 3;
+        continue;
+      }
+      if (cmd === "squared") {
+        applyPostfixPower(2);
+        continue;
+      }
+      if (cmd === "cubed") {
+        applyPostfixPower(3);
+        continue;
+      }
+      if (cmd === "raiseto" || cmd === "tothe") {
+        while (i < s.length && s[i] === " ") i++;
+        const arg = readBracedArg(s, i);
+        if (arg) {
+          const expVal = Number(arg.content.trim());
+          i = arg.endIdx;
+          if (Number.isFinite(expVal)) {
+            if (cmd === "raiseto") pendingPower = expVal;
+            else applyPostfixPower(expVal);
+          }
+        }
+        continue;
+      }
+      if (SI_PREFIX_MACROS[cmd]) {
+        pendingPrefix = SI_PREFIX_MACROS[cmd];
+        continue;
+      }
+      if (SI_UNIT_MACROS[cmd]) {
+        pushUnit(SI_UNIT_MACROS[cmd]);
+        continue;
+      }
+      // Unknown macro fallback: emit command text
+      pushUnit({ singular: cmd, plural: cmd });
+      continue;
+    }
+
+    // Plain symbol token (e.g. "kg", "m", "mol", "°C", "kJ", "mmHg", "Ω", "%")
+    const symMatch = s.slice(i).match(/^(?:[°º][CF]?|[A-Za-zμµΩÅ]+|%)/);
+    if (symMatch) {
+      const tok = symMatch[0];
+      i += tok.length;
+      const direct = SI_SYMBOL_MAP[tok];
+      if (direct) {
+        pushUnit(direct);
+      } else {
+        pushUnit({ singular: tok, plural: tok });
+      }
+      continue;
+    }
+    i++;
+  }
+
+  const numText = numUnits
+    .map((u, idx) => renderUnitAtom(u, !singular && idx === numUnits.length - 1))
+    .join(" ");
+  const denText = denUnits
+    .map(u => renderUnitAtom(u, false))
+    .join(" ");
+
+  if (numText && denText) return `${numText} per ${denText}`;
+  if (denText) return `per ${denText}`;
+  return numText || s;
+}
+
+function spellChemicalFormulaCoreForSpeech(core: string): string {
+  const s = core
+    .replace(/([A-Za-z)\]])_\{(\d+)\}/g, "$1$2")
+    .replace(/([A-Za-z)\]])_(\d+)/g, "$1$2")
+    .replace(/[()[\]{}]/g, " ")
+    .trim();
+
+  if (!s) return "";
+
+  // Preserve lowercase plain English words (e.g. "heat", "water", "energy")
+  if (/^[a-z]{2,}$/.test(s)) return s;
+
+  // Preserve capitalized plain English words (>= 3 letters) that aren't valid element sequences
+  if (/^[A-Z][a-z]{2,}$/.test(s) && !ELEMENT_BY_SYMBOL.has(s)) {
+    return s;
+  }
+
+  const out: string[] = [];
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let j = i;
+      while (j < s.length && /[0-9.]/.test(s[j])) j++;
+      out.push(s.slice(i, j));
+      i = j;
+      continue;
+    }
+    if (/[A-Z]/.test(ch)) {
+      if (i + 1 < s.length && /[a-z]/.test(s[i + 1])) {
+        const two = s.slice(i, i + 2);
+        if (ELEMENT_BY_SYMBOL.has(two)) {
+          // Spell two-letter element symbols as separate letters so TTS never pronounces "Fe" as "fee"
+          out.push(two[0], two[1]);
+          i += 2;
+          continue;
+        }
+      }
+      out.push(ch);
+      i++;
+      continue;
+    }
+    if (/[a-z]/.test(ch)) {
+      let j = i;
+      while (j < s.length && /[a-z]/.test(s[j])) j++;
+      const word = s.slice(i, j);
+      if (word.length === 1) out.push(word);
+      else out.push(word);
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  return out.join(" ");
+}
+
+function speakArrowLabel(rawLabel: string): string {
+  const clean = rawLabel
+    .replace(/^\$|\$$/g, "")
+    .replace(/\\text\{([^{}]*)\}/g, "$1")
+    .replace(/\\mathrm\{([^{}]*)\}/g, "$1")
+    .trim();
+  if (!clean) return "";
+  if (/^(?:heat|\\Delta|Δ|delta)$/i.test(clean)) return "heat";
+  if (/^(?:cat\.?|catalyst)$/i.test(clean)) return "catalyst";
+  if (/^(?:h\\nu|hν|hv)$/i.test(clean)) return "light";
+  if (clean.includes("\\ce{")) {
+    return scrubChemistryForSpeech(clean);
+  }
+  return clean.replace(/\s+/g, " ");
+}
+
+function speakChemicalToken(rawTok: string): string {
+  let tok = rawTok.trim();
+  if (!tok) return "";
+
+  // Phase tag only
+  const phaseOnly = tok.match(/^\((aq|g|l|s)\)$/);
+  if (phaseOnly) {
+    return phaseOnly[1] === "aq" ? "aqueous"
+      : phaseOnly[1] === "g" ? "gas"
+      : phaseOnly[1] === "l" ? "liquid"
+      : "solid";
+  }
+
+  // Pure stoichiometric number or simple fraction
+  if (/^\d+(?:\.\d+)?$/.test(tok)) return tok;
+  const fracOnly = tok.match(/^(\d+)\/(\d+)$/);
+  if (fracOnly) {
+    if (fracOnly[1] === "1" && fracOnly[2] === "2") return "one half";
+    return `${fracOnly[1]} over ${fracOnly[2]}`;
+  }
+
+  // Extract trailing phase tag if attached
+  let phaseWord = "";
+  const phaseMatch = tok.match(/\((aq|g|l|s)\)$/);
+  if (phaseMatch) {
+    phaseWord = phaseMatch[1] === "aq" ? "aqueous"
+      : phaseMatch[1] === "g" ? "gas"
+      : phaseMatch[1] === "l" ? "liquid"
+      : "solid";
+    tok = tok.slice(0, phaseMatch.index).trim();
+  }
+
+  // Nuclear isotope patterns:
+  //   ^{14}_{6}C, _{6}^{14}C, ^{235}_{92}U, ^14_6C, ^{14}C
+  const iso1 = tok.match(/^(?:(\d+)\s*)?\^\{?(\d+)\}?(?:_\{?([+-]?\d+)\}?)?([A-Za-z\\][A-Za-z]*)$/);
+  const iso2 = tok.match(/^(?:(\d+)\s*)?_\{?([+-]?\d+)\}?\^\{?(\d+)\}?([A-Za-z\\][A-Za-z]*)$/);
+  const isoMatch = iso1 || iso2;
+  if (isoMatch) {
+    const leadCoeff = isoMatch[1] || "";
+    const massNum = iso1 ? iso1[2] : iso2![3];
+    const symRaw = isoMatch[4];
+    let spokenIso = "";
+    if (symRaw === "e") {
+      spokenIso = "electron";
+    } else if (symRaw === "\\beta" || symRaw === "β") {
+      spokenIso = "beta particle";
+    } else if (symRaw === "\\alpha" || symRaw === "α") {
+      spokenIso = "alpha particle";
+    } else if (symRaw === "\\gamma" || symRaw === "γ") {
+      spokenIso = "gamma ray";
+    } else if (symRaw === "n") {
+      spokenIso = "neutron";
+    } else if (symRaw === "p") {
+      spokenIso = "proton";
+    } else {
+      const el = ELEMENT_BY_SYMBOL.get(symRaw);
+      spokenIso = el ? `${el.name.toLowerCase()} ${massNum}` : `${symRaw} ${massNum}`;
+    }
+    return [leadCoeff, spokenIso, phaseWord].filter(Boolean).join(" ");
+  }
+
+  // Electron token: e-, e^-, e^{-}, 2e-, 6e^-
+  const elecMatch = tok.match(/^(\d+)?e(?:\^\{?(?:1-|-1|-)\}?|-)$/);
+  if (elecMatch) {
+    const cnt = elecMatch[1];
+    const word = cnt && cnt !== "1" ? `${cnt} electrons` : cnt ? `${cnt} electron` : "electron";
+    return [word, phaseWord].filter(Boolean).join(" ");
+  }
+
+  // Optional leading stoichiometric coefficient attached to formula (e.g. "2H2O", "5H2O", "1/2O2")
+  let leadCoeff = "";
+  const leadFrac = tok.match(/^(\d+)\/(\d+)(?=[A-Z([{])/);
+  if (leadFrac) {
+    leadCoeff = leadFrac[1] === "1" && leadFrac[2] === "2" ? "one half" : `${leadFrac[1]} over ${leadFrac[2]}`;
+    tok = tok.slice(leadFrac[0].length);
+  } else {
+    const leadInt = tok.match(/^(\d+(?:\.\d+)?)(?=[A-Z([{])/);
+    if (leadInt) {
+      leadCoeff = leadInt[1];
+      tok = tok.slice(leadInt[0].length);
+    }
+  }
+
+  // Extract ionic charge from end of token
+  let chargeSpoken = "";
+  const bracedCharge = tok.match(/\^\{(?:(\d*)([+-])|([+-])(\d+))\}$/);
+  const caretCharge = !bracedCharge ? tok.match(/\^(?:(\d*)([+-])|([+-])(\d+))$/) : null;
+  if (bracedCharge || caretCharge) {
+    const m = (bracedCharge || caretCharge)!;
+    const mag = m[1] || m[4] || "";
+    const sign = (m[2] || m[3]) === "+" ? "plus" : "minus";
+    chargeSpoken = mag && mag !== "1" ? `${mag} ${sign}` : sign;
+    tok = tok.slice(0, m.index);
+  } else if (/[+-]+$/.test(tok) && !/^[+-]+$/.test(tok)) {
+    const multiSign = tok.match(/([+-]{2,})$/);
+    if (multiSign) {
+      const sign = multiSign[1][0] === "+" ? "plus" : "minus";
+      chargeSpoken = `${multiSign[1].length} ${sign}`;
+      tok = tok.slice(0, multiSign.index);
+    } else {
+      const sign = tok.endsWith("+") ? "plus" : "minus";
+      tok = tok.slice(0, -1);
+      // Single-element multivalent ion like Ca2+, Fe3+ -> C a 2 plus (still spells "C a 2 plus" naturally!)
+      chargeSpoken = sign;
+    }
+  }
+
+  const coreSpoken = spellChemicalFormulaCoreForSpeech(tok);
+  return [leadCoeff, coreSpoken, chargeSpoken, phaseWord].filter(Boolean).join(" ");
+}
+
+function expandMhchemToSpeech(expr: string): string {
+  let s = String(expr || "").trim();
+  if (!s) return "";
+
+  // Normalize Unicode subscripts/superscripts/minus & spacing commands
+  s = s
+    .replace(/[₀-₉]/g, ch => SUBSCRIPT_DIGITS_MAP[ch] ?? ch)
+    .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+/g, m => `^{${m.replace(/./g, c => SUPERSCRIPT_CHAR_MAP[c] ?? c)}}`)
+    .replace(/−/g, "-")
+    .replace(/\\(?:quad|qquad|,|;|:|!)\s*/g, " ")
+    .replace(/\\text\{([^{}]*)\}/g, "$1")
+    .replace(/\\mathrm\{([^{}]*)\}/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  // 1. Expand reaction arrows (longest / annotated forms first!) using placeholders so
+  //    custom labels (e.g. ->[UV light]) are never re-tokenized or letter-spelled in step 4.
+  const arrowPhrases: string[] = [];
+  const pushArrowPhrase = (phrase: string): string => {
+    const idx = arrowPhrases.length;
+    arrowPhrases.push(phrase);
+    return ` __CHEM_ARROW_${idx}__ `;
+  };
+
+  const replaceArrows = (input: string): string => {
+    let out = "";
+    let i = 0;
+    while (i < input.length) {
+      const rest = input.slice(i);
+      const eqMatch = rest.match(/^(?:<=>>|<<=>|<=>|<->|\\rightleftharpoons|\\leftrightharpoons|⇌|⇄)/);
+      if (eqMatch) {
+        i += eqMatch[0].length;
+        // Consume optional [above][below] annotations
+        const labels: string[] = [];
+        for (let k = 0; k < 2; k++) {
+          if (input[i] === "[") {
+            const b = readBracketedArg(input, i);
+            if (b) {
+              const lbl = speakArrowLabel(b.content);
+              if (lbl) labels.push(lbl);
+              i = b.endIdx;
+            }
+          }
+        }
+        out += pushArrowPhrase(
+          labels.length > 0
+            ? `is in equilibrium with ${labels.join(" and ")}`
+            : "is in equilibrium with",
+        );
+        continue;
+      }
+
+      const fwdMatch = rest.match(/^(?:-->|->|\\longrightarrow|\\rightarrow|\\xrightarrow|\\to\b|→)/);
+      if (fwdMatch) {
+        const cmd = fwdMatch[0];
+        i += cmd.length;
+        const labels: string[] = [];
+        if (cmd === "\\xrightarrow") {
+          if (input[i] === "[") {
+            const below = readBracketedArg(input, i);
+            if (below) {
+              const lbl = speakArrowLabel(below.content);
+              if (lbl) labels.push(lbl);
+              i = below.endIdx;
+            }
+          }
+          if (input[i] === "{") {
+            const above = readBracedArg(input, i);
+            if (above) {
+              const lbl = speakArrowLabel(above.content);
+              if (lbl) labels.unshift(lbl);
+              i = above.endIdx;
+            }
+          }
+        } else {
+          for (let k = 0; k < 2; k++) {
+            if (input[i] === "[") {
+              const b = readBracketedArg(input, i);
+              if (b) {
+                const lbl = speakArrowLabel(b.content);
+                if (lbl) labels.push(lbl);
+                i = b.endIdx;
+              }
+            }
+          }
+        }
+        out += pushArrowPhrase(labels.length > 0 ? `yields with ${labels.join(" and ")}` : "yields");
+        continue;
+      }
+
+      out += input[i];
+      i++;
+    }
+    return out;
+  };
+
+  s = replaceArrows(s);
+
+  // 2. Normalize hydrate dots (CuSO4 . 5 H2O, CuSO4*5H2O, CuSO4·5H2O, CuSO4.5H2O)
+  s = s
+    .replace(/\s*(?:\\cdot|[·•*])\s*/g, " __CHEM_DOT__ ")
+    .replace(/\s+\.\s+/g, " __CHEM_DOT__ ")
+    .replace(/(?<=[A-Za-z)\]]\d*)\.(?=\d*[A-Z([{])/g, " __CHEM_DOT__ ");
+
+  // 3. Separate plus signs between species (preserving ionic charges!)
+  // First mark standalone whitespace-delimited '+' as species separator
+  s = s.replace(/\s+\+\s+/g, " __CHEM_PLUS__ ");
+  // Also handle unspaced species separator like "H2+O2" or "Fe^{3+}+e-" or "H++OH-"
+  {
+    let expanded = "";
+    let braceDepth = 0;
+    let parenDepth = 0;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (ch === "{") braceDepth++;
+      else if (ch === "}" && braceDepth > 0) braceDepth--;
+      else if (ch === "(") parenDepth++;
+      else if (ch === ")" && parenDepth > 0) parenDepth--;
+      if (ch === "+" && braceDepth === 0 && parenDepth === 0) {
+        const prev = i > 0 ? s[i - 1] : "";
+        const rest = s.slice(i + 1);
+        const isCharge =
+          prev === "^"
+          || rest.length === 0
+          || /^\s*\((?:aq|g|l|s)\)/.test(rest)
+          || /^\s*\+/.test(rest)
+          || /^\s+__CHEM_/.test(rest);
+        if (!isCharge && prev && !/\s/.test(prev) && /^(?:[A-Z]|\d+[A-Z]|e(?:\^|-))/.test(rest)) {
+          expanded += " __CHEM_PLUS__ ";
+          continue;
+        }
+      }
+      expanded += ch;
+    }
+    s = expanded;
+  }
+
+  // Merge spaced isotope syntax like "^{14}_{6} C" -> "^{14}_{6}C"
+  s = s
+    .replace(/(\^\{?\d+\}?_\{?[+-]?\d+\}?)\s+([A-Za-z\\][A-Za-z]*)/g, "$1$2")
+    .replace(/(_\{?[+-]?\d+\}?\^\{?\d+\}?)\s+([A-Za-z\\][A-Za-z]*)/g, "$1$2");
+
+  // 4. Speak each token cleanly
+  const rawTokens = s.split(/\s+/).filter(Boolean);
+  const spokenTokens: string[] = [];
+
+  for (let idx = 0; idx < rawTokens.length; idx++) {
+    const tok = rawTokens[idx];
+    if (tok === "__CHEM_PLUS__") {
+      spokenTokens.push("plus");
+      continue;
+    }
+    if (tok === "__CHEM_DOT__") {
+      spokenTokens.push("dot");
+      continue;
+    }
+    const arrowTok = tok.match(/^__CHEM_ARROW_(\d+)__$/);
+    if (arrowTok) {
+      const phrase = arrowPhrases[Number(arrowTok[1])];
+      if (phrase) spokenTokens.push(phrase);
+      continue;
+    }
+    // Pluralize "2 e-" -> "2 electrons" when coefficient precedes standalone electron token
+    if (/^\d+$/.test(tok) && idx + 1 < rawTokens.length && /^e(?:\^\{?(?:1-|-1|-)\}?|-)$/.test(rawTokens[idx + 1])) {
+      spokenTokens.push(tok === "1" ? "1 electron" : `${tok} electrons`);
+      idx++;
+      continue;
+    }
+    const piece = speakChemicalToken(tok);
+    if (piece) spokenTokens.push(piece);
+  }
+
+  return spokenTokens.join(" ").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Expands `mhchem` (`\ce{...}`) and `siunitx` (`\qty{}{}`, `\SI{}{}`, `\si{}`)
+ * expressions into natural spoken English for TTS engines while leaving plain
+ * non-chemistry prose completely untouched.
+ */
+export function scrubChemistryForSpeech(text: string): string {
+  const input = String(text || "");
+  if (!input || !/\\(?:ce|qty|SI|si)\s*(?:\[|\{)/.test(input)) {
+    return input;
+  }
+
+  let out = "";
+  let i = 0;
+
+  while (i < input.length) {
+    if (input[i] === "\\") {
+      const cmdMatch = input.slice(i + 1).match(/^(ce|qty|SI|si)(?=\s*(?:\[|\{))/);
+      if (cmdMatch) {
+        const cmd = cmdMatch[1];
+        let cursor = i + 1 + cmd.length;
+        while (cursor < input.length && (input[cursor] === " " || input[cursor] === "\t")) cursor++;
+
+        // Skip optional [...] options on \qty, \SI, \si
+        if (cmd !== "ce" && input[cursor] === "[") {
+          const opt = readBracketedArg(input, cursor);
+          if (opt) {
+            cursor = opt.endIdx;
+            while (cursor < input.length && (input[cursor] === " " || input[cursor] === "\t")) cursor++;
+          }
+        }
+
+        let replacement: string | null = null;
+        let macroEnd = cursor;
+
+        if (cmd === "ce") {
+          const arg = readBracedArg(input, cursor);
+          if (arg) {
+            replacement = expandMhchemToSpeech(arg.content);
+            macroEnd = arg.endIdx;
+          }
+        } else if (cmd === "si") {
+          const arg = readBracedArg(input, cursor);
+          if (arg) {
+            replacement = formatSiUnitForSpeech(arg.content, false);
+            macroEnd = arg.endIdx;
+          }
+        } else {
+          // \qty{num}{unit} or \SI{num}{unit}
+          const numArg = readBracedArg(input, cursor);
+          if (numArg) {
+            let uPos = numArg.endIdx;
+            while (uPos < input.length && (input[uPos] === " " || input[uPos] === "\t")) uPos++;
+            const unitArg = readBracedArg(input, uPos);
+            if (unitArg) {
+              const numRes = formatSiNumberForSpeech(numArg.content);
+              const unitSpoken = formatSiUnitForSpeech(unitArg.content, numRes.singular);
+              replacement = [numRes.spoken, unitSpoken].filter(Boolean).join(" ").trim();
+              macroEnd = unitArg.endIdx;
+            }
+          }
+        }
+
+        if (replacement !== null) {
+          // Unwrap directly enclosing math delimiters ($\ce{...}$, $$\ce{...}$$, \(\ce{...}\), \[\ce{...}\])
+          // so stray '$' delimiters never leak into TTS output.
+          const afterSpaces = input.slice(macroEnd).match(/^[ \t]*/)?.[0].length ?? 0;
+          const afterIdx = macroEnd + afterSpaces;
+          const trimmedOut = out.replace(/[ \t]+$/, "");
+
+          const unwrapPair = (open: string, close: string): boolean => {
+            if (!trimmedOut.endsWith(open)) return false;
+            // Guard against escaped \$ or matching $ against $$
+            if (open === "$" && (trimmedOut.endsWith("\\$") || trimmedOut.endsWith("$$"))) return false;
+            if (!input.startsWith(close, afterIdx)) return false;
+            if (close === "$" && input.startsWith("$$", afterIdx)) return false;
+            out = trimmedOut.slice(0, trimmedOut.length - open.length);
+            macroEnd = afterIdx + close.length;
+            return true;
+          };
+
+          if (
+            !unwrapPair("$$", "$$")
+            && !unwrapPair("\\[", "\\]")
+            && !unwrapPair("\\(", "\\)")
+          ) {
+            unwrapPair("$", "$");
+          }
+
+          out += replacement;
+          i = macroEnd;
+          continue;
+        }
+      }
+    }
+
+    out += input[i];
+    i++;
+  }
+
+  return out;
+}
+
+// ---- 12. Deterministic Balanced Chemical Equation Parser & Grader ----------
+
+export interface ParsedChemicalSpecies {
+  raw: string;
+  coefficient: number;
+  formula: string;
+  canonicalKey: string;
+  phase?: "s" | "l" | "g" | "aq";
+  atoms: Record<string, number>;
+  charge: number;
+}
+
+export interface ParsedChemicalEquation {
+  raw: string;
+  arrow: string;
+  isEquilibrium: boolean;
+  reactants: ParsedChemicalSpecies[];
+  products: ParsedChemicalSpecies[];
+  leftAtoms: Record<string, number>;
+  rightAtoms: Record<string, number>;
+  leftCharge: number;
+  rightCharge: number;
+}
+
+export interface ChemicalEquationGradeResult {
+  validSyntax: boolean;
+  isAtomBalanced: boolean;
+  isChargeBalanced: boolean;
+  unbalancedElements: Array<{ symbol: string; left: number; right: number }>;
+  leftCharge: number;
+  rightCharge: number;
+  matchesExpectedSpecies: boolean;
+  isExactMatch: boolean;
+  isMultipleOfExpected: boolean;
+  scaleFactor?: number;
+  isCorrect: boolean;
+  earnedRatio: number;
+  feedback: string;
+}
+
+function cleanNumericVal(n: number): number {
+  const rounded = Math.round(n * 1e6) / 1e6;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+function formatSignedCharge(n: number): string {
+  const v = cleanNumericVal(n);
+  if (v > 0) return `+${v}`;
+  return String(v);
+}
+
+function canonicalSpeciesKey(atoms: Record<string, number>, charge: number, isElectron = false): string {
+  if (isElectron) return "e|q:-1";
+  const parts = Object.keys(atoms)
+    .sort()
+    .map(el => `${el}:${cleanNumericVal(atoms[el])}`);
+  return `${parts.join(",")}|q:${cleanNumericVal(charge)}`;
+}
+
+function stripEquationWrappers(raw: string): string {
+  let s = String(raw || "").trim();
+  if (!s) return "";
+
+  // Unwrap outer math delimiters ($$...$$, $...$, \[...\], \(...\))
+  for (let pass = 0; pass < 2; pass++) {
+    if (s.startsWith("$$") && s.endsWith("$$") && s.length > 4) {
+      s = s.slice(2, -2).trim();
+    } else if (s.startsWith("$") && s.endsWith("$") && s.length > 2) {
+      s = s.slice(1, -1).trim();
+    } else if (s.startsWith("\\[") && s.endsWith("\\]") && s.length > 4) {
+      s = s.slice(2, -2).trim();
+    } else if (s.startsWith("\\(") && s.endsWith("\\)") && s.length > 4) {
+      s = s.slice(2, -2).trim();
+    }
+    if (s.startsWith("\\ce{") && s.endsWith("}")) {
+      const arg = readBracedArg(s, 3);
+      if (arg && arg.endIdx === s.length) {
+        s = arg.content.trim();
+      }
+    }
+  }
+
+  // Normalize Unicode subscripts/superscripts, minus signs, and LaTeX arrow/dot macros
+  s = s
+    .replace(/[₀-₉]/g, ch => SUBSCRIPT_DIGITS_MAP[ch] ?? ch)
+    .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+/g, m => `^{${m.replace(/./g, c => SUPERSCRIPT_CHAR_MAP[c] ?? c)}}`)
+    .replace(/[−–]/g, "-")
+    .replace(/\\(?:rightleftharpoons|leftrightharpoons)/g, "<=>")
+    .replace(/\\(?:longrightarrow|rightarrow|to\b)/g, "->")
+    .replace(/\\xrightarrow(?:\[[^\]]*\])?\{[^{}]*\}/g, "->")
+    .replace(/(<=>>|<<=>|<=>|<->|-->|->)(?:\[[^\]]*\]){1,2}/g, "$1")
+    .replace(/\\cdot/g, "·")
+    .replace(/\\(?:quad|qquad|,|;|:|!)\s*/g, " ")
+    .replace(/\\text\{([^{}]*)\}/g, "$1")
+    .replace(/\\mathrm\{([^{}]*)\}/g, "$1")
+    .trim();
+
+  return s;
+}
+
+function splitEquationSpeciesSide(side: string): string[] | null {
+  const s = side.trim();
+  if (!s) return null;
+
+  const parts: string[] = [];
+  let start = 0;
+  let braceDepth = 0;
+  let parenDepth = 0;
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "{") braceDepth++;
+    else if (ch === "}" && braceDepth > 0) braceDepth--;
+    else if (ch === "(") parenDepth++;
+    else if (ch === ")" && parenDepth > 0) parenDepth--;
+
+    if (ch === "+" && braceDepth === 0 && parenDepth === 0) {
+      const prev = i > 0 ? s[i - 1] : "";
+      if (prev === "^") {
+        // Explicit caret charge like H^+ or Fe^+3
+        continue;
+      }
+
+      const isPrecededBySpace = i === 0 || /\s/.test(prev);
+      let isSeparator = false;
+      if (isPrecededBySpace) {
+        isSeparator = true;
+      } else {
+        const rest = s.slice(i + 1);
+        const isCharge =
+          rest.length === 0
+          || /^\s*\((?:aq|g|l|s)\)/i.test(rest)
+          || /^\s*\+/.test(rest);
+        isSeparator = !isCharge;
+      }
+
+      if (isSeparator) {
+        const seg = s.slice(start, i).trim();
+        if (!seg) return null;
+        parts.push(seg);
+        start = i + 1;
+      }
+    }
+  }
+
+  const tail = s.slice(start).trim();
+  if (!tail) return null;
+  parts.push(tail);
+  return parts;
+}
+
+const HOMONUCLEAR_UNIT_ANIONS = new Set(["I", "Br", "Cl", "F"]);
+
+function parseChemicalSpecies(rawSpecies: string): ParsedChemicalSpecies | null {
+  const trimmed = rawSpecies.trim();
+  if (!trimmed || trimmed.length > 160) return null;
+
+  let rest = trimmed;
+  let coefficient = 1;
+
+  // 1. Parse optional leading stoichiometric coefficient (simple fraction or positive number)
+  const fracMatch = rest.match(/^(\d+)\s*\/\s*(\d+)(?=\s|[A-Za-z([{])/);
+  if (fracMatch) {
+    const num = Number(fracMatch[1]);
+    const den = Number(fracMatch[2]);
+    if (!Number.isFinite(num) || !Number.isFinite(den) || num <= 0 || den <= 0) return null;
+    coefficient = num / den;
+    rest = rest.slice(fracMatch[0].length).trim();
+  } else {
+    const numMatch = rest.match(/^(\d+(?:\.\d+)?)(?=\s|[A-Za-z([{])/);
+    if (numMatch) {
+      const val = Number(numMatch[1]);
+      if (!Number.isFinite(val) || val <= 0) return null;
+      coefficient = val;
+      rest = rest.slice(numMatch[0].length).trim();
+    }
+  }
+
+  if (!rest) return null;
+
+  // 2. Strip optional trailing phase tag (s), (l), (g), (aq)
+  let phase: "s" | "l" | "g" | "aq" | undefined;
+  const phaseMatch = rest.match(/\s*\((aq|s|l|g)\)$/i);
+  if (phaseMatch) {
+    phase = phaseMatch[1].toLowerCase() as "s" | "l" | "g" | "aq";
+    rest = rest.slice(0, phaseMatch.index).trim();
+  }
+  if (!rest) return null;
+
+  // Normalize hydrate dots and whitespace inside formula
+  rest = rest
+    .replace(/\s*[·•*]\s*/g, "·")
+    .replace(/\s+\.\s+/g, "·")
+    .replace(/\s+/g, "");
+
+  // 3. Special case: electron e- / e^- / e^{-}
+  if (/^e(?:\^\{?(?:1-|-1|-)\}?|-)$/.test(rest)) {
+    return {
+      raw: trimmed,
+      coefficient,
+      formula: "e-",
+      canonicalKey: canonicalSpeciesKey({}, -1, true),
+      ...(phase ? { phase } : {}),
+      atoms: {},
+      charge: -1,
+    };
+  }
+
+  const cleanFormulaDisplay = rest;
+  let formulaBody = rest;
+  let charge = 0;
+
+  // 4. Extract trailing ionic charge
+  const bracedCharge = formulaBody.match(/\^\{(?:(\d+)([+-])|([+-])(\d+)|([+-]+))\}$/);
+  const caretCharge = !bracedCharge
+    ? formulaBody.match(/\^(?:(\d+)([+-])|([+-])(\d+)|([+-]+))$/)
+    : null;
+
+  if (bracedCharge || caretCharge) {
+    const m = (bracedCharge || caretCharge)!;
+    if (m[1] && m[2]) {
+      charge = Number(m[1]) * (m[2] === "+" ? 1 : -1);
+    } else if (m[3] && m[4]) {
+      charge = Number(m[4]) * (m[3] === "+" ? 1 : -1);
+    } else if (m[5]) {
+      const signChar = m[5][0];
+      if (!m[5].split("").every(c => c === signChar)) return null;
+      charge = m[5].length * (signChar === "+" ? 1 : -1);
+    }
+    formulaBody = formulaBody.slice(0, m.index);
+  } else if (/[+-]+$/.test(formulaBody)) {
+    const multiSign = formulaBody.match(/([+-]{2,})$/);
+    if (multiSign) {
+      const signChar = multiSign[1][0];
+      if (!multiSign[1].split("").every(c => c === signChar)) return null;
+      charge = multiSign[1].length * (signChar === "+" ? 1 : -1);
+      formulaBody = formulaBody.slice(0, multiSign.index);
+    } else {
+      const sign = formulaBody.endsWith("+") ? 1 : -1;
+      const beforeSign = formulaBody.slice(0, -1);
+
+      // Single-element multivalent ion without caret (e.g. Fe3+, Ca2+, Al3+, S2-, Cu2+)
+      const monoIon = beforeSign.match(/^([A-Z][a-z]?)([2-7])$/);
+      // Coordination complex ion in brackets without caret (e.g. [Fe(CN)6]3-)
+      const complexIon = beforeSign.match(/^(\[[^\]]+\])([2-7])$/);
+
+      if (monoIon && ELEMENT_BY_SYMBOL.has(monoIon[1]) && !(sign === -1 && HOMONUCLEAR_UNIT_ANIONS.has(monoIon[1])) && !(monoIon[1] === "H" && sign === 1)) {
+        charge = Number(monoIon[2]) * sign;
+        formulaBody = monoIon[1];
+      } else if (complexIon) {
+        charge = Number(complexIon[2]) * sign;
+        formulaBody = complexIon[1];
+      } else {
+        charge = sign;
+        formulaBody = beforeSign;
+      }
+    }
+  }
+
+  // Normalize explicit LaTeX subscripts inside formula (H_2O -> H2O, SO_{4} -> SO4)
+  formulaBody = formulaBody
+    .replace(/([A-Za-z)\]])_\{(\d+)\}/g, "$1$2")
+    .replace(/([A-Za-z)\]])_(\d+)/g, "$1$2");
+
+  if (!formulaBody) return null;
+
+  // 5. Parse hydrate segments & validate every element against PERIODIC_TABLE
+  const segments = formulaBody.split(/(?<=[A-Za-z0-9)\]}])[.·•*](?=[0-9A-Z([{])/);
+  if (segments.length === 0 || segments.length > 8) return null;
+
+  const atoms: Record<string, number> = {};
+  for (const seg of segments) {
+    const parsed = parseFormulaSegment(seg);
+    if (!parsed) return null;
+    for (const [el, cnt] of Object.entries(parsed)) {
+      atoms[el] = (atoms[el] || 0) + cnt;
+    }
+  }
+  if (Object.keys(atoms).length === 0) return null;
+
+  return {
+    raw: trimmed,
+    coefficient,
+    formula: cleanFormulaDisplay,
+    canonicalKey: canonicalSpeciesKey(atoms, charge),
+    ...(phase ? { phase } : {}),
+    atoms,
+    charge,
+  };
+}
+
+/**
+ * Deterministic chemical equation parser supporting `\ce{...}` / `$...$` wrappers,
+ * reaction and equilibrium arrows, fractional or integer stoichiometric coefficients,
+ * optional phase tags, hydrates, nested parentheses, IUPAC element validation,
+ * electrons (`e-`), and ionic charges.
+ */
+export function parseChemicalEquation(raw: string): ParsedChemicalEquation | null {
+  const cleaned = stripEquationWrappers(raw);
+  if (!cleaned || cleaned.length > 500) return null;
+
+  const arrowRe = /<=>>|<<=>|<=>|<->|⇌|⇄|-->|->|→|=/g;
+  const matches = Array.from(cleaned.matchAll(arrowRe));
+  if (matches.length !== 1) return null;
+
+  const match = matches[0];
+  const arrow = match[0];
+  const arrowIdx = match.index ?? -1;
+  if (arrowIdx <= 0) return null;
+
+  const leftRaw = cleaned.slice(0, arrowIdx).trim();
+  const rightRaw = cleaned.slice(arrowIdx + arrow.length).trim();
+  if (!leftRaw || !rightRaw) return null;
+
+  const leftParts = splitEquationSpeciesSide(leftRaw);
+  const rightParts = splitEquationSpeciesSide(rightRaw);
+  if (!leftParts || !rightParts) return null;
+
+  const reactants: ParsedChemicalSpecies[] = [];
+  for (const p of leftParts) {
+    const sp = parseChemicalSpecies(p);
+    if (!sp) return null;
+    reactants.push(sp);
+  }
+
+  const products: ParsedChemicalSpecies[] = [];
+  for (const p of rightParts) {
+    const sp = parseChemicalSpecies(p);
+    if (!sp) return null;
+    products.push(sp);
+  }
+
+  const leftAtoms: Record<string, number> = {};
+  let leftCharge = 0;
+  for (const r of reactants) {
+    for (const [el, cnt] of Object.entries(r.atoms)) {
+      leftAtoms[el] = cleanNumericVal((leftAtoms[el] || 0) + cnt * r.coefficient);
+    }
+    leftCharge = cleanNumericVal(leftCharge + r.charge * r.coefficient);
+  }
+
+  const rightAtoms: Record<string, number> = {};
+  let rightCharge = 0;
+  for (const p of products) {
+    for (const [el, cnt] of Object.entries(p.atoms)) {
+      rightAtoms[el] = cleanNumericVal((rightAtoms[el] || 0) + cnt * p.coefficient);
+    }
+    rightCharge = cleanNumericVal(rightCharge + p.charge * p.coefficient);
+  }
+
+  const isEquilibrium = arrow === "<=>" || arrow === "<->" || arrow === "<=>>" || arrow === "<<=>" || arrow === "⇌" || arrow === "⇄";
+
+  return {
+    raw: String(raw || "").trim(),
+    arrow,
+    isEquilibrium,
+    reactants,
+    products,
+    leftAtoms,
+    rightAtoms,
+    leftCharge,
+    rightCharge,
+  };
+}
+
+function aggregateSideSpecies(
+  species: ParsedChemicalSpecies[],
+): Map<string, { coefficient: number; formula: string }> {
+  const map = new Map<string, { coefficient: number; formula: string }>();
+  for (const sp of species) {
+    const prev = map.get(sp.canonicalKey);
+    if (prev) {
+      prev.coefficient = cleanNumericVal(prev.coefficient + sp.coefficient);
+    } else {
+      map.set(sp.canonicalKey, { coefficient: sp.coefficient, formula: sp.formula });
+    }
+  }
+  return map;
+}
+
+/**
+ * Deterministically grades a student's chemical equation against an expected balanced equation.
+ * Verifies syntax, atom conservation, net charge conservation, order-independent species matching,
+ * and smallest whole-number coefficient reduction.
+ */
+export function gradeBalancedChemicalEquation(
+  studentRaw: string,
+  expectedRaw: string,
+  opts?: { requireReduced?: boolean },
+): ChemicalEquationGradeResult {
+  const requireReduced = opts?.requireReduced !== false;
+  const trimmedStudent = String(studentRaw || "").trim();
+  const expected = parseChemicalEquation(expectedRaw);
+  const student = parseChemicalEquation(trimmedStudent);
+
+  if (!student) {
+    const hasArrow = /<=>>|<<=>|<=>|<->|⇌|⇄|-->|->|→|=/.test(stripEquationWrappers(trimmedStudent));
+    const feedback = !trimmedStudent
+      ? "No chemical equation entered."
+      : !hasArrow
+        ? "Invalid equation syntax: include a reaction arrow (such as -> or <=>) separating reactants and products."
+        : "Invalid chemical equation syntax. Check element capitalization, parentheses, ionic charges, and coefficients.";
+    return {
+      validSyntax: false,
+      isAtomBalanced: false,
+      isChargeBalanced: false,
+      unbalancedElements: [],
+      leftCharge: 0,
+      rightCharge: 0,
+      matchesExpectedSpecies: false,
+      isExactMatch: false,
+      isMultipleOfExpected: false,
+      isCorrect: false,
+      earnedRatio: 0,
+      feedback,
+    };
+  }
+
+  // 1. Check atom & net charge conservation on student's equation
+  const allElements = Array.from(
+    new Set([...Object.keys(student.leftAtoms), ...Object.keys(student.rightAtoms)]),
+  ).sort();
+  const unbalancedElements: Array<{ symbol: string; left: number; right: number }> = [];
+  for (const sym of allElements) {
+    const left = cleanNumericVal(student.leftAtoms[sym] || 0);
+    const right = cleanNumericVal(student.rightAtoms[sym] || 0);
+    if (Math.abs(left - right) > 1e-6) {
+      unbalancedElements.push({ symbol: sym, left, right });
+    }
+  }
+  const isAtomBalanced = unbalancedElements.length === 0;
+  const leftCharge = cleanNumericVal(student.leftCharge);
+  const rightCharge = cleanNumericVal(student.rightCharge);
+  const isChargeBalanced = Math.abs(leftCharge - rightCharge) <= 1e-6;
+
+  if (!expected) {
+    const ok = isAtomBalanced && isChargeBalanced;
+    return {
+      validSyntax: true,
+      isAtomBalanced,
+      isChargeBalanced,
+      unbalancedElements,
+      leftCharge,
+      rightCharge,
+      matchesExpectedSpecies: false,
+      isExactMatch: false,
+      isMultipleOfExpected: false,
+      isCorrect: ok,
+      earnedRatio: ok ? 1 : 0,
+      feedback: ok ? "Equation is balanced." : "Equation is not balanced.",
+    };
+  }
+
+  // 2. Order-independent species comparison on reactants and products
+  const stuLeft = aggregateSideSpecies(student.reactants);
+  const stuRight = aggregateSideSpecies(student.products);
+  const expLeft = aggregateSideSpecies(expected.reactants);
+  const expRight = aggregateSideSpecies(expected.products);
+
+  const missingSpecies: string[] = [];
+  const unexpectedSpecies: string[] = [];
+
+  for (const [k, v] of expLeft) {
+    if (!stuLeft.has(k)) missingSpecies.push(`${v.formula} (reactant)`);
+  }
+  for (const [k, v] of expRight) {
+    if (!stuRight.has(k)) missingSpecies.push(`${v.formula} (product)`);
+  }
+  for (const [k, v] of stuLeft) {
+    if (!expLeft.has(k)) unexpectedSpecies.push(`${v.formula} (reactant)`);
+  }
+  for (const [k, v] of stuRight) {
+    if (!expRight.has(k)) unexpectedSpecies.push(`${v.formula} (product)`);
+  }
+
+  const matchesExpectedSpecies = missingSpecies.length === 0 && unexpectedSpecies.length === 0;
+
+  // 3. Report wrong species / unbalanced atoms / charge mismatch
+  if (!matchesExpectedSpecies || !isAtomBalanced || !isChargeBalanced) {
+    const notes: string[] = [];
+    if (!matchesExpectedSpecies) {
+      const detailParts: string[] = [];
+      if (missingSpecies.length > 0) detailParts.push(`missing ${missingSpecies.join(", ")}`);
+      if (unexpectedSpecies.length > 0) detailParts.push(`unexpected ${unexpectedSpecies.join(", ")}`);
+      notes.push(`Wrong chemical species: ${detailParts.join("; ")}.`);
+    }
+    if (!isAtomBalanced) {
+      const list = unbalancedElements.map(e => `${e.symbol} (left ${e.left} vs right ${e.right})`).join(", ");
+      notes.push(`Unbalanced atoms: ${list}.`);
+    }
+    if (!isChargeBalanced) {
+      notes.push(`Net charge is not conserved (left ${formatSignedCharge(leftCharge)} vs right ${formatSignedCharge(rightCharge)}).`);
+    }
+    return {
+      validSyntax: true,
+      isAtomBalanced,
+      isChargeBalanced,
+      unbalancedElements,
+      leftCharge,
+      rightCharge,
+      matchesExpectedSpecies,
+      isExactMatch: false,
+      isMultipleOfExpected: false,
+      isCorrect: false,
+      earnedRatio: 0,
+      feedback: notes.join(" "),
+    };
+  }
+
+  // 4. Student equation is atom-balanced, charge-balanced, and matches expected species!
+  const ratios: number[] = [];
+  for (const [k, expV] of expLeft) {
+    const stuV = stuLeft.get(k)!;
+    ratios.push(stuV.coefficient / expV.coefficient);
+  }
+  for (const [k, expV] of expRight) {
+    const stuV = stuRight.get(k)!;
+    ratios.push(stuV.coefficient / expV.coefficient);
+  }
+
+  const firstRatio = ratios[0] ?? 1;
+  const isConstantMultiple = ratios.every(r => Math.abs(r - firstRatio) <= 1e-6);
+
+  if (isConstantMultiple) {
+    const scaleFactor = cleanNumericVal(firstRatio);
+    if (Math.abs(scaleFactor - 1) <= 1e-6) {
+      return {
+        validSyntax: true,
+        isAtomBalanced: true,
+        isChargeBalanced: true,
+        unbalancedElements: [],
+        leftCharge,
+        rightCharge,
+        matchesExpectedSpecies: true,
+        isExactMatch: true,
+        isMultipleOfExpected: false,
+        scaleFactor: 1,
+        isCorrect: true,
+        earnedRatio: 1.0,
+        feedback: "Balanced equation is correct! Atoms and net charge are conserved with smallest whole-number coefficients.",
+      };
+    }
+
+    if (!requireReduced) {
+      return {
+        validSyntax: true,
+        isAtomBalanced: true,
+        isChargeBalanced: true,
+        unbalancedElements: [],
+        leftCharge,
+        rightCharge,
+        matchesExpectedSpecies: true,
+        isExactMatch: false,
+        isMultipleOfExpected: true,
+        scaleFactor,
+        isCorrect: true,
+        earnedRatio: 1.0,
+        feedback: "Equation is balanced and matches the expected species.",
+      };
+    }
+
+    const nearestInt = Math.round(scaleFactor);
+    const isIntMultiple = scaleFactor > 1 && Math.abs(scaleFactor - nearestInt) <= 1e-6;
+    const inv = scaleFactor > 0 ? 1 / scaleFactor : 0;
+    const nearestInv = Math.round(inv);
+    const isUnitFraction = scaleFactor < 1 && Math.abs(inv - nearestInv) <= 1e-6;
+
+    const feedback = isIntMultiple
+      ? `Equation is balanced, but reduce coefficients to smallest whole numbers (divide by ${nearestInt}).`
+      : isUnitFraction
+        ? `Equation is balanced, but clear fractional coefficients to smallest whole numbers (multiply by ${nearestInv}).`
+        : "Equation is balanced, but reduce coefficients to smallest whole numbers.";
+
+    return {
+      validSyntax: true,
+      isAtomBalanced: true,
+      isChargeBalanced: true,
+      unbalancedElements: [],
+      leftCharge,
+      rightCharge,
+      matchesExpectedSpecies: true,
+      isExactMatch: false,
+      isMultipleOfExpected: true,
+      scaleFactor,
+      isCorrect: false,
+      earnedRatio: 0.75,
+      feedback,
+    };
+  }
+
+  // Fallback for multi-independent-reaction stoichiometry that still conserves atoms & charge
+  return {
+    validSyntax: true,
+    isAtomBalanced: true,
+    isChargeBalanced: true,
+    unbalancedElements: [],
+    leftCharge,
+    rightCharge,
+    matchesExpectedSpecies: true,
+    isExactMatch: false,
+    isMultipleOfExpected: false,
+    isCorrect: true,
+    earnedRatio: 1.0,
+    feedback: "Equation is balanced and conserves atoms and charge.",
+  };
+}
+
+// ---- 13. Offline Self-Check ------------------------------------------------
 
 if (import.meta.url && process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   // Periodic table completeness & key IUPAC atomic weights
@@ -983,6 +2546,192 @@ if (import.meta.url && process.argv[1] && fileURLToPath(import.meta.url) === pro
   const py = buildChemistryVerifierPreamblePython();
   assert.ok(py.includes("ATOMIC_MASS = {") && py.includes("def molar_mass(") && py.includes("def sigfigs("));
   assert.equal(PYTHON_TOP_60_SYMBOLS.length, 60, "Python ATOMIC_MASS must have 60 elements");
+
+  // Spoken Chemistry TTS Scrubber checks
+  const plainProse = "Revenue rose from $10 million to $25 million in Q4 without any chemistry macros.";
+  assert.equal(scrubChemistryForSpeech(plainProse), plainProse, "Plain non-chemistry text must be untouched");
+
+  assert.equal(
+    scrubChemistryForSpeech("\\ce{2 H2(g) + O2(g) -> 2 H2O(l)}"),
+    "2 H 2 gas plus O 2 gas yields 2 H 2 O liquid",
+  );
+  assert.equal(
+    scrubChemistryForSpeech("\\ce{N2(g) + 3 H2(g) <=> 2 NH3(g)}"),
+    "N 2 gas plus 3 H 2 gas is in equilibrium with 2 N H 3 gas",
+  );
+  assert.equal(
+    scrubChemistryForSpeech("\\ce{CaCO3(s) ->[\\Delta] CaO(s) + CO2(g)}"),
+    "C a C O 3 solid yields with heat C a O solid plus C O 2 gas",
+  );
+  assert.equal(
+    scrubChemistryForSpeech("\\ce{CaCO3(s) ->[heat] CaO(s) + CO2(g)}"),
+    "C a C O 3 solid yields with heat C a O solid plus C O 2 gas",
+  );
+  assert.equal(
+    scrubChemistryForSpeech("\\ce{2 H2O2(aq) ->[cat] 2 H2O(l) + O2(g)}"),
+    "2 H 2 O 2 aqueous yields with catalyst 2 H 2 O liquid plus O 2 gas",
+  );
+  assert.equal(
+    scrubChemistryForSpeech("\\ce{2 H2O2(aq) ->[catalyst] 2 H2O(l) + O2(g)}"),
+    "2 H 2 O 2 aqueous yields with catalyst 2 H 2 O liquid plus O 2 gas",
+  );
+  assert.equal(
+    scrubChemistryForSpeech("\\ce{A ->[UV light] B}"),
+    "A yields with UV light B",
+  );
+  assert.equal(
+    scrubChemistryForSpeech("\\ce{A <=>> B}"),
+    "A is in equilibrium with B",
+  );
+  assert.equal(
+    scrubChemistryForSpeech("\\ce{A \\rightleftharpoons B}"),
+    "A is in equilibrium with B",
+  );
+  assert.equal(
+    scrubChemistryForSpeech("Radiocarbon uses \\ce{^{14}_{6}C} while fission uses \\ce{^{235}_{92}U}."),
+    "Radiocarbon uses carbon 14 while fission uses uranium 235.",
+  );
+  assert.equal(scrubChemistryForSpeech("\\ce{SO4^{2-}}"), "S O 4 2 minus");
+  assert.equal(scrubChemistryForSpeech("\\ce{SO4^2-}"), "S O 4 2 minus");
+  assert.equal(scrubChemistryForSpeech("\\ce{Ca^{2+}}"), "C a 2 plus");
+  assert.equal(scrubChemistryForSpeech("\\ce{Ca^2+}"), "C a 2 plus");
+  assert.equal(scrubChemistryForSpeech("\\ce{OH-}"), "O H minus");
+  assert.equal(scrubChemistryForSpeech("\\ce{H+}"), "H plus");
+  assert.equal(scrubChemistryForSpeech("\\ce{NH4+}"), "N H 4 plus");
+  assert.equal(scrubChemistryForSpeech("\\ce{e-}"), "electron");
+  assert.equal(scrubChemistryForSpeech("\\ce{Fe2O3}"), "F e 2 O 3");
+  assert.equal(scrubChemistryForSpeech("\\ce{CH3COOH}"), "C H 3 C O O H");
+  assert.equal(scrubChemistryForSpeech("\\ce{CuSO4 . 5 H2O}"), "C u S O 4 dot 5 H 2 O");
+  assert.equal(scrubChemistryForSpeech("\\ce{CuSO4*5H2O}"), "C u S O 4 dot 5 H 2 O");
+
+  // SI unit macro speech checks
+  assert.equal(scrubChemistryForSpeech("\\qty{25.0}{g/mol}"), "25.0 grams per mole");
+  assert.equal(scrubChemistryForSpeech("\\qty{7.9e3}{kg/m^3}"), "7.9 times 10 to the 3 kilograms per cubic meter");
+  assert.equal(scrubChemistryForSpeech("\\SI{298}{K}"), "298 kelvin");
+  assert.equal(scrubChemistryForSpeech("\\si{kJ/mol}"), "kilojoules per mole");
+  assert.equal(scrubChemistryForSpeech("\\qty{0.50}{M}"), "0.50 molar");
+  assert.equal(scrubChemistryForSpeech("\\si{\\mol\\per\\liter}"), "moles per liter");
+  assert.equal(
+    scrubChemistryForSpeech("At $\\SI{298}{K}$, $\\ce{H2O(l)}$ has molar mass $\\qty{18.015}{g/mol}$."),
+    "At 298 kelvin, H 2 O liquid has molar mass 18.015 grams per mole.",
+  );
+
+  // Deterministic Balanced Chemical Equation Parser & Grader checks
+  const exactRes = gradeBalancedChemicalEquation(
+    "2 Fe(s) + 3 Cl2(g) -> 2 FeCl3(s)",
+    "2 Fe(s) + 3 Cl2(g) -> 2 FeCl3(s)",
+  );
+  assert.equal(exactRes.validSyntax, true);
+  assert.equal(exactRes.isAtomBalanced, true);
+  assert.equal(exactRes.isChargeBalanced, true);
+  assert.equal(exactRes.matchesExpectedSpecies, true);
+  assert.equal(exactRes.isExactMatch, true);
+  assert.equal(exactRes.isCorrect, true);
+  assert.equal(exactRes.earnedRatio, 1.0);
+
+  // Reordered reactants & products + stripped phases + \ce wrapper
+  const reorderedRes = gradeBalancedChemicalEquation(
+    "$\\ce{3 Cl2 + 2 Fe -> 2 FeCl3}$",
+    "2 Fe(s) + 3 Cl2(g) -> 2 FeCl3(s)",
+  );
+  assert.equal(reorderedRes.isCorrect, true);
+  assert.equal(reorderedRes.isExactMatch, true);
+  assert.equal(reorderedRes.earnedRatio, 1.0);
+
+  // Redox half-reaction with e- and ionic charges (including MnO4- + H+ + e-)
+  const redoxRes = gradeBalancedChemicalEquation(
+    "MnO4^-(aq) + 8 H+(aq) + 5 e- -> Mn^{2+}(aq) + 4 H2O(l)",
+    "MnO4- + 8 H+ + 5 e- -> Mn2+ + 4 H2O",
+  );
+  assert.equal(redoxRes.validSyntax, true);
+  assert.equal(redoxRes.isAtomBalanced, true);
+  assert.equal(redoxRes.isChargeBalanced, true);
+  assert.equal(redoxRes.leftCharge, 2);
+  assert.equal(redoxRes.rightCharge, 2);
+  assert.equal(redoxRes.isCorrect, true);
+  assert.equal(redoxRes.earnedRatio, 1.0);
+
+  // Non-reduced positive integer multiple -> 0.75 partial credit
+  const multRes = gradeBalancedChemicalEquation(
+    "4 H2 + 2 O2 -> 4 H2O",
+    "2 H2 + O2 -> 2 H2O",
+  );
+  assert.equal(multRes.isAtomBalanced, true);
+  assert.equal(multRes.isChargeBalanced, true);
+  assert.equal(multRes.matchesExpectedSpecies, true);
+  assert.equal(multRes.isMultipleOfExpected, true);
+  assert.equal(multRes.scaleFactor, 2);
+  assert.equal(multRes.isCorrect, false);
+  assert.equal(multRes.earnedRatio, 0.75);
+  assert.equal(
+    multRes.feedback,
+    "Equation is balanced, but reduce coefficients to smallest whole numbers (divide by 2).",
+  );
+
+  // Non-reduced multiple accepted when requireReduced === false
+  const multAllowed = gradeBalancedChemicalEquation(
+    "4 H2 + 2 O2 -> 4 H2O",
+    "2 H2 + O2 -> 2 H2O",
+    { requireReduced: false },
+  );
+  assert.equal(multAllowed.isCorrect, true);
+  assert.equal(multAllowed.earnedRatio, 1.0);
+
+  // Unbalanced atom mismatch
+  const unbalAtom = gradeBalancedChemicalEquation(
+    "2 Fe + O2 -> Fe2O3",
+    "4 Fe + 3 O2 -> 2 Fe2O3",
+  );
+  assert.equal(unbalAtom.validSyntax, true);
+  assert.equal(unbalAtom.isAtomBalanced, false);
+  assert.equal(unbalAtom.isCorrect, false);
+  assert.equal(unbalAtom.earnedRatio, 0);
+  assert.deepEqual(unbalAtom.unbalancedElements, [{ symbol: "O", left: 2, right: 3 }]);
+  assert.ok(unbalAtom.feedback.includes("Unbalanced atoms: O (left 2 vs right 3)."));
+
+  // Charge mismatch (atoms balanced, charge not conserved)
+  const unbalCharge = gradeBalancedChemicalEquation(
+    "Fe^2+ -> Fe^3+",
+    "Fe^2+ -> Fe^3+ + e-",
+  );
+  assert.equal(unbalCharge.isAtomBalanced, true);
+  assert.equal(unbalCharge.isChargeBalanced, false);
+  assert.equal(unbalCharge.leftCharge, 2);
+  assert.equal(unbalCharge.rightCharge, 3);
+  assert.equal(unbalCharge.isCorrect, false);
+  assert.equal(unbalCharge.earnedRatio, 0);
+  assert.ok(unbalCharge.feedback.includes("Net charge is not conserved (left +2 vs right +3)."));
+
+  // Wrong species (balanced equation, wrong product)
+  const wrongSpecies = gradeBalancedChemicalEquation(
+    "2 H2 + O2 -> 2 H2O",
+    "H2 + O2 -> H2O2",
+  );
+  assert.equal(wrongSpecies.isAtomBalanced, true);
+  assert.equal(wrongSpecies.matchesExpectedSpecies, false);
+  assert.equal(wrongSpecies.isCorrect, false);
+  assert.equal(wrongSpecies.earnedRatio, 0);
+  assert.ok(wrongSpecies.feedback.toLowerCase().includes("species"));
+
+  // Hydrate & nested parentheses parsing + fractional stoichiometry check
+  const parsedComplex = parseChemicalEquation("Al2(SO4)3(aq) + 3 Ca(OH)2(aq) -> 2 Al(OH)3(s) + 3 CaSO4(s)");
+  assert.ok(parsedComplex, "Complex nested-parentheses equation must parse");
+  assert.deepEqual(parsedComplex.leftAtoms, parsedComplex.rightAtoms);
+
+  const hydrateEq = gradeBalancedChemicalEquation(
+    "CuSO4 · 5 H2O(s) -> CuSO4(s) + 5 H2O(g)",
+    "CuSO4*5H2O -> CuSO4 + 5 H2O",
+  );
+  assert.equal(hydrateEq.isCorrect, true);
+  assert.equal(hydrateEq.earnedRatio, 1.0);
+
+  const fracEq = gradeBalancedChemicalEquation(
+    "H2(g) + 1/2 O2(g) -> H2O(l)",
+    "2 H2(g) + O2(g) -> 2 H2O(l)",
+    { requireReduced: false },
+  );
+  assert.equal(fracEq.isCorrect, true);
+  assert.equal(fracEq.earnedRatio, 1.0);
 
   console.log("chemistry-reference self-check ✓");
 }

@@ -1302,6 +1302,7 @@ public enum ExplainerDomainKind: String, Codable, CaseIterable, Hashable, Sendab
     case pricing
     case math
     case physics
+    case chemistry
     case finance
     case systems
 
@@ -1316,6 +1317,7 @@ public enum ExplainerDomainKind: String, Codable, CaseIterable, Hashable, Sendab
         case .pricing: return "Pricing"
         case .math: return "Math Equations"
         case .physics: return "Physics Model"
+        case .chemistry: return "Chemistry Lab"
         case .finance: return "Finance"
         case .systems: return "Systems Model"
         }
@@ -1330,6 +1332,7 @@ public enum ExplainerDomainKind: String, Codable, CaseIterable, Hashable, Sendab
         case .pricing: return "Pricing"
         case .math: return "Math"
         case .physics: return "Physics"
+        case .chemistry: return "Chemistry"
         case .finance: return "Finance"
         case .systems: return "Systems"
         }
@@ -3389,6 +3392,7 @@ public enum PracticeExamMode: String, Codable, CaseIterable, Hashable, Sendable,
 public enum PracticeExamQuestionKind: String, Codable, Hashable, Sendable {
     case mcq
     case numericSymbolic = "numeric_symbolic"
+    case balancedEquation = "balanced_equation"
     case shortAnswer = "short_answer"
     case freeResponseInk = "free_response_ink"
     case clinicalVignette = "clinical_vignette"
@@ -3436,6 +3440,10 @@ public struct PracticeExamVariant: Codable, Hashable, Sendable, Identifiable {
 
     public var parsedMode: PracticeExamMode {
         PracticeExamMode(rawValue: mode) ?? .midterm
+    }
+
+    public var parsedSubject: TutorialSubject {
+        TutorialSubject(rawValue: subject.lowercased()) ?? .stem
     }
 
     public init(
@@ -3503,6 +3511,8 @@ public struct PracticeExamQuestion: Codable, Hashable, Sendable, Identifiable {
     public var tolerance: Double?
     public var requiredSigFigs: Int?
     public var unit: String?
+    public var expectedEquation: String?
+    public var requireReducedCoefficients: Bool?
     public var rubricKeywords: [String]?
     public var modelAnswer: String
     public var explanation: String

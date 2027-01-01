@@ -1240,7 +1240,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "create_interactive_explainer",
     description:
-      "Create a rich interactive HTML Explainer & Live Simulation artifact with movable sliders, toggle switches, scenario presets, and live-updating SVG charts, diagrams, waterfalls, physics canvases, and sensitivity tornados (e.g. climate change models, compensation plans, population models, pricing scenarios, math equations, physics models). Runs in the background in Projects.",
+      "Create a rich interactive HTML Explainer & Live Simulation artifact with movable sliders, toggle switches, scenario presets, and live-updating SVG charts, diagrams, waterfalls, physics/chemistry canvases, and sensitivity tornados (e.g. climate change models, chemistry titration/equilibrium/kinetics labs, compensation plans, population models, pricing scenarios, math equations, physics models). Runs in the background in Projects.",
     behavior: Behavior.NON_BLOCKING,
     parameters: {
       type: Type.OBJECT,
@@ -1255,7 +1255,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
         domain: {
           type: Type.STRING,
-          description: "Optional domain: auto, climate, compensation, population, pricing, math, physics, finance, or systems.",
+          description: "Optional domain: auto, climate, compensation, population, pricing, math, physics, chemistry, finance, or systems.",
         },
         visualTheme: {
           type: Type.STRING,

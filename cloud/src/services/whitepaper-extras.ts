@@ -42,6 +42,7 @@ import { cleanJsonString } from "../utils/server-utils";
 import { registerStudioJob, STUDIO_RENDER_SEMAPHORE } from "../utils/resilience";
 import type { DataStore } from "./firebase";
 import { normalizeReportStyle, renderWhitePaperGoogleDocsHTML } from "./report-html";
+import { scrubChemistryForSpeech } from "./chemistry-reference";
 import { getVisualThemeById, normalizeVisualThemeId, resolveVisualTheme } from "./visual-themes";
 import { ensureWavBuffer, extractPcmFromWav, prepareSpokenScript, synthesizeSpeechWav } from "./tts";
 import { DEFAULT_VOICE_NAME, normalizeVoiceName } from "./live-companion";
@@ -708,10 +709,13 @@ export function scrubForSpokenAudio(text: string): string {
     .replace(/https?:\/\/[^\s)>\]]+/gi, " ")
     .replace(/\bwww\.[^\s)>\]]+/gi, " ");
 
-  // 5. Strip inline citation brackets like [1], [2][4], [1, 3], [1-4], [source 2]
+  // 5. Expand chemistry (\ce{...}) and SI unit (\qty, \SI, \si) macros into spoken English BEFORE LaTeX math stripping
+  out = scrubChemistryForSpeech(out);
+
+  // 6. Strip inline citation brackets like [1], [2][4], [1, 3], [1-4], [source 2]
   out = out.replace(/\[\s*(?:(?:ref|source|citation)\s*)?\d+(?:\s*[,;\-–—]\s*\d+)*\s*\]/gi, "");
 
-  // 6. Clean LaTeX / math expressions while preserving natural currency ($10 million to $25 million)
+  // 7. Clean LaTeX / math expressions while preserving natural currency ($10 million to $25 million)
   out = out
     .replace(/\\\$/g, "$")
     .replace(/\$\$([\s\S]*?)\$\$/g, (_m, inner: string) => ` ${convertLatexMathFragment(inner)} `)
@@ -1913,7 +1917,7 @@ async function runFullAudioPipeline(opts: {
   }
 }
 
-if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
+if (import.meta.url && process.argv[1] && process.argv[1] === fileURLToPath(import.meta.url)) {
   // 1. Strict TTS scrubbing verification
   const dirtySpoken = [
     "## Performance Benchmarks",
@@ -1921,6 +1925,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     "{{FIGURE:fig-1}}",
     "Throughput scaled by $\\frac{8}{2} \\times 100$ and $2 \\times 10^3$ while cost fell from $10 million to $25 million capex [4].",
     "Formula: $$E = m \\times c^2$$ and bare \\times check.",
+    "Combustion: $\\ce{2 H2(g) + O2(g) -> 2 H2O(l)}$ at \\SI{298}{K} releases \\qty{25.0}{g/mol} and \\si{kJ/mol} with \\ce{^{14}_{6}C} and \\ce{CuSO4*5H2O}.",
     "[laughs] That surprised analysts (chuckles) *pauses* across the industry.",
     "| Model | Score | Latency |",
     "| --- | ---: | ---: |",
@@ -1935,6 +1940,10 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(!scrubbed.includes("{{FIGURE:fig-1}}"), "must strip figure anchors");
   assert.ok(!scrubbed.includes("\\frac"), "must convert LaTeX frac");
   assert.ok(!scrubbed.includes("\\times"), "must convert LaTeX times");
+  assert.ok(!scrubbed.includes("\\ce{"), "must expand mhchem \\ce{} before math stripping");
+  assert.ok(!scrubbed.includes("\\qty{"), "must expand siunitx \\qty{} before math stripping");
+  assert.ok(!scrubbed.includes("\\SI{"), "must expand siunitx \\SI{} before math stripping");
+  assert.ok(!scrubbed.includes("\\si{"), "must expand siunitx \\si{} before math stripping");
   assert.ok(!scrubbed.includes("$$"), "must strip display math delimiters");
   assert.ok(!scrubbed.includes("|"), "must strip markdown tables and pipes");
   assert.ok(!scrubbed.toLowerCase().includes("[laughs]"), "must strip bracket stage directions");
@@ -1942,6 +1951,12 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(!scrubbed.toLowerCase().includes("*pauses*"), "must strip asterisk stage directions");
   assert.ok(scrubbed.includes("8 over 2 times 100"), "expected spoken LaTeX conversion");
   assert.ok(scrubbed.includes("2 times 10 cubed"), "expected digit-prefixed LaTeX math conversion");
+  assert.ok(scrubbed.includes("2 H 2 gas plus O 2 gas yields 2 H 2 O liquid"), "expected spoken chemistry reaction");
+  assert.ok(scrubbed.includes("298 kelvin"), "expected spoken SI kelvin");
+  assert.ok(scrubbed.includes("25.0 grams per mole"), "expected spoken qty unit");
+  assert.ok(scrubbed.includes("kilojoules per mole"), "expected spoken si unit");
+  assert.ok(scrubbed.includes("carbon 14"), "expected spoken nuclear isotope");
+  assert.ok(scrubbed.includes("C u S O 4 dot 5 H 2 O"), "expected spoken hydrate");
   assert.ok(scrubbed.includes("$10 million to $25 million"), "must preserve natural currency");
   assert.ok(scrubbed.includes("Performance Benchmarks."), "must preserve markdown headings across newlines with bare LaTeX");
   assert.ok(scrubbed.includes("full report"), "must preserve markdown link labels");

@@ -40,6 +40,7 @@ import {
   renderStudyMathProseToHtml,
 } from "./study-deck-studio";
 import { generateTutorialForReport } from "./tutorial-studio";
+import { gradeBalancedChemicalEquation } from "./chemistry-reference";
 import { notifyUserJobCompletePush } from "./push-notifications";
 import { emitUserSyncEvent } from "./sync-events";
 
@@ -60,6 +61,8 @@ export interface PracticeExamQuestion {
   tolerance?: number;
   requiredSigFigs?: number;
   unit?: string;
+  expectedEquation?: string;
+  requireReducedCoefficients?: boolean;
   rubricKeywords?: string[];
   modelAnswer: string;
   explanation: string;
@@ -339,6 +342,7 @@ export function normalizePracticeExamSpec(raw: unknown, fallback: PracticeExamSp
   const validKinds = new Set<PracticeExamQuestionKind>([
     "mcq",
     "numeric_symbolic",
+    "balanced_equation",
     "short_answer",
     "free_response_ink",
     "clinical_vignette",
@@ -379,6 +383,16 @@ export function normalizePracticeExamSpec(raw: unknown, fallback: PracticeExamSp
     const requiredSigFigs = typeof q.requiredSigFigs === "number" && Number.isInteger(q.requiredSigFigs) && q.requiredSigFigs >= 1 && q.requiredSigFigs <= 8
       ? q.requiredSigFigs
       : undefined;
+    const rawExpectedEq = typeof q.expectedEquation === "string" && q.expectedEquation.trim()
+      ? q.expectedEquation.trim().slice(0, 320)
+      : undefined;
+    const expectedEquation = rawExpectedEq
+      || (kind === "balanced_equation" && /(?:->|<=>|<->|→|⇌|=)/.test(String(q.modelAnswer || ""))
+        ? String(q.modelAnswer).trim().slice(0, 320)
+        : undefined);
+    const requireReducedCoefficients = typeof q.requireReducedCoefficients === "boolean"
+      ? q.requireReducedCoefficients
+      : undefined;
 
     const num = questions.length + 1;
     questions.push({
@@ -395,10 +409,12 @@ export function normalizePracticeExamSpec(raw: unknown, fallback: PracticeExamSp
       tolerance,
       requiredSigFigs,
       unit: typeof q.unit === "string" && q.unit.trim() ? q.unit.trim().slice(0, 32) : undefined,
+      expectedEquation,
+      requireReducedCoefficients,
       rubricKeywords: Array.isArray(q.rubricKeywords)
         ? q.rubricKeywords.map((k: unknown) => String(k || "").trim().toLowerCase()).filter(Boolean).slice(0, 10)
         : undefined,
-      modelAnswer: String(q.modelAnswer || (choices && correctChoiceIndex !== undefined ? choices[correctChoiceIndex] : "") || "See explanation.").trim().slice(0, 800),
+      modelAnswer: String(q.modelAnswer || expectedEquation || (choices && correctChoiceIndex !== undefined ? choices[correctChoiceIndex] : "") || "See explanation.").trim().slice(0, 800),
       explanation: String(q.explanation || "Verified against project sources.").trim().slice(0, 1000),
       commonTrap: typeof q.commonTrap === "string" && q.commonTrap.trim() ? q.commonTrap.trim().slice(0, 300) : undefined,
       sourceRef: typeof q.sourceRef === "string" && q.sourceRef.trim() ? q.sourceRef.trim().slice(0, 120) : undefined,
@@ -551,6 +567,21 @@ export async function gradePracticeExamAttempt(opts: {
             : `Calculated ${parsed.value}; expected ${q.expectedNumeric}${q.unit ? ` ${q.unit}` : ""}. ${q.explanation}`;
         }
       }
+    } else if (q.kind === "balanced_equation" && q.expectedEquation) {
+      const studentRaw = String(ans?.textAnswer || "").trim();
+      const eqGrade = gradeBalancedChemicalEquation(studentRaw, q.expectedEquation, {
+        requireReduced: q.requireReducedCoefficients !== false,
+      });
+      pointsEarned = Math.round(q.points * eqGrade.earnedRatio);
+      correct = eqGrade.isCorrect;
+      if (!eqGrade.isCorrect) {
+        if (!eqGrade.validSyntax || !eqGrade.matchesExpectedSpecies) {
+          errorCategory = "conceptual";
+        } else {
+          errorCategory = "calculation";
+        }
+      }
+      feedback = eqGrade.feedback;
     } else {
       // short_answer or free_response_ink
       const text = String(ans?.textAnswer || "").trim();
@@ -663,6 +694,8 @@ export function renderPracticeExamPacketHtml(spec: PracticeExamSpec, theme: Visu
       ).join("")}</ol>`;
     } else if (q.kind === "numeric_symbolic") {
       bodyHtml = `<div class="ans-line">Answer: ________________________________________ ${q.unit ? `<span>(${escapeHtml(q.unit)})</span>` : ""}</div>`;
+    } else if (q.kind === "balanced_equation") {
+      bodyHtml = `<div class="ans-line">Balanced Equation: ________________________________________________________</div><div class="eq-hint">Write a complete balanced equation${q.requireReducedCoefficients === false ? "" : " using smallest whole-number coefficients"} (include phases/charges if requested).</div>`;
     } else {
       bodyHtml = `<div class="work-box">${q.kind === "free_response_ink" ? "Show full derivation / sketch below:" : "Write concise response below:"}</div>`;
     }
@@ -692,6 +725,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; c
 .choices li { display: flex; gap: 8px; font-size: 10pt; }
 .opt { font-weight: 700; min-width: 18px; }
 .ans-line { margin-top: 12px; font-size: 10pt; color: #374151; }
+.eq-hint { margin-top: 4px; font-size: 8.5pt; color: #6B7280; }
 .work-box { border: 1px dashed #9CA3AF; border-radius: 8px; height: 110px; padding: 8px; font-size: 8.5pt; color: #6B7280; margin-top: 8px; }
 </style></head><body>
 <div class="hdr">
@@ -709,9 +743,11 @@ export function renderPracticeExamAnswerKeyHtml(spec: PracticeExamSpec, theme: V
   const rows = spec.questions.map(q => {
     const ansLabel = (q.choices && q.correctChoiceIndex !== undefined)
       ? `${letters[q.correctChoiceIndex] || q.correctChoiceIndex + 1}) ${renderStudyMathProseToHtml(q.choices[q.correctChoiceIndex] || q.modelAnswer)}`
-      : q.expectedNumeric !== undefined
-        ? `${q.expectedNumeric}${q.unit ? ` ${escapeHtml(q.unit)}` : ""}${q.requiredSigFigs ? ` (${q.requiredSigFigs} sig figs)` : ""}`
-        : renderStudyMathProseToHtml(q.modelAnswer);
+      : q.kind === "balanced_equation" && q.expectedEquation
+        ? `<code class="eq-ans">${escapeHtml(q.expectedEquation)}</code>${q.requireReducedCoefficients === false ? "" : " <span>(smallest whole-number coefficients)</span>"}`
+        : q.expectedNumeric !== undefined
+          ? `${q.expectedNumeric}${q.unit ? ` ${escapeHtml(q.unit)}` : ""}${q.requiredSigFigs ? ` (${q.requiredSigFigs} sig figs)` : ""}`
+          : renderStudyMathProseToHtml(q.modelAnswer);
     return `<section class="key-row">
       <div class="q-meta"><strong>Q${q.number}</strong> · ${escapeHtml(q.topic)} · ${q.points} pts</div>
       <div class="ans"><strong>Model Answer:</strong> ${ansLabel}</div>
@@ -731,6 +767,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; c
 .key-row { page-break-inside: avoid; margin-bottom: 12px; padding: 10px 12px; background: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 8px; }
 .q-meta { font-size: 8.5pt; color: ${theme.accentHex}; margin-bottom: 4px; }
 .ans { font-size: 10pt; margin-bottom: 4px; }
+.eq-ans { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.5pt; background: #EEF2F7; padding: 2px 6px; border-radius: 4px; }
 .exp { font-size: 9.5pt; color: #374151; }
 .trap { font-size: 9pt; color: #B45309; margin-top: 4px; }
 </style></head><body>
@@ -760,6 +797,10 @@ body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sa
 .q-head { font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent); margin-bottom: 6px; }
 .choice { display: flex; align-items: flex-start; gap: 8px; padding: 9px 11px; border: 1px solid var(--border); border-radius: 10px; margin: 6px 0; cursor: pointer; }
 .inp { width: 100%; padding: 10px; border-radius: 10px; border: 1px solid var(--border); font-size: 14px; background: var(--bg); color: var(--ink); }
+.inp-eq { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.01em; }
+.chem-toolbar { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.chem-sym-btn { border: 1px solid var(--border); background: var(--bg); color: var(--ink); padding: 4px 10px; border-radius: 8px; font-size: 13px; font-weight: 700; cursor: pointer; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.chem-sym-btn:hover { border-color: var(--accent); color: var(--accent); }
 .res { padding: 16px; border-radius: 14px; border: 2px solid var(--accent); background: var(--surface); margin-bottom: 16px; display: none; }
 </style></head><body>
 <div class="top">
@@ -814,6 +855,42 @@ body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sa
         lab.appendChild(document.createTextNode(c));
         card.appendChild(lab);
       });
+    } else if (q.kind === 'balanced_equation') {
+      var eqInp = document.createElement('input');
+      eqInp.type = 'text';
+      eqInp.className = 'inp inp-eq';
+      eqInp.autocomplete = 'off';
+      eqInp.spellcheck = false;
+      eqInp.placeholder = 'Enter balanced equation (e.g. 2 Fe(s) + 3 Cl2(g) → 2 FeCl3(s))';
+      eqInp.addEventListener('input', function () { answers[q.id] = { text: eqInp.value }; });
+      card.appendChild(eqInp);
+
+      var bar = document.createElement('div');
+      bar.className = 'chem-toolbar';
+      ['→', '⇌', '(s)', '(l)', '(g)', '(aq)'].forEach(function (sym) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'chem-sym-btn';
+        b.textContent = sym;
+        b.setAttribute('aria-label', 'Insert ' + sym);
+        b.addEventListener('click', function () {
+          var start = typeof eqInp.selectionStart === 'number' ? eqInp.selectionStart : eqInp.value.length;
+          var end = typeof eqInp.selectionEnd === 'number' ? eqInp.selectionEnd : eqInp.value.length;
+          var isArrow = sym === '→' || sym === '⇌';
+          var before = eqInp.value.slice(0, start);
+          var after = eqInp.value.slice(end);
+          var padL = isArrow && before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+          var padR = isArrow && (after.length === 0 || !/^\s/.test(after)) ? ' ' : '';
+          var ins = padL + sym + padR;
+          eqInp.value = before + ins + after;
+          answers[q.id] = { text: eqInp.value };
+          eqInp.focus();
+          var pos = start + ins.length;
+          if (typeof eqInp.setSelectionRange === 'function') eqInp.setSelectionRange(pos, pos);
+        });
+        bar.appendChild(b);
+      });
+      card.appendChild(bar);
     } else {
       var ta = document.createElement('textarea');
       ta.className = 'inp';
@@ -830,6 +907,50 @@ body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sa
     host.appendChild(card);
   });
 
+  function normChemSide(side) {
+    var s = String(side || '').trim();
+    if (!s) return [];
+    var parts = [], start = 0, bDepth = 0, pDepth = 0;
+    for (var i = 0; i < s.length; i++) {
+      var ch = s.charAt(i);
+      if (ch === '{') bDepth++;
+      else if (ch === '}' && bDepth > 0) bDepth--;
+      else if (ch === '(') pDepth++;
+      else if (ch === ')' && pDepth > 0) pDepth--;
+      if (ch === '+' && bDepth === 0 && pDepth === 0) {
+        var prev = i > 0 ? s.charAt(i - 1) : '';
+        var rest = s.slice(i + 1);
+        var sep = prev !== '^' && (i === 0 || /\s/.test(prev) || (rest.length > 0 && !/^\s*\((?:aq|g|l|s)\)/i.test(rest) && !/^\s*\+/.test(rest)));
+        if (sep) {
+          parts.push(s.slice(start, i));
+          start = i + 1;
+        }
+      }
+    }
+    parts.push(s.slice(start));
+    return parts.map(function (p) {
+      return p.trim()
+        .replace(/\s*\((?:aq|s|l|g)\)\s*$/i, '')
+        .replace(/\s+/g, '')
+        .replace(/\^\{([^{}]+)\}/g, '^$1');
+    }).filter(Boolean).sort();
+  }
+
+  function eqSidesMatch(studentRaw, expectedRaw) {
+    var clean = function (str) {
+      return String(str || '').trim()
+        .replace(/^\$\$|\$\$$/g, '').replace(/^\$|\$$/g, '').replace(/^\\ce\{|\}$/g, '')
+        .replace(/<=>>|<<=>|<=>|<->|⇌|⇄/g, ' <=> ')
+        .replace(/-->|->|→|=/g, ' -> ');
+    };
+    var sParts = clean(studentRaw).split(/\s+(?:<=>|->)\s+/);
+    var eParts = clean(expectedRaw).split(/\s+(?:<=>|->)\s+/);
+    if (sParts.length !== 2 || eParts.length !== 2) return false;
+    var sl = normChemSide(sParts[0]), sr = normChemSide(sParts[1]);
+    var el = normChemSide(eParts[0]), er = normChemSide(eParts[1]);
+    return sl.join('|') === el.join('|') && sr.join('|') === er.join('|');
+  }
+
   function gradeNow() {
     submitted = true;
     var earned = 0, possible = 0;
@@ -839,6 +960,9 @@ body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sa
       var ok = false;
       if (q.choices && q.choices.length) {
         ok = a.idx === q.correctChoiceIndex;
+        if (ok) earned += q.points;
+      } else if (q.kind === 'balanced_equation' && q.expectedEquation) {
+        ok = eqSidesMatch(a.text || '', q.expectedEquation);
         if (ok) earned += q.points;
       } else if (typeof q.expectedNumeric === 'number') {
         var v = parseFloat(String(a.text || '').replace(/,/g, ''));
@@ -852,7 +976,11 @@ body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sa
       var fb = document.getElementById('fb_' + q.id);
       if (fb) {
         fb.style.color = ok ? '#15803D' : '#B91C1C';
-        fb.textContent = (ok ? '✓ ' : '✗ ') + 'Model Answer: ' + q.modelAnswer + ' — ' + q.explanation;
+        if (q.kind === 'balanced_equation') {
+          fb.textContent = (ok ? '✓ ' : '✗ ') + 'Expected Equation: ' + (q.expectedEquation || q.modelAnswer) + ' — ' + q.explanation;
+        } else {
+          fb.textContent = (ok ? '✓ ' : '✗ ') + 'Model Answer: ' + q.modelAnswer + ' — ' + q.explanation;
+        }
       }
     });
     var pct = Math.round((earned / Math.max(1, possible)) * 100);
@@ -901,10 +1029,15 @@ async function authorPracticeExamWithGemini(
       .join("\n\n")
       .slice(0, 62_000);
 
+    const chemistryGuidance = subject === "chemistry"
+      ? `CHEMISTRY EXAM REQUIREMENTS: Include 1–2 "balanced_equation" questions with an exact "expectedEquation" (using smallest whole-number coefficients, e.g., "2 Fe(s) + 3 Cl2(g) -> 2 FeCl3(s)" or balanced redox/net-ionic equations with explicit ionic charges like "MnO4-(aq) + 8 H+(aq) + 5 Fe^2+(aq) -> Mn^2+(aq) + 5 Fe^3+(aq) + 4 H2O(l)", and "requireReducedCoefficients": true), alongside mcq, numeric_symbolic (with requiredSigFigs & unit), and free_response_ink.`
+      : "";
+
     const prompt = [
       `Author a rigorous, strictly grounded ${practiceExamModeLabel(mode)} for subject "${subject}" with ${questionCount} questions and a ${timeLimitMinutes}-minute time limit.`,
       instructions ? `User instructions: ${instructions}` : "",
-      `Mix question kinds naturally for this subject: mcq, numeric_symbolic (with expectedNumeric, tolerance, optional requiredSigFigs & unit), short_answer (with rubricKeywords), free_response_ink (multi-step derivation/sketch), and clinical_vignette (for medical/EMT/case studies).`,
+      `Mix question kinds naturally for this subject: mcq, numeric_symbolic (with expectedNumeric, tolerance, optional requiredSigFigs & unit), balanced_equation (for chemistry reaction/redox/net-ionic balancing with expectedEquation & optional requireReducedCoefficients), short_answer (with rubricKeywords), free_response_ink (multi-step derivation/sketch), and clinical_vignette (for medical/EMT/case studies).`,
+      chemistryGuidance,
       `Return ONLY valid JSON:`,
       `{
   "title": "Concise Exam Title",
@@ -914,7 +1047,7 @@ async function authorPracticeExamWithGemini(
   "instructions": "Brief exam rules",
   "questions": [{
     "id": "q_1",
-    "kind": "mcq | numeric_symbolic | short_answer | free_response_ink | clinical_vignette",
+    "kind": "mcq | numeric_symbolic | balanced_equation | short_answer | free_response_ink | clinical_vignette",
     "topic": "Short Topic Name",
     "points": 10,
     "prompt": "Clear exam question",
@@ -925,6 +1058,8 @@ async function authorPracticeExamWithGemini(
     "tolerance": 0.2,
     "requiredSigFigs": 3,
     "unit": "mol/L",
+    "expectedEquation": "2 Fe(s) + 3 Cl2(g) -> 2 FeCl3(s)",
+    "requireReducedCoefficients": true,
     "rubricKeywords": ["keyword1", "keyword2"],
     "modelAnswer": "Exact concise model answer",
     "explanation": "Clear grounded rationale",
@@ -1367,7 +1502,7 @@ if (import.meta.url && process.argv[1] && fileURLToPath(import.meta.url) === pro
       mode: "midterm",
       subject: "chemistry",
       timeLimitMinutes: 45,
-      totalPoints: 40,
+      totalPoints: 70,
       passingPercent: 75,
       instructions: "Show all work and observe significant figures.",
       questions: [
@@ -1421,8 +1556,50 @@ if (import.meta.url && process.argv[1] && fileURLToPath(import.meta.url) === pro
           modelAnswer: "When enthalpy is negative (exothermic) and entropy change is positive.",
           explanation: "ΔG = ΔH - TΔS < 0 for all T > 0.",
         },
+        {
+          id: "q_5",
+          number: 5,
+          kind: "balanced_equation",
+          topic: "Chemical Reactions",
+          points: 10,
+          prompt: "Write the balanced chemical equation for iron(III) chloride formation from solid iron and chlorine gas.",
+          expectedEquation: "2 Fe(s) + 3 Cl2(g) -> 2 FeCl3(s)",
+          requireReducedCoefficients: true,
+          modelAnswer: "2 Fe(s) + 3 Cl2(g) -> 2 FeCl3(s)",
+          explanation: "2 Fe and 6 Cl atoms balance on both sides with smallest whole-number coefficients.",
+        },
+        {
+          id: "q_6",
+          number: 6,
+          kind: "balanced_equation",
+          topic: "Redox & Synthesis",
+          points: 10,
+          prompt: "Write the balanced equation for water synthesis from hydrogen and oxygen gas.",
+          expectedEquation: "2 H2(g) + O2(g) -> 2 H2O(l)",
+          requireReducedCoefficients: true,
+          modelAnswer: "2 H2(g) + O2(g) -> 2 H2O(l)",
+          explanation: "Reduce coefficients to smallest whole numbers (2, 1, 2).",
+        },
+        {
+          id: "q_7",
+          number: 7,
+          kind: "balanced_equation",
+          topic: "Net Ionic Equations",
+          points: 10,
+          prompt: "Write the balanced equation for formation of hydrogen peroxide from H2 and O2.",
+          expectedEquation: "H2 + O2 -> H2O2",
+          requireReducedCoefficients: true,
+          modelAnswer: "H2 + O2 -> H2O2",
+          explanation: "Hydrogen peroxide is H2O2, not water (H2O).",
+        },
       ],
     };
+
+    // Sanitizer round-trip check for balanced_equation fields
+    const sanitized = normalizePracticeExamSpec(spec, spec);
+    assert.equal(sanitized.questions[4].kind, "balanced_equation");
+    assert.equal(sanitized.questions[4].expectedEquation, "2 Fe(s) + 3 Cl2(g) -> 2 FeCl3(s)");
+    assert.equal(sanitized.questions[4].requireReducedCoefficients, true);
 
     const result = await gradePracticeExamAttempt({
       spec,
@@ -1434,6 +1611,9 @@ if (import.meta.url && process.argv[1] && fileURLToPath(import.meta.url) === pro
         { questionId: "q_2", textAnswer: "0.5 M" }, // right value, 1 sig fig instead of 3!
         { questionId: "q_3", textAnswer: "2.4 atm" }, // calculation error
         { questionId: "q_4", textAnswer: "When exothermic (negative enthalpy) and entropy increase is positive." },
+        { questionId: "q_5", textAnswer: "3 Cl2(g) + 2 Fe(s) → 2 FeCl3(s)" }, // exact balanced (reordered)
+        { questionId: "q_6", textAnswer: "4 H2 + 2 O2 -> 4 H2O" }, // non-reduced multiple -> 0.75 credit (8/10), calculation
+        { questionId: "q_7", textAnswer: "2 H2 + O2 -> 2 H2O" }, // wrong species -> 0 credit, conceptual
       ],
     });
     assert.equal(result.questionGrades[0].correct, true);
@@ -1441,8 +1621,18 @@ if (import.meta.url && process.argv[1] && fileURLToPath(import.meta.url) === pro
     assert.equal(result.questionGrades[1].pointsEarned, 7);
     assert.equal(result.questionGrades[2].errorCategory, "calculation");
     assert.equal(result.questionGrades[3].correct, true);
+    assert.equal(result.questionGrades[4].correct, true);
+    assert.equal(result.questionGrades[4].pointsEarned, 10);
+    assert.equal(result.questionGrades[5].correct, false);
+    assert.equal(result.questionGrades[5].pointsEarned, 8);
+    assert.equal(result.questionGrades[5].errorCategory, "calculation");
+    assert.ok(result.questionGrades[5].feedback.includes("divide by 2"));
+    assert.equal(result.questionGrades[6].correct, false);
+    assert.equal(result.questionGrades[6].pointsEarned, 0);
+    assert.equal(result.questionGrades[6].errorCategory, "conceptual");
     assert.equal(result.errorBreakdown.sig_fig, 1);
-    assert.equal(result.errorBreakdown.calculation, 1);
+    assert.equal(result.errorBreakdown.calculation, 2);
+    assert.equal(result.errorBreakdown.conceptual, 1);
     assert.ok(result.weakTopics.includes("Gas Laws"));
 
     const theme = resolveVisualTheme("editorial_magazine", "editorial");
@@ -1450,14 +1640,15 @@ if (import.meta.url && process.argv[1] && fileURLToPath(import.meta.url) === pro
     const key = renderPracticeExamAnswerKeyHtml(spec, theme);
     const interactive = injectPracticeExamNonce(renderPracticeExamInteractiveHtml(spec, theme), "exam_n1");
     const thumb = renderPracticeExamThumbnailSvg(spec, theme);
-    assert.ok(packet.includes("Question 1") && !packet.includes("ANSWER KEY"));
-    assert.ok(key.includes("ANSWER KEY") && key.includes("0.500"));
+    assert.ok(packet.includes("Question 1") && packet.includes("Balanced Equation:") && !packet.includes("ANSWER KEY"));
+    assert.ok(key.includes("ANSWER KEY") && key.includes("0.500") && key.includes("2 Fe(s) + 3 Cl2(g) -&gt; 2 FeCl3(s)"));
     assert.ok(interactive.includes('nonce="exam_n1"') && !interactive.includes("eval("));
+    assert.ok(interactive.includes("chem-sym-btn") && interactive.includes("Expected Equation:") && interactive.includes("⇌") && interactive.includes("(aq)"));
     assert.ok(thumb.startsWith("<svg") && thumb.includes("MIDTERM EXAM"));
 
     const store = new InMemoryStore();
     assert.ok(store);
-    console.log("practice-exam-studio self-check ✓ (MCQ, numeric tolerance, sig-fig error detection, rubric grading, printable packet/key, nonce-CSP web runner & SVG thumb verified)");
+    console.log("practice-exam-studio self-check ✓ (MCQ, numeric tolerance, sig-fig error detection, balanced_equation grading, rubric grading, printable packet/key, nonce-CSP web runner & SVG thumb verified)");
   })().catch(err => {
     console.error(err);
     process.exit(1);

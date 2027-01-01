@@ -2342,7 +2342,7 @@ private enum ChemRefData {
         ChemFormulaPreset(display: "CuSO₄·5H₂O", input: "CuSO4·5H2O")
     ]
 
-    // Verified IUPAC atomic masses (Z = 1 through Z = 92) matching cloud/src/services/chemistry-reference.ts
+    // Complete verified IUPAC atomic masses (Z = 1 through Z = 118) matching cloud/src/services/chemistry-reference.ts
     static let elements: [ChemElementEntry] = [
         ChemElementEntry(z: 1, symbol: "H", name: "Hydrogen", atomicMass: 1.008, group: 1, period: 1, category: .nonmetal),
         ChemElementEntry(z: 2, symbol: "He", name: "Helium", atomicMass: 4.0026, group: 18, period: 1, category: .nobleGas),
@@ -2435,7 +2435,33 @@ private enum ChemRefData {
         ChemElementEntry(z: 89, symbol: "Ac", name: "Actinium", atomicMass: 227, group: 3, period: 7, category: .actinide),
         ChemElementEntry(z: 90, symbol: "Th", name: "Thorium", atomicMass: 232.04, group: 3, period: 7, category: .actinide),
         ChemElementEntry(z: 91, symbol: "Pa", name: "Protactinium", atomicMass: 231.04, group: 3, period: 7, category: .actinide),
-        ChemElementEntry(z: 92, symbol: "U", name: "Uranium", atomicMass: 238.03, group: 3, period: 7, category: .actinide)
+        ChemElementEntry(z: 92, symbol: "U", name: "Uranium", atomicMass: 238.03, group: 3, period: 7, category: .actinide),
+        ChemElementEntry(z: 93, symbol: "Np", name: "Neptunium", atomicMass: 237, group: 3, period: 7, category: .actinide),
+        ChemElementEntry(z: 94, symbol: "Pu", name: "Plutonium", atomicMass: 244, group: 3, period: 7, category: .actinide),
+        ChemElementEntry(z: 95, symbol: "Am", name: "Americium", atomicMass: 243, group: 3, period: 7, category: .actinide),
+        ChemElementEntry(z: 96, symbol: "Cm", name: "Curium", atomicMass: 247, group: 3, period: 7, category: .actinide),
+        ChemElementEntry(z: 97, symbol: "Bk", name: "Berkelium", atomicMass: 247, group: 3, period: 7, category: .actinide),
+        ChemElementEntry(z: 98, symbol: "Cf", name: "Californium", atomicMass: 251, group: 3, period: 7, category: .actinide),
+        ChemElementEntry(z: 99, symbol: "Es", name: "Einsteinium", atomicMass: 252, group: 3, period: 7, category: .actinide),
+        ChemElementEntry(z: 100, symbol: "Fm", name: "Fermium", atomicMass: 257, group: 3, period: 7, category: .actinide),
+        ChemElementEntry(z: 101, symbol: "Md", name: "Mendelevium", atomicMass: 258, group: 3, period: 7, category: .actinide),
+        ChemElementEntry(z: 102, symbol: "No", name: "Nobelium", atomicMass: 259, group: 3, period: 7, category: .actinide),
+        ChemElementEntry(z: 103, symbol: "Lr", name: "Lawrencium", atomicMass: 266, group: 3, period: 7, category: .actinide),
+        ChemElementEntry(z: 104, symbol: "Rf", name: "Rutherfordium", atomicMass: 267, group: 4, period: 7, category: .transitionMetal),
+        ChemElementEntry(z: 105, symbol: "Db", name: "Dubnium", atomicMass: 268, group: 5, period: 7, category: .transitionMetal),
+        ChemElementEntry(z: 106, symbol: "Sg", name: "Seaborgium", atomicMass: 269, group: 6, period: 7, category: .transitionMetal),
+        ChemElementEntry(z: 107, symbol: "Bh", name: "Bohrium", atomicMass: 270, group: 7, period: 7, category: .transitionMetal),
+        ChemElementEntry(z: 108, symbol: "Hs", name: "Hassium", atomicMass: 277, group: 8, period: 7, category: .transitionMetal),
+        ChemElementEntry(z: 109, symbol: "Mt", name: "Meitnerium", atomicMass: 278, group: 9, period: 7, category: .transitionMetal),
+        ChemElementEntry(z: 110, symbol: "Ds", name: "Darmstadtium", atomicMass: 281, group: 10, period: 7, category: .transitionMetal),
+        ChemElementEntry(z: 111, symbol: "Rg", name: "Roentgenium", atomicMass: 282, group: 11, period: 7, category: .transitionMetal),
+        ChemElementEntry(z: 112, symbol: "Cn", name: "Copernicium", atomicMass: 285, group: 12, period: 7, category: .transitionMetal),
+        ChemElementEntry(z: 113, symbol: "Nh", name: "Nihonium", atomicMass: 286, group: 13, period: 7, category: .postTransition),
+        ChemElementEntry(z: 114, symbol: "Fl", name: "Flerovium", atomicMass: 289, group: 14, period: 7, category: .postTransition),
+        ChemElementEntry(z: 115, symbol: "Mc", name: "Moscovium", atomicMass: 290, group: 15, period: 7, category: .postTransition),
+        ChemElementEntry(z: 116, symbol: "Lv", name: "Livermorium", atomicMass: 293, group: 16, period: 7, category: .postTransition),
+        ChemElementEntry(z: 117, symbol: "Ts", name: "Tennessine", atomicMass: 294, group: 17, period: 7, category: .halogen),
+        ChemElementEntry(z: 118, symbol: "Og", name: "Oganesson", atomicMass: 294, group: 18, period: 7, category: .nobleGas)
     ]
 
     static let elementBySymbol: [String: ChemElementEntry] = Dictionary(

@@ -83,6 +83,7 @@ struct PracticeExamRunnerSheet: View {
 
     @State private var isExporting = false
     @State private var shareFile: PracticeExamShareFile?
+    @State private var showChemistryReference = false
     @State private var alertMessage: String?
 
     init(
@@ -151,6 +152,16 @@ struct PracticeExamRunnerSheet: View {
                     Button("Done") { dismiss() }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    if variant.parsedSubject == .chemistry || variant.parsedSubject == .stem {
+                        Button {
+                            MeekerHaptics.lightTap()
+                            showChemistryReference = true
+                        } label: {
+                            Image(systemName: "flask.fill")
+                                .foregroundStyle(TutorialStudioPalette.teal)
+                        }
+                        .accessibilityLabel("Chemistry Quick Reference")
+                    }
                     if activeResult == nil, payload != nil {
                         Text(formattedClock(remainingSeconds))
                             .font(.caption.monospacedDigit().weight(.bold))
@@ -229,6 +240,9 @@ struct PracticeExamRunnerSheet: View {
             .sheet(item: $shareFile) { wrapped in
                 PDFActivityShareSheet(url: wrapped.url)
                     .presentationDetents([.medium, .large])
+            }
+            .sheet(isPresented: $showChemistryReference) {
+                ChemistryReferenceSheet()
             }
             .task(id: "\(reportId)|\(variant.id)") {
                 await loadExam()
@@ -481,6 +495,44 @@ struct PracticeExamRunnerSheet: View {
                         .font(.caption2)
                         .foregroundStyle(MeekerTheme.amber)
                 }
+            }
+        } else if q.kind == .balancedEquation {
+            let quickTokens = [" → ", " ⇌ ", "(s)", "(l)", "(g)", "(aq)", "2+", "2-", "e-"]
+            VStack(alignment: .leading, spacing: 10) {
+                TextField(
+                    "e.g. 2 Fe(s) + 3 Cl2(g) -> 2 FeCl3(s)",
+                    text: Binding(
+                        get: { textAnswers[q.id] ?? "" },
+                        set: { textAnswers[q.id] = $0 }
+                    )
+                )
+                .font(.body.monospaced())
+                .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(quickTokens, id: \.self) { tok in
+                            Button {
+                                MeekerHaptics.lightTap()
+                                textAnswers[q.id] = (textAnswers[q.id] ?? "") + tok
+                            } label: {
+                                Text(tok.trimmingCharacters(in: .whitespaces))
+                                    .font(.caption.monospaced().weight(.semibold))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(TutorialStudioPalette.teal.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(TutorialStudioPalette.teal)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                Text("Enter smallest whole-number coefficients. Both atoms and net charge are verified automatically.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         } else if q.kind == .freeResponseInk {
             VStack(alignment: .leading, spacing: 10) {

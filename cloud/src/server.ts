@@ -547,7 +547,7 @@ const startedAtMs = Date.now();
 const healthPayload = () => ({
   ok: true,
   service: "meeker-cloud",
-  version: "3.0.0",
+  version: "3.0.1",
   instanceId: SYNC_INSTANCE_ID,
   store: store.backend,
   assetStorageBackend: (process.env.RESEARCH_STORAGE_BUCKET || "").trim() ? "gcs" : "firestore_chunked",
@@ -573,7 +573,7 @@ app.get("/api/visual-themes", (_req, res) => {
 app.get("/api/config", (_req, res) => {
   res.json({
     service: "meeker-cloud",
-    version: "3.0.0",
+    version: "3.0.1",
     conversationV1: true,
     model: MODEL,
     liveModel: LIVE_MODEL,
@@ -4797,7 +4797,7 @@ api.get("/research/reports/:reportId/study-deck/thumbnail", asyncHandler(async (
 }));
 
 const InteractiveExplainerJobSchema = z.object({
-  domain: z.enum(["auto", "climate", "compensation", "population", "pricing", "math", "physics", "finance", "systems"]).optional(),
+  domain: z.enum(["auto", "climate", "compensation", "population", "pricing", "math", "physics", "chemistry", "finance", "systems"]).optional(),
   visualThemeId: z.string().max(64).optional(),
   visualTheme: z.string().max(64).optional(),
   style: z.string().max(40).optional(),
