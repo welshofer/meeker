@@ -1123,8 +1123,8 @@ export async function startPracticeExamJob(opts: {
   if (activePracticeExamJobs.has(jobKey)) return report;
 
   const now = new Date().toISOString();
-  const queued = await store.upsertWhitePaperReport({
-    ...report,
+  const queued = (await store.updateWhitePaperReport(userId, reportId, latest => ({
+    ...latest,
     practiceExamStatus: "queued",
     practiceExamProgress: 6,
     practiceExamStage: `Authoring ${practiceExamModeLabel(mode)} (${questionCount} questions)…`,
@@ -1132,7 +1132,7 @@ export async function startPracticeExamJob(opts: {
     practiceExamThemeId: theme.id,
     practiceExamError: undefined,
     updatedAt: now,
-  });
+  }))) || report;
   emitUserSyncEvent(userId, { type: "report_update", report: queued });
 
   if (queued.actionItemId) {
@@ -1192,16 +1192,26 @@ async function runPracticeExamPipeline(opts: {
     actionExtra: Partial<ActionItemRecord> = {},
   ) => {
     reg.touch();
-    const latest = (await store.getWhitePaperReport(userId, current.id)) || current;
-    current = {
+    const saved = await store.updateWhitePaperReport(userId, current.id, latest => ({
       ...latest,
       ...extra,
       practiceExamStatus: status,
       practiceExamStage: stage,
       practiceExamProgress: progress,
       updatedAt: new Date().toISOString(),
-    };
-    await store.upsertWhitePaperReport(current);
+    }));
+    if (saved) {
+      current = saved;
+    } else {
+      current = await store.upsertWhitePaperReport({
+        ...current,
+        ...extra,
+        practiceExamStatus: status,
+        practiceExamStage: stage,
+        practiceExamProgress: progress,
+        updatedAt: new Date().toISOString(),
+      });
+    }
     emitUserSyncEvent(userId, { type: "report_update", report: current });
     if (current.actionItemId) {
       const updated = await store.updateActionItem(userId, current.actionItemId, {
@@ -1391,8 +1401,6 @@ export async function submitPracticeExamAttempt(opts: {
     data: Buffer.from(JSON.stringify(nextAttempts), "utf8"),
   });
 
-  const latestReport = await opts.store.getWhitePaperReport(opts.userId, opts.reportId);
-  if (!latestReport) throw new Error("Report not found");
   const now = new Date().toISOString();
   const bestScorePercent = Math.max(variant.bestScorePercent ?? 0, result.scorePercent);
   const updatedVariant: PracticeExamVariant = {
@@ -1403,15 +1411,15 @@ export async function submitPracticeExamAttempt(opts: {
     attemptsAssetId,
     updatedAt: now,
   };
-  const updatedVariants = (latestReport.practiceExamVariants || []).map(v =>
-    v.id === variant.id ? updatedVariant : v,
-  );
-  const updatedReport = await opts.store.upsertWhitePaperReport({
-    ...latestReport,
-    practiceExamVariants: updatedVariants,
+  const updatedReport = await opts.store.updateWhitePaperReport(opts.userId, opts.reportId, latest => ({
+    ...latest,
+    practiceExamVariants: (latest.practiceExamVariants || []).map(v =>
+      v.id === variant.id ? updatedVariant : v,
+    ),
     practiceExamLastScorePercent: result.scorePercent,
     updatedAt: now,
-  });
+  }));
+  if (!updatedReport) throw new Error("Report not found");
   emitUserSyncEvent(opts.userId, { type: "report_update", report: updatedReport });
 
   return { result, variant: updatedVariant, report: updatedReport };

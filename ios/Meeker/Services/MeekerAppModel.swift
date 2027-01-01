@@ -1472,6 +1472,31 @@ final class MeekerAppModel {
                     startPollingStudyDeck(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
             }
+            if merged.isGeneratingInteractiveExplainer {
+                let targetId = merged.whitePaperId ?? Self.briefExplainerReportId(for: merged.id)
+                if explainerPollTasks[targetId] == nil {
+                    let isStandalone = Self.isStandaloneArtifactReportId(targetId, itemId: merged.id)
+                    startPollingExplainer(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
+                }
+            }
+            if merged.isGeneratingKnowledgeMap, let wpId = merged.whitePaperId, !wpId.isEmpty {
+                if knowledgeMapPollTasks[wpId] == nil {
+                    let isStandalone = Self.isStandaloneArtifactReportId(wpId, itemId: merged.id)
+                    startPollingKnowledgeMap(reportId: wpId, itemId: merged.id, isStandaloneBrief: isStandalone)
+                }
+            }
+            if merged.isGeneratingPracticeExam, let wpId = merged.whitePaperId, !wpId.isEmpty {
+                if practiceExamPollTasks[wpId] == nil {
+                    let isStandalone = Self.isStandaloneArtifactReportId(wpId, itemId: merged.id)
+                    startPollingPracticeExam(reportId: wpId, itemId: merged.id, isStandaloneBrief: isStandalone)
+                }
+            }
+            if merged.isGeneratingDecisionMatrix, let wpId = merged.whitePaperId, !wpId.isEmpty {
+                if decisionMatrixPollTasks[wpId] == nil {
+                    let isStandalone = Self.isStandaloneArtifactReportId(wpId, itemId: merged.id)
+                    startPollingDecisionMatrix(reportId: wpId, itemId: merged.id, isStandaloneBrief: isStandalone)
+                }
+            }
 
         case .actionDelete(let itemId):
             lastActionsETag = nil
@@ -1646,6 +1671,74 @@ final class MeekerAppModel {
                 } else if report.studyDeckStatus == WhitePaperStudyDeckStatus.failed.rawValue {
                     studyDeckPollTasks[report.id]?.cancel()
                     studyDeckPollTasks.removeValue(forKey: report.id)
+                }
+                let explainerJustCompleted = !report.isInteractiveExplainerRunning
+                    && report.explainerStatus == WhitePaperExplainerStatus.completed.rawValue
+                    && (
+                        !prevMeta.wasCompletedExplainer
+                            || (report.explainerActiveVariantId != nil
+                                && report.explainerActiveVariantId != prevMeta.explainerActiveVariantId)
+                            || (report.explainerVariants?.count ?? 0) > prevMeta.explainerVariantCount
+                    )
+                if explainerJustCompleted {
+                    explainerPollTasks[report.id]?.cancel()
+                    explainerPollTasks.removeValue(forKey: report.id)
+                    MeekerHaptics.actionApproved()
+                    showToast("Interactive Explainer ready!")
+                } else if report.explainerStatus == WhitePaperExplainerStatus.failed.rawValue {
+                    explainerPollTasks[report.id]?.cancel()
+                    explainerPollTasks.removeValue(forKey: report.id)
+                }
+                let knowledgeMapJustCompleted = !report.isKnowledgeMapRunning
+                    && report.knowledgeMapStatus == WhitePaperKnowledgeMapStatus.completed.rawValue
+                    && (
+                        !prevMeta.wasCompletedKnowledgeMap
+                            || (report.knowledgeMapActiveVariantId != nil
+                                && report.knowledgeMapActiveVariantId != prevMeta.knowledgeMapActiveVariantId)
+                            || (report.knowledgeMapVariants?.count ?? 0) > prevMeta.knowledgeMapVariantCount
+                    )
+                if knowledgeMapJustCompleted {
+                    knowledgeMapPollTasks[report.id]?.cancel()
+                    knowledgeMapPollTasks.removeValue(forKey: report.id)
+                    MeekerHaptics.actionApproved()
+                    showToast("Knowledge Map ready!")
+                } else if report.knowledgeMapStatus == WhitePaperKnowledgeMapStatus.failed.rawValue {
+                    knowledgeMapPollTasks[report.id]?.cancel()
+                    knowledgeMapPollTasks.removeValue(forKey: report.id)
+                }
+                let practiceExamJustCompleted = !report.isPracticeExamRunning
+                    && report.practiceExamStatus == WhitePaperPracticeExamStatus.completed.rawValue
+                    && (
+                        !prevMeta.wasCompletedPracticeExam
+                            || (report.practiceExamActiveVariantId != nil
+                                && report.practiceExamActiveVariantId != prevMeta.practiceExamActiveVariantId)
+                            || (report.practiceExamVariants?.count ?? 0) > prevMeta.practiceExamVariantCount
+                    )
+                if practiceExamJustCompleted {
+                    practiceExamPollTasks[report.id]?.cancel()
+                    practiceExamPollTasks.removeValue(forKey: report.id)
+                    MeekerHaptics.actionApproved()
+                    showToast("Practice Exam ready!")
+                } else if report.practiceExamStatus == WhitePaperPracticeExamStatus.failed.rawValue {
+                    practiceExamPollTasks[report.id]?.cancel()
+                    practiceExamPollTasks.removeValue(forKey: report.id)
+                }
+                let decisionMatrixJustCompleted = !report.isDecisionMatrixRunning
+                    && report.decisionMatrixStatus == WhitePaperDecisionMatrixStatus.completed.rawValue
+                    && (
+                        !prevMeta.wasCompletedDecisionMatrix
+                            || (report.decisionMatrixActiveVariantId != nil
+                                && report.decisionMatrixActiveVariantId != prevMeta.decisionMatrixActiveVariantId)
+                            || (report.decisionMatrixVariants?.count ?? 0) > prevMeta.decisionMatrixVariantCount
+                    )
+                if decisionMatrixJustCompleted {
+                    decisionMatrixPollTasks[report.id]?.cancel()
+                    decisionMatrixPollTasks.removeValue(forKey: report.id)
+                    MeekerHaptics.actionApproved()
+                    showToast("Decision Matrix ready!")
+                } else if report.decisionMatrixStatus == WhitePaperDecisionMatrixStatus.failed.rawValue {
+                    decisionMatrixPollTasks[report.id]?.cancel()
+                    decisionMatrixPollTasks.removeValue(forKey: report.id)
                 }
                 let wpVariantCount = report.whitePaperVariants?.count ?? 0
                 let wpVariantJustCompleted = !report.isWhitePaperVariantRunning
@@ -3159,7 +3252,9 @@ final class MeekerAppModel {
         case .googleDoc:
             _ = try await exportWhitePaperToGoogleDocs(
                 report: report,
-                style: report.style
+                style: report.style,
+                templateKind: plan.documentTemplate,
+                instructions: plan.instructions
             )
         }
     }
@@ -3238,6 +3333,18 @@ final class MeekerAppModel {
 
     private static func inferredDeliverableArtifact(from text: String) -> RequestedArtifactKind? {
         let lower = text.lowercased()
+        if lower.range(of: #"\b(?:interactive\s+(?:explainer|simulat(?:or|ion)|model|sandbox|workbench)|explorable\s+explanation)\b"#, options: .regularExpression) != nil {
+            return .interactiveExplainer
+        }
+        if lower.range(of: #"\b(?:knowledge\s+map|concept\s+(?:map|graph)|prerequisite\s+(?:graph|map|tree)|causal\s+(?:map|graph)|mind\s*map)\b"#, options: .regularExpression) != nil {
+            return .knowledgeMap
+        }
+        if lower.range(of: #"\b(?:practice\s+(?:exam|test)|mock\s+(?:exam|test)|timed\s+(?:exam|quiz|test)|midterm\s+(?:exam|practice))\b"#, options: .regularExpression) != nil {
+            return .practiceExam
+        }
+        if lower.range(of: #"\b(?:decision\s+matrix|weighted\s+matrix|trade[- ]?off\s+(?:matrix|workbench)|vendor\s+(?:matrix|scorecard))\b"#, options: .regularExpression) != nil {
+            return .decisionMatrix
+        }
         if lower.range(of: #"\b(?:study\s+deck|flash\s*cards?|spaced\s+repetition|quiz\s+deck|cloze\s+cards?|drill\s+deck)\b"#, options: .regularExpression) != nil {
             return .studyDeck
         }
@@ -4331,6 +4438,50 @@ final class MeekerAppModel {
                         for: wpId,
                         instructions: item.deliverableInstructions,
                         force: item.status == .failed || item.hasCompletedStudyDeck
+                    )
+                    return
+                }
+                if effectiveArtifact == .interactiveExplainer,
+                   let wpId = item.whitePaperId, !wpId.isEmpty,
+                   (!item.hasCompletedInteractiveExplainer || item.status == .failed),
+                   !item.isGeneratingInteractiveExplainer {
+                    _ = await generateInteractiveExplainer(
+                        for: wpId,
+                        instructions: item.deliverableInstructions,
+                        force: item.status == .failed || item.hasCompletedInteractiveExplainer
+                    )
+                    return
+                }
+                if effectiveArtifact == .knowledgeMap,
+                   let wpId = item.whitePaperId, !wpId.isEmpty,
+                   (!item.hasCompletedKnowledgeMap || item.status == .failed),
+                   !item.isGeneratingKnowledgeMap {
+                    _ = await generateKnowledgeMap(
+                        for: wpId,
+                        instructions: item.deliverableInstructions,
+                        force: item.status == .failed || item.hasCompletedKnowledgeMap
+                    )
+                    return
+                }
+                if effectiveArtifact == .practiceExam,
+                   let wpId = item.whitePaperId, !wpId.isEmpty,
+                   (!item.hasCompletedPracticeExam || item.status == .failed),
+                   !item.isGeneratingPracticeExam {
+                    _ = await generatePracticeExam(
+                        for: wpId,
+                        instructions: item.deliverableInstructions,
+                        force: item.status == .failed || item.hasCompletedPracticeExam
+                    )
+                    return
+                }
+                if effectiveArtifact == .decisionMatrix,
+                   let wpId = item.whitePaperId, !wpId.isEmpty,
+                   (!item.hasCompletedDecisionMatrix || item.status == .failed),
+                   !item.isGeneratingDecisionMatrix {
+                    _ = await generateDecisionMatrix(
+                        for: wpId,
+                        instructions: item.deliverableInstructions,
+                        force: item.status == .failed || item.hasCompletedDecisionMatrix
                     )
                     return
                 }
@@ -8419,6 +8570,7 @@ final class MeekerAppModel {
             || reportId.hasPrefix("wp_info_")
             || reportId.hasPrefix("wp_tut_")
             || reportId.hasPrefix("wp_deck_")
+            || reportId.hasPrefix("wp_exp_")
             || reportId.hasPrefix("info_")
             || reportId.hasPrefix("slides_")
             || reportId.hasPrefix("sheet_")
@@ -11267,6 +11419,18 @@ final class MeekerAppModel {
         let wasCompletedStudyDeck: Bool
         let studyDeckActiveVariantId: String?
         let studyDeckVariantCount: Int
+        let wasCompletedExplainer: Bool
+        let explainerActiveVariantId: String?
+        let explainerVariantCount: Int
+        let wasCompletedKnowledgeMap: Bool
+        let knowledgeMapActiveVariantId: String?
+        let knowledgeMapVariantCount: Int
+        let wasCompletedPracticeExam: Bool
+        let practiceExamActiveVariantId: String?
+        let practiceExamVariantCount: Int
+        let wasCompletedDecisionMatrix: Bool
+        let decisionMatrixActiveVariantId: String?
+        let decisionMatrixVariantCount: Int
         let wasWhitePaperVariantRunning: Bool
         let wpActiveVariantId: String?
         let wpVariantCount: Int
@@ -11292,6 +11456,18 @@ final class MeekerAppModel {
                 wasCompletedStudyDeck: false,
                 studyDeckActiveVariantId: nil,
                 studyDeckVariantCount: 0,
+                wasCompletedExplainer: false,
+                explainerActiveVariantId: nil,
+                explainerVariantCount: 0,
+                wasCompletedKnowledgeMap: false,
+                knowledgeMapActiveVariantId: nil,
+                knowledgeMapVariantCount: 0,
+                wasCompletedPracticeExam: false,
+                practiceExamActiveVariantId: nil,
+                practiceExamVariantCount: 0,
+                wasCompletedDecisionMatrix: false,
+                decisionMatrixActiveVariantId: nil,
+                decisionMatrixVariantCount: 0,
                 wasWhitePaperVariantRunning: false,
                 wpActiveVariantId: nil,
                 wpVariantCount: 0,
@@ -11314,6 +11490,18 @@ final class MeekerAppModel {
             wasCompletedStudyDeck: existing.hasStudyDeck,
             studyDeckActiveVariantId: existing.studyDeckActiveVariantId,
             studyDeckVariantCount: existing.studyDeckVariants?.count ?? 0,
+            wasCompletedExplainer: existing.hasInteractiveExplainer,
+            explainerActiveVariantId: existing.explainerActiveVariantId,
+            explainerVariantCount: existing.explainerVariants?.count ?? 0,
+            wasCompletedKnowledgeMap: existing.hasKnowledgeMap,
+            knowledgeMapActiveVariantId: existing.knowledgeMapActiveVariantId,
+            knowledgeMapVariantCount: existing.knowledgeMapVariants?.count ?? 0,
+            wasCompletedPracticeExam: existing.hasPracticeExam,
+            practiceExamActiveVariantId: existing.practiceExamActiveVariantId,
+            practiceExamVariantCount: existing.practiceExamVariants?.count ?? 0,
+            wasCompletedDecisionMatrix: existing.hasDecisionMatrix,
+            decisionMatrixActiveVariantId: existing.decisionMatrixActiveVariantId,
+            decisionMatrixVariantCount: existing.decisionMatrixVariants?.count ?? 0,
             wasWhitePaperVariantRunning: existing.isWhitePaperVariantRunning,
             wpActiveVariantId: existing.whitePaperActiveVariantId,
             wpVariantCount: existing.whitePaperVariants?.count ?? 0,
@@ -12242,6 +12430,38 @@ final class MeekerAppModel {
                 progress: report.studyDeckProgress
             )
         }
+        if report.isInteractiveExplainerRunning {
+            return ResearchJobBannerInfo(
+                kind: .interactiveExplainer,
+                stage: report.explainerStage ?? "Building Interactive Explainer...",
+                subtitle: "Synthesizing live simulation & controls — tap to view progress.",
+                progress: report.explainerProgress
+            )
+        }
+        if report.isKnowledgeMapRunning {
+            return ResearchJobBannerInfo(
+                kind: .knowledgeMap,
+                stage: report.knowledgeMapStage ?? "Building Knowledge Map...",
+                subtitle: "Extracting concept graph & prerequisites — tap to view progress.",
+                progress: report.knowledgeMapProgress
+            )
+        }
+        if report.isPracticeExamRunning {
+            return ResearchJobBannerInfo(
+                kind: .practiceExam,
+                stage: report.practiceExamStage ?? "Authoring Practice Exam...",
+                subtitle: "Generating timed questions & answer rubric — tap to view progress.",
+                progress: report.practiceExamProgress
+            )
+        }
+        if report.isDecisionMatrixRunning {
+            return ResearchJobBannerInfo(
+                kind: .decisionMatrix,
+                stage: report.decisionMatrixStage ?? "Building Decision Matrix...",
+                subtitle: "Scoring criteria, weights & trade-offs — tap to view progress.",
+                progress: report.decisionMatrixProgress
+            )
+        }
         if report.isGeneratingVideo {
             return ResearchJobBannerInfo(
                 kind: .video,
@@ -12333,6 +12553,38 @@ final class MeekerAppModel {
                 stage: "Building Study Deck...",
                 subtitle: "Crafting spaced-repetition flashcards & quizzes — tap to view progress.",
                 progress: item.studyDeckProgress
+            )
+        }
+        if item.isGeneratingInteractiveExplainer {
+            return ResearchJobBannerInfo(
+                kind: .interactiveExplainer,
+                stage: "Building Interactive Explainer...",
+                subtitle: "Synthesizing live simulation & controls — tap to view progress.",
+                progress: item.explainerProgress
+            )
+        }
+        if item.isGeneratingKnowledgeMap {
+            return ResearchJobBannerInfo(
+                kind: .knowledgeMap,
+                stage: "Building Knowledge Map...",
+                subtitle: "Extracting concept graph & prerequisites — tap to view progress.",
+                progress: item.knowledgeMapProgress
+            )
+        }
+        if item.isGeneratingPracticeExam {
+            return ResearchJobBannerInfo(
+                kind: .practiceExam,
+                stage: "Authoring Practice Exam...",
+                subtitle: "Generating timed questions & answer rubric — tap to view progress.",
+                progress: item.practiceExamProgress
+            )
+        }
+        if item.isGeneratingDecisionMatrix {
+            return ResearchJobBannerInfo(
+                kind: .decisionMatrix,
+                stage: "Building Decision Matrix...",
+                subtitle: "Scoring criteria, weights & trade-offs — tap to view progress.",
+                progress: item.decisionMatrixProgress
             )
         }
         if item.isGeneratingVideo {
@@ -13675,6 +13927,10 @@ final class MeekerAppModel {
             ("meeker-pstory-\(reportId)", { self.parallaxStoryPollTasks.removeValue(forKey: reportId)?.cancel() }),
             ("meeker-tutorial-\(reportId)", { self.tutorialPollTasks.removeValue(forKey: reportId)?.cancel() }),
             ("meeker-studydeck-\(reportId)", { self.studyDeckPollTasks.removeValue(forKey: reportId)?.cancel() }),
+            ("meeker-explainer-\(reportId)", { self.explainerPollTasks.removeValue(forKey: reportId)?.cancel() }),
+            ("meeker-kmap-\(reportId)", { self.knowledgeMapPollTasks.removeValue(forKey: reportId)?.cancel() }),
+            ("meeker-exam-\(reportId)", { self.practiceExamPollTasks.removeValue(forKey: reportId)?.cancel() }),
+            ("meeker-decision-\(reportId)", { self.decisionMatrixPollTasks.removeValue(forKey: reportId)?.cancel() }),
             ("meeker-wp-variant-\(reportId)", { self.whitePaperVariantPollTasks.removeValue(forKey: reportId)?.cancel() }),
             ("meeker-enrich-\(reportId)", { self.enrichResearchPollTasks.removeValue(forKey: reportId)?.cancel() }),
         ]
@@ -14722,6 +14978,14 @@ final class MeekerAppModel {
         tutorialPollTasks.removeAll()
         studyDeckPollTasks.values.forEach { $0.cancel() }
         studyDeckPollTasks.removeAll()
+        explainerPollTasks.values.forEach { $0.cancel() }
+        explainerPollTasks.removeAll()
+        knowledgeMapPollTasks.values.forEach { $0.cancel() }
+        knowledgeMapPollTasks.removeAll()
+        practiceExamPollTasks.values.forEach { $0.cancel() }
+        practiceExamPollTasks.removeAll()
+        decisionMatrixPollTasks.values.forEach { $0.cancel() }
+        decisionMatrixPollTasks.removeAll()
         whitePaperVariantPollTasks.values.forEach { $0.cancel() }
         whitePaperVariantPollTasks.removeAll()
         enrichResearchPollTasks.values.forEach { $0.cancel() }
@@ -15460,6 +15724,31 @@ final class MeekerAppModel {
                     startPollingStudyDeck(reportId: targetId, itemId: item.id, isStandaloneBrief: isStandalone)
                 }
             }
+            if item.isGeneratingInteractiveExplainer {
+                let targetId = item.whitePaperId ?? Self.briefExplainerReportId(for: item.id)
+                if explainerPollTasks[targetId] == nil {
+                    let isStandalone = Self.isStandaloneArtifactReportId(targetId, itemId: item.id)
+                    startPollingExplainer(reportId: targetId, itemId: item.id, isStandaloneBrief: isStandalone)
+                }
+            }
+            if item.isGeneratingKnowledgeMap, let wpId = item.whitePaperId, !wpId.isEmpty {
+                if knowledgeMapPollTasks[wpId] == nil {
+                    let isStandalone = Self.isStandaloneArtifactReportId(wpId, itemId: item.id)
+                    startPollingKnowledgeMap(reportId: wpId, itemId: item.id, isStandaloneBrief: isStandalone)
+                }
+            }
+            if item.isGeneratingPracticeExam, let wpId = item.whitePaperId, !wpId.isEmpty {
+                if practiceExamPollTasks[wpId] == nil {
+                    let isStandalone = Self.isStandaloneArtifactReportId(wpId, itemId: item.id)
+                    startPollingPracticeExam(reportId: wpId, itemId: item.id, isStandaloneBrief: isStandalone)
+                }
+            }
+            if item.isGeneratingDecisionMatrix, let wpId = item.whitePaperId, !wpId.isEmpty {
+                if decisionMatrixPollTasks[wpId] == nil {
+                    let isStandalone = Self.isStandaloneArtifactReportId(wpId, itemId: item.id)
+                    startPollingDecisionMatrix(reportId: wpId, itemId: item.id, isStandaloneBrief: isStandalone)
+                }
+            }
         }
         for reportId in Array(whitePaperReports.keys) {
             if parallaxStoryPollTasks[reportId] == nil && reportIsParallaxStoryRunning(id: reportId) {
@@ -15476,6 +15765,26 @@ final class MeekerAppModel {
                 let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
                 let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
                 startPollingStudyDeck(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
+            }
+            if explainerPollTasks[reportId] == nil && (whitePaperReports[reportId]?.isInteractiveExplainerRunning == true) {
+                let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
+                let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+                startPollingExplainer(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
+            }
+            if knowledgeMapPollTasks[reportId] == nil && (whitePaperReports[reportId]?.isKnowledgeMapRunning == true) {
+                let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
+                let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+                startPollingKnowledgeMap(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
+            }
+            if practiceExamPollTasks[reportId] == nil && (whitePaperReports[reportId]?.isPracticeExamRunning == true) {
+                let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
+                let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+                startPollingPracticeExam(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
+            }
+            if decisionMatrixPollTasks[reportId] == nil && (whitePaperReports[reportId]?.isDecisionMatrixRunning == true) {
+                let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
+                let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+                startPollingDecisionMatrix(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
             }
             if whitePaperVariantPollTasks[reportId] == nil && reportIsWhitePaperVariantRunning(id: reportId) {
                 let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id

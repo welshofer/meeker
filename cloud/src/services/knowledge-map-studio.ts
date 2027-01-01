@@ -1001,8 +1001,8 @@ export async function startKnowledgeMapJob(opts: {
   if (activeKnowledgeMapJobs.has(jobKey)) return report;
 
   const now = new Date().toISOString();
-  const queued = await store.upsertWhitePaperReport({
-    ...report,
+  const queued = (await store.updateWhitePaperReport(userId, reportId, latest => ({
+    ...latest,
     knowledgeMapStatus: "queued",
     knowledgeMapProgress: 6,
     knowledgeMapStage: `Mapping ${mode === "concept_prerequisite" ? "prerequisite concepts" : "causal evidence"}…`,
@@ -1010,7 +1010,7 @@ export async function startKnowledgeMapJob(opts: {
     knowledgeMapThemeId: theme.id,
     knowledgeMapError: undefined,
     updatedAt: now,
-  });
+  }))) || report;
   emitUserSyncEvent(userId, { type: "report_update", report: queued });
 
   if (queued.actionItemId) {
@@ -1064,16 +1064,26 @@ async function runKnowledgeMapPipeline(opts: {
     actionExtra: Partial<ActionItemRecord> = {},
   ) => {
     reg.touch();
-    const latest = (await store.getWhitePaperReport(userId, current.id)) || current;
-    current = {
+    const saved = await store.updateWhitePaperReport(userId, current.id, latest => ({
       ...latest,
       ...extra,
       knowledgeMapStatus: status,
       knowledgeMapStage: stage,
       knowledgeMapProgress: progress,
       updatedAt: new Date().toISOString(),
-    };
-    await store.upsertWhitePaperReport(current);
+    }));
+    if (saved) {
+      current = saved;
+    } else {
+      current = await store.upsertWhitePaperReport({
+        ...current,
+        ...extra,
+        knowledgeMapStatus: status,
+        knowledgeMapStage: stage,
+        knowledgeMapProgress: progress,
+        updatedAt: new Date().toISOString(),
+      });
+    }
     emitUserSyncEvent(userId, { type: "report_update", report: current });
     if (current.actionItemId) {
       const updated = await store.updateActionItem(userId, current.actionItemId, {

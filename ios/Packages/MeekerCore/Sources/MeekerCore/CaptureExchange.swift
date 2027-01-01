@@ -201,7 +201,7 @@ public enum CaptureIntent {
         let lower = trimmed.lowercased().replacingOccurrences(of: "’", with: "'")
 
         let isStudioOrResearchDeliverable = lower.range(
-            of: #"\b(?:google\s+slides?|slide\s*deck|make\s+(?:\d+\s+|six\s+|ten\s+)?slides\b|white\s*paper|google\s+sheet|spreadsheet|infographic|video\s+overview|explainer\s+video|parallax\s+story|deep\s+dive|research\b|investigate\b)\b"#,
+            of: #"\b(?:google\s+slides?|slide\s*deck|make\s+(?:\d+\s+|six\s+|ten\s+)?slides\b|white\s*paper|google\s+sheet|spreadsheet|data\s+workbook|infographic|video\s+overview|explainer\s+video|parallax\s+story|study\s+deck|flash\s*cards?|flashcard\s*deck|quiz\s+deck|drill\s+cards?|study\s+guide|tutorial|tutor\s+(?:these|this)|interactive\s+(?:explainer|simulat(?:or|ion)|model|sandbox|workbench)|explorable\s+explanation|knowledge\s+map|concept\s+(?:map|graph)|prerequisite\s+(?:graph|map|tree)|causal\s+(?:map|graph)|mind\s*map|practice\s+(?:exam|test)|mock\s+(?:exam|test)|timed\s+(?:exam|quiz|test)|decision\s+matrix|weighted\s+matrix|trade[- ]?off\s+(?:matrix|workbench)|deep\s+dive|research\b|investigate\b)\b"#,
             options: .regularExpression
         ) != nil
 

@@ -749,15 +749,15 @@ export async function startDecisionMatrixJob(opts: {
   if (activeDecisionJobs.has(jobKey)) return report;
 
   const now = new Date().toISOString();
-  const queued = await store.upsertWhitePaperReport({
-    ...report,
+  const queued = (await store.updateWhitePaperReport(userId, reportId, latest => ({
+    ...latest,
     decisionMatrixStatus: "queued",
     decisionMatrixProgress: 8,
     decisionMatrixStage: "Structuring decision options, weighted criteria & cited trade-offs…",
     decisionMatrixThemeId: theme.id,
     decisionMatrixError: undefined,
     updatedAt: now,
-  });
+  }))) || report;
   emitUserSyncEvent(userId, { type: "report_update", report: queued });
 
   if (queued.actionItemId) {
@@ -802,16 +802,26 @@ async function runDecisionMatrixPipeline(opts: {
     actionExtra: Partial<ActionItemRecord> = {},
   ) => {
     reg.touch();
-    const latest = (await store.getWhitePaperReport(userId, current.id)) || current;
-    current = {
+    const saved = await store.updateWhitePaperReport(userId, current.id, latest => ({
       ...latest,
       ...extra,
       decisionMatrixStatus: status,
       decisionMatrixStage: stage,
       decisionMatrixProgress: progress,
       updatedAt: new Date().toISOString(),
-    };
-    await store.upsertWhitePaperReport(current);
+    }));
+    if (saved) {
+      current = saved;
+    } else {
+      current = await store.upsertWhitePaperReport({
+        ...current,
+        ...extra,
+        decisionMatrixStatus: status,
+        decisionMatrixStage: stage,
+        decisionMatrixProgress: progress,
+        updatedAt: new Date().toISOString(),
+      });
+    }
     emitUserSyncEvent(userId, { type: "report_update", report: current });
     if (current.actionItemId) {
       const updated = await store.updateActionItem(userId, current.actionItemId, {

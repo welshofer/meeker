@@ -3449,9 +3449,8 @@ export async function generateInteractiveExplainerForReport(opts: {
       extra?: Partial<WhitePaperReport>,
     ) => {
       reg.touch();
-      const cur = (await store.getWhitePaperReport(userId, reportId)) || report;
       const now = new Date().toISOString();
-      const next: WhitePaperReport = {
+      const next = (await store.updateWhitePaperReport(userId, reportId, cur => ({
         ...cur,
         ...extra,
         explainerStatus: status,
@@ -3459,8 +3458,15 @@ export async function generateInteractiveExplainerForReport(opts: {
         explainerStage: stage,
         explainerError: status === "failed" ? extra?.explainerError : undefined,
         updatedAt: now,
-      };
-      await store.upsertWhitePaperReport(next);
+      }))) || await store.upsertWhitePaperReport({
+        ...report,
+        ...extra,
+        explainerStatus: status,
+        explainerProgress: progress,
+        explainerStage: stage,
+        explainerError: status === "failed" ? extra?.explainerError : undefined,
+        updatedAt: now,
+      });
       emitUserSyncEvent(userId, { type: "report_update", report: next });
 
       if (next.actionItemId) {

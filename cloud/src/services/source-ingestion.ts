@@ -3474,7 +3474,7 @@ export async function ingestUserSourceToNewResearch(opts: {
             brandKit: prefs?.brandKit,
             instructions: input.instructions,
           });
-        } else if (autoLaunchArtifact === "slides" && cleanToken) {
+        } else if (autoLaunchArtifact === "slides") {
           const { startGoogleSlidesJob } = await import("./slides-studio");
           await startGoogleSlidesJob({
             store,
@@ -3486,7 +3486,7 @@ export async function ingestUserSourceToNewResearch(opts: {
             visualTheme: visualThemeId || prefs?.defaultSlidesThemeId,
             instructions: input.instructions,
           });
-        } else if (autoLaunchArtifact === "sheet" && cleanToken) {
+        } else if (autoLaunchArtifact === "sheet") {
           const { startGoogleSheetJob } = await import("./sheets-studio");
           await startGoogleSheetJob({
             store,
@@ -3494,6 +3494,8 @@ export async function ingestUserSourceToNewResearch(opts: {
             reportId: report.id,
             googleAccessToken: cleanToken,
             style: report.style,
+            visualTheme: visualThemeId,
+            refinementInstructions: input.instructions,
           });
         } else if (autoLaunchArtifact === "whitepaper") {
           const launchWhitePaper = opts.launchWhitePaperVariantOverride

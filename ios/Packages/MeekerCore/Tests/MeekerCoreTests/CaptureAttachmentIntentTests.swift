@@ -242,4 +242,32 @@ struct CaptureAttachmentIntentTests {
         #expect(item.isGeneratingStudyDeck)
         #expect(item.isAnyBackgroundJobActive)
     }
+
+    @Test func documentStudioTemplatesAndV3CaptureChatRouting() {
+        let memo = CaptureAttachmentIntent.parse("Draft an executive memo based on this pdf")
+        #expect(memo.artifact == .googleDoc)
+        #expect(memo.documentTemplate == .executiveMemo)
+        #expect(memo.composerBadgeLabel == "New project · Executive Memo")
+
+        let prd = CaptureAttachmentIntent.parse("Write a PRD from these pdfs")
+        #expect(prd.artifact == .googleDoc)
+        #expect(prd.documentTemplate == .prdRfc)
+
+        let lab = CaptureAttachmentIntent.parse("Create a lab report based on this pdf")
+        #expect(lab.artifact == .googleDoc)
+        #expect(lab.documentTemplate == .labReport)
+
+        let lit = CaptureAttachmentIntent.parse("Build a literature review from these pdfs")
+        #expect(lit.artifact == .googleDoc)
+        #expect(lit.documentTemplate == .literatureReview)
+
+        // Text-only Capture prompts for all 4 v3.0.0 studios route to action planner (nil),
+        // never getting hijacked by math ("matrix") or visual ("graph").
+        #expect(CaptureIntent.directAssistantMode("Create a decision matrix comparing EVs") == nil)
+        #expect(CaptureIntent.directAssistantMode("Build a knowledge map of thermodynamics") == nil)
+        #expect(CaptureIntent.directAssistantMode("Create a concept graph for cell biology") == nil)
+        #expect(CaptureIntent.directAssistantMode("Make a practice exam for organic chemistry") == nil)
+        #expect(CaptureIntent.directAssistantMode("Build an interactive explainer for supply and demand") == nil)
+        #expect(CaptureIntent.directAssistantMode("Make flashcards for polyatomic ions") == nil)
+    }
 }

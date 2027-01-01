@@ -338,6 +338,7 @@ private final class BiometricLockWindowCoordinator {
     private final class CatalystLockContainerView: UIView {
         override var canBecomeFirstResponder: Bool { true }
     }
+    @MainActor
     private final class WeakHiddenView {
         weak var view: UIView?
         let wasHidden: Bool
@@ -346,6 +347,7 @@ private final class BiometricLockWindowCoordinator {
             self.wasHidden = view.isHidden
         }
     }
+    @MainActor
     private final class CatalystOverlayEntry {
         let container: CatalystLockContainerView
         let controller: UIHostingController<BiometricLockShieldView>

@@ -145,6 +145,11 @@ export interface DataStore {
   searchMemoryMirror(userId: string, query: string, limit?: number, hints?: string[]): Promise<MemoryMirrorEntry[]>;
 
   upsertWhitePaperReport(report: WhitePaperReport): Promise<WhitePaperReport>;
+  updateWhitePaperReport(
+    userId: string,
+    reportId: string,
+    mutator: (current: WhitePaperReport) => WhitePaperReport | null,
+  ): Promise<WhitePaperReport | null>;
   getWhitePaperReport(userId: string, reportId: string): Promise<WhitePaperReport | null>;
   listWhitePaperReports(userId: string, limit?: number): Promise<WhitePaperReport[]>;
   listWhitePaperReportArtifactSummaries(userId: string, limit?: number): Promise<WhitePaperReport[]>;
@@ -829,6 +834,107 @@ async function deleteSourceMemories(store: DataStore, userId: string, reportId: 
 
 // ---- InMemory Store (Local Dev & Self-Checks) ------------------------------
 
+export const MAX_FIRESTORE_REPORT_JSON_BYTES = 880_000;
+
+/**
+ * Guards `WhitePaperReport` documents against Firestore's hard 1 MiB document ceiling
+ * (accounting for protobuf field-name overhead) when a single project accumulates up to 25
+ * user sources plus variants across all 14 peer studios. Never removes variant records,
+ * asset IDs, URLs, or job status fields — only trims redundant inline excerpts/text copies.
+ */
+export function enforceWhitePaperReportSizeBudget(
+  report: WhitePaperReport,
+  maxBytes = MAX_FIRESTORE_REPORT_JSON_BYTES,
+): { report: WhitePaperReport; compacted: boolean; originalBytes: number; finalBytes: number } {
+  const measure = (obj: WhitePaperReport): number => Buffer.byteLength(JSON.stringify(obj), "utf8");
+  const originalBytes = measure(report);
+  if (originalBytes <= maxBytes) {
+    return { report, compacted: false, originalBytes, finalBytes: originalBytes };
+  }
+
+  let candidate: WhitePaperReport = { ...report };
+  const trimSources = (maxExcerptChars: number) => {
+    if (!Array.isArray(candidate.userSources) || candidate.userSources.length === 0) return;
+    candidate = {
+      ...candidate,
+      userSources: candidate.userSources.map(src => {
+        if (!src || typeof src.extractedExcerpt !== "string" || src.extractedExcerpt.length <= maxExcerptChars) {
+          return src;
+        }
+        return {
+          ...src,
+          extractedExcerpt: `${src.extractedExcerpt.slice(0, Math.max(0, maxExcerptChars - 1)).trimEnd()}…`,
+        };
+      }),
+    };
+  };
+
+  for (const excerptCap of [4_000, 1_500, 400]) {
+    trimSources(excerptCap);
+    const bytes = measure(candidate);
+    if (bytes <= maxBytes) {
+      return { report: candidate, compacted: true, originalBytes, finalBytes: bytes };
+    }
+  }
+
+  for (const mdCap of [180_000, 80_000, 32_000]) {
+    if (typeof candidate.markdown === "string" && candidate.markdown.length > mdCap) {
+      candidate = {
+        ...candidate,
+        markdown: `${candidate.markdown.slice(0, mdCap).trimEnd()}\n\n… [report body compacted for storage]`,
+      };
+      const bytes = measure(candidate);
+      if (bytes <= maxBytes) {
+        return { report: candidate, compacted: true, originalBytes, finalBytes: bytes };
+      }
+    }
+  }
+
+  const finalBytes = measure(candidate);
+  return { report: candidate, compacted: true, originalBytes, finalBytes };
+}
+
+function prepareReportForPersistence(report: WhitePaperReport): WhitePaperReport {
+  if ((report as unknown as Record<symbol, unknown>)[PROJECTED_REPORT_SUMMARY_MARKER] === true) {
+    throw new Error(`Refusing to persist field-projected summary stub as full WhitePaperReport (${report.id}).`);
+  }
+  const userSourceCount = Array.isArray(report.userSources)
+    ? report.userSources.length
+    : typeof report.userSourceCount === "number"
+      ? report.userSourceCount
+      : 0;
+  const normalized: WhitePaperReport = { ...report, userSourceCount, updatedAt: new Date().toISOString() };
+  const budget = enforceWhitePaperReportSizeBudget(normalized);
+  if (budget.compacted) {
+    console.warn(
+      `[firebase] Compacted oversized WhitePaperReport ${report.id} from ${budget.originalBytes}B to ${budget.finalBytes}B (limit ${MAX_FIRESTORE_REPORT_JSON_BYTES}B)`,
+    );
+  }
+  return budget.report;
+}
+
+const reportWriteLocks = new Map<string, Promise<void>>();
+
+async function withReportWriteLock<T>(userId: string, reportId: string, fn: () => Promise<T>): Promise<T> {
+  const key = `${userId}\0${reportId}`;
+  const prev = reportWriteLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  const chained = prev.then(() => next);
+  reportWriteLocks.set(key, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (reportWriteLocks.get(key) === chained) {
+      reportWriteLocks.delete(key);
+    }
+  }
+}
+
 export class InMemoryStore implements DataStore {
   readonly backend = "memory" as const;
   readonly firestoreDb = undefined;
@@ -982,17 +1088,28 @@ export class InMemoryStore implements DataStore {
   }
 
   async upsertWhitePaperReport(report: WhitePaperReport): Promise<WhitePaperReport> {
-    if ((report as unknown as Record<symbol, unknown>)[PROJECTED_REPORT_SUMMARY_MARKER] === true) {
-      throw new Error(`Refusing to persist field-projected summary stub as full WhitePaperReport (${report.id}).`);
-    }
-    const userSourceCount = Array.isArray(report.userSources)
-      ? report.userSources.length
-      : typeof report.userSourceCount === "number"
-        ? report.userSourceCount
-        : 0;
-    const clean: WhitePaperReport = { ...report, userSourceCount, updatedAt: new Date().toISOString() };
-    this.reports.set(this.sk(report.userId, report.id), clean);
-    return clean;
+    return withReportWriteLock(report.userId, report.id, async () => {
+      const clean = prepareReportForPersistence(report);
+      this.reports.set(this.sk(report.userId, report.id), clean);
+      return clean;
+    });
+  }
+
+  async updateWhitePaperReport(
+    userId: string,
+    reportId: string,
+    mutator: (current: WhitePaperReport) => WhitePaperReport | null,
+  ): Promise<WhitePaperReport | null> {
+    return withReportWriteLock(userId, reportId, async () => {
+      const key = this.sk(userId, reportId);
+      const existing = this.reports.get(key);
+      if (!existing) return null;
+      const mutated = mutator(existing);
+      if (!mutated) return null;
+      const clean = prepareReportForPersistence({ ...mutated, id: existing.id, userId: existing.userId });
+      this.reports.set(key, clean);
+      return clean;
+    });
   }
 
   async getWhitePaperReport(userId: string, reportId: string): Promise<WhitePaperReport | null> {
@@ -2006,17 +2123,31 @@ export class FirestoreStore implements DataStore {
   }
 
   async upsertWhitePaperReport(report: WhitePaperReport): Promise<WhitePaperReport> {
-    if ((report as unknown as Record<symbol, unknown>)[PROJECTED_REPORT_SUMMARY_MARKER] === true) {
-      throw new Error(`Refusing to persist field-projected summary stub as full WhitePaperReport (${report.id}).`);
-    }
-    const userSourceCount = Array.isArray(report.userSources)
-      ? report.userSources.length
-      : typeof report.userSourceCount === "number"
-        ? report.userSourceCount
-        : 0;
-    const clean: WhitePaperReport = { ...report, userSourceCount, updatedAt: new Date().toISOString() };
-    await this.reportRef(report.userId, report.id).set(clean);
-    return clean;
+    return withReportWriteLock(report.userId, report.id, async () => {
+      const clean = prepareReportForPersistence(report);
+      await this.reportRef(report.userId, report.id).set(clean);
+      return clean;
+    });
+  }
+
+  async updateWhitePaperReport(
+    userId: string,
+    reportId: string,
+    mutator: (current: WhitePaperReport) => WhitePaperReport | null,
+  ): Promise<WhitePaperReport | null> {
+    return withReportWriteLock(userId, reportId, async () => {
+      const ref = this.reportRef(userId, reportId);
+      return this.db.runTransaction(async tx => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) return null;
+        const existing = snap.data() as WhitePaperReport;
+        const mutated = mutator(existing);
+        if (!mutated) return null;
+        const clean = prepareReportForPersistence({ ...mutated, id: existing.id, userId: existing.userId });
+        tx.set(ref, clean);
+        return clean;
+      });
+    });
   }
 
   async getWhitePaperReport(userId: string, reportId: string): Promise<WhitePaperReport | null> {
@@ -4777,6 +4908,71 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
           else process.env.RESEARCH_STORAGE_BUCKET = prevBucket;
         }
       }
+    }
+
+    // Verify Wave 1 Firestore 1 MiB budget compaction & concurrent updateWhitePaperReport serialization
+    {
+      const budgetStore = new InMemoryStore();
+      const baseReport: WhitePaperReport = {
+        id: "wp_budget_conc",
+        userId: "u_budget",
+        actionItemId: "act_budget",
+        query: "Multi-studio report",
+        title: "Multi-studio report",
+        abstract: "Summary",
+        markdown: "M".repeat(450_000),
+        sources: [],
+        userSources: Array.from({ length: 25 }, (_, i) => ({
+          id: `src_${i}`,
+          kind: "pdf" as const,
+          title: `Source ${i}`,
+          summary: "Short summary",
+          extractedExcerpt: "X".repeat(22_000),
+          wordCount: 3000,
+          addedAt: "2026-12-31T00:00:00Z",
+        })),
+        assets: [],
+        style: "editorial",
+        engine: "source-ingestion",
+        status: "completed",
+        stageLabel: "Complete",
+        progressPercent: 100,
+        wordCount: 5000,
+        estimatedReadMinutes: 20,
+        createdAt: "2026-12-31T00:00:00Z",
+        updatedAt: "2026-12-31T00:00:00Z",
+      };
+      const budgeted = enforceWhitePaperReportSizeBudget(baseReport);
+      assert.equal(budgeted.compacted, true, "Oversized report (>900KB) must compact for Firestore 1 MiB ceiling");
+      assert.ok(budgeted.finalBytes <= MAX_FIRESTORE_REPORT_JSON_BYTES, `Compacted bytes ${budgeted.finalBytes} must stay under ${MAX_FIRESTORE_REPORT_JSON_BYTES}`);
+      assert.equal(budgeted.report.userSources?.length, 25, "Compaction must preserve all source records");
+
+      await budgetStore.upsertWhitePaperReport({
+        ...baseReport,
+        markdown: "Clean body",
+        userSources: baseReport.userSources!.slice(0, 2),
+      });
+      await Promise.all([
+        budgetStore.updateWhitePaperReport("u_budget", "wp_budget_conc", cur => ({
+          ...cur,
+          knowledgeMapStatus: "completed",
+          knowledgeMapProgress: 100,
+        })),
+        budgetStore.updateWhitePaperReport("u_budget", "wp_budget_conc", cur => ({
+          ...cur,
+          practiceExamStatus: "completed",
+          practiceExamProgress: 100,
+        })),
+        budgetStore.updateWhitePaperReport("u_budget", "wp_budget_conc", cur => ({
+          ...cur,
+          decisionMatrixStatus: "completed",
+          decisionMatrixProgress: 100,
+        })),
+      ]);
+      const finalMerged = await budgetStore.getWhitePaperReport("u_budget", "wp_budget_conc");
+      assert.equal(finalMerged?.knowledgeMapStatus, "completed");
+      assert.equal(finalMerged?.practiceExamStatus, "completed");
+      assert.equal(finalMerged?.decisionMatrixStatus, "completed");
     }
 
     console.log("firebase store self-check ✓");

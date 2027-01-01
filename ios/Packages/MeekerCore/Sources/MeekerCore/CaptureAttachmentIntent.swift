@@ -10,6 +10,7 @@ public struct CaptureAttachmentPlan: Equatable, Sendable {
     public let infographicOrientation: InfographicOrientation?
     public let videoMode: VideoProductionMode?
     public let videoAspectRatio: VideoAspectRatio?
+    public let documentTemplate: DocumentTemplateKind?
 
     public init(
         artifact: PeerArtifactKind?,
@@ -19,7 +20,8 @@ public struct CaptureAttachmentPlan: Equatable, Sendable {
         audioFormat: AudioProductionFormat? = nil,
         infographicOrientation: InfographicOrientation? = nil,
         videoMode: VideoProductionMode? = nil,
-        videoAspectRatio: VideoAspectRatio? = nil
+        videoAspectRatio: VideoAspectRatio? = nil,
+        documentTemplate: DocumentTemplateKind? = nil
     ) {
         self.artifact = artifact
         self.instructions = instructions
@@ -29,6 +31,7 @@ public struct CaptureAttachmentPlan: Equatable, Sendable {
         self.infographicOrientation = infographicOrientation
         self.videoMode = videoMode
         self.videoAspectRatio = videoAspectRatio
+        self.documentTemplate = documentTemplate
     }
 
     /// Maps the planned Studio artifact to a `RequestedArtifactKind` when one exists.
@@ -71,6 +74,11 @@ public struct CaptureAttachmentPlan: Equatable, Sendable {
                 return "New project · \(infographicOrientation == .landscape ? "Landscape" : "Portrait") Poster"
             }
             return "New project · 4K Infographic"
+        case .googleDoc:
+            if let documentTemplate {
+                return "New project · \(documentTemplate.displayName)"
+            }
+            return "New project · Document Studio"
         default:
             return "New project · \(artifact.displayName)"
         }
@@ -148,6 +156,7 @@ public enum CaptureAttachmentIntent {
         let infographicOrientation = artifact == .infographic ? parseInfographicOrientation(from: stripped) : nil
         let videoMode = artifact == .video ? parseVideoMode(from: stripped) : nil
         let videoAspectRatio = artifact == .video ? parseVideoAspectRatio(from: stripped) : nil
+        let documentTemplate = artifact == .googleDoc ? parseDocumentTemplate(from: stripped) : nil
 
         return CaptureAttachmentPlan(
             artifact: artifact,
@@ -157,7 +166,8 @@ public enum CaptureAttachmentIntent {
             audioFormat: audioFormat,
             infographicOrientation: infographicOrientation,
             videoMode: videoMode,
-            videoAspectRatio: videoAspectRatio
+            videoAspectRatio: videoAspectRatio,
+            documentTemplate: documentTemplate
         )
     }
 
@@ -320,7 +330,7 @@ public enum CaptureAttachmentIntent {
             ),
             (
                 .googleDoc,
-                #"\b(?:google\s+docs?|google\s+documents?)\b"#
+                #"\b(?:google\s+docs?|google\s+documents?|document\s+studio|docx|executive\s+memo|prd\b|technical\s+rfc|rfc\s+doc|meeting\s+brief|lab\s+report|literature\s+review)\b"#
             ),
             (
                 .infographic,
@@ -419,6 +429,25 @@ public enum CaptureAttachmentIntent {
         }
         if text.range(of: #"\b(?:landscape|widescreen|16:9|horizontal)\b"#, options: .regularExpression) != nil {
             return .landscape
+        }
+        return nil
+    }
+
+    private static func parseDocumentTemplate(from text: String) -> DocumentTemplateKind? {
+        if text.range(of: #"\b(?:executive\s+memo|exec\s+memo|memo)\b"#, options: .regularExpression) != nil {
+            return .executiveMemo
+        }
+        if text.range(of: #"\b(?:prd|rfc|product\s+requirements|technical\s+spec)\b"#, options: .regularExpression) != nil {
+            return .prdRfc
+        }
+        if text.range(of: #"\b(?:meeting\s+brief|briefing\s+doc)\b"#, options: .regularExpression) != nil {
+            return .meetingBrief
+        }
+        if text.range(of: #"\b(?:lab\s+report|laboratory\s+report)\b"#, options: .regularExpression) != nil {
+            return .labReport
+        }
+        if text.range(of: #"\b(?:literature\s+review|lit\s+review)\b"#, options: .regularExpression) != nil {
+            return .literatureReview
         }
         return nil
     }

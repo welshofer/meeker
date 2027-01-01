@@ -1032,13 +1032,25 @@ export async function createNativeDocumentVariant(opts: {
     syncedToGoogleDocs,
     createdAt: now,
   };
-  const nextVariants = buildNextDocumentVariants(latestReport, variant);
-  const updatedReport = await store.upsertWhitePaperReport({
+  let nextVariants: GoogleDocVariant[] = [];
+  const updatedReport = (await store.updateWhitePaperReport(userId, reportId, latest => {
+    nextVariants = buildNextDocumentVariants(latest, variant);
+    return {
+      ...latest,
+      googleDocId: docId || latest.googleDocId,
+      googleDocUrl: docUrl || latest.googleDocUrl,
+      googleDocThemeId: theme.id,
+      googleDocVariants: nextVariants,
+      googleDriveFolderUrl: folderUrl || latest.googleDriveFolderUrl,
+      exportedToDriveAt: syncedToGoogleDocs ? now : latest.exportedToDriveAt,
+      updatedAt: now,
+    };
+  })) || await store.upsertWhitePaperReport({
     ...latestReport,
     googleDocId: docId || latestReport.googleDocId,
     googleDocUrl: docUrl || latestReport.googleDocUrl,
     googleDocThemeId: theme.id,
-    googleDocVariants: nextVariants,
+    googleDocVariants: (nextVariants = buildNextDocumentVariants(latestReport, variant)),
     googleDriveFolderUrl: folderUrl || latestReport.googleDriveFolderUrl,
     exportedToDriveAt: syncedToGoogleDocs ? now : latestReport.exportedToDriveAt,
     updatedAt: now,
@@ -1216,13 +1228,25 @@ export async function syncDocumentVariantToGoogleDocs(opts: {
     folderUrl: rootFolder.webViewLink,
     syncedToGoogleDocs: true,
   };
-  const nextVariants = buildNextDocumentVariants(latest, updatedVariant, loaded.variant.id);
-  const updatedReport = await store.upsertWhitePaperReport({
+  let nextVariants: GoogleDocVariant[] = [];
+  const updatedReport = (await store.updateWhitePaperReport(userId, reportId, cur => {
+    nextVariants = buildNextDocumentVariants(cur, updatedVariant, loaded.variant.id);
+    return {
+      ...cur,
+      googleDocId: imported.id,
+      googleDocUrl: imported.webViewLink,
+      googleDocThemeId: updatedVariant.visualThemeId,
+      googleDocVariants: nextVariants,
+      googleDriveFolderUrl: rootFolder.webViewLink,
+      exportedToDriveAt: now,
+      updatedAt: now,
+    };
+  })) || await store.upsertWhitePaperReport({
     ...latest,
     googleDocId: imported.id,
     googleDocUrl: imported.webViewLink,
     googleDocThemeId: updatedVariant.visualThemeId,
-    googleDocVariants: nextVariants,
+    googleDocVariants: (nextVariants = buildNextDocumentVariants(latest, updatedVariant, loaded.variant.id)),
     googleDriveFolderUrl: rootFolder.webViewLink,
     exportedToDriveAt: now,
     updatedAt: now,

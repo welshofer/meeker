@@ -65,7 +65,15 @@ const STUDY_DECK_DELIVERABLE_RE = /\b(?:flashcard\s*deck|study\s*deck|quiz\s*dec
 
 const TUTORIAL_DELIVERABLE_RE = /\b(?:tutor\s+(?:these|this)\b|(?:create|make|build|generate)\s+(?:me\s+)?(?:a\s+)?(?:step[- ]by[- ]step\s+)?(?:tutorial|study\s+guide)\b|step[- ]by[- ]step\s+tutorial\b)\b/i;
 
-const ACTION_OR_PROJECT_RE = /\b(?:remind\s+me|add\s+(?:a\s+)?(?:reminder|task|todo|to-do|event)|schedule\s+(?:a|an|my|the)?|book\s+(?:a|an|my|the)?|put\s+(?:this|that|it)\s+on\s+my\s+calendar|on\s+my\s+(?:calendar|to-?do)|move\s+(?:the\s+)?\w+\s+to\s+\d|reschedule\b|research\b|deep\s+dive\b|write\s+(?:a\s+)?white\s*paper|white\s*paper\b|slide\s*deck|google\s+slides?\b|make\s+(?:\d+\s+|six\s+|ten\s+)?slides\b|create\s+(?:a\s+)?(?:presentation|deck|spreadsheet|google\s+sheet|infographic|video\s+overview|explainer\s+video|parallax\s+story|tutorial|study\s+guide|flashcard\s*deck|study\s*deck|quiz\s*deck|flashcards?|drill\s+cards?)|build\s+(?:a\s+)?(?:tutorial|study\s+guide|flashcard\s*deck|study\s*deck|quiz\s*deck|flashcards?|drill\s+cards?)|tutor\s+(?:these|this)\b|make\s+(?:me\s+)?(?:a\s+|some\s+)?(?:tutorial|flashcards?|flashcard\s*deck|study\s*deck|quiz\s*deck|drill\s+cards?)\b|flashcard\s*deck|study\s*deck|quiz\s+me\s+on\b|drill\s+cards?|look\s+up\b|investigate\b)\b/i;
+const INTERACTIVE_EXPLAINER_DELIVERABLE_RE = /\b(?:interactive\s+(?:explainer|model|simulat(?:or|ion)|sandbox|workbench)|explorable\s+explanation|what[- ]if\s+simulat(?:or|ion))\b/i;
+
+const KNOWLEDGE_MAP_DELIVERABLE_RE = /\b(?:knowledge\s+map|concept\s+(?:map|graph)|prerequisite\s+(?:graph|map|tree)|dependency\s+graph|causal\s+(?:map|graph)|argument\s+map|mind\s*map)\b/i;
+
+const PRACTICE_EXAM_DELIVERABLE_RE = /\b(?:practice\s+(?:exam|test)|mock\s+(?:exam|test)|timed\s+(?:exam|quiz|test)|midterm\s+(?:exam|practice)|final\s+exam\s+practice|diagnostic\s+(?:exam|test))\b/i;
+
+const DECISION_MATRIX_DELIVERABLE_RE = /\b(?:decision\s+matrix|weighted\s+matrix|trade[- ]?off\s+(?:matrix|workbench|table)|vendor\s+(?:matrix|scorecard)|pros?\s+and\s+cons?\s+matrix|comparison\s+scorecard)\b/i;
+
+const ACTION_OR_PROJECT_RE = /\b(?:remind\s+me|add\s+(?:a\s+)?(?:reminder|task|todo|to-do|event)|schedule\s+(?:a|an|my|the)?|book\s+(?:a|an|my|the)?|put\s+(?:this|that|it)\s+on\s+my\s+calendar|on\s+my\s+(?:calendar|to-?do)|move\s+(?:the\s+)?\w+\s+to\s+\d|reschedule\b|research\b|deep\s+dive\b|write\s+(?:a\s+)?white\s*paper|white\s*paper\b|slide\s*deck|google\s+slides?\b|make\s+(?:\d+\s+|six\s+|ten\s+)?slides\b|create\s+(?:a\s+|an\s+)?(?:presentation|deck|spreadsheet|google\s+sheet|data\s+workbook|infographic|video\s+overview|explainer\s+video|parallax\s+story|tutorial|study\s+guide|flashcard\s*deck|study\s*deck|quiz\s*deck|flashcards?|drill\s+cards?|interactive\s+(?:explainer|simulat(?:or|ion)|model)|knowledge\s+map|concept\s+(?:map|graph)|mind\s*map|practice\s+(?:exam|test)|mock\s+(?:exam|test)|decision\s+matrix|weighted\s+matrix|trade[- ]?off\s+matrix)|build\s+(?:a\s+|an\s+)?(?:tutorial|study\s+guide|flashcard\s*deck|study\s*deck|quiz\s*deck|flashcards?|drill\s+cards?|interactive\s+(?:explainer|simulat(?:or|ion)|model)|knowledge\s+map|concept\s+(?:map|graph)|practice\s+(?:exam|test)|mock\s+(?:exam|test)|decision\s+matrix|weighted\s+matrix|trade[- ]?off\s+matrix)|tutor\s+(?:these|this)\b|make\s+(?:me\s+)?(?:a\s+|an\s+|some\s+)?(?:tutorial|flashcards?|flashcard\s*deck|study\s*deck|quiz\s*deck|drill\s+cards?|interactive\s+(?:explainer|simulat(?:or|ion))|knowledge\s+map|concept\s+map|practice\s+(?:exam|test)|mock\s+(?:exam|test)|decision\s+matrix)\b|flashcard\s*deck|study\s*deck|quiz\s+me\s+on\b|drill\s+cards?|interactive\s+(?:explainer|simulat(?:or|ion))|knowledge\s+map|concept\s+(?:map|graph)|prerequisite\s+(?:graph|map)|practice\s+(?:exam|test)|mock\s+(?:exam|test)|decision\s+matrix|weighted\s+matrix|trade[- ]?off\s+(?:matrix|workbench)|look\s+up\b|investigate\b)\b/i;
 
 const VISUAL_GRAPH_RE = /\b(?:graph|chart|plot|visualize|visualise|sketch\s+(?:the\s+)?(?:graph|curve|parabola|function)|draw\s+(?:the\s+)?(?:graph|curve|parabola|function|chart|plot|diagram|picture|image|illustration)|generate\s+(?:an?\s+)?(?:image|picture|photo|illustration|diagram|chart|graph)|create\s+(?:an?\s+)?(?:image|picture|illustration|diagram|chart|graph)|render\s+(?:an?\s+)?(?:image|picture|graph|chart)|turn\s+(?:this|it|that)\s+into\s+(?:manga|anime|cartoon|black\s+and\s+white|sketch|watercolor|pixel\s+art))\b/i;
 
@@ -78,13 +86,17 @@ const STEP_BY_STEP_FOLLOWUP_RE = /\b(?:step\s+by\s+step|show\s+(?:me\s+)?(?:the\
 export function detectRequestedCaptureArtifact(message: string): RequestedArtifactKind | undefined {
   const text = (message || "").trim();
   if (!text) return undefined;
+  if (INTERACTIVE_EXPLAINER_DELIVERABLE_RE.test(text)) return "interactive_explainer";
+  if (KNOWLEDGE_MAP_DELIVERABLE_RE.test(text)) return "knowledge_map";
+  if (PRACTICE_EXAM_DELIVERABLE_RE.test(text)) return "practice_exam";
+  if (DECISION_MATRIX_DELIVERABLE_RE.test(text)) return "decision_matrix";
   if (STUDY_DECK_DELIVERABLE_RE.test(text)) return "study_deck";
   if (TUTORIAL_DELIVERABLE_RE.test(text)) return "tutorial";
   if (/\b(?:parallax\s+story|2\.5d\s+(?:parallax\s+)?story)\b/i.test(text)) return "parallax_story";
   if (/\b(?:google\s+slides?|slide\s*deck|slides?\s+deck|make\s+(?:\d+\s+|six\s+|ten\s+)?slides\b|create\s+(?:a\s+)?(?:presentation|slide\s+deck))\b/i.test(text)) return "slides";
   if (/\b(?:infographic|visual\s+poster)\b/i.test(text)) return "infographic";
   if (/\b(?:video\s+overview|explainer\s+video|cinematic\s+video)\b/i.test(text)) return "video";
-  if (/\b(?:google\s+sheet|spreadsheet)\b/i.test(text)) return "sheet";
+  if (/\b(?:google\s+sheet|spreadsheet|data\s+workbook)\b/i.test(text)) return "sheet";
   if (/\b(?:white\s*paper|deep\s+research)\b/i.test(text)) return "whitepaper";
   return undefined;
 }
@@ -108,7 +120,12 @@ export function classifyCaptureAssistantIntent(
 
   const isStudioDeliverable =
     STUDY_DECK_DELIVERABLE_RE.test(text)
-    || /\b(?:google\s+slides?|slide\s*deck|white\s*paper|infographic|video\s+overview|spreadsheet|google\s+sheet|parallax\s+story|tutorial|study\s+guide|tutor\s+(?:these|this))\b/i.test(text);
+    || TUTORIAL_DELIVERABLE_RE.test(text)
+    || INTERACTIVE_EXPLAINER_DELIVERABLE_RE.test(text)
+    || KNOWLEDGE_MAP_DELIVERABLE_RE.test(text)
+    || PRACTICE_EXAM_DELIVERABLE_RE.test(text)
+    || DECISION_MATRIX_DELIVERABLE_RE.test(text)
+    || /\b(?:google\s+slides?|slide\s*deck|white\s*paper|infographic|video\s+overview|spreadsheet|google\s+sheet|data\s+workbook|parallax\s+story|tutorial|study\s+guide|tutor\s+(?:these|this))\b/i.test(text);
   const wantsVisual = !isStudioDeliverable && VISUAL_GRAPH_RE.test(text);
   const wantsMath = MATH_VERB_RE.test(text)
     || MATH_SYMBOL_RE.test(text)
@@ -556,6 +573,18 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     );
     assert.equal(chatFollowUp.kind, "chat");
     assert.ok(chatFollowUp.reply.includes("$a = 1 > 0$"));
+
+    // v3.0.0 peer studio deliverable routing checks (never hijacked by visual graph or matrix math!)
+    assert.equal(classifyCaptureAssistantIntent("Build an interactive explainer for supply and demand"), "action_plan");
+    assert.equal(detectRequestedCaptureArtifact("Build an interactive explainer for supply and demand"), "interactive_explainer");
+    assert.equal(classifyCaptureAssistantIntent("Create a knowledge map of thermodynamics"), "action_plan");
+    assert.equal(detectRequestedCaptureArtifact("Create a knowledge map of thermodynamics"), "knowledge_map");
+    assert.equal(classifyCaptureAssistantIntent("Create a concept graph for cell biology"), "action_plan");
+    assert.equal(detectRequestedCaptureArtifact("Create a concept graph for cell biology"), "knowledge_map");
+    assert.equal(classifyCaptureAssistantIntent("Make a practice exam for organic chemistry"), "action_plan");
+    assert.equal(detectRequestedCaptureArtifact("Make a practice exam for organic chemistry"), "practice_exam");
+    assert.equal(classifyCaptureAssistantIntent("Create a decision matrix comparing EVs"), "action_plan");
+    assert.equal(detectRequestedCaptureArtifact("Create a decision matrix comparing EVs"), "decision_matrix");
 
     console.log("capture-assistant self-check ✓");
   })();
