@@ -638,6 +638,65 @@ public enum CaptureStagedAttachmentLoader {
         )
     }
 
+    /// Loads one or more staged attachments from a local file URL OR a dropped folder URL.
+    /// For regular files, behaves identically to `load(from:)`.
+    /// For folders (e.g. dropping a directory of lecture PDFs from Finder/Files), enumerates
+    /// supported non-hidden files in deterministic path order up to `maxCount`.
+    public static func loadMany(
+        from url: URL,
+        preferredFileName: String? = nil,
+        fallbackExtension: String? = nil,
+        maxCount: Int = CaptureStagedAttachment.maxAttachments
+    ) throws -> [CaptureStagedAttachment] {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+        let resolvedURL: URL = (url as NSURL).filePathURL ?? url
+        let isDir = (try? resolvedURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        guard isDir else {
+            return [try load(from: resolvedURL, preferredFileName: preferredFileName, fallbackExtension: fallbackExtension)]
+        }
+
+        let folderName = sanitizedFileName(preferred: preferredFileName, url: resolvedURL, fallbackExtension: nil)
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: resolvedURL,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) else {
+            throw CaptureAttachmentValidationError.directoryNotSupported(fileName: folderName)
+        }
+
+        var candidateURLs: [URL] = []
+        while let entry = enumerator.nextObject() as? URL {
+            let vals = try? entry.resourceValues(forKeys: [.isRegularFileKey])
+            guard vals?.isRegularFile == true else { continue }
+            if inferSourceFormat(forFileName: entry.lastPathComponent, fallbackExtension: nil) != nil {
+                candidateURLs.append(entry)
+            }
+        }
+        candidateURLs.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+
+        guard !candidateURLs.isEmpty else {
+            throw CaptureAttachmentValidationError.directoryNotSupported(fileName: folderName)
+        }
+
+        let limit = max(1, maxCount)
+        var loaded: [CaptureStagedAttachment] = []
+        var firstError: Error?
+        for fileURL in candidateURLs where loaded.count < limit {
+            do {
+                loaded.append(try load(from: fileURL, preferredFileName: nil, fallbackExtension: nil))
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        if !loaded.isEmpty {
+            return loaded
+        }
+        throw firstError ?? CaptureAttachmentValidationError.directoryNotSupported(fileName: folderName)
+    }
+
     /// Validates raw bytes into a `CaptureStagedAttachment`.
     public static func build(
         data: Data,

@@ -1009,7 +1009,17 @@ export async function deleteReportArtifact(opts: {
     }
   }
 
-  const saved = await store.upsertWhitePaperReport(updatedReport);
+  const reportDelta: Partial<WhitePaperReport> = { updatedAt: now };
+  for (const key of Object.keys(updatedReport) as Array<keyof WhitePaperReport>) {
+    if (updatedReport[key] !== report[key]) {
+      (reportDelta as Record<string, unknown>)[key] = updatedReport[key];
+    }
+  }
+  const saved = (await store.updateWhitePaperReport(userId, reportId, latest => ({
+    ...latest,
+    ...reportDelta,
+    updatedAt: now,
+  }))) || await store.upsertWhitePaperReport(updatedReport);
   emitUserSyncEvent(userId, { type: "report_update", report: saved });
   await mirrorActionItemPatch(store, userId, saved.actionItemId, actionPatch);
   return saved;

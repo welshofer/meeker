@@ -384,6 +384,7 @@ export interface LiveCompanionWebSocketOptions {
   synthesizeMath?: typeof synthesizeMathFromLiveTurn;
   synthesizeImage?: typeof synthesizeLiveImageFromTurn;
   generateLiveImage?: typeof generateLiveImageAsset;
+  indexTranscript?: (params: Parameters<typeof ingestTranscriptToMemoryBank>[0]) => Promise<unknown>;
 }
 
 export function normalizeVoiceName(raw?: string | null): string {
@@ -5799,6 +5800,7 @@ export function attachLiveCompanionWebSocket(
   const synthesizeMath = options.synthesizeMath ?? synthesizeMathFromLiveTurn;
   const synthesizeImage = options.synthesizeImage ?? synthesizeLiveImageFromTurn;
   const generateLiveImage = options.generateLiveImage ?? generateLiveImageAsset;
+  const indexTranscript = options.indexTranscript ?? ingestTranscriptToMemoryBank;
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
 
@@ -6091,7 +6093,7 @@ export function attachLiveCompanionWebSocket(
           emitToClient({ type: "session_saved", session: saved });
           if (saved.rawText) {
             // The session and searchable mirror are already committed. Semantic indexing can follow.
-            void ingestTranscriptToMemoryBank({
+            void indexTranscript({
               userId: auth.userId, sessionId, text: saved.rawText, timestamp: saved.updatedAt, mirror: false,
             }).catch(() => console.warn("[live-companion] Memory Bank indexing failed."));
           }
@@ -8039,7 +8041,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
           throw new Error(reason);
         };
         return { ...cfg, ai };
-      });
+      }, { indexTranscript: async () => {} });
       const socket = Object.assign(new EventEmitter(), {
         readyState: WebSocket.OPEN,
         send: (data: string) => frames.push(JSON.parse(data)),
@@ -8257,17 +8259,23 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(videoRefined.mode, "refine_video");
 
     // Verify create_video_overview accepts mode: "parallax" for 3-plane 2.5D depth video
+    let parallaxVideoCalls = 0;
     const parallaxVideo = await executeLiveToolCall(
       "create_video_overview",
-      { topic_query: "AI Agent Platforms", mode: "parallax", visual_theme: "eclipse_dark" },
+      { topic_query: "AI Agent Platforms", use_existing_research: true, mode: "parallax", visual_theme: "eclipse_dark" },
       {
         ...ctx,
         startVideoJob: async opts => {
+          parallaxVideoCalls++;
           assert.equal(opts.mode, "parallax");
           return (await store.getWhitePaperReport("u_live", opts.reportId))!;
         },
+        startStandaloneVideoJob: async () => {
+          throw new Error("Expected existing report match for parallax video test");
+        },
       },
     );
+    assert.equal(parallaxVideoCalls, 1);
     assert.equal(parallaxVideo.status, "queued");
     assert.equal(parallaxVideo.videoMode, "parallax");
 
@@ -8411,6 +8419,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       const wss = attachLiveCompanionWebSocket(httpServer, spiedStore, mockCreateClient, {
         heartbeatMs: 45,
         maxConcurrentPerUser: 2,
+        indexTranscript: async () => {},
         verifyAuth: async headers => ({
           ok: true,
           userId: String(headers["x-test-user"] || wsUserId),
@@ -9373,6 +9382,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         allowedOrigins: ["https://app.meeker.ai"],
         upgradeRateLimitMax: 2,
         upgradeRateLimitWindowMs: 60_000,
+        indexTranscript: async () => {},
         verifyAuth: async () => {
           sec4AuthCalls++;
           return { ok: true, userId: "u_sec4" };

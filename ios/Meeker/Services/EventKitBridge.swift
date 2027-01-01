@@ -74,7 +74,8 @@ final class EventKitBridge: @unchecked Sendable {
     /// or synced over iCloud from Mac / Watch) so Meeker stays in lockstep automatically.
     /// Registers off the main thread so cold launch never blocks on `EKEventStore()` construction.
     func startObservingStoreChanges(onChange: @escaping @MainActor @Sendable () -> Void) {
-        queue.async {
+        queue.async { [weak self] in
+            guard let self else { return }
             if let existing = self.changeObserver {
                 NotificationCenter.default.removeObserver(existing)
                 self.changeObserver = nil
@@ -88,7 +89,8 @@ final class EventKitBridge: @unchecked Sendable {
                 queue: nil
             ) { [weak self] _ in
                 guard let self else { return }
-                self.queue.async {
+                self.queue.async { [weak self] in
+                    guard let self else { return }
                     let delay = self.changeCoalescer.registerChange(at: ProcessInfo.processInfo.systemUptime)
                     self.changeDebounceWorkItem?.cancel()
                     let work = DispatchWorkItem { [weak self] in

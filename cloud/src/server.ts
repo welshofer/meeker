@@ -4684,14 +4684,14 @@ api.post("/research/reports/:reportId/study-deck", aiRateLimit, asyncHandler(asy
     }
 
     const now = new Date().toISOString();
-    const queuedReport = await store.upsertWhitePaperReport({
-      ...existing,
+    const queuedReport = (await store.updateWhitePaperReport(userId, reportId, cur => ({
+      ...cur,
       studyDeckStatus: "queued",
       studyDeckProgress: 8,
       studyDeckStage: "Preparing spaced-repetition flashcards...",
       studyDeckError: undefined,
       updatedAt: now,
-    });
+    }))) || existing;
     emitUserSyncEvent(userId, { type: "report_update", report: queuedReport });
 
     void generateStudyDeckForReport({
@@ -4824,14 +4824,14 @@ api.post("/research/reports/:reportId/explainer", aiRateLimit, asyncHandler(asyn
       return;
     }
     const now = new Date().toISOString();
-    const queuedReport = await store.upsertWhitePaperReport({
-      ...existing,
+    const queuedReport = (await store.updateWhitePaperReport(userId, reportId, cur => ({
+      ...cur,
       explainerStatus: "queued",
       explainerProgress: 8,
       explainerStage: "Designing interactive levers, formulas & live visuals...",
       explainerError: undefined,
       updatedAt: now,
-    });
+    }))) || existing;
     emitUserSyncEvent(userId, { type: "report_update", report: queuedReport });
 
     void generateInteractiveExplainerForReport({

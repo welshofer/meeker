@@ -1954,7 +1954,7 @@ enum CaptureDropSupport {
     @MainActor
     private final class AttachmentBatchCollector {
         private var remaining: Int
-        private var loaded: [Int: CaptureStagedAttachment] = [:]
+        private var loaded: [Int: [CaptureStagedAttachment]] = [:]
         private var errors: [Int: String] = [:]
         private var fallbacks: [Int: () -> Void] = [:]
         private let onComplete: @MainActor ([CaptureStagedAttachment], [String]) -> Void
@@ -1969,8 +1969,12 @@ enum CaptureDropSupport {
         }
 
         func recordSuccess(index: Int, attachment: CaptureStagedAttachment) {
+            recordSuccess(index: index, attachments: [attachment])
+        }
+
+        func recordSuccess(index: Int, attachments: [CaptureStagedAttachment]) {
             fallbacks.removeValue(forKey: index)
-            loaded[index] = attachment
+            loaded[index] = attachments
             finishOne()
         }
 
@@ -1992,7 +1996,7 @@ enum CaptureDropSupport {
         private func finishOne() {
             remaining -= 1
             guard remaining <= 0 else { return }
-            let orderedAttachments = loaded.keys.sorted().compactMap { loaded[$0] }
+            let orderedAttachments = loaded.keys.sorted().flatMap { loaded[$0] ?? [] }
             let orderedErrors = errors.keys.sorted().compactMap { errors[$0] }
             onComplete(orderedAttachments, orderedErrors)
         }
@@ -2091,13 +2095,14 @@ enum CaptureDropSupport {
                     provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
                         if let fileURL = decodeDroppedFileURL(from: item), fileURL.isFileURL {
                             do {
-                                let attachment = try CaptureStagedAttachmentLoader.load(
+                                let attachments = try CaptureStagedAttachmentLoader.loadMany(
                                     from: fileURL,
                                     preferredFileName: nil,
-                                    fallbackExtension: fallbackExt
+                                    fallbackExtension: fallbackExt,
+                                    maxCount: CaptureStagedAttachment.maxAttachments
                                 )
                                 Task { @MainActor in
-                                    collector.recordSuccess(index: index, attachment: attachment)
+                                    collector.recordSuccess(index: index, attachments: attachments)
                                 }
                                 return
                             } catch let validation as CaptureAttachmentValidationError {

@@ -178,11 +178,11 @@ export async function createOrRefreshShareLink(opts: {
           shareUrl: `${cleanBase}/r/${existing.token}`,
         });
         if (wantSync !== Boolean(existing.allowStudentSync)) {
-          await store.upsertWhitePaperReport({
-            ...report,
+          await store.updateWhitePaperReport(userId, reportId, cur => ({
+            ...cur,
             shareAllowStudentSync: wantSync,
             updatedAt: new Date().toISOString(),
-          });
+          }));
         }
         return { ...updatedLink, shareUrl: `${cleanBase}/r/${existing.token}` };
       }
@@ -224,14 +224,14 @@ export async function createOrRefreshShareLink(opts: {
     shareUrl,
   });
 
-  await store.upsertWhitePaperReport({
-    ...report,
+  await store.updateWhitePaperReport(userId, reportId, cur => ({
+    ...cur,
     shareToken: token,
     shareUrl,
     shareExpiresAt: expiresAt,
     shareAllowStudentSync: allowStudentSync,
     updatedAt: now.toISOString(),
-  });
+  }));
 
   return { ...saved, shareUrl };
 }
@@ -243,17 +243,14 @@ export async function revokeReportShareLink(opts: {
 }): Promise<{ revokedCount: number }> {
   const { store, userId, reportId } = opts;
   const revokedCount = await store.revokeReportShareLinks(userId, reportId);
-  const report = await store.getWhitePaperReport(userId, reportId);
-  if (report) {
-    await store.upsertWhitePaperReport({
-      ...report,
-      shareToken: undefined,
-      shareUrl: undefined,
-      shareExpiresAt: undefined,
-      shareAllowStudentSync: undefined,
-      updatedAt: new Date().toISOString(),
-    });
-  }
+  await store.updateWhitePaperReport(userId, reportId, cur => ({
+    ...cur,
+    shareToken: undefined,
+    shareUrl: undefined,
+    shareExpiresAt: undefined,
+    shareAllowStudentSync: undefined,
+    updatedAt: new Date().toISOString(),
+  }));
   return { revokedCount };
 }
 

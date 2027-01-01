@@ -7238,8 +7238,9 @@ final class MeekerAppModel {
                 urlsToRemove.append(infographicImageDiskURL(for: reportId, assetId: activeAsset))
             }
         }
+        let urls = urlsToRemove
         mediaDiskQueue.async {
-            for url in urlsToRemove {
+            for url in urls {
                 try? FileManager.default.removeItem(at: url)
             }
         }
@@ -7727,8 +7728,9 @@ final class MeekerAppModel {
                 }
             }
         }
+        let urls = urlsToRemove
         mediaDiskQueue.async {
-            for url in urlsToRemove {
+            for url in urls {
                 try? FileManager.default.removeItem(at: url)
             }
         }
@@ -10600,9 +10602,43 @@ final class MeekerAppModel {
         target: String
     ) async throws -> PracticeExamRemediateResponse {
         await ensureFirebaseAuthSession()
-        return try await performAuthedCloudCall {
+        let res = try await performAuthedCloudCall {
             try await self.api.remediatePracticeExam(reportId: reportId, variantId: variantId, target: target)
         }
+        let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
+        let isStandaloneBrief = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+        if target == "tutorial" {
+            if var existing = whitePaperReports[reportId] {
+                existing.tutorialStatus = WhitePaperTutorialStatus.queued.rawValue
+                existing.tutorialProgress = 6
+                existing.tutorialStage = "Building weak-spot tutorial from missed exam questions..."
+                existing.tutorialError = nil
+                whitePaperReports[reportId] = existing
+            }
+            if let matchedItemId, let idx = actionItems.firstIndex(where: { $0.id == matchedItemId }) {
+                var optItem = actionItems[idx]
+                optItem.tutorialStatus = WhitePaperTutorialStatus.queued.rawValue
+                optItem.tutorialProgress = 6
+                replaceItem(optItem)
+            }
+            startPollingTutorial(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandaloneBrief)
+        } else {
+            if var existing = whitePaperReports[reportId] {
+                existing.studyDeckStatus = WhitePaperStudyDeckStatus.queued.rawValue
+                existing.studyDeckProgress = 6
+                existing.studyDeckStage = "Building weak-spot flashcards from missed exam questions..."
+                existing.studyDeckError = nil
+                whitePaperReports[reportId] = existing
+            }
+            if let matchedItemId, let idx = actionItems.firstIndex(where: { $0.id == matchedItemId }) {
+                var optItem = actionItems[idx]
+                optItem.studyDeckStatus = WhitePaperStudyDeckStatus.queued.rawValue
+                optItem.studyDeckProgress = 6
+                replaceItem(optItem)
+            }
+            startPollingStudyDeck(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandaloneBrief)
+        }
+        return res
     }
 
     func downloadPracticeExamPacketHTML(
@@ -13444,12 +13480,6 @@ final class MeekerAppModel {
         let trimmedCohost = settings?.cast.dropFirst().first?.voiceName
             ?? cohostVoiceName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedCohost: String? = isPodcast ? ((trimmedCohost?.isEmpty == false) ? trimmedCohost : nil) : nil
-        let formatChanged = format != report.fullAudioFormat
-        let podcastOptionsChanged = isPodcast && (
-            resolvedPodcastStyle != report.fullAudioPodcastStyle
-            || (resolvedCohost != nil && resolvedCohost != report.fullAudioCohostVoiceName)
-            || settings != report.fullAudioImmersive
-        )
         let stage = isPodcast ? "Scripting \(format.displayName)…" : "Preparing full-paper narration (\(host))…"
 
         let previousReport = whitePaperReports[report.id]

@@ -82,6 +82,7 @@ struct PracticeExamRunnerSheet: View {
     @State private var showingSubmitConfirm = false
 
     @State private var isExporting = false
+    @State private var activeRemediationTarget: String?
     @State private var shareFile: PracticeExamShareFile?
     @State private var showChemistryReference = false
     @State private var alertMessage: String?
@@ -609,31 +610,70 @@ struct PracticeExamRunnerSheet: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
 
-                    if !result.weakTopics.isEmpty {
-                        HStack(spacing: 10) {
-                            Button {
-                                Task { await triggerRemediation(target: "study_deck") }
-                            } label: {
-                                Label("Drill Weak Flashcards", systemImage: "rectangle.on.rectangle.angled")
-                                    .font(.caption.weight(.bold))
+                    let missedTopics = StudioChainPromptBuilder.practiceExamMissedTopics(result: result)
+                    if !missedTopics.isEmpty {
+                        VStack(spacing: 8) {
+                            HStack(spacing: 10) {
+                                Button {
+                                    Task { await triggerRemediation(target: "study_deck") }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if activeRemediationTarget == "study_deck" {
+                                            ProgressView().controlSize(.small).tint(.white)
+                                        } else {
+                                            Image(systemName: "rectangle.on.rectangle.angled")
+                                        }
+                                        Text("Drill Weak Flashcards")
+                                            .font(.caption.weight(.bold))
+                                    }
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 10)
                                     .background(PeerArtifactPalette.studyDeckAccent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                     .foregroundStyle(.white)
-                            }
-                            .buttonStyle(.plain)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(activeRemediationTarget != nil)
 
-                            Button {
-                                Task { await triggerRemediation(target: "tutorial") }
-                            } label: {
-                                Label("Weak-Spot Tutorial", systemImage: "graduationcap.fill")
-                                    .font(.caption.weight(.bold))
+                                Button {
+                                    Task { await triggerRemediation(target: "tutorial") }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if activeRemediationTarget == "tutorial" {
+                                            ProgressView().controlSize(.small).tint(.white)
+                                        } else {
+                                            Image(systemName: "graduationcap.fill")
+                                        }
+                                        Text("Weak-Spot Tutorial")
+                                            .font(.caption.weight(.bold))
+                                    }
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 10)
                                     .background(TutorialStudioPalette.teal, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                     .foregroundStyle(.white)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(activeRemediationTarget != nil)
+                            }
+
+                            Button {
+                                Task { await chainToKnowledgeMap(result: result, missedTopics: missedTopics) }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if activeRemediationTarget == "knowledge_map" {
+                                        ProgressView().controlSize(.small).tint(.white)
+                                    } else {
+                                        Image(systemName: "point.3.connected.trianglepath.dotted")
+                                    }
+                                    Text("Map Weak Concepts in Knowledge Map")
+                                        .font(.caption.weight(.bold))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(KnowledgeMapPalette.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .foregroundStyle(.white)
                             }
                             .buttonStyle(.plain)
+                            .disabled(activeRemediationTarget != nil)
                         }
                         .padding(.top, 4)
                     }
@@ -803,6 +843,8 @@ struct PracticeExamRunnerSheet: View {
 
     private func triggerRemediation(target: String) async {
         guard let appModel else { return }
+        activeRemediationTarget = target
+        defer { activeRemediationTarget = nil }
         do {
             let res = try await appModel.remediatePracticeExam(
                 reportId: reportId,
@@ -814,6 +856,30 @@ struct PracticeExamRunnerSheet: View {
             alertMessage = "Started \(dest) focusing on \(res.weakTopics.joined(separator: ", ")). Check Studio shortly!"
         } catch {
             alertMessage = "Could not launch remediation: \(error.localizedDescription)"
+        }
+    }
+
+    private func chainToKnowledgeMap(
+        result: PracticeExamAttemptResult,
+        missedTopics: [String]
+    ) async {
+        guard let appModel else { return }
+        activeRemediationTarget = "knowledge_map"
+        defer { activeRemediationTarget = nil }
+        let instructions = StudioChainPromptBuilder.practiceExamKnowledgeMapInstructions(
+            examTitle: variant.title,
+            result: result,
+            missedTopics: missedTopics
+        )
+        let rep = await appModel.generateKnowledgeMap(
+            for: reportId,
+            instructions: instructions,
+            force: true
+        )
+        if rep != nil {
+            MeekerHaptics.actionApproved()
+            let preview = missedTopics.prefix(3).joined(separator: ", ")
+            alertMessage = "Started Diagnostic Knowledge Map focusing on \(preview). Check Studio shortly!"
         }
     }
 

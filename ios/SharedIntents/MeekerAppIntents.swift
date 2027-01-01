@@ -913,10 +913,11 @@ struct TodayBriefingIntent: AppIntent {
 
         if let briefing = try? await runAuthedIntentCall(
             expectedAccountKey: accountKey,
-            fallbackSettings: state.cloudSettings
-        ) { api in
-            try await api.fetchDailyBriefing(useAI: false)
-        } {
+            fallbackSettings: state.cloudSettings,
+            { api in
+                try await api.fetchDailyBriefing(useAI: false)
+            }
+        ) {
             var lines = ["\(briefing.greeting). \(briefing.headline)."]
             if !briefing.focusBullets.isEmpty {
                 lines.append(contentsOf: briefing.focusBullets.prefix(3))
@@ -991,10 +992,11 @@ struct QuickAddTaskIntent: AppIntent {
         let accountKey = AccountSession.key(for: saved.cloudSettings)
         if let serverItem = try? await runAuthedIntentCall(
             expectedAccountKey: accountKey,
-            fallbackSettings: saved.cloudSettings
-        ) { api in
-            try await api.createAction(item)
-        }, serverItem.id == item.id {
+            fallbackSettings: saved.cloudSettings,
+            { api in
+                try await api.createAction(item)
+            }
+        ), serverItem.id == item.id {
             let synced = SharedStore.shared.applyShortcut(matching: saved) { s in
                 guard let pending = s.pendingMutations.firstIndex(where: { $0.id == createMut.id }) else { return }
                 s.pendingMutations.remove(at: pending)

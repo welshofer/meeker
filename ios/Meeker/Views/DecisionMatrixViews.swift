@@ -47,6 +47,7 @@ struct DecisionMatrixWorkbenchSheet: View {
     @State private var selectedCellDetail: DecisionCellDetailSelection?
     @State private var isCommittingActions = false
     @State private var isExportingMemo = false
+    @State private var activeChainTarget: String?
     @State private var shareFile: DecisionMatrixShareFile?
     @State private var alertMessage: String?
 
@@ -455,6 +456,58 @@ struct DecisionMatrixWorkbenchSheet: View {
                     .padding(16)
                     .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
+
+                // Cross-Studio Chaining (Live Weighted Verdict -> Executive Memo or Pitch Deck)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Chain to Next Studio")
+                        .font(.headline.weight(.bold))
+                    Text("Carry your live weighted ranking, dealbreakers, and criteria trade-offs straight into Document Studio or Slides Studio.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Button {
+                            Task { await chainToExecutiveMemo(spec: spec, ranked: ranked) }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if activeChainTarget == "memo" {
+                                    ProgressView().controlSize(.small).tint(.white)
+                                } else {
+                                    Image(systemName: "doc.richtext.fill")
+                                }
+                                Text("Executive Memo")
+                                    .font(.caption.weight(.bold))
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(PeerArtifactPalette.accent(for: .googleDoc), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(activeChainTarget != nil)
+
+                        Button {
+                            Task { await chainToPitchDeck(spec: spec, ranked: ranked) }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if activeChainTarget == "slides" {
+                                    ProgressView().controlSize(.small).tint(.white)
+                                } else {
+                                    Image(systemName: "rectangle.stack.fill")
+                                }
+                                Text("Pitch Deck")
+                                    .font(.caption.weight(.bold))
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(PeerArtifactPalette.accent(for: .slides), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(activeChainTarget != nil)
+                    }
+                }
+                .padding(16)
+                .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
             .padding(16)
         }
@@ -524,6 +577,93 @@ struct DecisionMatrixWorkbenchSheet: View {
             shareFile = DecisionMatrixShareFile(url: pdfURL)
         } catch {
             alertMessage = "Export failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func chainToExecutiveMemo(
+        spec: DecisionMatrixSpec,
+        ranked: [(option: DecisionOption, score: Double, disqualified: Bool, disqualifiedBy: [String])]
+    ) async {
+        guard let appModel else { return }
+        guard let report = appModel.whitePaperReports[reportId] else {
+            alertMessage = "Project report is still loading. Try again in a moment."
+            return
+        }
+        activeChainTarget = "memo"
+        defer { activeChainTarget = nil }
+        let mapped = ranked.map {
+            StudioChainPromptBuilder.RankedDecisionOption(
+                name: $0.option.name,
+                score: $0.score,
+                disqualified: $0.disqualified,
+                disqualifiedBy: $0.disqualifiedBy
+            )
+        }
+        let instructions = StudioChainPromptBuilder.decisionMatrixToMemoInstructions(
+            spec: spec,
+            rankedOptions: mapped,
+            weightsByCriterion: weightsByCriterion,
+            activeDealbreakers: activeDealbreakers
+        )
+        do {
+            _ = try await appModel.exportWhitePaperToGoogleDocs(
+                report: report,
+                templateKind: .executiveMemo,
+                instructions: instructions
+            )
+            MeekerHaptics.actionApproved()
+            let winner = ranked.first(where: { !$0.disqualified })?.option.name ?? variant.winnerName ?? "top option"
+            alertMessage = "Executive Memo drafted for \"\(winner)\" in Document Studio!"
+        } catch {
+            alertMessage = "Could not draft Executive Memo: \(error.localizedDescription)"
+        }
+    }
+
+    private func chainToPitchDeck(
+        spec: DecisionMatrixSpec,
+        ranked: [(option: DecisionOption, score: Double, disqualified: Bool, disqualifiedBy: [String])]
+    ) async {
+        guard let appModel else { return }
+        guard let report = appModel.whitePaperReports[reportId] else {
+            alertMessage = "Project report is still loading. Try again in a moment."
+            return
+        }
+        guard let item = appModel.actionItems.first(where: {
+            $0.id == report.actionItemId || $0.whitePaperId == report.id
+        }) else {
+            alertMessage = "Open this project from Projects to build a pitch deck."
+            return
+        }
+        activeChainTarget = "slides"
+        defer { activeChainTarget = nil }
+        let mapped = ranked.map {
+            StudioChainPromptBuilder.RankedDecisionOption(
+                name: $0.option.name,
+                score: $0.score,
+                disqualified: $0.disqualified,
+                disqualifiedBy: $0.disqualifiedBy
+            )
+        }
+        let instructions = StudioChainPromptBuilder.decisionMatrixToSlidesInstructions(
+            spec: spec,
+            rankedOptions: mapped,
+            weightsByCriterion: weightsByCriterion,
+            activeDealbreakers: activeDealbreakers
+        )
+        do {
+            try await appModel.startGoogleSlidesDeck(
+                for: item,
+                report: report,
+                createNewVariant: true,
+                deckMode: .strategy,
+                instructions: instructions,
+                force: true
+            )
+            MeekerHaptics.actionApproved()
+            let winner = ranked.first(where: { !$0.disqualified })?.option.name ?? variant.winnerName ?? "top option"
+            alertMessage = "Started Strategy Pitch Deck for \"\(winner)\" in Slides Studio!"
+        } catch {
+            alertMessage = "Could not start Pitch Deck: \(error.localizedDescription)"
         }
     }
 }

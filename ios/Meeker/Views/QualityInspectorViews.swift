@@ -1160,7 +1160,7 @@ struct TodayStudySprintCard: View {
                         Task {
                             isLoadingAudio = true
                             defer { isLoadingAudio = false }
-                            await AudioBriefPlayer.shared.togglePlayFile(
+                            AudioBriefPlayer.shared.togglePlayFile(
                                 id: "tutorial-audio-\(variant.id)",
                                 loadLocalFile: {
                                     try await model.prepareLocalTutorialAudioWalkthrough(
