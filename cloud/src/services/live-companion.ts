@@ -2158,6 +2158,20 @@ interface LiveToolContext {
   checkoffSession?: LiveCheckoffSession;
 }
 
+function parseRequiredLiveQuery(value: unknown): { raw: string; normalized: string } | null {
+  if (typeof value !== "string") return null;
+  const raw = value.trim();
+  if (!raw) return null;
+  return { raw, normalized: raw.toLowerCase() };
+}
+
+function matchesActionTitleQuery(title: unknown, normalizedQuery: string): boolean {
+  if (!normalizedQuery || typeof title !== "string") return false;
+  const normalizedTitle = title.trim().toLowerCase();
+  if (!normalizedTitle) return false;
+  return normalizedTitle.includes(normalizedQuery) || normalizedQuery.includes(normalizedTitle);
+}
+
 export async function executeLiveToolCall(
   name: string,
   args: Record<string, any>,
@@ -2437,26 +2451,30 @@ export async function executeLiveToolCall(
   }
 
   if (name === "complete_task") {
-    const query = String(args.title_query || "").trim().toLowerCase();
+    const parsedQuery = parseRequiredLiveQuery(args?.title_query);
+    if (!parsedQuery) {
+      return { status: "invalid_arguments", error: "title_query must be a non-empty string." };
+    }
+    const query = parsedQuery.normalized;
     const items = await ctx.store.listActionItems(ctx.userId);
     const match = items.find(
       i =>
         i.kind === "task" &&
         i.status !== "completed" &&
         i.status !== "dismissed" &&
-        (i.title.toLowerCase().includes(query) || query.includes(i.title.toLowerCase())),
+        matchesActionTitleQuery(i.title, query),
     );
     if (!match) {
       if (ctx.invokeDeviceTool) {
         const appleRes = await ctx.invokeDeviceTool("complete_apple_reminder", {
-          title_query: args.title_query,
+          title_query: parsedQuery.raw,
           completed: true,
         }).catch(() => null);
         if (appleRes && appleRes.status === "completed") {
           return appleRes;
         }
       }
-      return { status: "not_found", message: `No open task or Apple Reminder matched "${args.title_query}".` };
+      return { status: "not_found", message: `No open task or Apple Reminder matched "${parsedQuery.raw}".` };
     }
     if (match.externalId && ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox") {
       try {
@@ -2472,7 +2490,11 @@ export async function executeLiveToolCall(
   }
 
   if (name === "resolve_conflict") {
-    const query = String(args.event_title || "").trim().toLowerCase();
+    const parsedQuery = parseRequiredLiveQuery(args?.event_title);
+    if (!parsedQuery) {
+      return { status: "invalid_arguments", error: "event_title must be a non-empty string." };
+    }
+    const query = parsedQuery.normalized;
     const newStart = new Date(String(args.new_start_iso || ""));
     if (Number.isNaN(newStart.getTime())) {
       return { error: "Invalid new_start_iso timestamp." };
@@ -2482,16 +2504,29 @@ export async function executeLiveToolCall(
       i =>
         i.kind === "calendarEvent" &&
         i.status !== "dismissed" &&
-        (i.title.toLowerCase().includes(query) || query.includes(i.title.toLowerCase())),
+        matchesActionTitleQuery(i.title, query),
     );
     if (!match) {
-      return { status: "not_found", message: `No calendar event matched "${args.event_title}".` };
+      return { status: "not_found", message: `No calendar event matched "${parsedQuery.raw}".` };
     }
-    const existingDurMs = match.start && match.end
-      ? Math.max(15 * 60_000, new Date(match.end).getTime() - new Date(match.start).getTime())
+    const existingRawDurMs =
+      match.start && match.end ? new Date(match.end).getTime() - new Date(match.start).getTime() : NaN;
+    const existingDurMs = Number.isFinite(existingRawDurMs)
+      ? Math.max(15 * 60_000, existingRawDurMs)
       : 30 * 60_000;
-    const durMs = args.duration_minutes ? Math.max(15, Number(args.duration_minutes)) * 60_000 : existingDurMs;
-    const newEnd = new Date(newStart.getTime() + durMs);
+    const parsedDurationMinutes =
+      typeof args.duration_minutes === "number" ||
+      (typeof args.duration_minutes === "string" && args.duration_minutes.trim().length > 0)
+        ? Number(args.duration_minutes)
+        : NaN;
+    const durMs =
+      Number.isFinite(parsedDurationMinutes) && parsedDurationMinutes > 0
+        ? Math.max(15, parsedDurationMinutes) * 60_000
+        : existingDurMs;
+    const candidateEnd = new Date(newStart.getTime() + durMs);
+    const newEnd = Number.isNaN(candidateEnd.getTime())
+      ? new Date(newStart.getTime() + existingDurMs)
+      : candidateEnd;
 
     const updated = await ctx.store.updateActionItem(ctx.userId, match.id, {
       start: newStart.toISOString(),
@@ -2508,7 +2543,11 @@ export async function executeLiveToolCall(
   }
 
   if (name === "delete_action") {
-    const query = String(args.title_query || "").trim().toLowerCase();
+    const parsedQuery = parseRequiredLiveQuery(args?.title_query);
+    if (!parsedQuery) {
+      return { status: "invalid_arguments", error: "title_query must be a non-empty string." };
+    }
+    const query = parsedQuery.normalized;
     const kindFilter = String(args.kind || "any").trim();
     const items = await ctx.store.listActionItems(ctx.userId);
     const matches = items.filter(
@@ -2516,19 +2555,19 @@ export async function executeLiveToolCall(
         i.status !== "dismissed" &&
         i.status !== "undone" &&
         (kindFilter === "any" || !kindFilter || i.kind === kindFilter) &&
-        (i.title.toLowerCase().includes(query) || query.includes(i.title.toLowerCase())),
+        matchesActionTitleQuery(i.title, query),
     );
     const match = matches[0];
     if (!match) {
       if (ctx.invokeDeviceTool && (kindFilter === "any" || !kindFilter || kindFilter === "task")) {
         const appleRes = await ctx.invokeDeviceTool("delete_apple_reminder", {
-          title_query: args.title_query,
+          title_query: parsedQuery.raw,
         }).catch(() => null);
         if (appleRes && appleRes.status === "deleted") {
           return appleRes;
         }
       }
-      return { status: "not_found", message: `No active item or Apple Reminder matched "${args.title_query}".` };
+      return { status: "not_found", message: `No active item or Apple Reminder matched "${parsedQuery.raw}".` };
     }
     // Dismiss the matched item plus any exact-title active duplicate so voice deletes stay permanent.
     const exactNorm = match.title.trim().toLowerCase();
@@ -9056,6 +9095,387 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       assert.equal(dismissedSessWp?.status, "dismissed");
       assert.equal(dismissedSessWp?.whitePaperId, undefined);
       assert.equal(dismissedSessWp?.videoStatus, undefined);
+    }
+
+    // REL-1: Reject empty/whitespace/non-string target queries in complete_task, resolve_conflict, and delete_action,
+    // skip blank-titled candidate records, and guard non-numeric/non-positive duration_minutes in resolve_conflict.
+    {
+      const rel1Store = new InMemoryStore();
+      const uid = "u_rel1";
+      const futureExp = new Date(Date.now() + 86_400_000).toISOString();
+      let listActionItemsCalls = 0;
+      const origListActionItems = rel1Store.listActionItems.bind(rel1Store);
+      rel1Store.listActionItems = async (...args) => {
+        listActionItemsCalls++;
+        return origListActionItems(...args);
+      };
+
+      const wpActionId = "act_rel1_wp";
+      const wpReportId = "wp_rel1_report";
+      const wpShareToken = "9".repeat(64);
+      const taskActionId = "act_rel1_task";
+      const eventActionId = "act_rel1_event";
+
+      await rel1Store.upsertActionItem({
+        id: wpActionId,
+        userId: uid,
+        sessionId: "sess_rel1",
+        kind: "searchQuery",
+        title: "Solid-State Battery Economics",
+        notes: "",
+        status: "completed",
+        uncertain: false,
+        explicitCommand: true,
+        whitePaperId: wpReportId,
+        whitePaperStatus: "completed",
+        createdAt: "2026-12-30T12:00:00.000Z",
+        updatedAt: "2026-12-30T12:00:00.000Z",
+      });
+      await rel1Store.upsertWhitePaperReport({
+        id: wpReportId,
+        userId: uid,
+        actionItemId: wpActionId,
+        query: "Solid-State Battery Economics",
+        title: "Solid-State Battery Economics",
+        abstract: "Summary",
+        markdown: "# Solid-State Battery Economics",
+        sources: [],
+        assets: [],
+        style: "editorial",
+        engine: "vertex-adk-multi-agent",
+        status: "completed",
+        stageLabel: "Complete",
+        progressPercent: 100,
+        wordCount: 100,
+        estimatedReadMinutes: 1,
+        createdAt: "2026-12-30T12:00:00.000Z",
+        updatedAt: "2026-12-30T12:00:00.000Z",
+      });
+      await rel1Store.saveReportShareLink({
+        token: wpShareToken,
+        userId: uid,
+        reportId: wpReportId,
+        createdAt: "2026-12-30T12:01:00.000Z",
+        expiresAt: futureExp,
+        revoked: false,
+        viewCount: 0,
+        includeSlidesLink: false,
+        includeAudio: false,
+      });
+      await rel1Store.upsertActionItem({
+        id: taskActionId,
+        userId: uid,
+        sessionId: "sess_rel1",
+        kind: "task",
+        title: "File quarterly taxes",
+        notes: "",
+        status: "created",
+        uncertain: false,
+        explicitCommand: true,
+        createdAt: "2026-12-30T11:00:00.000Z",
+        updatedAt: "2026-12-30T11:00:00.000Z",
+      });
+      await rel1Store.upsertActionItem({
+        id: eventActionId,
+        userId: uid,
+        sessionId: "sess_rel1",
+        kind: "calendarEvent",
+        title: "Board Prep",
+        notes: "",
+        status: "scheduled",
+        start: "2099-06-15T10:00:00.000Z",
+        end: "2099-06-15T11:00:00.000Z",
+        uncertain: false,
+        explicitCommand: true,
+        createdAt: "2026-12-30T10:00:00.000Z",
+        updatedAt: "2026-12-30T10:00:00.000Z",
+      });
+
+      const deviceToolCalls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+      const rel1Emitted: Array<Record<string, unknown>> = [];
+      const rel1Ctx: LiveToolContext = {
+        userId: uid,
+        sessionId: "sess_rel1",
+        prefs: await rel1Store.getPreferences(uid),
+        store: rel1Store,
+        emitToClient: p => rel1Emitted.push(p),
+        touchedActionIds: new Set<string>(),
+        invokeDeviceTool: async (tool, toolArgs) => {
+          deviceToolCalls.push({ tool, args: toolArgs });
+          if (tool === "delete_apple_reminder") return { status: "deleted", title: String(toolArgs.title_query || "") };
+          if (tool === "complete_apple_reminder") return { status: "completed", title: String(toolArgs.title_query || "") };
+          return { status: "not_found" };
+        },
+      };
+
+      // 1. delete_action: reject missing, empty, whitespace, array, and numeric title_query before store/device access.
+      for (const badArgs of [{}, { title_query: "" }, { title_query: "   " }, { title_query: [] }, { title_query: 123 }]) {
+        const res = await executeLiveToolCall("delete_action", badArgs, rel1Ctx);
+        assert.equal(res.status, "invalid_arguments", `delete_action must reject ${JSON.stringify(badArgs)}`);
+        assert.equal(typeof res.error, "string");
+        assert.ok(String(res.error).length > 0);
+      }
+      assert.equal(listActionItemsCalls, 0, "delete_action must reject invalid title_query before calling listActionItems");
+      assert.equal(deviceToolCalls.length, 0, "delete_action must not call invokeDeviceTool for invalid title_query");
+      assert.equal(rel1Emitted.length, 0);
+      assert.equal((await rel1Store.getActionItem(uid, wpActionId))?.status, "completed");
+      assert.ok(await rel1Store.getWhitePaperReport(uid, wpReportId));
+      assert.ok(await rel1Store.getReportShareLink(wpShareToken));
+      assert.equal((await rel1Store.getActionItem(uid, taskActionId))?.status, "created");
+      assert.equal((await rel1Store.getActionItem(uid, eventActionId))?.status, "scheduled");
+
+      // Valid delete_action still dismisses target and revokes linked report + share link.
+      const validDelRes = await executeLiveToolCall("delete_action", { title_query: "Solid-State Battery" }, rel1Ctx);
+      assert.equal(validDelRes.status, "dismissed");
+      assert.equal((await rel1Store.getActionItem(uid, wpActionId))?.status, "dismissed");
+      assert.equal(await rel1Store.getWhitePaperReport(uid, wpReportId), null);
+      assert.equal(await rel1Store.getReportShareLink(wpShareToken), null);
+      assert.equal((await rel1Store.getActionItem(uid, taskActionId))?.status, "created");
+      assert.equal((await rel1Store.getActionItem(uid, eventActionId))?.status, "scheduled");
+
+      // Valid non-matching delete_action still falls back to Apple Reminders.
+      const appleDelRes = await executeLiveToolCall("delete_action", { title_query: "Buy oat milk", kind: "task" }, rel1Ctx);
+      assert.equal(appleDelRes.status, "deleted");
+      assert.equal(deviceToolCalls.length, 1);
+      assert.equal(deviceToolCalls[0].tool, "delete_apple_reminder");
+      assert.equal(deviceToolCalls[0].args.title_query, "Buy oat milk");
+
+      // 2. complete_task: reject missing, empty, whitespace, and boolean title_query before store/device access.
+      listActionItemsCalls = 0;
+      deviceToolCalls.length = 0;
+      for (const badArgs of [{}, { title_query: "" }, { title_query: "   " }, { title_query: false }]) {
+        const res = await executeLiveToolCall("complete_task", badArgs, rel1Ctx);
+        assert.equal(res.status, "invalid_arguments", `complete_task must reject ${JSON.stringify(badArgs)}`);
+        assert.equal(typeof res.error, "string");
+        assert.ok(String(res.error).length > 0);
+      }
+      assert.equal(listActionItemsCalls, 0, "complete_task must reject invalid title_query before calling listActionItems");
+      assert.equal(deviceToolCalls.length, 0, "complete_task must not invoke complete_apple_reminder for invalid title_query");
+      assert.equal((await rel1Store.getActionItem(uid, taskActionId))?.status, "created");
+
+      // Valid non-matching complete_task still falls back to complete_apple_reminder without touching open Meeker task.
+      const appleDoneRes = await executeLiveToolCall("complete_task", { title_query: "Pick up dry cleaning" }, rel1Ctx);
+      assert.equal(appleDoneRes.status, "completed");
+      assert.equal(deviceToolCalls.length, 1);
+      assert.equal(deviceToolCalls[0].tool, "complete_apple_reminder");
+      assert.equal((await rel1Store.getActionItem(uid, taskActionId))?.status, "created");
+
+      // Valid matching complete_task (including query-contains-title) marks open Meeker task completed.
+      const validDoneRes = await executeLiveToolCall("complete_task", { title_query: "please file quarterly taxes today" }, rel1Ctx);
+      assert.equal(validDoneRes.status, "completed");
+      assert.equal((await rel1Store.getActionItem(uid, taskActionId))?.status, "completed");
+
+      // 3. resolve_conflict: reject missing, empty, whitespace, and non-string event_title, and guard duration_minutes.
+      listActionItemsCalls = 0;
+      for (const badArgs of [
+        { new_start_iso: "2099-06-15T12:00:00.000Z" },
+        { event_title: "", new_start_iso: "2099-06-15T12:00:00.000Z" },
+        { event_title: "   ", new_start_iso: "2099-06-15T12:00:00.000Z" },
+        { event_title: 42, new_start_iso: "2099-06-15T12:00:00.000Z" },
+        { event_title: [], new_start_iso: "2099-06-15T12:00:00.000Z" },
+      ]) {
+        const res = await executeLiveToolCall("resolve_conflict", badArgs, rel1Ctx);
+        assert.equal(res.status, "invalid_arguments", `resolve_conflict must reject ${JSON.stringify(badArgs)}`);
+        assert.equal(typeof res.error, "string");
+        assert.ok(String(res.error).length > 0);
+      }
+      assert.equal(listActionItemsCalls, 0, "resolve_conflict must reject invalid event_title before calling listActionItems");
+      const unchangedEvent = await rel1Store.getActionItem(uid, eventActionId);
+      assert.equal(unchangedEvent?.start, "2099-06-15T10:00:00.000Z");
+      assert.equal(unchangedEvent?.end, "2099-06-15T11:00:00.000Z");
+
+      // Non-numeric / non-positive / boolean duration_minutes falls back to existing 60-min duration without RangeError.
+      const nonNumericDurRes = await executeLiveToolCall(
+        "resolve_conflict",
+        { event_title: "Board Prep", new_start_iso: "2099-06-15T12:00:00.000Z", duration_minutes: "abc" },
+        rel1Ctx,
+      );
+      assert.equal(nonNumericDurRes.status, "rescheduled");
+      assert.equal(nonNumericDurRes.start, "2099-06-15T12:00:00.000Z");
+      assert.equal(nonNumericDurRes.end, "2099-06-15T13:00:00.000Z");
+
+      const nonPositiveDurRes = await executeLiveToolCall(
+        "resolve_conflict",
+        { event_title: "Board Prep", new_start_iso: "2099-06-15T13:00:00.000Z", duration_minutes: -15 },
+        rel1Ctx,
+      );
+      assert.equal(nonPositiveDurRes.status, "rescheduled");
+      assert.equal(nonPositiveDurRes.end, "2099-06-15T14:00:00.000Z");
+
+      for (const badDuration of [0, Number.POSITIVE_INFINITY, true, 1e300]) {
+        const fallbackDurRes = await executeLiveToolCall(
+          "resolve_conflict",
+          { event_title: "Board Prep", new_start_iso: "2099-06-15T14:00:00.000Z", duration_minutes: badDuration },
+          rel1Ctx,
+        );
+        assert.equal(fallbackDurRes.status, "rescheduled", `resolve_conflict must safely handle duration_minutes=${String(badDuration)}`);
+        assert.equal(fallbackDurRes.start, "2099-06-15T14:00:00.000Z");
+        assert.equal(fallbackDurRes.end, "2099-06-15T15:00:00.000Z");
+      }
+
+      // Valid positive duration_minutes (number or numeric string) still resizes the event.
+      const customDurRes = await executeLiveToolCall(
+        "resolve_conflict",
+        { event_title: "Board Prep", new_start_iso: "2099-06-15T15:00:00.000Z", duration_minutes: 45 },
+        rel1Ctx,
+      );
+      assert.equal(customDurRes.status, "rescheduled");
+      assert.equal(customDurRes.start, "2099-06-15T15:00:00.000Z");
+      assert.equal(customDurRes.end, "2099-06-15T15:45:00.000Z");
+
+      // 4. Blank-titled ("" and "   ") items updated more recently than "Quarterly Review" must never match.
+      const uidBlank = "u_rel1_blank";
+      await rel1Store.upsertActionItem({
+        id: "act_rel1_normal_task",
+        userId: uidBlank,
+        sessionId: "sess_rel1_blank",
+        kind: "task",
+        title: "Quarterly Review",
+        notes: "",
+        status: "created",
+        uncertain: false,
+        explicitCommand: true,
+        createdAt: "2026-12-30T09:00:00.000Z",
+        updatedAt: "2026-12-30T09:00:00.000Z",
+      });
+      await rel1Store.upsertActionItem({
+        id: "act_rel1_normal_event",
+        userId: uidBlank,
+        sessionId: "sess_rel1_blank",
+        kind: "calendarEvent",
+        title: "Quarterly Review",
+        notes: "",
+        status: "scheduled",
+        start: "2099-06-16T10:00:00.000Z",
+        end: "2099-06-16T11:00:00.000Z",
+        uncertain: false,
+        explicitCommand: true,
+        createdAt: "2026-12-30T09:00:00.000Z",
+        updatedAt: "2026-12-30T09:00:00.000Z",
+      });
+      await rel1Store.upsertActionItem({
+        id: "act_rel1_blank_task",
+        userId: uidBlank,
+        sessionId: "sess_rel1_blank",
+        kind: "task",
+        title: "",
+        notes: "",
+        status: "created",
+        uncertain: false,
+        explicitCommand: true,
+        createdAt: "2026-12-30T13:00:00.000Z",
+        updatedAt: "2026-12-30T13:00:00.000Z",
+      });
+      await rel1Store.upsertActionItem({
+        id: "act_rel1_space_task",
+        userId: uidBlank,
+        sessionId: "sess_rel1_blank",
+        kind: "task",
+        title: "   ",
+        notes: "",
+        status: "created",
+        uncertain: false,
+        explicitCommand: true,
+        createdAt: "2026-12-30T12:30:00.000Z",
+        updatedAt: "2026-12-30T12:30:00.000Z",
+      });
+      await rel1Store.upsertActionItem({
+        id: "act_rel1_blank_event",
+        userId: uidBlank,
+        sessionId: "sess_rel1_blank",
+        kind: "calendarEvent",
+        title: "",
+        notes: "",
+        status: "scheduled",
+        start: "2099-06-16T14:00:00.000Z",
+        end: "2099-06-16T15:00:00.000Z",
+        uncertain: false,
+        explicitCommand: true,
+        createdAt: "2026-12-30T13:00:00.000Z",
+        updatedAt: "2026-12-30T13:00:00.000Z",
+      });
+      await rel1Store.upsertActionItem({
+        id: "act_rel1_space_event",
+        userId: uidBlank,
+        sessionId: "sess_rel1_blank",
+        kind: "calendarEvent",
+        title: "   ",
+        notes: "",
+        status: "scheduled",
+        start: "2099-06-16T16:00:00.000Z",
+        end: "2099-06-16T17:00:00.000Z",
+        uncertain: false,
+        explicitCommand: true,
+        createdAt: "2026-12-30T12:30:00.000Z",
+        updatedAt: "2026-12-30T12:30:00.000Z",
+      });
+      await rel1Store.upsertActionItem({
+        id: "act_rel1_blank_search",
+        userId: uidBlank,
+        sessionId: "sess_rel1_blank",
+        kind: "searchQuery",
+        title: "",
+        notes: "",
+        status: "completed",
+        uncertain: false,
+        explicitCommand: true,
+        createdAt: "2026-12-30T13:30:00.000Z",
+        updatedAt: "2026-12-30T13:30:00.000Z",
+      });
+
+      const blankCtx: LiveToolContext = {
+        userId: uidBlank,
+        sessionId: "sess_rel1_blank",
+        prefs: await rel1Store.getPreferences(uidBlank),
+        store: rel1Store,
+        emitToClient: () => {},
+        touchedActionIds: new Set<string>(),
+      };
+
+      const blankCompleteRes = await executeLiveToolCall("complete_task", { title_query: "nonexistent task" }, blankCtx);
+      assert.equal(blankCompleteRes.status, "not_found");
+      const blankResolveRes = await executeLiveToolCall(
+        "resolve_conflict",
+        { event_title: "nonexistent task", new_start_iso: "2099-06-16T18:00:00.000Z" },
+        blankCtx,
+      );
+      assert.equal(blankResolveRes.status, "not_found");
+      const blankDeleteRes = await executeLiveToolCall("delete_action", { title_query: "nonexistent task" }, blankCtx);
+      assert.equal(blankDeleteRes.status, "not_found");
+
+      assert.equal((await rel1Store.getActionItem(uidBlank, "act_rel1_blank_task"))?.status, "created");
+      assert.equal((await rel1Store.getActionItem(uidBlank, "act_rel1_space_task"))?.status, "created");
+      assert.equal((await rel1Store.getActionItem(uidBlank, "act_rel1_blank_event"))?.start, "2099-06-16T14:00:00.000Z");
+      assert.equal((await rel1Store.getActionItem(uidBlank, "act_rel1_space_event"))?.start, "2099-06-16T16:00:00.000Z");
+      assert.equal((await rel1Store.getActionItem(uidBlank, "act_rel1_blank_search"))?.status, "completed");
+      assert.equal((await rel1Store.getActionItem(uidBlank, "act_rel1_normal_task"))?.status, "created");
+      assert.equal((await rel1Store.getActionItem(uidBlank, "act_rel1_normal_event"))?.start, "2099-06-16T10:00:00.000Z");
+
+      // Positive control: normally titled items still match cleanly even when blank-titled items are newer.
+      const normalCompleteRes = await executeLiveToolCall("complete_task", { title_query: "quarterly review" }, blankCtx);
+      assert.equal(normalCompleteRes.status, "completed");
+      assert.equal(normalCompleteRes.id, "act_rel1_normal_task");
+      assert.equal((await rel1Store.getActionItem(uidBlank, "act_rel1_blank_task"))?.status, "created");
+
+      const normalResolveRes = await executeLiveToolCall(
+        "resolve_conflict",
+        { event_title: "quarterly review meeting", new_start_iso: "2099-06-16T11:00:00.000Z" },
+        blankCtx,
+      );
+      assert.equal(normalResolveRes.status, "rescheduled");
+      assert.equal(normalResolveRes.id, "act_rel1_normal_event");
+      assert.equal(normalResolveRes.end, "2099-06-16T12:00:00.000Z");
+      assert.equal((await rel1Store.getActionItem(uidBlank, "act_rel1_blank_event"))?.start, "2099-06-16T14:00:00.000Z");
+
+      const normalDeleteRes = await executeLiveToolCall(
+        "delete_action",
+        { title_query: "Quarterly Review", kind: "calendarEvent" },
+        blankCtx,
+      );
+      assert.equal(normalDeleteRes.status, "dismissed");
+      assert.equal(normalDeleteRes.id, "act_rel1_normal_event");
+      assert.equal((await rel1Store.getActionItem(uidBlank, "act_rel1_blank_event"))?.status, "scheduled");
+      assert.equal((await rel1Store.getActionItem(uidBlank, "act_rel1_blank_search"))?.status, "completed");
     }
 
     // SEC-8: /ws/live JSON frame validation rejects primitives, arrays, and missing/non-string type cleanly.
