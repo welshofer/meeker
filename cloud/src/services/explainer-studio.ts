@@ -265,6 +265,7 @@ const CONCRETE_DOMAINS = new Set<Exclude<ExplainerDomainKind, "auto">>([
   "pricing",
   "math",
   "physics",
+  "chemistry",
   "finance",
   "systems",
 ]);
@@ -279,6 +280,7 @@ export function normalizeExplainerDomain(raw?: string | null): ExplainerDomainKi
   if (/comp|salary|equity|bonus|commission|ote|vest|payroll|incentive/.test(clean)) return "compensation";
   if (/populat|demograph|epidemic|sir|logistic|species|predator|birth|mortal/.test(clean)) return "population";
   if (/pric|saas|arr|ltv|cac|churn|margin|tier|discount|revenue|elasticit/.test(clean)) return "pricing";
+  if (/chem|titrat|acid_base|buffer|henderson|pka|ph\b|equilib|le_chatelier|arrhenius|kinetics|molarit|enthalp|gibbs|nernst|electrochem|stoich|solubil|ksp|ideal_gas/.test(clean)) return "chemistry";
   if (/math|calc|algebra|trig|fourier|function|integral|deriv|probab|stat/.test(clean)) return "math";
   if (/phys|kinemat|projectil|pendul|spring|orbit|optic|circuit|thermo|wave|force/.test(clean)) return "physics";
   if (/financ|invest|loan|mortgag|retire|compound|portfolio|dcf|valuation|budget/.test(clean)) return "finance";
@@ -292,6 +294,7 @@ export function inferExplainerDomainFromText(text: string): Exclude<ExplainerDom
     { domain: "compensation", rx: /\b(compensation|salary|commission|quota|accelerator|equity|rsu|vesting|bonus|ote|total comp|pay band|stock option)\b/g },
     { domain: "population", rx: /\b(population|carrying capacity|logistic|birth rate|death rate|fertility|migration|epidemic|sir model|herd immunity|demographic|predator)\b/g },
     { domain: "pricing", rx: /\b(pricing|tier|saas|arr|mrr|churn|ltv|cac|gross margin|discount|arpu|elasticity|subscription|paywall|freemium)\b/g },
+    { domain: "chemistry", rx: /\b(chemistry|titration|ph|pka|pkb|buffer|henderson[- ]hasselbalch|equilibrium|le\s+chatelier|kc|kp|ksp|arrhenius|kinetics|activation\s+energy|ideal\s+gas|pv\s*=\s*nrt|molarity|molality|enthalpy|gibbs|nernst|electrochemistry|stoichiometry|solubility|acid[- ]base|weak\s+acid|weak\s+base|equivalence\s+point)\b/g },
     { domain: "physics", rx: /\b(velocity|acceleration|gravity|projectile|pendulum|harmonic|spring|momentum|kinetic|potential energy|drag|orbit|wavelength|frequency|voltage|resistor)\b/g },
     { domain: "math", rx: /\b(equation|polynomial|derivative|integral|sine|cosine|parabola|eigen|matrix|fourier|probability|distribution|logarithm|exponential)\b/g },
     { domain: "finance", rx: /\b(compound interest|mortgage|amortization|dcf|npv|irr|cash flow|inflation|portfolio|retirement|yield|runway|burn rate)\b/g },
@@ -317,6 +320,7 @@ export function explainerDomainLabel(domain: Exclude<ExplainerDomainKind, "auto"
     case "pricing": return "Pricing Scenario";
     case "math": return "Math Model";
     case "physics": return "Physics Model";
+    case "chemistry": return "Chemistry";
     case "finance": return "Financial Model";
     case "systems": return "Systems Model";
   }
@@ -953,6 +957,269 @@ export function validateAndSimulateExplainerSpec(spec: InteractiveExplainerSpec)
 
 // ---- 5. Rich Domain-Specific Deterministic Fallbacks -----------------------
 
+export function buildChemistryFallbackSpec(opts: {
+  title: string;
+  abstract?: string;
+}): InteractiveExplainerSpec {
+  const title = (opts.title || "Acid–Base Titration & Buffer Lab").trim().slice(0, 110);
+  return {
+    title,
+    subtitle: "Interactive Weak-Acid Titration, Henderson–Hasselbalch Buffer Zone & Speciation Lab",
+    domain: "chemistry",
+    thesis:
+      "Adjust weak-acid molarity, sample volume, pKa, strong-base titrant molarity, and added titrant volume to watch the titration S-curve, Henderson–Hasselbalch buffer plateau, equivalence point, and conjugate-base speciation update live.",
+    controls: [
+      {
+        id: "acid_molarity",
+        label: "Weak Acid Molarity [HA]₀",
+        kind: "slider",
+        group: "Acid Solution",
+        min: 0.05,
+        max: 0.5,
+        step: 0.01,
+        defaultValue: 0.1,
+        unit: "M",
+        format: "decimal2",
+        help: "Initial analytical concentration of monoprotic weak acid HA.",
+      },
+      {
+        id: "acid_volume_ml",
+        label: "Acid Sample Volume (Vₐ)",
+        kind: "slider",
+        group: "Acid Solution",
+        min: 10,
+        max: 100,
+        step: 5,
+        defaultValue: 50,
+        unit: "mL",
+        format: "integer",
+        help: "Volume of weak-acid analyte pipetted into the flask.",
+      },
+      {
+        id: "pka",
+        label: "Acid Dissociation pKₐ",
+        kind: "slider",
+        group: "Acid Identity",
+        min: 2.0,
+        max: 10.5,
+        step: 0.05,
+        defaultValue: 4.76,
+        format: "decimal2",
+        help: "Lower pKa means stronger acid; half-equivalence always occurs at pH = pKa.",
+      },
+      {
+        id: "base_molarity",
+        label: "Strong Base Titrant [NaOH]",
+        kind: "slider",
+        group: "Strong Base Titrant",
+        min: 0.05,
+        max: 0.5,
+        step: 0.01,
+        defaultValue: 0.1,
+        unit: "M",
+        format: "decimal2",
+        help: "Standardized strong-base concentration in the buret.",
+      },
+      {
+        id: "titrant_added_ml",
+        label: "Titrant Volume Added (V_b)",
+        kind: "slider",
+        group: "Strong Base Titrant",
+        min: 0,
+        max: 100,
+        step: 1,
+        defaultValue: 25,
+        unit: "mL",
+        format: "decimal1",
+        help: "Current volume of strong base dispensed from the buret.",
+      },
+    ],
+    presets: [
+      {
+        id: "acetic_acid",
+        name: "Acetic Acid (pKa 4.76)",
+        description: "0.10 M CH₃COOH (50 mL) titrated with 0.10 M NaOH, paused at the half-equivalence buffer midpoint.",
+        values: { acid_molarity: 0.1, acid_volume_ml: 50, pka: 4.76, base_molarity: 0.1, titrant_added_ml: 25 },
+      },
+      {
+        id: "formic_acid",
+        name: "Formic Acid (pKa 3.75)",
+        description: "0.15 M HCOOH (40 mL) with stronger acidity and a 60 mL equivalence point.",
+        values: { acid_molarity: 0.15, acid_volume_ml: 40, pka: 3.75, base_molarity: 0.1, titrant_added_ml: 30 },
+      },
+      {
+        id: "ammonium_ion",
+        name: "Ammonium Ion (pKa 9.25)",
+        description: "0.10 M NH₄⁺ (50 mL) forming an alkaline NH₄⁺/NH₃ buffer centered at pH 9.25.",
+        values: { acid_molarity: 0.1, acid_volume_ml: 50, pka: 9.25, base_molarity: 0.1, titrant_added_ml: 25 },
+      },
+    ],
+    derived: [
+      { id: "ka", expr: "pow(10, -pka)", label: "Acid Constant Ka" },
+      { id: "kb", expr: "pow(10, -(14 - pka))", label: "Conjugate Base Kb" },
+      { id: "n_acid", expr: "acid_molarity * (acid_volume_ml / 1000)", label: "Initial Moles HA", unit: "mol" },
+      { id: "v_eq_ml", expr: "(acid_molarity * acid_volume_ml) / max(0.001, base_molarity)", label: "Equivalence Volume", unit: "mL", format: "decimal1" },
+      { id: "v_half_eq_ml", expr: "v_eq_ml / 2", label: "Half-Equivalence Volume", unit: "mL", format: "decimal1" },
+      { id: "ca_eq", expr: "n_acid / max(0.001, (acid_volume_ml + v_eq_ml) / 1000)" },
+      { id: "oh_eq_raw", expr: "(2 * kb * ca_eq) / (kb + sqrt(kb * kb + 4 * kb * ca_eq))" },
+      { id: "oh_eq", expr: "(oh_eq_raw + sqrt(oh_eq_raw * oh_eq_raw + 4e-14)) / 2" },
+      { id: "ph_at_eq", expr: "clamp(14 + log10(max(1e-14, oh_eq)), 0, 14)", label: "Equivalence pH", format: "decimal2" },
+      { id: "v_tot_cur", expr: "max(0.001, (acid_volume_ml + titrant_added_ml) / 1000)" },
+      { id: "ca_cur", expr: "n_acid / v_tot_cur" },
+      { id: "cb_cur", expr: "(base_molarity * (titrant_added_ml / 1000)) / v_tot_cur" },
+      { id: "h_cur_pre", expr: "(2 * ka * max(0, ca_cur - cb_cur)) / ((cb_cur + ka) + sqrt((cb_cur + ka) ^ 2 + 4 * ka * max(0, ca_cur - cb_cur)))" },
+      { id: "exc_cur", expr: "max(0, cb_cur - ca_cur)" },
+      { id: "oh_cur_post_raw", expr: "if(exc_cur >= kb, ((exc_cur - kb) + sqrt((exc_cur - kb) ^ 2 + 4 * kb * cb_cur)) / 2, (2 * kb * cb_cur) / ((kb - exc_cur) + sqrt((kb - exc_cur) ^ 2 + 4 * kb * cb_cur)))" },
+      { id: "oh_cur_post", expr: "(oh_cur_post_raw + sqrt(oh_cur_post_raw * oh_cur_post_raw + 4e-14)) / 2" },
+      { id: "current_ph", expr: "clamp(if(cb_cur < ca_cur - 1e-7, min(ph_at_eq, -log10(max(1e-14, h_cur_pre))), 14 + log10(max(1e-14, oh_cur_post))), 0, 14)", label: "Current pH", format: "decimal2" },
+      { id: "buffer_zone_ratio", expr: "1 / (cosh(1.1512925 * clamp(abs(current_ph - pka), 0, 15)) ^ 2)", label: "Buffer Capacity Zone", format: "percent" },
+      { id: "alpha_ha_cur", expr: "1 / (1 + pow(10, clamp(current_ph - pka, -12, 12)))", format: "percent" },
+      { id: "alpha_a_cur", expr: "1 / (1 + pow(10, clamp(pka - current_ph, -12, 12)))", format: "percent" },
+      { id: "conc_ha_mm", expr: "ca_cur * alpha_ha_cur * 1000", unit: "mM", format: "decimal1" },
+      { id: "conc_a_mm", expr: "ca_cur * alpha_a_cur * 1000", unit: "mM", format: "decimal1" },
+      { id: "conc_oh_mm", expr: "pow(10, -(14 - current_ph)) * 1000", unit: "mM", format: "decimal1" },
+      { id: "buffer_cap_mm", expr: "0.57565 * ca_cur * buffer_zone_ratio * 1000", unit: "mM/pH", format: "decimal1" },
+    ],
+    seriesModel: {
+      mode: "sweep",
+      xVar: "v_base",
+      xLabel: "Strong Base Added (mL)",
+      xUnit: "mL",
+      xStart: 0,
+      xEnd: 100,
+      steps: 100,
+      outputs: [
+        {
+          id: "s_ca",
+          label: "Formal Acid [HA]tot (M)",
+          expr: "(acid_molarity * acid_volume_ml) / (acid_volume_ml + v_base)",
+          colorRole: "muted",
+          format: "decimal2",
+        },
+        {
+          id: "s_cb",
+          label: "Formal Base [Na+] (M)",
+          expr: "(base_molarity * v_base) / (acid_volume_ml + v_base)",
+          colorRole: "muted",
+          format: "decimal2",
+        },
+        {
+          id: "s_h_pre",
+          label: "Pre-Equivalence [H+]",
+          expr: "(2 * ka * max(0, s_ca - s_cb)) / (s_cb + ka + sqrt((s_cb + ka) ^ 2 + 4 * ka * max(0, s_ca - s_cb)))",
+          colorRole: "muted",
+          format: "decimal2",
+        },
+        {
+          id: "s_oh_post",
+          label: "Post-Equivalence [OH-]",
+          expr: "max(1e-7, (s_cb - s_ca - kb + sqrt((s_cb - s_ca - kb) ^ 2 + 4 * kb * s_cb)) / 2)",
+          colorRole: "muted",
+          format: "decimal2",
+        },
+        {
+          id: "curve_ph",
+          label: "Titration Curve pH",
+          expr: "clamp(if(s_cb < s_ca - 1e-7, min(ph_at_eq, -log10(max(1e-14, s_h_pre))), 14 + log10(s_oh_post)), 0, 14)",
+          colorRole: "accent",
+          format: "decimal2",
+        },
+        {
+          id: "frac_ha",
+          label: "Fraction Weak Acid (HA)",
+          expr: "1 / (1 + pow(10, clamp(curve_ph - pka, -12, 12)))",
+          colorRole: "secondary",
+          format: "percent",
+        },
+        {
+          id: "frac_a",
+          label: "Fraction Conjugate Base (A⁻)",
+          expr: "1 / (1 + pow(10, clamp(pka - curve_ph, -12, 12)))",
+          colorRole: "tertiary",
+          format: "percent",
+        },
+        {
+          id: "buf_strength",
+          label: "Buffer Capacity (% of Peak)",
+          expr: "1 / (cosh(1.1512925 * clamp(abs(curve_ph - pka), 0, 15)) ^ 2)",
+          colorRole: "accent",
+          format: "percent",
+        },
+      ],
+    },
+    kpis: [
+      { id: "kpi_v_eq", label: "Equivalence Volume", expr: "v_eq_ml", unit: "mL", format: "decimal1", goodDirection: "neutral" },
+      { id: "kpi_ph", label: "Current pH", expr: "current_ph", format: "decimal2", goodDirection: "neutral" },
+      { id: "kpi_buffer_zone", label: "Buffer Capacity Zone", expr: "buffer_zone_ratio", format: "percent", goodDirection: "up" },
+      { id: "kpi_ph_eq", label: "Equivalence pH", expr: "ph_at_eq", format: "decimal2", goodDirection: "neutral" },
+    ],
+    visuals: [
+      {
+        id: "v_titration",
+        kind: "line_area",
+        title: "Weak-Acid Titration Curve: pH vs. Strong Base Added (mL)",
+        subtitle: "Flat Henderson–Hasselbalch buffer region centered at pH = pKa, followed by sharp equivalence inflection",
+        seriesIds: ["curve_ph"],
+        format: "decimal2",
+        referenceY: 7.0,
+        referenceLabel: "Neutral pH 7.0",
+      },
+      {
+        id: "v_speciation",
+        kind: "line_area",
+        title: "Henderson–Hasselbalch Speciation & Buffer Capacity Zone",
+        subtitle: "HA and A⁻ cross at 50%/50% right at the half-equivalence point where buffer capacity peaks at 100%",
+        seriesIds: ["frac_ha", "frac_a", "buf_strength"],
+        format: "percent",
+        referenceY: 0.5,
+        referenceLabel: "50% ([HA] = [A⁻])",
+      },
+      {
+        id: "v_species_bar",
+        kind: "bar",
+        title: "Active Solution Composition at Added Base Volume",
+        subtitle: "Concentrations (mM) and instantaneous Van Slyke buffer capacity β",
+        unit: "mM",
+        format: "decimal1",
+        items: [
+          { label: "Weak Acid [HA]", expr: "conc_ha_mm", colorRole: "secondary" },
+          { label: "Conjugate [A⁻]", expr: "conc_a_mm", colorRole: "tertiary" },
+          { label: "Excess [OH⁻]", expr: "conc_oh_mm", colorRole: "muted" },
+          { label: "Buffer β (mM/pH)", expr: "buffer_cap_mm", colorRole: "accent" },
+        ],
+      },
+      {
+        id: "v_tornado",
+        kind: "sensitivity_tornado",
+        title: "Sensitivity: Which Parameter Shifts Current pH Most?",
+        subtitle: "Each chemistry lever swept across its full range around active conditions",
+        targetExpr: "current_ph",
+        targetLabel: "Current pH",
+        format: "decimal2",
+      },
+    ],
+    sections: [
+      {
+        heading: "Henderson–Hasselbalch Buffer Plateau",
+        body: "At {{titrant_added_ml}} of strong base added (equivalence occurs at {{kpi_v_eq}}, half-equivalence at {{v_half_eq_ml}}), the solution sits at pH {{kpi_ph}} with {{kpi_buffer_zone}} of maximum buffer capacity (β = {{buffer_cap_mm}}). Within pKa ± 1, the HA / A⁻ conjugate pair resists sudden pH swings.",
+        formulaNote: "pH = pKa + log₁₀([A⁻] / [HA])   |   V_eq = (Mₐ · Vₐ) / M_b",
+        presetId: "formic_acid",
+        presetButtonLabel: "Switch to Formic Acid (pKa 3.75) →",
+      },
+      {
+        heading: "Why Equivalence Lies Above pH 7",
+        body: "At exact equivalence ({{kpi_v_eq}}), all HA has been converted to conjugate weak base A⁻, which hydrolyzes water to yield an alkaline equivalence pH of {{kpi_ph_eq}}. Comparing acids with higher pKa pushes both the buffer plateau and equivalence pH higher.",
+        formulaNote: "A⁻ + H₂O ⇌ HA + OH⁻   |   Kb = Kw / Ka = 10^(pKa − 14)",
+        presetId: "ammonium_ion",
+        presetButtonLabel: "Compare Ammonium Ion (pKa 9.25) →",
+      },
+    ],
+    sourceNotes: opts.abstract
+      ? [opts.abstract.slice(0, 180)]
+      : ["Exact mass-balance weak-acid + strong-base titration & Van Slyke buffer capacity model"],
+  };
+}
+
 export function buildFallbackExplainerSpec(opts: {
   title: string;
   domain: Exclude<ExplainerDomainKind, "auto">;
@@ -960,6 +1227,8 @@ export function buildFallbackExplainerSpec(opts: {
 }): InteractiveExplainerSpec {
   const title = (opts.title || "Interactive Model").trim().slice(0, 110);
   switch (opts.domain) {
+    case "chemistry":
+      return buildChemistryFallbackSpec({ title, abstract: opts.abstract });
     case "climate":
       return {
         title,
@@ -1780,9 +2049,24 @@ async function authorInteractiveExplainerSpec(opts: {
     "Return ONLY valid JSON matching InteractiveExplainerSpec. No markdown fences or commentary.",
   ].join("\n");
 
+  const chemistryGuidance = opts.domain === "chemistry"
+    ? [
+        "CHEMISTRY DOMAIN GUIDANCE (use rigorous physical/analytical chemistry relationships with real units):",
+        "- Choose the best interactive chemistry model matching the source material, such as:",
+        "  * Acid–Base Titration & Buffer pH Curves (Henderson–Hasselbalch pH = pKa + log10([A-]/[HA]), equivalence volume V_eq = (Ma*Va)/Mb, Van Slyke buffer capacity).",
+        "  * Le Chatelier Equilibrium Shifts (reaction quotient Q vs. Kc/Kp under concentration, pressure, and van 't Hoff temperature perturbations).",
+        "  * Arrhenius Temperature & Catalysis Kinetics (k = A*exp(-Ea/(R*T)), activation-energy lowering by catalyst, half-life & concentration decay).",
+        "  * Ideal & Van der Waals Gas Laws (PV = nRT vs. real-gas a/b intermolecular & excluded-volume corrections across P, V, T, n).",
+        "  * Gibbs Free Energy & Spontaneity (ΔG = ΔH - T*ΔS, crossover temperature T* = ΔH/ΔS, equilibrium constant K = exp(-ΔG°/(R*T))).",
+        "  * Nernst Electrochemistry & Cell Potential (E = E° - (R*T/(n*F))*ln(Q) across concentration ratios and temperature).",
+        "- Avoid raw divisions by numbers smaller than 1e-12 (use log/pKa/pH forms or scaled units like mM and kJ/mol so every formula stays finite and numerically crisp).",
+      ].join("\n")
+    : "";
+
   const userPrompt = [
     `Project Title: ${opts.report.title}`,
     `Target Domain: ${opts.domain}`,
+    chemistryGuidance,
     opts.instructions ? `User Directions / Refinement: ${opts.instructions}` : "",
     opts.priorSpec ? `Existing Model Spec to Refine:\n${JSON.stringify(opts.priorSpec).slice(0, 14_000)}` : "",
     `Grounded Project Knowledge:\n${contextText || opts.report.abstract || opts.report.query}`,
@@ -3352,13 +3636,33 @@ if (isMain) {
     assert.equal(inferExplainerDomainFromText("SaaS pricing churn LTV CAC ARR scenario"), "pricing");
     assert.equal(inferExplainerDomainFromText("Projectile velocity gravity aerodynamic drag"), "physics");
     assert.equal(inferExplainerDomainFromText("Polynomial equation derivative integral sine parabola"), "math");
+    assert.equal(inferExplainerDomainFromText("Weak acid-base titration pH buffer Henderson-Hasselbalch pKa"), "chemistry");
+    assert.equal(inferExplainerDomainFromText("Le Chatelier equilibrium Kc Kp Arrhenius activation energy kinetics"), "chemistry");
+    assert.equal(inferExplainerDomainFromText("Ideal gas PV=nRT molarity Gibbs enthalpy Nernst electrochemistry Ksp"), "chemistry");
+    assert.equal(explainerDomainLabel("chemistry"), "Chemistry");
 
-    for (const domain of ["climate", "compensation", "population", "pricing", "physics", "math", "systems"] as const) {
+    for (const domain of ["climate", "compensation", "population", "pricing", "physics", "chemistry", "math", "systems"] as const) {
       const fb = buildFallbackExplainerSpec({ title: `Test ${domain} model`, domain });
       const check = validateAndSimulateExplainerSpec(fb);
       assert.equal(check.valid, true, `Fallback ${domain} model failed validation: ${check.errors.join("; ")}`);
       assert.ok(check.responsiveControlIds.length >= 2, `Fallback ${domain} must have >=2 responsive controls`);
     }
+
+    // Chemistry titration quantitative & nonce-CSP HTML sanity checks
+    const chemSpec = buildChemistryFallbackSpec({ title: "Weak Acid Titration Lab" });
+    const chemCheck = validateAndSimulateExplainerSpec(chemSpec);
+    assert.equal(chemCheck.valid, true, "Chemistry fallback must validate cleanly");
+    assert.equal(chemCheck.responsiveControlIds.length, 5, "All 5 chemistry levers must actively move outputs");
+    assert.ok(Math.abs(chemCheck.baselineSnapshot.kpis.kpi_v_eq - 50) < 0.05, "Acetic acid baseline V_eq must be 50.0 mL");
+    assert.ok(Math.abs(chemCheck.baselineSnapshot.kpis.kpi_ph - 4.76) < 0.05, "Half-equivalence pH must match pKa 4.76");
+    assert.ok(chemCheck.baselineSnapshot.kpis.kpi_buffer_zone > 0.99, "Buffer capacity must peak (~100%) at half-equivalence");
+    assert.ok(chemCheck.baselineSnapshot.kpis.kpi_ph_eq > 8.6 && chemCheck.baselineSnapshot.kpis.kpi_ph_eq < 8.85, "Equivalence pH for 0.1M acetic acid must be ~8.73");
+    const chemHtml = renderInteractiveExplainerHtml({
+      spec: chemSpec,
+      theme: resolveVisualTheme("executive_summary", "editorial"),
+      cspNonce: "chemNonce456==",
+    });
+    assert.ok(chemHtml.includes('<script nonce="chemNonce456==">') && chemHtml.includes("Chemistry") && !/\beval\s*\(/.test(chemHtml), "Chemistry explainer HTML must render with nonce CSP and zero eval");
 
     // 3. HTML compiler XSS hygiene, zero external CDNs, CSP nonce, and live runtime check
     const climateSpec = buildFallbackExplainerSpec({ title: "Climate <script>alert(1)</script> Model", domain: "climate" });
@@ -3425,7 +3729,7 @@ if (isMain) {
     });
     assert.ok(rendered && rendered.html.includes('nonce="abc987=="'));
 
-    console.log("explainer-studio self-check ✓ (safe evaluator, 7 domain models, sensitivity validation, nonce-CSP HTML5 runtime, SVG thumbnail & store persistence verified)");
+    console.log("explainer-studio self-check ✓ (safe evaluator, 8 domain models incl. chemistry, sensitivity validation, nonce-CSP HTML5 runtime, SVG thumbnail & store persistence verified)");
   })().catch(err => {
     console.error(err);
     process.exit(1);

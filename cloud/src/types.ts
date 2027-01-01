@@ -21,7 +21,7 @@ export type RequestedArtifactKind =
   | "decision_matrix";
 export type KnowledgeMapMode = "concept_prerequisite" | "causal_argument";
 export type PracticeExamMode = "quiz" | "midterm" | "final" | "clinical_practical";
-export type PracticeExamQuestionKind = "mcq" | "numeric_symbolic" | "short_answer" | "free_response_ink" | "clinical_vignette";
+export type PracticeExamQuestionKind = "mcq" | "numeric_symbolic" | "balanced_equation" | "short_answer" | "free_response_ink" | "clinical_vignette";
 export type PracticeExamErrorCategory = "conceptual" | "calculation" | "sig_fig" | "misread";
 export type DecisionCriterionDirection = "higher_better" | "lower_better" | "pass_fail";
 export type ExplainerDomainKind =
@@ -32,6 +32,7 @@ export type ExplainerDomainKind =
   | "pricing"
   | "math"
   | "physics"
+  | "chemistry"
   | "finance"
   | "systems";
 export type TutorialSubject = "auto" | "math" | "chemistry" | "stem" | "coding" | "emergency_care" | "film_media" | "humanities";

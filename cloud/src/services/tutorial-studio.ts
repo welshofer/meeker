@@ -3980,6 +3980,7 @@ async function authorTutorialGuideStage(params: {
       "  * `kind: \"train_track\"` with `trainTrack: { startValue, startUnit, factors: [{ topValue, topUnit, bottomValue, bottomUnit, cancelTop?, cancelBottom? }], resultValue, resultUnit, sigFigs? }` for stoichiometry, dimensional analysis, limiting reactant, and molarity factor-label rails.",
       "  * `kind: \"orbital_diagram\"` with `orbitalDiagram: { species, configSummary?, coreNotation?, subshells: [{ label, boxes: [\"pair\" | \"up\" | \"down\" | \"empty\"] }] }` for electron configurations, Pauli exclusion, and Hund's rule box/arrow diagrams.",
       "  * `kind: \"lewis_vsepr\"` with `lewisVsepr: { formula, name?, centralAtom, centralLonePairs?, centralFormalCharge?, ligands: [{ symbol, bondOrder: 1 | 2 | 3, lonePairs?, formalCharge?, angleDeg?, wedge?: \"plain\" | \"wedge\" | \"dash\" }], totalValenceElectrons?, stericNumber?, electronGeometry?, molecularGeometry?, bondAngle?, hybridization?, polarity?: \"polar\" | \"nonpolar\" | \"ion\" }` for Lewis structures, formal charges, VSEPR geometry, bond angles, hybridization, and polarity.",
+      "  * `kind: \"organic_structure\"` with `organicStructure: { kind?: \"skeletal\" | \"chair\" | \"reaction\", smiles?, title?, caption?, atoms?, bonds?, aromaticRings?, curvedArrows?, chair?: { substituents: [{ carbon: 1..6, axial?, equatorial?, highlight? }] }, reaction?: { reactants: [{ smiles?, label? }], reagentAbove?, reagentBelow?, equilibrium?, products: [{ smiles?, label? }] } }` for deterministic 2D organic skeletal bond-line structures, stereochemistry wedges/dashes, aromatic rings, cyclohexane chair conformations, and curved electron-pushing mechanisms!",
       "  * `kind: \"reaction_energy\"` with `reactionEnergy: { mode?: \"reaction_coordinate\" | \"heating_curve\", xLabel?, yLabel?, states: [{ label, energy, note? }], deltaHLabel?, eaLabel?, catalyzedPeakEnergy?, endothermic? }` for enthalpy/activation-energy profiles, Hess's Law, and heating/cooling curves.",
       "- Use `comparativeMatrix` when comparing periodic trends, ionic vs. covalent bonding, or intermolecular forces (IMF).",
     );
@@ -4022,7 +4023,7 @@ async function authorTutorialGuideStage(params: {
     "4. Explain WHY each move works in calm, plain English beside clean LaTeX math (use $...$ inline inside prose, step titles, table headers/cells, and captions; use raw LaTeX without outer $$ in `mathLatex` / `exactAnswerLatex` / `formulaLatex`). NEVER write raw ASCII math like `x^2`, `log_4(x)`, `log_{1/4}(x)`, `(-oo, 3]`, `>=`, `<=`, `2x2`, or `sqrt(x)` outside `$...$` in prose, titles, or tables (only `entrySyntax` should be plain-text homework entry syntax). In sign-chart inclusion columns, write crisp words like `No (open)` or `Yes (closed)` instead of awkward doubled brackets like `No ((0)` or `Yes ([3)`.",
     "5. Use true stacked fractions (\\dfrac{a}{b}), scoped radicals (\\sqrt{...}), \\Rightarrow for implication arrows, and clear aligned steps — never ugly inline slash fractions in display math, never use `\\overline{)...}` hacks for polynomial long division (show clean aligned quotient/subtraction steps instead), and ALWAYS include spaces inside `\\text{ ... }` and after closing inline `$...$` so words never glue to math.",
     "6. For multi-part problems with 3 or more parts (a)-(f), stack `exactAnswerLatex` across multiple lines using `\\begin{aligned}` (or `\\\\`) rather than cramming all parts onto one wide line. Keep `exactAnswerLatex` pure concise math (put full English sentences in `exactAnswerText`, NOT wrapped in `\\text{...}` inside `exactAnswerLatex`).",
-    "7. For `plots`, ONLY emit plots when a graph, coordinate plane, number line, unit circle, geometry/vector diagram, polar curve, chemistry visual, or clinical flowchart genuinely illuminates the problem — AND when a problem asks to sketch multiple subparts (e.g., parts (a), (b), (c), and (d)), emit a separate plot for EVERY SINGLE graphing subpart (up to 8 plots per problem, NEVER drop the last subpart!). Supported `kind` values: `coordinate` (supports `curves` in `x`, `parametricCurves` with `xExpr`/`yExpr` in `t`, `shadedRegions` with `topExpr`/`bottomExpr`/`xMin`/`xMax`, `verticalLines`, `horizontalLines`, `points`), `number_line` (`intervals`, `points`), `unit_circle` (`unitAngles` with `deg`, `label`, `coordLabel`, `highlight`, `showReferenceTriangle`), `geometry` (`polygons`, `segments` with optional `arrow: 'end'`, `angles`, `points`, optional `compassBearings: true`), `polar` (`polarCurves`, `polarMaxR`), `train_track` (`trainTrack`), `orbital_diagram` (`orbitalDiagram`), `lewis_vsepr` (`lewisVsepr`), `reaction_energy` (`reactionEnergy`), and `protocol_flow` (`protocolFlow`). Every math curve expression MUST be pure safe math syntax (`*`, `/`, `^`, `pi`, `sin`, `cos`, `tan`, `sqrt`, `abs`, `ln`, `log`, `log2`, `exp`) — NO LaTeX backslashes inside expressions! Wrap any LaTeX in `plot.title`, `plot.caption`, and `plot.outOfWindowNote` inside `$...$` cleanly (never bare `\\times` or `\\dfrac` outside `$...$`). Keep `curve.label` concise (e.g., `y = 2x + 9`) so legends stay tidy. Use `piTicksX: true` for trigonometry plots. Include verified labeled `points` (vertices, intercepts, open holes) and `verticalLines`/`horizontalLines` (axes of symmetry, asymptotes). If an intercept lies outside a zoomed window, explain it in `outOfWindowNote`.",
+    "7. For `plots`, ONLY emit plots when a graph, coordinate plane, number line, unit circle, geometry/vector diagram, polar curve, chemistry visual, or clinical flowchart genuinely illuminates the problem — AND when a problem asks to sketch multiple subparts (e.g., parts (a), (b), (c), and (d)), emit a separate plot for EVERY SINGLE graphing subpart (up to 8 plots per problem, NEVER drop the last subpart!). Supported `kind` values: `coordinate` (supports `curves` in `x`, `parametricCurves` with `xExpr`/`yExpr` in `t`, `shadedRegions` with `topExpr`/`bottomExpr`/`xMin`/`xMax`, `verticalLines`, `horizontalLines`, `points`), `number_line` (`intervals`, `points`), `unit_circle` (`unitAngles` with `deg`, `label`, `coordLabel`, `highlight`, `showReferenceTriangle`), `geometry` (`polygons`, `segments` with optional `arrow: 'end'`, `angles`, `points`, optional `compassBearings: true`), `polar` (`polarCurves`, `polarMaxR`), `train_track` (`trainTrack`), `orbital_diagram` (`orbitalDiagram`), `lewis_vsepr` (`lewisVsepr`), `reaction_energy` (`reactionEnergy`), `organic_structure` (`organicStructure`), and `protocol_flow` (`protocolFlow`). Every math curve expression MUST be pure safe math syntax (`*`, `/`, `^`, `pi`, `sin`, `cos`, `tan`, `sqrt`, `abs`, `ln`, `log`, `log2`, `exp`) — NO LaTeX backslashes inside expressions! Wrap any LaTeX in `plot.title`, `plot.caption`, and `plot.outOfWindowNote` inside `$...$` cleanly (never bare `\\times` or `\\dfrac` outside `$...$`). Keep `curve.label` concise (e.g., `y = 2x + 9`) so legends stay tidy. Use `piTicksX: true` for trigonometry plots. Include verified labeled `points` (vertices, intercepts, open holes) and `verticalLines`/`horizontalLines` (axes of symmetry, asymptotes). If an intercept lies outside a zoomed window, explain it in `outOfWindowNote`.",
     "7b. For non-math conceptual subjects (Biology cellular pathways/organelles, organic mechanisms that cannot be expressed via `lewis_vsepr`/`reaction_energy`, Physics circuits/optics/apparatus, Computer Science OS/memory/network architectures, or Humanities timelines/causal diagrams) where a clean textbook conceptual diagram clarifies the problem and cannot be drawn as a deterministic plot, you MAY emit an optional `diagram` object `{ \"title\", \"caption\", \"communicativeIntent\", \"archetypeId\", \"verifiedLabels\" }` (at most 3 conceptual diagrams across the entire tutorial; NEVER use `diagram` for math graphs, stoichiometry train-tracks, orbital diagrams, Lewis/VSEPR, reaction energy diagrams, or clinical protocol flowcharts—always use exact `plots` for those!). Allowed `archetypeId` values: `biological_pathway`, `chemical_mechanism`, `physics_apparatus`, `layered_architecture`, `cycle_feedback`, `timeline_causality`, `comparison_matrix`, `decision_tree`, `anatomical_cutaway`, `network_topology`, `pipeline_flow`.",
     ...subjectAuthoringRules,
     `8. Every problem MUST include \`coachingPrompt\` (${isTutor ? `a Socratic question to ask ${learnerRef} aloud before showing the answer` : "a 'Pause & Try' self-check question"}) and \`listenFor\` (${isTutor ? "what conceptual understanding to listen for in their explanation" : "what to confirm before moving on"}) plus \`commonMistake\`.`,
@@ -4213,6 +4214,7 @@ const SUPPORTED_PLOT_KINDS = new Set<string>([
   "orbital_diagram",
   "lewis_vsepr",
   "reaction_energy",
+  "organic_structure",
   "protocol_flow",
 ]);
 
@@ -4406,6 +4408,7 @@ function sanitizePlotSpec(raw: any, idx: number): TutorialPlotSpec | null {
     || kind === "orbital_diagram"
     || kind === "lewis_vsepr"
     || kind === "reaction_energy"
+    || kind === "organic_structure"
     || kind === "protocol_flow"
   ) {
     xMin = Number.isFinite(Number(raw.xMin)) ? Number(raw.xMin) : 0;
@@ -4579,6 +4582,9 @@ function sanitizePlotSpec(raw: any, idx: number): TutorialPlotSpec | null {
   const orbitalDiagram = sanitizeOrbitalDiagramSpec(raw.orbitalDiagram);
   const lewisVsepr = sanitizeLewisVseprSpec(raw.lewisVsepr);
   const reactionEnergy = sanitizeReactionEnergySpec(raw.reactionEnergy);
+  const organicStructure = raw.organicStructure && typeof raw.organicStructure === "object"
+    ? raw.organicStructure
+    : undefined;
   const protocolFlow = sanitizeProtocolFlowSpec(raw.protocolFlow);
 
   if (
@@ -4603,6 +4609,7 @@ function sanitizePlotSpec(raw: any, idx: number): TutorialPlotSpec | null {
   if (kind === "orbital_diagram" && !orbitalDiagram) return null;
   if (kind === "lewis_vsepr" && !lewisVsepr) return null;
   if (kind === "reaction_energy" && !reactionEnergy) return null;
+  if (kind === "organic_structure" && !organicStructure) return null;
   if (kind === "protocol_flow" && !protocolFlow) return null;
 
   return {
@@ -4636,6 +4643,7 @@ function sanitizePlotSpec(raw: any, idx: number): TutorialPlotSpec | null {
     ...(orbitalDiagram ? { orbitalDiagram } : {}),
     ...(lewisVsepr ? { lewisVsepr } : {}),
     ...(reactionEnergy ? { reactionEnergy } : {}),
+    ...(organicStructure ? { organicStructure } : {}),
     ...(protocolFlow ? { protocolFlow } : {}),
   };
 }
@@ -4775,6 +4783,7 @@ async function auditTutorialPlotsWithVisionQA(opts: {
         || plot.kind === "polar"
         || plot.kind === "lewis_vsepr"
         || plot.kind === "reaction_energy"
+        || plot.kind === "organic_structure"
         || plot.kind === "protocol_flow"
         || (plot.curves?.length || 0) >= 2
         || (plot.points?.length || 0) >= 3

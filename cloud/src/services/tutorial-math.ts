@@ -6,6 +6,13 @@
 // Self-check: tsx src/services/tutorial-math.ts
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import {
+  renderOrganicStructureSvg,
+  renderOrganicStructureTex,
+  type OrganicStructureSpec,
+} from "./organic-chem";
+
+export type { OrganicStructureSpec };
 
 // ---- 1. Structured Plot Schema ---------------------------------------------
 
@@ -228,7 +235,8 @@ export interface TutorialPlotSpec {
     | "orbital_diagram"
     | "lewis_vsepr"
     | "reaction_energy"
-    | "protocol_flow";
+    | "protocol_flow"
+    | "organic_structure";
   title: string;
   caption?: string;
   outOfWindowNote?: string;
@@ -258,6 +266,7 @@ export interface TutorialPlotSpec {
   lewisVsepr?: TutorialLewisVseprSpec;
   reactionEnergy?: TutorialReactionEnergySpec;
   protocolFlow?: TutorialProtocolFlowSpec;
+  organicStructure?: OrganicStructureSpec;
 }
 
 export interface TutorialPalette {
@@ -1310,6 +1319,17 @@ export function renderPlotToSvg(
   }
   if (spec.kind === "protocol_flow") {
     return renderProtocolFlowSvg(spec, palette);
+  }
+  if (spec.kind === "organic_structure") {
+    const orgSpec: OrganicStructureSpec = {
+      ...(spec.organicStructure || {}),
+      title: spec.organicStructure?.title ?? spec.title,
+      caption: spec.organicStructure?.caption ?? spec.caption,
+    };
+    return renderOrganicStructureSvg(orgSpec, {
+      theme: "light",
+      accentHex: palette.accentHex,
+    });
   }
   const bounds = resolvePlotBounds(spec);
   if (spec.kind === "number_line") {
@@ -3251,6 +3271,14 @@ export function renderPlotToPgfplotsTex(
   if (spec.kind === "protocol_flow") {
     return renderProtocolFlowPgfTex(spec);
   }
+  if (spec.kind === "organic_structure") {
+    const orgSpec: OrganicStructureSpec = {
+      ...(spec.organicStructure || {}),
+      title: spec.organicStructure?.title ?? spec.title,
+      caption: spec.organicStructure?.caption ?? spec.caption,
+    };
+    return renderOrganicStructureTex(orgSpec);
+  }
   const bounds = resolvePlotBounds(spec);
   if (spec.kind === "number_line") {
     return renderNumberLinePgfTex(spec, bounds.xMin, bounds.xMax);
@@ -4479,12 +4507,14 @@ export function renderBlankWorksheetPlotToPgfTex(spec: TutorialPlotSpec): string
     || spec.kind === "orbital_diagram"
     || spec.kind === "lewis_vsepr"
     || spec.kind === "protocol_flow"
+    || spec.kind === "organic_structure"
   ) {
     const promptByKind: Record<string, string> = {
       train_track: "Set up your dimensional-analysis train track, cancel units, and round to proper sig figs:",
       orbital_diagram: "Draw the orbital box diagram with spin arrows and write the electron configuration:",
       lewis_vsepr: "Draw the Lewis structure (with lone pairs and formal charges) and state the VSEPR geometry:",
       protocol_flow: "Outline the decision steps and critical thresholds in the workspace below:",
+      organic_structure: "Draw the skeletal bond-line structure (with stereochemistry wedges/dashes) or curved-arrow mechanism:",
     };
     return [
       "\\begin{center}",
@@ -6196,6 +6226,22 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   const flowTex = renderPlotToPgfplotsTex(flowSpec);
   assert.ok(flowSvg.startsWith("<svg") && flowSvg.includes("AHA BLS") && flowSvg.includes("YES") && flowSvg.includes("NO") && flowSvg.includes("≤ 10 sec") && flowSvg.includes("<polygon"), "Protocol flow SVG must render standard badge, diamond decision, YES/NO branches, alert card, and threshold pills");
   assert.ok(flowTex.includes("\\begin{minipage}{\\linewidth}\\centering") && flowTex.includes("AHA BLS") && flowTex.includes("YES") && flowTex.includes("NO") && !flowTex.includes("\\usetikzlibrary"), "Protocol flow TikZ must render cleanly with pure core TikZ");
+
+  // 6. Organic Chemistry Vector Structure (SMILES stereochemistry, SVG + TikZ + blank worksheet)
+  const organicSpec: TutorialPlotSpec = {
+    kind: "organic_structure",
+    title: "(R)-1-Chloroethanol Skeletal Structure",
+    caption: "Chiral center with wedge OH substituent",
+    organicStructure: {
+      smiles: "C[C@H](O)Cl",
+    },
+  };
+  const organicSvg = renderPlotToSvg(organicSpec);
+  const organicTex = renderPlotToPgfplotsTex(organicSpec);
+  const organicBlankTex = renderBlankWorksheetPlotToPgfTex(organicSpec);
+  assert.ok(organicSvg.startsWith("<svg") && organicSvg.includes("<polygon") && organicSvg.includes("Cl"), "Organic structure SVG must render wedges and heteroatoms cleanly");
+  assert.ok(organicTex.includes("\\begin{tikzpicture}") && organicTex.includes("\\fill[") && !organicTex.includes("\\usetikzlibrary"), "Organic structure TikZ must render pure core-TikZ markup");
+  assert.ok(organicBlankTex.includes("skeletal bond-line structure"), "Blank organic worksheet prompt must emit cleanly");
 
   console.log("tutorial-math self-check ✓");
 }

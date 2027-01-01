@@ -605,6 +605,7 @@ struct StudyDeckPlayerSheet: View {
     @State private var revealedMaskIds: Set<String> = []
     @State private var handsFreeVoiceEnabled = false
     @State private var speechSynthesizer = AVSpeechSynthesizer()
+    @State private var showChemistryReference = false
     @State private var exportFile: StudyDeckExportFile?
     @State private var isExportingDeck = false
 
@@ -758,6 +759,16 @@ struct StudyDeckPlayerSheet: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     HStack(spacing: 10) {
+                        if activeSubject == .chemistry || activeSubject == .stem {
+                            Button {
+                                MeekerHaptics.lightTap()
+                                showChemistryReference = true
+                            } label: {
+                                Image(systemName: "flask.fill")
+                                    .foregroundStyle(TutorialStudioPalette.teal)
+                            }
+                            .accessibilityLabel("Chemistry Quick Reference")
+                        }
                         Button {
                             MeekerHaptics.lightTap()
                             handsFreeVoiceEnabled.toggle()
@@ -800,6 +811,9 @@ struct StudyDeckPlayerSheet: View {
             .sheet(item: $exportFile) { wrapped in
                 PDFActivityShareSheet(url: wrapped.url)
                     .presentationDetents([.medium, .large])
+            }
+            .sheet(isPresented: $showChemistryReference) {
+                ChemistryReferenceSheet()
             }
             .onChange(of: currentIndex) { _, _ in
                 revealedMaskIds = []
@@ -1840,10 +1854,7 @@ struct StudyDeckPlayerSheet: View {
     }
 
     private func speakCardText(_ raw: String) {
-        let cleaned = raw
-            .replacingOccurrences(of: #"\$\$?|\{\{|\}\}|\\ce\{|\}"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = ChemistrySpeechFormatter.formatForSpeech(raw)
         guard !cleaned.isEmpty else { return }
         speechSynthesizer.stopSpeaking(at: .immediate)
         let utterance = AVSpeechUtterance(string: cleaned)
