@@ -327,17 +327,20 @@ public enum ActionSyncMerger {
         // Pass 2: semantic identity matching via PlanMerger.isSameItem for provisional plan-frame items.
         // Never collapse distinct research projects with identical prompt text onto an existing/settled/manual project.
         for (sIdx, serverItem) in serverItems.enumerated() where serverToLocalIndex[sIdx] == nil {
+            if serverItem.kind == .searchQuery && isDurableResearchProjectIdentity(serverItem) {
+                continue
+            }
             let candidates = localSessionItems.indices.filter { idx in
                 guard !claimedLocalIndices.contains(idx) else { return false }
                 let local = localSessionItems[idx]
                 if serverItem.kind == .searchQuery || local.kind == .searchQuery {
-                    let isDurableProject = local.id.hasPrefix("act_manual_")
-                        || local.id.hasPrefix("act_proj_")
-                        || local.id.hasPrefix("act_live_")
-                        || local.whitePaperId != nil
-                        || local.isAnyBackgroundJobActive
-                        || local.status != .pending
-                    if isDurableProject { return false }
+                    let isProvisionalLocalStatus =
+                        local.status == .pending
+                        || local.status == .dismissed
+                        || local.status == .undone
+                    if isDurableResearchProjectIdentity(local) || !isProvisionalLocalStatus {
+                        return false
+                    }
                 }
                 return PlanMerger.isSameItem(local, serverItem)
             }
@@ -361,7 +364,10 @@ public enum ActionSyncMerger {
                 if merged.priority == nil { merged.priority = local.priority }
                 if merged.tags == nil { merged.tags = local.tags }
                 if merged.recurrence == nil { merged.recurrence = local.recurrence }
-                if merged.status != .dismissed && merged.status != .undone {
+                if merged.status != .dismissed
+                    && merged.status != .undone
+                    && local.status != .dismissed
+                    && local.status != .undone {
                     preserveMissingArtifacts(into: &merged, from: local)
                 }
 
@@ -379,15 +385,21 @@ public enum ActionSyncMerger {
                     local.recurrence != serverItem.recurrence ||
                     local.conflictWarning != serverItem.conflictWarning
 
-                if (local.status == .dismissed || local.status == .undone)
-                    && serverItem.status != .dismissed
-                    && serverItem.status != .undone {
+                let localDismissedOverridesServer =
+                    local.status == .dismissed && serverItem.status != .dismissed
+                let localUndoneOverridesServer =
+                    local.status == .undone && serverItem.status != .dismissed && serverItem.status != .undone
+
+                if localDismissedOverridesServer || localUndoneOverridesServer {
                     merged.status = local.status
                     merged.externalId = nil
                     if local.appleEventId != nil {
                         appleItemsToRemove.append(local)
                     }
                     merged.appleEventId = nil
+                    if merged.status == .dismissed {
+                        clearDismissedState(on: &merged)
+                    }
                     if isNewer(local.updatedAt, than: serverItem.updatedAt) {
                         merged.updatedAt = local.updatedAt
                     }
@@ -398,6 +410,9 @@ public enum ActionSyncMerger {
                     }
                     merged.appleEventId = nil
                     merged.externalId = nil
+                    if merged.status == .dismissed {
+                        clearDismissedState(on: &merged)
+                    }
                 } else if local.status == .completed && serverItem.status != .completed {
                     merged.status = .completed
                     if isNewer(local.updatedAt, than: serverItem.updatedAt) {
@@ -427,6 +442,8 @@ public enum ActionSyncMerger {
                         appleItemsToUpdate.append(merged)
                     }
                 }
+            } else if merged.status == .dismissed {
+                clearDismissedState(on: &merged)
             }
 
             if !mergedItems.contains(where: { $0.id == merged.id }) {
@@ -680,6 +697,23 @@ public enum ActionSyncMerger {
             openActionsCount: openActions,
             memoryBankConfigured: memoryBankConfigured
         )
+    }
+
+    private static func isDurableResearchProjectIdentity(_ item: ActionItem) -> Bool {
+        item.id.hasPrefix("act_manual_")
+            || item.id.hasPrefix("act_proj_")
+            || item.id.hasPrefix("act_live_")
+            || item.whitePaperId != nil
+            || item.isAnyBackgroundJobActive
+    }
+
+    private static func clearDismissedState(on item: inout ActionItem) {
+        item.externalId = nil
+        item.appleEventId = nil
+        item.condensedAnswer = nil
+        item.detailedAnswer = nil
+        item.sources = nil
+        item.clearResearchArtifacts()
     }
 
     private static func preserveMissingArtifacts(into target: inout ActionItem, from fallback: ActionItem) {
