@@ -543,4 +543,444 @@ struct OfflineTombstoneAndSyncFidelityTests {
                 == .deleteTempFile
         )
     }
+
+    // MARK: - Iter 63 / REL-1: Provisional .searchQuery Tombstone Reconciliation & Durability Guards
+
+    @Test("REL-1: Reconciles dismissed and undone provisional .searchQuery proposals onto server IDs and clears dismissed answers/artifacts")
+    func reconcileDismissedAndUndoneProvisionalSearchQueries() {
+        // 1. Dismissed provisional plan-frame .searchQuery reconciles against server-minted .pending act_<uuid12>
+        let localDismissed = ActionItem(
+            id: "act_111111111111",
+            sessionId: "sess_rel1",
+            kind: .searchQuery,
+            title: "Compare solid-state EV battery roadmaps",
+            status: .dismissed,
+            sourceText: "compare solid-state ev battery roadmaps",
+            updatedAt: "2026-12-26T10:00:01Z"
+        )
+        let serverPending = ActionItem(
+            id: "act_aaaaaaaaaaaa",
+            sessionId: "sess_rel1",
+            kind: .searchQuery,
+            title: "Compare solid-state EV battery roadmaps",
+            status: .pending,
+            sourceText: "compare solid-state ev battery roadmaps",
+            updatedAt: "2026-12-26T10:00:04Z"
+        )
+        let recDismissed = ActionSyncMerger.reconcileSyncedSessionItems(
+            serverItems: [serverPending],
+            localSessionItems: [localDismissed]
+        )
+        #expect(recDismissed.merged.map(\.id) == ["act_aaaaaaaaaaaa"])
+        #expect(recDismissed.merged.first?.status == .dismissed)
+        #expect(recDismissed.mutationsToPush.map(\.id) == ["act_aaaaaaaaaaaa"])
+        #expect(recDismissed.mutationsToPush.first?.status == .dismissed)
+
+        // 2. Undone provisional plan-frame .searchQuery reconciles against server-minted .pending act_<uuid12>
+        let localUndone = ActionItem(
+            id: "act_222222222222",
+            sessionId: "sess_rel1",
+            kind: .searchQuery,
+            title: "Latest FAA drone BVLOS rules",
+            status: .undone,
+            sourceText: "latest faa drone bvlos rules",
+            updatedAt: "2026-12-26T10:01:01Z"
+        )
+        let serverPendingUndone = ActionItem(
+            id: "act_bbbbbbbbbbbb",
+            sessionId: "sess_rel1",
+            kind: .searchQuery,
+            title: "Latest FAA drone BVLOS rules",
+            status: .pending,
+            sourceText: "latest faa drone bvlos rules",
+            updatedAt: "2026-12-26T10:01:03Z"
+        )
+        let recUndone = ActionSyncMerger.reconcileSyncedSessionItems(
+            serverItems: [serverPendingUndone],
+            localSessionItems: [localUndone]
+        )
+        #expect(recUndone.merged.map(\.id) == ["act_bbbbbbbbbbbb"])
+        #expect(recUndone.merged.first?.status == .undone)
+        #expect(recUndone.mutationsToPush.map(\.id) == ["act_bbbbbbbbbbbb"])
+        #expect(recUndone.mutationsToPush.first?.status == .undone)
+
+        // 2b. Undone provisional .searchQuery also reconciles against non-durable server-minted .completed quick search.
+        let localUndoneCompleted = ActionItem(
+            id: "act_2b2b2b2b2b2b",
+            sessionId: "sess_rel1",
+            kind: .searchQuery,
+            title: "Compare titanium travel mugs",
+            status: .undone,
+            sourceText: "compare titanium travel mugs",
+            updatedAt: "2026-12-26T10:01:30Z"
+        )
+        let serverCompletedForUndone = ActionItem(
+            id: "act_2s2s2s2s2s2s",
+            sessionId: "sess_rel1",
+            kind: .searchQuery,
+            title: "Compare titanium travel mugs",
+            status: .completed,
+            sourceText: "compare titanium travel mugs",
+            condensedAnswer: "Summary",
+            updatedAt: "2026-12-26T10:01:32Z"
+        )
+        let recUndoneCompleted = ActionSyncMerger.reconcileSyncedSessionItems(
+            serverItems: [serverCompletedForUndone],
+            localSessionItems: [localUndoneCompleted]
+        )
+        #expect(recUndoneCompleted.merged.map(\.id) == ["act_2s2s2s2s2s2s"])
+        #expect(recUndoneCompleted.merged.first?.status == .undone)
+        #expect(recUndoneCompleted.mutationsToPush.map(\.id) == ["act_2s2s2s2s2s2s"])
+        #expect(recUndoneCompleted.mutationsToPush.first?.status == .undone)
+
+        // 3. Dismissed provisional .searchQuery reconciles against non-durable server-minted .completed quick search
+        //    and strips stale condensedAnswer, detailedAnswer, sources, and research artifacts.
+        let localDismissedCompleted = ActionItem(
+            id: "act_333333333333",
+            sessionId: "sess_rel1",
+            kind: .searchQuery,
+            title: "Best portable espresso makers 2026",
+            status: .dismissed,
+            sourceText: "best portable espresso makers 2026",
+            updatedAt: "2026-12-26T10:02:05Z"
+        )
+        let serverCompletedQuick = ActionItem(
+            id: "act_cccccccccccc",
+            sessionId: "sess_rel1",
+            kind: .searchQuery,
+            title: "Best portable espresso makers 2026",
+            status: .completed,
+            sourceText: "best portable espresso makers 2026",
+            externalId: "ext_search_1",
+            condensedAnswer: "Stale quick summary",
+            detailedAnswer: "Stale long answer",
+            sources: [GroundingSource(uri: "https://example.com/espresso", title: "Espresso Review")],
+            googleDocUrl: "https://docs.google.com/document/d/stale",
+            infographicDriveUrl: "https://drive.google.com/file/d/stale",
+            updatedAt: "2026-12-26T10:02:02Z"
+        )
+        let recCompleted = ActionSyncMerger.reconcileSyncedSessionItems(
+            serverItems: [serverCompletedQuick],
+            localSessionItems: [localDismissedCompleted]
+        )
+        #expect(recCompleted.merged.map(\.id) == ["act_cccccccccccc"])
+        let mergedCompleted = recCompleted.merged.first
+        #expect(mergedCompleted?.status == .dismissed)
+        #expect(mergedCompleted?.updatedAt == "2026-12-26T10:02:05Z")
+        #expect(mergedCompleted?.externalId == nil)
+        #expect(mergedCompleted?.condensedAnswer == nil)
+        #expect(mergedCompleted?.detailedAnswer == nil)
+        #expect(mergedCompleted?.sources == nil)
+        #expect(mergedCompleted?.whitePaperId == nil)
+        #expect(mergedCompleted?.googleDocUrl == nil)
+        #expect(mergedCompleted?.infographicDriveUrl == nil)
+        #expect(recCompleted.mutationsToPush.count == 1)
+        #expect(recCompleted.mutationsToPush.first?.id == "act_cccccccccccc")
+        #expect(recCompleted.mutationsToPush.first?.status == .dismissed)
+        #expect(recCompleted.mutationsToPush.first?.condensedAnswer == nil)
+        #expect(recCompleted.mutationsToPush.first?.detailedAnswer == nil)
+        #expect(recCompleted.mutationsToPush.first?.sources == nil)
+        #expect(recCompleted.mutationsToPush.first?.googleDocUrl == nil)
+
+        // 4. Exact-ID match where server returns .completed with whitePaperId clears whitePaperId & all artifacts when local is .dismissed.
+        let localExactDismissed = ActionItem(
+            id: "act_dddddddddddd",
+            sessionId: "sess_rel1",
+            kind: .searchQuery,
+            title: "Deep dive on photonic interconnects",
+            status: .dismissed,
+            updatedAt: "2026-12-26T10:03:05Z"
+        )
+        let serverExactCompleted = ActionItem(
+            id: "act_dddddddddddd",
+            sessionId: "sess_rel1",
+            kind: .searchQuery,
+            title: "Deep dive on photonic interconnects",
+            status: .completed,
+            condensedAnswer: "Photonic summary",
+            detailedAnswer: "Photonic details",
+            sources: [GroundingSource(uri: "https://example.com/photonics", title: "Photonics")],
+            whitePaperId: "wp_stale_exact",
+            whitePaperStatus: .completed,
+            googleSlidesUrl: "https://docs.google.com/presentation/d/stale",
+            updatedAt: "2026-12-26T10:03:01Z"
+        )
+        let recExact = ActionSyncMerger.reconcileSyncedSessionItems(
+            serverItems: [serverExactCompleted],
+            localSessionItems: [localExactDismissed]
+        )
+        #expect(recExact.merged.map(\.id) == ["act_dddddddddddd"])
+        #expect(recExact.merged.first?.status == .dismissed)
+        #expect(recExact.merged.first?.whitePaperId == nil)
+        #expect(recExact.merged.first?.whitePaperStatus == nil)
+        #expect(recExact.merged.first?.googleSlidesUrl == nil)
+        #expect(recExact.merged.first?.condensedAnswer == nil)
+        #expect(recExact.merged.first?.detailedAnswer == nil)
+        #expect(recExact.merged.first?.sources == nil)
+        #expect(recExact.mutationsToPush.map(\.id) == ["act_dddddddddddd"])
+        #expect(recExact.mutationsToPush.first?.whitePaperId == nil)
+    }
+
+    @Test("REL-1: Local .dismissed beats server .undone monotonically, clears artifacts and EventKit link, and pushes .dismissed")
+    func reconcileDismissedBeatsUndoneAndClearsArtifacts() {
+        // 1. Exact ID match: local .dismissed vs server .undone with stale artifacts, externalId, and appleEventId
+        let localDismissed = ActionItem(
+            id: "act_tombstone_1",
+            sessionId: "sess_rel1_tomb",
+            kind: .searchQuery,
+            title: "CRISPR base editing safety review",
+            status: .dismissed,
+            appleEventId: "ek_local_stale",
+            updatedAt: "2026-12-26T11:00:05Z"
+        )
+        let serverUndone = ActionItem(
+            id: "act_tombstone_1",
+            sessionId: "sess_rel1_tomb",
+            kind: .searchQuery,
+            title: "CRISPR base editing safety review",
+            status: .undone,
+            externalId: "ext_stale_1",
+            appleEventId: "ek_server_stale",
+            condensedAnswer: "Stale condensed answer",
+            detailedAnswer: "Stale detailed answer",
+            sources: [GroundingSource(uri: "https://example.com/crispr", title: "CRISPR Paper")],
+            whitePaperId: "wp_undone_stale",
+            whitePaperStatus: .completed,
+            googleDocUrl: "https://docs.google.com/document/d/undone",
+            updatedAt: "2026-12-26T11:00:01Z"
+        )
+        let rec = ActionSyncMerger.reconcileSyncedSessionItems(
+            serverItems: [serverUndone],
+            localSessionItems: [localDismissed]
+        )
+        #expect(rec.merged.count == 1)
+        let merged = rec.merged.first
+        #expect(merged?.id == "act_tombstone_1")
+        #expect(merged?.status == .dismissed)
+        #expect(merged?.externalId == nil)
+        #expect(merged?.appleEventId == nil)
+        #expect(merged?.condensedAnswer == nil)
+        #expect(merged?.detailedAnswer == nil)
+        #expect(merged?.sources == nil)
+        #expect(merged?.whitePaperId == nil)
+        #expect(merged?.whitePaperStatus == nil)
+        #expect(merged?.googleDocUrl == nil)
+        #expect(merged?.updatedAt == "2026-12-26T11:00:05Z")
+        #expect(rec.appleItemsToRemove.map(\.appleEventId) == ["ek_local_stale"])
+        #expect(rec.mutationsToPush.count == 1)
+        #expect(rec.mutationsToPush.first?.id == "act_tombstone_1")
+        #expect(rec.mutationsToPush.first?.status == .dismissed)
+        #expect(rec.mutationsToPush.first?.whitePaperId == nil)
+        #expect(rec.mutationsToPush.first?.condensedAnswer == nil)
+        #expect(rec.mutationsToPush.first?.detailedAnswer == nil)
+        #expect(rec.mutationsToPush.first?.sources == nil)
+
+        // 2. Pass 2 semantic match: provisional .dismissed calendarEvent with appleEventId vs server .undone
+        let localDismissedEvent = ActionItem(
+            id: "act_evt_local_1",
+            sessionId: "sess_rel1_tomb",
+            kind: .calendarEvent,
+            title: "Cancelled board prep",
+            status: .dismissed,
+            sourceText: "cancelled board prep",
+            appleEventId: "ek_board_prep",
+            updatedAt: "2026-12-26T11:05:00Z"
+        )
+        let serverUndoneEvent = ActionItem(
+            id: "act_evt_server_1",
+            sessionId: "sess_rel1_tomb",
+            kind: .calendarEvent,
+            title: "Cancelled board prep",
+            status: .undone,
+            sourceText: "cancelled board prep",
+            externalId: "gcal_board_prep",
+            updatedAt: "2026-12-26T11:05:02Z"
+        )
+        let recEvent = ActionSyncMerger.reconcileSyncedSessionItems(
+            serverItems: [serverUndoneEvent],
+            localSessionItems: [localDismissedEvent]
+        )
+        #expect(recEvent.merged.map(\.id) == ["act_evt_server_1"])
+        #expect(recEvent.merged.first?.status == .dismissed)
+        #expect(recEvent.merged.first?.externalId == nil)
+        #expect(recEvent.merged.first?.appleEventId == nil)
+        #expect(recEvent.appleItemsToRemove.map(\.appleEventId) == ["ek_board_prep"])
+        #expect(recEvent.mutationsToPush.map(\.id) == ["act_evt_server_1"])
+        #expect(recEvent.mutationsToPush.first?.status == .dismissed)
+
+        // 2b. Pass 2 semantic match: provisional .dismissed .searchQuery beats non-durable server .undone and clears stale answers/artifacts.
+        let localDismissedSearch = ActionItem(
+            id: "act_srch_local_1",
+            sessionId: "sess_rel1_tomb",
+            kind: .searchQuery,
+            title: "Quantum annealing benchmarks 2026",
+            status: .dismissed,
+            sourceText: "quantum annealing benchmarks 2026",
+            updatedAt: "2026-12-26T11:06:00Z"
+        )
+        let serverUndoneSearch = ActionItem(
+            id: "act_srch_server_1",
+            sessionId: "sess_rel1_tomb",
+            kind: .searchQuery,
+            title: "Quantum annealing benchmarks 2026",
+            status: .undone,
+            sourceText: "quantum annealing benchmarks 2026",
+            condensedAnswer: "Stale undone summary",
+            detailedAnswer: "Stale undone detail",
+            sources: [GroundingSource(uri: "https://example.com/qa", title: "QA")],
+            googleDocUrl: "https://docs.google.com/document/d/stale-undone",
+            updatedAt: "2026-12-26T11:06:02Z"
+        )
+        let recSearchUndone = ActionSyncMerger.reconcileSyncedSessionItems(
+            serverItems: [serverUndoneSearch],
+            localSessionItems: [localDismissedSearch]
+        )
+        #expect(recSearchUndone.merged.map(\.id) == ["act_srch_server_1"])
+        #expect(recSearchUndone.merged.first?.status == .dismissed)
+        #expect(recSearchUndone.merged.first?.condensedAnswer == nil)
+        #expect(recSearchUndone.merged.first?.detailedAnswer == nil)
+        #expect(recSearchUndone.merged.first?.sources == nil)
+        #expect(recSearchUndone.merged.first?.googleDocUrl == nil)
+        #expect(recSearchUndone.mutationsToPush.map(\.id) == ["act_srch_server_1"])
+        #expect(recSearchUndone.mutationsToPush.first?.status == .dismissed)
+
+        // 3. Server .dismissed with stale artifacts (matched against local .undone, or unmatched) clears artifacts without emitting redundant push.
+        let localUndone = ActionItem(
+            id: "act_server_dismissed_1",
+            sessionId: "sess_rel1_tomb",
+            kind: .searchQuery,
+            title: "Server already dismissed query",
+            status: .undone,
+            updatedAt: "2026-12-26T11:10:00Z"
+        )
+        let serverDismissedWithStaleArtifacts = ActionItem(
+            id: "act_server_dismissed_1",
+            sessionId: "sess_rel1_tomb",
+            kind: .searchQuery,
+            title: "Server already dismissed query",
+            status: .dismissed,
+            condensedAnswer: "Leftover summary",
+            detailedAnswer: "Leftover detail",
+            sources: [GroundingSource(uri: "https://example.com/old", title: "Old")],
+            whitePaperId: "wp_leftover",
+            updatedAt: "2026-12-26T11:10:02Z"
+        )
+        let unmatchedServerDismissed = ActionItem(
+            id: "act_server_dismissed_unmatched",
+            sessionId: "sess_rel1_tomb",
+            kind: .searchQuery,
+            title: "Unmatched dismissed query",
+            status: .dismissed,
+            condensedAnswer: "Leftover unmatched",
+            whitePaperId: "wp_unmatched",
+            updatedAt: "2026-12-26T11:10:02Z"
+        )
+        let recServerDismissed = ActionSyncMerger.reconcileSyncedSessionItems(
+            serverItems: [serverDismissedWithStaleArtifacts, unmatchedServerDismissed],
+            localSessionItems: [localUndone]
+        )
+        #expect(recServerDismissed.mutationsToPush.isEmpty)
+        for item in recServerDismissed.merged {
+            #expect(item.status == .dismissed)
+            #expect(item.condensedAnswer == nil)
+            #expect(item.detailedAnswer == nil)
+            #expect(item.sources == nil)
+            #expect(item.whitePaperId == nil)
+        }
+    }
+
+    @Test("REL-1: Pass 2 never collapses durable local or durable server .searchQuery projects with identical prompts")
+    func reconcileDurableResearchProjectsNeverCollapse() {
+        let prompt = "The Class of 2030 beyond the AGI horizon"
+
+        // (a) Durable local .searchQuery variants alongside a matching server-minted .pending item
+        let localActiveJob = ActionItem(
+            id: "act_local_job_1",
+            sessionId: "sess_dur",
+            kind: .searchQuery,
+            title: prompt,
+            status: .dismissed,
+            googleSlidesStatus: .building
+        )
+        #expect(localActiveJob.isAnyBackgroundJobActive)
+
+        let durableLocals: [ActionItem] = [
+            ActionItem(id: "act_proj_local_1", sessionId: "sess_dur", kind: .searchQuery, title: prompt, status: .dismissed),
+            ActionItem(id: "act_manual_local_1", sessionId: "sess_dur", kind: .searchQuery, title: prompt, status: .dismissed),
+            ActionItem(id: "act_live_local_1", sessionId: "sess_dur", kind: .searchQuery, title: prompt, status: .dismissed),
+            ActionItem(id: "act_local_wp_1", sessionId: "sess_dur", kind: .searchQuery, title: prompt, status: .dismissed, whitePaperId: "wp_local_1"),
+            localActiveJob,
+            ActionItem(id: "act_local_completed_1", sessionId: "sess_dur", kind: .searchQuery, title: prompt, status: .completed),
+            ActionItem(id: "act_local_created_1", sessionId: "sess_dur", kind: .searchQuery, title: prompt, status: .created),
+            ActionItem(id: "act_local_scheduled_1", sessionId: "sess_dur", kind: .searchQuery, title: prompt, status: .scheduled),
+        ]
+
+        for durableLocal in durableLocals {
+            let serverPending = ActionItem(
+                id: "act_server_new_001",
+                sessionId: "sess_dur",
+                kind: .searchQuery,
+                title: prompt,
+                status: .pending
+            )
+            let rec = ActionSyncMerger.reconcileSyncedSessionItems(
+                serverItems: [serverPending],
+                localSessionItems: [durableLocal]
+            )
+            #expect(rec.merged.count == 2, "Durable local \(durableLocal.id) (\(durableLocal.status.rawValue)) must not collapse onto server pending item")
+            #expect(rec.merged.first { $0.id == "act_server_new_001" }?.status == .pending)
+            #expect(rec.merged.first { $0.id == durableLocal.id }?.status == durableLocal.status)
+            #expect(rec.mutationsToPush.isEmpty)
+        }
+
+        // (b) Dismissed provisional local .searchQuery alongside durable server .searchQuery variants
+        let dismissedProvisional = ActionItem(
+            id: "act_local_prov_01",
+            sessionId: "sess_dur",
+            kind: .searchQuery,
+            title: prompt,
+            status: .dismissed
+        )
+        #expect(!dismissedProvisional.isAnyBackgroundJobActive)
+
+        let serverBackgroundResearch = ActionItem(
+            id: "act_server_bg_1",
+            sessionId: "sess_dur",
+            kind: .searchQuery,
+            title: prompt,
+            status: .pending,
+            whitePaperStatus: .researching
+        )
+        let serverSlidesJob = ActionItem(
+            id: "act_server_slides_1",
+            sessionId: "sess_dur",
+            kind: .searchQuery,
+            title: prompt,
+            status: .completed,
+            googleSlidesStatus: .building
+        )
+        #expect(serverBackgroundResearch.isAnyBackgroundJobActive)
+        #expect(serverSlidesJob.isAnyBackgroundJobActive)
+
+        let durableServers: [ActionItem] = [
+            ActionItem(id: "act_proj_server_1", sessionId: "sess_dur", kind: .searchQuery, title: prompt, status: .pending),
+            ActionItem(id: "act_manual_server_1", sessionId: "sess_dur", kind: .searchQuery, title: prompt, status: .pending),
+            ActionItem(id: "act_live_server_1", sessionId: "sess_dur", kind: .searchQuery, title: prompt, status: .pending),
+            ActionItem(id: "act_server_wp_1", sessionId: "sess_dur", kind: .searchQuery, title: prompt, status: .completed, whitePaperId: "wp_server_1"),
+            serverBackgroundResearch,
+            serverSlidesJob,
+        ]
+
+        for durableServer in durableServers {
+            let rec = ActionSyncMerger.reconcileSyncedSessionItems(
+                serverItems: [durableServer],
+                localSessionItems: [dismissedProvisional]
+            )
+            #expect(rec.merged.count == 2, "Dismissed provisional local item must not collapse onto durable server \(durableServer.id)")
+            #expect(rec.merged.first { $0.id == durableServer.id }?.status == durableServer.status)
+            #expect(rec.merged.first { $0.id == durableServer.id }?.whitePaperId == durableServer.whitePaperId)
+            #expect(rec.merged.first { $0.id == dismissedProvisional.id }?.status == .dismissed)
+            #expect(rec.mutationsToPush.isEmpty)
+        }
+    }
 }
