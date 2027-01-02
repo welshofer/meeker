@@ -184,49 +184,31 @@ function cleanDeliverableTopic(rawTitle: string, transcript: string): string {
   return rawTitle.trim();
 }
 
+const ARTIFACT_NOUN_RX: Partial<Record<RequestedArtifactKind, RegExp>> = {
+  slides: /\b(slides?|deck|presentation)\b/i,
+  sheet: /\b(sheet|spreadsheet)\b/i,
+  infographic: /\binfographic\b/i,
+  video: /\bvideo\b/i,
+  whitepaper: /\bwhite\s*paper\b/i,
+};
+
 /**
  * Deterministic safety net ensuring requests asking Meeker to build a Google Slides deck,
  * Google Sheet, or White Paper are NEVER trapped as manual user checkboxes in `tasks`, and always
  * preserve requested slide counts, target audience, and rich brief instructions on `searchQueries`.
  */
 export function reclassifyStudioDeliverables(plan: Record<string, any>, transcript = ""): Record<string, any> {
+  const calendarEvents: any[] = Array.isArray(plan?.calendarEvents) ? plan.calendarEvents : [];
   const tasks: any[] = Array.isArray(plan?.tasks) ? [...plan.tasks] : [];
   const searchQueries: any[] = Array.isArray(plan?.searchQueries) ? [...plan.searchQueries] : [];
   const transcriptMeta = detectDeliverableMetadata(transcript);
+  const countObjects = (items: any[]) => items.filter(item => item && typeof item === "object").length;
+  const validCalendarEventCount = countObjects(calendarEvents);
+  const isSingleItemPlanBeforeRescue =
+    validCalendarEventCount + countObjects(tasks) + countObjects(searchQueries) === 1;
 
-  // 1. Enrich any searchQueries already extracted by the LLM
-  for (const q of searchQueries) {
-    if (!q || typeof q !== "object") continue;
-    // Join with newlines so regexes NEVER bleed across truncated field boundaries (e.g. "...the audience is\nHey, I'd like...")
-    const probe = [q.query, q.sourceText, q.instructions, transcript]
-      .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
-      .join("\n");
-    const detected = detectDeliverableMetadata(probe);
-    const cleanExistingAudience = sanitizeAudience(q.audience);
-    q.audience = cleanExistingAudience;
-    if (!q.requestedArtifact) {
-      if (q.whitePaper) q.requestedArtifact = "whitepaper";
-      else if (detected) q.requestedArtifact = detected.artifact;
-    }
-    if (q.requestedArtifact === "whitepaper") q.whitePaper = true;
-    if (q.requestedArtifact === "slides" && !q.requestedSlideCount && (detected?.slideCount || transcriptMeta?.slideCount)) {
-      q.requestedSlideCount = detected?.slideCount ?? transcriptMeta?.slideCount;
-    }
-    if (q.requestedArtifact === "infographic" && !q.requestedInfographicOrientation && (detected?.infographicOrientation || transcriptMeta?.infographicOrientation)) {
-      q.requestedInfographicOrientation = detected?.infographicOrientation ?? transcriptMeta?.infographicOrientation;
-    }
-    if (!q.audience) {
-      q.audience = transcriptMeta?.audience ?? detected?.audience;
-    }
-    if (!q.instructions && q.requestedArtifact && q.requestedArtifact !== "research" && transcript.trim()) {
-      q.instructions = transcript.trim().slice(0, 900);
-    }
-    if (q.requestedArtifact && q.requestedArtifact !== "research") {
-      q.explicitCommand = true;
-    }
-  }
-
-  // 2. Rescue any AI studio deliverable that the LLM accidentally placed in `tasks`
+  // 1. Rescue any AI studio deliverable that the LLM accidentally placed in `tasks`.
+  //    Run before searchQueries enrichment so single-item vs multi-item cardinality reflects rescued items.
   const remainingTasks: any[] = [];
   for (const t of tasks) {
     if (!t || typeof t !== "object") continue;
@@ -234,23 +216,31 @@ export function reclassifyStudioDeliverables(plan: Record<string, any>, transcri
       .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
       .join("\n");
     const itemDetected = detectDeliverableMetadata(itemText);
+    const transcriptMatchesItemArtifact = Boolean(
+      isSingleItemPlanBeforeRescue
+      && transcriptMeta
+      && (itemDetected
+        ? transcriptMeta.artifact === itemDetected.artifact
+        : Boolean(ARTIFACT_NOUN_RX[transcriptMeta.artifact]?.test(itemText))),
+    );
     const detected = itemDetected
       ? {
           artifact: itemDetected.artifact,
-          slideCount: itemDetected.slideCount ?? transcriptMeta?.slideCount,
-          infographicOrientation: itemDetected.infographicOrientation ?? transcriptMeta?.infographicOrientation,
-          audience: itemDetected.audience ?? transcriptMeta?.audience,
+          slideCount: itemDetected.slideCount ?? (transcriptMatchesItemArtifact ? transcriptMeta?.slideCount : undefined),
+          infographicOrientation: itemDetected.infographicOrientation ?? (transcriptMatchesItemArtifact ? transcriptMeta?.infographicOrientation : undefined),
+          audience: itemDetected.audience ?? (transcriptMatchesItemArtifact ? transcriptMeta?.audience : undefined),
           instructions: itemDetected.instructions,
         }
-      : (/\b(slide|deck|presentation|sheet|spreadsheet|infographic|video|white\s*paper)\b/i.test(itemText) ? transcriptMeta : null);
+      : (transcriptMatchesItemArtifact ? transcriptMeta : null);
     // Only reclassify when the speaker asked the AI to generate a deliverable (not "review Bob's slide deck" or "email the deck")
     const looksLikeHumanChore = /\b(review|edit|send|email|share|print|present|rehearse|practice|submit|upload|feedback\s+on)\b/i.test(t.title || "");
     if (detected && !looksLikeHumanChore) {
-      const cleanQuery = cleanDeliverableTopic(String(t.title || ""), transcript);
-      const richInstructions = [
-        typeof t.notes === "string" ? t.notes.trim() : "",
-        transcript.trim(),
-      ]
+      const cleanQuery = cleanDeliverableTopic(String(t.title || ""), transcriptMatchesItemArtifact ? transcript : itemText);
+      const noteText = typeof t.notes === "string" ? t.notes.trim() : "";
+      const fallbackBrief = transcriptMatchesItemArtifact
+        ? transcript.trim()
+        : (typeof t.sourceText === "string" ? t.sourceText.trim() : "");
+      const richInstructions = [noteText, fallbackBrief && fallbackBrief !== noteText ? fallbackBrief : ""]
         .filter(Boolean)
         .join("\n")
         .slice(0, 900);
@@ -268,11 +258,11 @@ export function reclassifyStudioDeliverables(plan: Record<string, any>, transcri
           ...(detected.audience ? { audience: detected.audience } : {}),
           ...(richInstructions ? { instructions: richInstructions } : {}),
           ...(detected.artifact === "whitepaper" ? { whitePaper: true } : {}),
-          sourceText: t.sourceText || transcript.slice(0, 240),
+          sourceText: t.sourceText || (transcriptMatchesItemArtifact ? transcript.slice(0, 240) : String(t.title || "").trim().slice(0, 240)),
         });
       }
-    } else if (!looksLikeHumanChore && (isMeekerSelfKnowledgeQuery(itemText) || isMeekerSelfKnowledgeQuery(transcript))) {
-      const cleanQuery = String(t.title || transcript || "List Meeker's capabilities").trim();
+    } else if (!looksLikeHumanChore && isMeekerSelfKnowledgeQuery(itemText)) {
+      const cleanQuery = String(t.title || (isSingleItemPlanBeforeRescue ? transcript : "") || "List Meeker's capabilities").trim();
       const alreadyPresent = searchQueries.some(
         sq => String(sq?.query || "").trim().toLowerCase() === cleanQuery.toLowerCase(),
       );
@@ -281,11 +271,73 @@ export function reclassifyStudioDeliverables(plan: Record<string, any>, transcri
           query: cleanQuery,
           explicitCommand: true,
           requestedArtifact: "research",
-          sourceText: t.sourceText || transcript.slice(0, 240),
+          sourceText: t.sourceText || (isSingleItemPlanBeforeRescue && !transcriptMeta ? transcript.slice(0, 240) : cleanQuery.slice(0, 240)),
         });
       }
     } else {
       remainingTasks.push(t);
+    }
+  }
+
+  // 2. Enrich searchQueries using item-local fields, gating transcript fallbacks to single-item plans
+  //    whose artifact matches the transcript deliverable.
+  const isSingleItemPlanAfterRescue =
+    validCalendarEventCount + remainingTasks.length + countObjects(searchQueries) === 1;
+
+  for (const q of searchQueries) {
+    if (!q || typeof q !== "object") continue;
+    // Join with newlines so regexes NEVER bleed across truncated field boundaries (e.g. "...the audience is\nHey, I'd like...")
+    const itemProbe = [q.query, q.sourceText, q.instructions]
+      .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+      .join("\n");
+    const itemDetected = detectDeliverableMetadata(itemProbe);
+    const cleanExistingAudience = sanitizeAudience(q.audience);
+    q.audience = cleanExistingAudience;
+    if (!q.requestedArtifact) {
+      if (q.whitePaper) q.requestedArtifact = "whitepaper";
+      else if (itemDetected) q.requestedArtifact = itemDetected.artifact;
+      else if (isSingleItemPlanAfterRescue && transcriptMeta) q.requestedArtifact = transcriptMeta.artifact;
+    }
+    if (q.requestedArtifact === "whitepaper") q.whitePaper = true;
+
+    const transcriptMetaMatchesQuery = Boolean(
+      isSingleItemPlanAfterRescue
+      && transcriptMeta
+      && q.requestedArtifact
+      && transcriptMeta.artifact === q.requestedArtifact,
+    );
+    const canUseTranscriptForInstructions = Boolean(
+      isSingleItemPlanAfterRescue
+      && q.requestedArtifact
+      && q.requestedArtifact !== "research"
+      && (!transcriptMeta || transcriptMeta.artifact === q.requestedArtifact),
+    );
+
+    const itemSlideCount = itemDetected?.artifact === "slides" ? itemDetected.slideCount : undefined;
+    const fallbackSlideCount = transcriptMetaMatchesQuery ? transcriptMeta?.slideCount : undefined;
+    if (q.requestedArtifact === "slides" && !q.requestedSlideCount && (itemSlideCount || fallbackSlideCount)) {
+      q.requestedSlideCount = itemSlideCount ?? fallbackSlideCount;
+    }
+
+    const itemOrientation = itemDetected?.artifact === "infographic" ? itemDetected.infographicOrientation : undefined;
+    const fallbackOrientation = transcriptMetaMatchesQuery ? transcriptMeta?.infographicOrientation : undefined;
+    if (q.requestedArtifact === "infographic" && !q.requestedInfographicOrientation && (itemOrientation || fallbackOrientation)) {
+      q.requestedInfographicOrientation = itemOrientation ?? fallbackOrientation;
+    }
+
+    if (!q.audience && q.requestedArtifact && q.requestedArtifact !== "research") {
+      q.audience = itemDetected?.audience ?? (transcriptMetaMatchesQuery ? transcriptMeta?.audience : undefined);
+    }
+    if (!q.instructions && q.requestedArtifact && q.requestedArtifact !== "research") {
+      const fallbackInstructions = canUseTranscriptForInstructions
+        ? transcript.trim()
+        : (typeof q.sourceText === "string" ? q.sourceText.trim() : "");
+      if (fallbackInstructions) {
+        q.instructions = fallbackInstructions.slice(0, 900);
+      }
+    }
+    if (q.requestedArtifact && q.requestedArtifact !== "research") {
+      q.explicitCommand = true;
     }
   }
 
@@ -586,6 +638,171 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(selfRescued.plan.searchQueries.length, 1);
     assert.equal(selfRescued.plan.searchQueries[0].requestedArtifact, "research");
     assert.equal(selfRescued.plan.searchQueries[0].explicitCommand, true);
+
+    // Regression (REL-1): whole-transcript Meeker self-knowledge question MUST NOT convert unrelated tasks into searchQueries
+    const selfKnowledgeIsolated = await drive(planResolver(), {
+      refISO: "2026-12-15T13:00:00",
+      rawText: "What can Meeker do? Also remind me to buy milk.",
+      planRaw: JSON.stringify({
+        ideasSummary: "Meeker capabilities and buy milk",
+        calendarEvents: [],
+        tasks: [{ title: "Buy milk", notes: "", explicitCommand: true, sourceText: "remind me to buy milk" }],
+        searchQueries: [],
+      }),
+    });
+    assert.equal(selfKnowledgeIsolated.plan.tasks.length, 1);
+    assert.equal(selfKnowledgeIsolated.plan.tasks[0].title, "Buy milk");
+    assert.equal(selfKnowledgeIsolated.plan.searchQueries.length, 0);
+
+    // Regression (REL-1): multi-query capture MUST NOT hijack plain research query with another item's deliverable metadata
+    const multiQueryIsolated = await drive(planResolver(), {
+      refISO: "2026-12-15T13:10:00",
+      rawText: "Create a 12-slide presentation on Q1 revenue for executives, and also I wonder what the best coffee shops in Kyoto are.",
+      planRaw: JSON.stringify({
+        ideasSummary: "Q1 revenue slides and Kyoto coffee",
+        calendarEvents: [],
+        tasks: [],
+        searchQueries: [
+          {
+            query: "Q1 revenue",
+            requestedArtifact: "slides",
+            requestedSlideCount: 12,
+            sourceText: "Create a 12-slide presentation on Q1 revenue for executives",
+          },
+          {
+            query: "best coffee shops in Kyoto",
+            explicitCommand: false,
+            sourceText: "I wonder what the best coffee shops in Kyoto are",
+          },
+        ],
+      }),
+    });
+    const revQuery = multiQueryIsolated.plan.searchQueries.find((q: any) => q.query === "Q1 revenue");
+    const kyotoQuery = multiQueryIsolated.plan.searchQueries.find((q: any) => q.query === "best coffee shops in Kyoto");
+    assert.equal(revQuery.requestedArtifact, "slides");
+    assert.equal(revQuery.requestedSlideCount, 12);
+    assert.equal(revQuery.audience, "executives");
+    assert.equal(revQuery.explicitCommand, true);
+    assert.ok(!(revQuery.instructions || "").includes("Kyoto"));
+    assert.equal(kyotoQuery.requestedArtifact, undefined);
+    assert.equal(kyotoQuery.requestedSlideCount, undefined);
+    assert.equal(kyotoQuery.audience, undefined);
+    assert.equal(kyotoQuery.instructions, undefined);
+    assert.equal(kyotoQuery.explicitCommand, false);
+
+    // Regression (REL-1): task rescue runs BEFORE searchQueries enrichment so rescued deliverables do not hijack plain queries
+    const rescueBeforeEnrich = await drive(planResolver(), {
+      refISO: "2026-12-15T13:20:00",
+      rawText: "Create a 12-slide presentation on Q1 revenue for executives, and also look up weather in Tokyo.",
+      planRaw: JSON.stringify({
+        ideasSummary: "Q1 revenue slides and Tokyo weather",
+        calendarEvents: [],
+        tasks: [{
+          title: "Create 12-slide presentation on Q1 revenue",
+          notes: "",
+          explicitCommand: true,
+          sourceText: "Create a 12-slide presentation on Q1 revenue for executives",
+        }],
+        searchQueries: [{
+          query: "weather in Tokyo",
+          explicitCommand: false,
+          sourceText: "look up weather in Tokyo",
+        }],
+      }),
+    });
+    assert.equal(rescueBeforeEnrich.plan.tasks.length, 0);
+    assert.equal(rescueBeforeEnrich.plan.searchQueries.length, 2);
+    const rescuedRev = rescueBeforeEnrich.plan.searchQueries.find((q: any) => q.query === "Q1 revenue");
+    const tokyoWeather = rescueBeforeEnrich.plan.searchQueries.find((q: any) => q.query === "weather in Tokyo");
+    assert.equal(rescuedRev.requestedArtifact, "slides");
+    assert.equal(rescuedRev.requestedSlideCount, 12);
+    assert.equal(rescuedRev.audience, "executives");
+    assert.equal(rescuedRev.explicitCommand, true);
+    assert.ok(!(rescuedRev.instructions || "").includes("Tokyo"));
+    assert.equal(tokyoWeather.requestedArtifact, undefined);
+    assert.equal(tokyoWeather.requestedSlideCount, undefined);
+    assert.equal(tokyoWeather.audience, undefined);
+    assert.equal(tokyoWeather.instructions, undefined);
+    assert.equal(tokyoWeather.explicitCommand, false);
+
+    // Regression (REL-1): multi-deliverable capture isolates audience and instructions per deliverable
+    const multiDeliverableIsolated = await drive(planResolver(), {
+      refISO: "2026-12-15T13:30:00",
+      rawText: "Create a 20-slide deck on climate policy for executives, and also make a Google Sheet of electric SUV prices.",
+      planRaw: JSON.stringify({
+        ideasSummary: "Climate policy deck and EV SUV sheet",
+        calendarEvents: [],
+        tasks: [],
+        searchQueries: [
+          {
+            query: "Climate policy",
+            requestedArtifact: "slides",
+            requestedSlideCount: 20,
+            sourceText: "Create a 20-slide deck on climate policy for executives",
+          },
+          {
+            query: "Electric SUV prices",
+            requestedArtifact: "sheet",
+            sourceText: "make a Google Sheet of electric SUV prices",
+          },
+        ],
+      }),
+    });
+    const climateDeck = multiDeliverableIsolated.plan.searchQueries.find((q: any) => q.query === "Climate policy");
+    const evSheet = multiDeliverableIsolated.plan.searchQueries.find((q: any) => q.query === "Electric SUV prices");
+    assert.equal(climateDeck.requestedArtifact, "slides");
+    assert.equal(climateDeck.requestedSlideCount, 20);
+    assert.equal(climateDeck.audience, "executives");
+    assert.ok(!(climateDeck.instructions || "").includes("electric SUV"));
+    assert.equal(evSheet.requestedArtifact, "sheet");
+    assert.equal(evSheet.audience, undefined);
+    assert.ok(!(evSheet.instructions || "").includes("20-slide"));
+    assert.ok(!(evSheet.instructions || "").includes("climate policy"));
+
+    // Regression (REL-1): noun-bearing human errands (e.g. "bed sheet") MUST NOT be hijacked into duplicate deliverables
+    const nounCollisionPreserved = await drive(planResolver(), {
+      refISO: "2026-12-15T13:40:00",
+      rawText: "Create a 15-slide presentation on Q2 roadmap. Also pick up the bed sheet from the dry cleaner.",
+      planRaw: JSON.stringify({
+        ideasSummary: "Q2 roadmap presentation and dry cleaner errand",
+        calendarEvents: [],
+        tasks: [{
+          title: "Pick up the bed sheet from the dry cleaner",
+          notes: "",
+          explicitCommand: true,
+          sourceText: "pick up the bed sheet from the dry cleaner",
+        }],
+        searchQueries: [{
+          query: "Q2 roadmap",
+          requestedArtifact: "slides",
+          requestedSlideCount: 15,
+          sourceText: "Create a 15-slide presentation on Q2 roadmap",
+        }],
+      }),
+    });
+    assert.equal(nounCollisionPreserved.plan.tasks.length, 1);
+    assert.equal(nounCollisionPreserved.plan.tasks[0].title, "Pick up the bed sheet from the dry cleaner");
+    assert.equal(nounCollisionPreserved.plan.searchQueries.length, 1);
+    assert.equal(nounCollisionPreserved.plan.searchQueries[0].query, "Q2 roadmap");
+
+    // Regression (REL-1): even a single-item plan MUST NOT inherit transcriptMeta when the transcript artifact mismatches
+    const singleItemArtifactMismatch = await drive(planResolver(), {
+      refISO: "2026-12-15T13:50:00",
+      rawText: "Create a 20-slide deck on climate policy for executives, and also make a Google Sheet of electric SUV prices.",
+      planRaw: JSON.stringify({
+        ideasSummary: "EV SUV sheet",
+        calendarEvents: [],
+        tasks: [],
+        searchQueries: [{
+          query: "Electric SUV prices",
+          requestedArtifact: "sheet",
+          sourceText: "make a Google Sheet of electric SUV prices",
+        }],
+      }),
+    });
+    assert.equal(singleItemArtifactMismatch.plan.searchQueries[0].requestedArtifact, "sheet");
+    assert.equal(singleItemArtifactMismatch.plan.searchQueries[0].audience, undefined);
+    assert.ok(!(singleItemArtifactMismatch.plan.searchQueries[0].instructions || "").includes("20-slide"));
 
     // withTimeout resolves fast work and rejects hung promises
     assert.equal(await withTimeout(Promise.resolve(42), 200, "fast"), 42);
