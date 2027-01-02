@@ -304,6 +304,38 @@ struct TutorialReaderSheet: View {
         mode == .worksheet ? worksheetDriveUrlString : driveUrlString
     }
 
+    private var pdfExportPolicy: TutorialPDFExportPolicy {
+        TutorialPDFExportPolicy(
+            documentKind: mode.documentKind,
+            hasAnnotations: hasInkOnActiveDoc
+        )
+    }
+
+    @ViewBuilder
+    private var driveExportMenuButton: some View {
+        let presentation = pdfExportPolicy.driveMenuPresentation(
+            existingDriveURLString: activeDriveURL,
+            isExportingDrive: isExportingDrive,
+            isRetypesetting: isRetypesetting
+        )
+        switch presentation.action {
+        case .openExisting(let url):
+            Button {
+                openURL(url)
+            } label: {
+                Label(presentation.label, systemImage: presentation.systemImage)
+            }
+            .disabled(presentation.isDisabled)
+        case .upload:
+            Button {
+                Task { await exportToGoogleDrive() }
+            } label: {
+                Label(presentation.label, systemImage: presentation.systemImage)
+            }
+            .disabled(presentation.isDisabled)
+        }
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
@@ -434,30 +466,7 @@ struct TutorialReaderSheet: View {
                             }
                             .disabled(isLoadingPDF || isLoadingWorksheet || isRetypesetting || isPreparingExport)
 
-                            if !hasInkOnActiveDoc, let existingDrive = activeDriveURL, let url = URL(string: existingDrive) {
-                                Button {
-                                    openURL(url)
-                                } label: {
-                                    Label(
-                                        mode == .worksheet ? "Open Worksheet in Drive" : "Open in Google Drive",
-                                        systemImage: "arrow.up.right.square"
-                                    )
-                                }
-                            } else {
-                                Button {
-                                    Task { await exportToGoogleDrive() }
-                                } label: {
-                                    Label(
-                                        isExportingDrive
-                                            ? "Saving to Drive…"
-                                            : (hasInkOnActiveDoc
-                                                ? "Save Annotated PDF to Drive"
-                                                : (mode == .worksheet ? "Save Worksheet PDF to Drive" : "Save Tutor PDF to Drive")),
-                                        systemImage: "icloud.and.arrow.up"
-                                    )
-                                }
-                                .disabled(isExportingDrive || isRetypesetting)
-                            }
+                            driveExportMenuButton
                         }
 
                         if mode.isPDFMode {
@@ -1024,6 +1033,7 @@ struct TutorialReaderSheet: View {
                             systemImage: "square.and.arrow.up"
                         )
                     }
+                    .disabled(isLoadingPDF || isLoadingWorksheet || isRetypesetting || isPreparingExport)
                     Button {
                         Task { await saveActivePDFToFiles() }
                     } label: {
@@ -1032,6 +1042,7 @@ struct TutorialReaderSheet: View {
                             systemImage: "folder.badge.plus"
                         )
                     }
+                    .disabled(isLoadingPDF || isLoadingWorksheet || isRetypesetting || isPreparingExport)
                     Button {
                         Task { await printActivePDF() }
                     } label: {
@@ -1040,29 +1051,9 @@ struct TutorialReaderSheet: View {
                             systemImage: "printer"
                         )
                     }
+                    .disabled(isLoadingPDF || isLoadingWorksheet || isRetypesetting || isPreparingExport)
                     Divider()
-                    if !hasInkOnActiveDoc, let existingDrive = activeDriveURL, let url = URL(string: existingDrive) {
-                        Button {
-                            openURL(url)
-                        } label: {
-                            Label(
-                                mode == .worksheet ? "Open Worksheet in Drive" : "Open PDF in Google Drive",
-                                systemImage: "arrow.up.right.square"
-                            )
-                        }
-                    } else {
-                        Button {
-                            Task { await exportToGoogleDrive() }
-                        } label: {
-                            Label(
-                                isExportingDrive
-                                    ? "Saving to Drive…"
-                                    : (mode == .worksheet ? "Save Worksheet to Drive" : "Save PDF to Google Drive"),
-                                systemImage: "icloud.and.arrow.up"
-                            )
-                        }
-                        .disabled(isExportingDrive)
-                    }
+                    driveExportMenuButton
                 } label: {
                     HStack(spacing: 5) {
                         if isPreparingExport {
@@ -1639,28 +1630,51 @@ struct TutorialReaderSheet: View {
         return "\(stem)\(suffix)\(inkTag).pdf"
     }
 
-    private func resolveActiveExportPDFURL() async -> URL? {
-        let baseURL: URL?
-        if mode == .worksheet {
+    private func resolveBasePDFURL(for documentKind: TutorialDocumentKind) async -> URL? {
+        switch documentKind {
+        case .worksheet:
             if worksheetPDFURL == nil {
                 await loadWorksheetPDF(force: false)
             }
-            baseURL = worksheetPDFURL
-        } else {
+            return worksheetPDFURL
+        case .tutor:
             if pdfURL == nil {
                 await loadOrRenderPDF(force: false)
             }
-            baseURL = pdfURL
+            return pdfURL
         }
-        guard let baseURL else { return nil }
-        // Automatically burn Apple Pencil annotations onto the PDF when present!
-        let resolvedSource = TutorialAnnotationStore.shared.flattenedAnnotatedPDFURL(
+    }
+
+    private func readActivePDFData(from baseURL: URL, annotationDocKey: String) -> Data? {
+        if let flattenedURL = TutorialAnnotationStore.shared.flattenedAnnotatedPDFURL(
             sourcePDFURL: baseURL,
             reportId: reportId,
-            docKey: activeAnnotationDocKey
-        ) ?? baseURL
+            docKey: annotationDocKey
+        ) {
+            return TutorialPDFExportPolicy.readAndRemoveTemporaryPDF(at: flattenedURL)
+        }
+        guard let data = try? Data(contentsOf: baseURL), !data.isEmpty else {
+            return nil
+        }
+        return data
+    }
+
+    private func resolveActiveExportPDFURL(
+        documentKind: TutorialDocumentKind,
+        annotationDocKey: String,
+        filename: String
+    ) async -> URL? {
+        guard let baseURL = await resolveBasePDFURL(for: documentKind) else { return nil }
+        // Automatically burn Apple Pencil annotations onto the PDF when present!
+        let flattenedURL = TutorialAnnotationStore.shared.flattenedAnnotatedPDFURL(
+            sourcePDFURL: baseURL,
+            reportId: reportId,
+            docKey: annotationDocKey
+        )
+        let resolvedSource = flattenedURL ?? baseURL
         // Copy to a clean human-readable .pdf filename for Share Sheet / AirDrop / Files / Mail
-        if let namedCopy = try? TemporaryExport.copy(from: resolvedSource, filename: suggestedExportPDFFilename) {
+        if let namedCopy = try? TemporaryExport.copy(from: resolvedSource, filename: filename) {
+            TutorialPDFExportPolicy.removeTemporaryPDFIfPresent(flattenedURL)
             return namedCopy
         }
         return resolvedSource
@@ -1670,7 +1684,14 @@ struct TutorialReaderSheet: View {
         guard !isPreparingExport else { return }
         isPreparingExport = true
         defer { isPreparingExport = false }
-        guard let url = await resolveActiveExportPDFURL() else {
+        let targetDocumentKind = mode.documentKind
+        let targetAnnotationDocKey = activeAnnotationDocKey
+        let targetFilename = suggestedExportPDFFilename
+        guard let url = await resolveActiveExportPDFURL(
+            documentKind: targetDocumentKind,
+            annotationDocKey: targetAnnotationDocKey,
+            filename: targetFilename
+        ) else {
             MeekerHaptics.warning()
             appModel?.showToast("Could not prepare PDF for export. Try again in a moment.")
             return
@@ -1683,56 +1704,123 @@ struct TutorialReaderSheet: View {
         guard !isPreparingExport else { return }
         isPreparingExport = true
         defer { isPreparingExport = false }
-        guard let url = await resolveActiveExportPDFURL(),
-              let data = try? Data(contentsOf: url),
-              !data.isEmpty else {
+        let targetDocumentKind = mode.documentKind
+        let targetAnnotationDocKey = activeAnnotationDocKey
+        let targetFilename = suggestedExportPDFFilename
+        guard let baseURL = await resolveBasePDFURL(for: targetDocumentKind),
+              let data = readActivePDFData(from: baseURL, annotationDocKey: targetAnnotationDocKey) else {
             MeekerHaptics.warning()
             appModel?.showToast("Could not load PDF data to save.")
             return
         }
-        exportSuggestedFilename = suggestedExportPDFFilename
+        exportSuggestedFilename = targetFilename
         exportFileDocument = TutorialExportPDFDocument(data: data)
         MeekerHaptics.lightTap()
         showFileExporter = true
     }
 
     private func printActivePDF() async {
-        guard let url = await resolveActiveExportPDFURL(),
-              let data = try? Data(contentsOf: url),
-              UIPrintInteractionController.canPrint(data) else {
+        guard !isPreparingExport else { return }
+        isPreparingExport = true
+        defer { isPreparingExport = false }
+
+        let targetDocumentKind = mode.documentKind
+        let targetAnnotationDocKey = activeAnnotationDocKey
+        let targetTitle = activeVariant.title
+        let policy = TutorialPDFExportPolicy(
+            documentKind: targetDocumentKind,
+            hasAnnotations: hasInkOnActiveDoc
+        )
+
+        let baseURL = await resolveBasePDFURL(for: targetDocumentKind)
+        let pdfData = baseURL.flatMap { readActivePDFData(from: $0, annotationDocKey: targetAnnotationDocKey) }
+        let canPrint = pdfData.map { !$0.isEmpty && UIPrintInteractionController.canPrint($0) } ?? false
+
+        switch policy.resolvePrint(
+            hasResolvedPDF: baseURL != nil,
+            pdfData: pdfData,
+            canPrint: canPrint
+        ) {
+        case .failed(_, let message):
             MeekerHaptics.warning()
+            appModel?.showToast(message)
             return
+        case .ready(let data):
+            MeekerHaptics.lightTap()
+            let controller = UIPrintInteractionController.shared
+            let info = UIPrintInfo(dictionary: nil)
+            info.outputType = .general
+            info.jobName = targetDocumentKind == .worksheet ? "\(targetTitle) — Student Worksheet" : targetTitle
+            controller.printInfo = info
+            controller.printingItem = data
+            controller.present(animated: true)
         }
-        let controller = UIPrintInteractionController.shared
-        let info = UIPrintInfo(dictionary: nil)
-        info.outputType = .general
-        info.jobName = mode == .worksheet ? "\(activeVariant.title) — Student Worksheet" : activeVariant.title
-        controller.printInfo = info
-        controller.printingItem = data
-        controller.present(animated: true)
     }
 
     private func exportToGoogleDrive() async {
-        guard let appModel, !isExportingDrive else { return }
+        guard let appModel, !isExportingDrive, !isRetypesetting else { return }
         isExportingDrive = true
         defer { isExportingDrive = false }
-        do {
-            var annotatedData: Data?
-            if hasInkOnActiveDoc, let base = (mode == .worksheet ? worksheetPDFURL : pdfURL),
-               let flattened = TutorialAnnotationStore.shared.flattenedAnnotatedPDFURL(
-                   sourcePDFURL: base,
-                   reportId: reportId,
-                   docKey: activeAnnotationDocKey
-               ) {
-                annotatedData = try? Data(contentsOf: flattened)
+
+        let targetVariantId = activeVariant.id
+        let targetDocumentKind = mode.documentKind
+        let targetAnnotationDocKey = activeAnnotationDocKey
+        let policy = TutorialPDFExportPolicy(
+            documentKind: targetDocumentKind,
+            hasAnnotations: hasInkOnActiveDoc
+        )
+        let cachedBaseURL = targetDocumentKind == .worksheet ? worksheetPDFURL : pdfURL
+        let resolvedBaseURL: URL?
+        let flattenedData: Data?
+
+        switch policy.drivePreparationPlan(cachedBasePDFURL: cachedBaseURL) {
+        case .uploadUnannotated:
+            resolvedBaseURL = nil
+            flattenedData = nil
+        case .loadBasePDF(let requiredKind):
+            let loadedURL = await resolveBasePDFURL(for: requiredKind)
+            resolvedBaseURL = loadedURL
+            if let loadedURL {
+                let flattenedURL = TutorialAnnotationStore.shared.flattenedAnnotatedPDFURL(
+                    sourcePDFURL: loadedURL,
+                    reportId: reportId,
+                    docKey: targetAnnotationDocKey
+                )
+                flattenedData = TutorialPDFExportPolicy.readAndRemoveTemporaryPDF(at: flattenedURL)
+            } else {
+                flattenedData = nil
             }
+        case .flattenCachedBasePDF(let baseURL):
+            resolvedBaseURL = baseURL
+            let flattenedURL = TutorialAnnotationStore.shared.flattenedAnnotatedPDFURL(
+                sourcePDFURL: baseURL,
+                reportId: reportId,
+                docKey: targetAnnotationDocKey
+            )
+            flattenedData = TutorialPDFExportPolicy.readAndRemoveTemporaryPDF(at: flattenedURL)
+        }
+
+        let annotatedDataToUpload: Data?
+        switch policy.resolveDriveUpload(
+            basePDFURL: resolvedBaseURL,
+            flattenedPDFData: flattenedData
+        ) {
+        case .upload(let data):
+            annotatedDataToUpload = data
+        case .failClosed(let message):
+            MeekerHaptics.warning()
+            appModel.showToast(message)
+            return
+        }
+
+        do {
             let link = try await appModel.exportTutorialToGoogleDrive(
                 reportId: reportId,
-                variantId: activeVariant.id,
-                documentKind: mode.documentKind,
-                annotatedPdfData: annotatedData
+                variantId: targetVariantId,
+                documentKind: targetDocumentKind,
+                annotatedPdfData: annotatedDataToUpload
             )
-            if mode == .worksheet {
+            if targetDocumentKind == .worksheet {
                 worksheetDriveUrlString = link
             } else {
                 driveUrlString = link
