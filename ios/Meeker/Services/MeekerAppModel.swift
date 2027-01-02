@@ -2702,7 +2702,9 @@ final class MeekerAppModel {
 
     private func tryRestoreIdentityFromICloudKeychain(firebaseWebApiKey: String) async -> Bool {
         let request = accountSession.request(for: cloudSettings)
-        guard let synced = ICloudKeychainIdentitySync.shared.read(),
+        let initialGoogleRefresh = cloudSettings.googleRefreshToken
+        guard !cloudSettings.suppressAutoCloudIdentityRestore,
+              let synced = ICloudKeychainIdentitySync.shared.read(),
               !synced.firebaseRefreshToken.isEmpty else {
             return false
         }
@@ -2718,52 +2720,41 @@ final class MeekerAppModel {
         ) else {
             return false
         }
-        guard accountSession.accepts(request, in: cloudSettings),
-              !cloudSettings.suppressAutoCloudIdentityRestore, refreshed.userId == synced.userId,
-              CloudSettings.decodeFirebaseSignInProvider(refreshed.idToken) != "anonymous" else {
+        guard StagedCloudIdentityRestore.canCommit(
+            session: accountSession,
+            request: request,
+            in: cloudSettings,
+            initialGoogleRefreshToken: initialGoogleRefresh
+        ),
+        var staged = StagedCloudIdentityRestore.stage(
+            current: cloudSettings,
+            request: request,
+            initialGoogleRefreshToken: initialGoogleRefresh,
+            synced: synced,
+            refreshedIdToken: refreshed.idToken,
+            refreshedRefreshToken: refreshed.refreshToken,
+            refreshedUserId: refreshed.userId
+        ) else {
             return false
         }
 
-        let fbExpiryISO = DateFormatting.isoString(Date().addingTimeInterval(55 * 60))
-        cloudSettings.firebaseIdToken = refreshed.idToken
-        cloudSettings.firebaseRefreshToken = refreshed.refreshToken
-        cloudSettings.firebaseTokenExpiresAtISO = fbExpiryISO
-        cloudSettings.userId = refreshed.userId
-        cloudSettings.userEmail = synced.userEmail ?? cloudSettings.userEmail
-        cloudSettings.userDisplayName = synced.userDisplayName ?? cloudSettings.userDisplayName
-        cloudSettings.sandboxMode = false
-        cloudSettings.suppressAutoCloudIdentityRestore = false
-
-        if let syncedURL = synced.serverURL, !syncedURL.isEmpty {
-            let currentURL = cloudSettings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            if currentURL.isEmpty || currentURL.contains("127.0.0.1") || currentURL.contains("localhost") {
-                cloudSettings.serverURL = syncedURL
-            }
+        if let gRefresh = synced.googleRefreshToken, !gRefresh.isEmpty,
+           !staged.stagedSettings.googleIosClientId.isEmpty,
+           let refreshedGoogle = try? await GoogleAuthManager.shared.refreshGoogleAccessToken(
+               refreshToken: gRefresh,
+               clientId: staged.stagedSettings.googleIosClientId
+           ) {
+            staged = staged.applyingGoogleAccessToken(
+                .init(accessToken: refreshedGoogle.accessToken, expiresIn: refreshedGoogle.expiresIn)
+            )
         }
+
+        guard staged.canCommit(in: cloudSettings, session: accountSession) else {
+            return false
+        }
+        cloudSettings = staged.stagedSettings
 
         let restored = accountSession.request(for: cloudSettings)
-        if previousUserId != refreshed.userId {
-            cloudSettings.googleAccessToken = nil
-            cloudSettings.googleRefreshToken = nil
-            cloudSettings.googleTokenExpiresAtISO = nil
-        }
-        if let gRefresh = synced.googleRefreshToken, !gRefresh.isEmpty {
-            cloudSettings.googleRefreshToken = gRefresh
-            if !cloudSettings.googleIosClientId.isEmpty,
-               let refreshedGoogle = try? await GoogleAuthManager.shared.refreshGoogleAccessToken(
-                   refreshToken: gRefresh,
-                   clientId: cloudSettings.googleIosClientId
-               ) {
-                guard accountSession.accepts(restored, in: cloudSettings),
-                      cloudSettings.googleRefreshToken == gRefresh else { return false }
-                cloudSettings.googleAccessToken = refreshedGoogle.accessToken
-                cloudSettings.googleTokenExpiresAtISO = DateFormatting.isoString(
-                    Date().addingTimeInterval(TimeInterval(max(300, refreshedGoogle.expiresIn - 60)))
-                )
-            }
-        }
-
-        guard accountSession.accepts(restored, in: cloudSettings) else { return false }
         iCloudIdentityRestored = true
         dismissedGuestSyncBanner = false
         lastActionsETag = nil
