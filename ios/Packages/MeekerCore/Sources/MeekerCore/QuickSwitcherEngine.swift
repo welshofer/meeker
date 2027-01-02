@@ -175,11 +175,11 @@ public enum QuickSwitcherEngine: Sendable {
         let tokens = tokenize(query)
         guard !tokens.isEmpty else { return [] }
 
-        var scored: [(item: QuickSwitcherItem, score: Int, tieBreak: String)] = []
+        var scored: [ScoredCandidate] = []
 
         for cmd in commands {
             if let s = matchScore(tokens: tokens, primary: cmd.title, secondary: "\(cmd.subtitle) \(cmd.shortcutHint ?? "")") {
-                scored.append((cmd, s + 20, "0_\(cmd.title)"))
+                scored.append(ScoredCandidate(item: cmd, score: s + 20, tieBreak: .command(title: cmd.title)))
             }
         }
 
@@ -195,7 +195,7 @@ public enum QuickSwitcherEngine: Sendable {
             .joined(separator: " ")
 
             if let s = matchScore(tokens: tokens, primary: item.title, secondary: secondary) {
-                scored.append((item, s + 35, "1_\(project.updatedAt)"))
+                scored.append(ScoredCandidate(item: item, score: s + 35, tieBreak: .project(updatedAt: project.updatedAt)))
             }
 
             // Index completed / active Studio artifacts inside each project so queries like
@@ -217,7 +217,7 @@ public enum QuickSwitcherEngine: Sendable {
                     primary: "\(art.label) \(project.title)",
                     secondary: "\(art.keywords) \(project.collectionName ?? "")"
                 ) {
-                    scored.append((artItem, s + 15, "2_\(project.updatedAt)"))
+                    scored.append(ScoredCandidate(item: artItem, score: s + 15, tieBreak: .artifact(updatedAt: project.updatedAt)))
                 }
             }
         }
@@ -225,19 +225,69 @@ public enum QuickSwitcherEngine: Sendable {
         for sess in activeSessions.prefix(40) {
             let item = sessionItem(for: sess)
             if let s = matchScore(tokens: tokens, primary: item.title, secondary: sess.memoryTranscript) {
-                scored.append((item, s, "3_\(sess.updatedAt)"))
+                scored.append(ScoredCandidate(item: item, score: s, tieBreak: .session(updatedAt: sess.updatedAt)))
             }
         }
 
-        scored.sort { lhs, rhs in
-            if lhs.score != rhs.score { return lhs.score > rhs.score }
-            return lhs.tieBreak > rhs.tieBreak
-        }
+        scored.sort(by: ScoredCandidate.precedes)
 
         return Array(scored.prefix(limit).map(\.item))
     }
 
     // MARK: - Private Builders & Scoring
+
+    private enum TieBreakKey: Sendable {
+        case command(title: String)
+        case project(updatedAt: String)
+        case artifact(updatedAt: String)
+        case session(updatedAt: String)
+
+        var categoryRank: Int {
+            switch self {
+            case .command: return 0
+            case .project: return 1
+            case .artifact: return 2
+            case .session: return 3
+            }
+        }
+    }
+
+    private struct ScoredCandidate: Sendable {
+        let item: QuickSwitcherItem
+        let score: Int
+        let tieBreak: TieBreakKey
+
+        static func precedes(_ lhs: ScoredCandidate, _ rhs: ScoredCandidate) -> Bool {
+            if lhs.score != rhs.score {
+                return lhs.score > rhs.score
+            }
+            let lhsRank = lhs.tieBreak.categoryRank
+            let rhsRank = rhs.tieBreak.categoryRank
+            if lhsRank != rhsRank {
+                return lhsRank < rhsRank
+            }
+            switch (lhs.tieBreak, rhs.tieBreak) {
+            case (.command(let lhsTitle), .command(let rhsTitle)):
+                let lhsLower = lhsTitle.lowercased()
+                let rhsLower = rhsTitle.lowercased()
+                if lhsLower != rhsLower {
+                    return lhsLower < rhsLower
+                }
+                if lhsTitle != rhsTitle {
+                    return lhsTitle < rhsTitle
+                }
+            case (.project(let lhsUpdatedAt), .project(let rhsUpdatedAt)),
+                 (.artifact(let lhsUpdatedAt), .artifact(let rhsUpdatedAt)),
+                 (.session(let lhsUpdatedAt), .session(let rhsUpdatedAt)):
+                if lhsUpdatedAt != rhsUpdatedAt {
+                    return lhsUpdatedAt > rhsUpdatedAt
+                }
+            default:
+                break
+            }
+            return lhs.item.id < rhs.item.id
+        }
+    }
 
     private static func builtInCommands(hasActiveFocus: Bool) -> [QuickSwitcherItem] {
         var list: [QuickSwitcherItem] = [
@@ -436,6 +486,21 @@ public enum QuickSwitcherEngine: Sendable {
         add("whitepaper", "White Paper", "white paper report research brief", "doc.richtext",
             ready: item.hasCompletedWhitePaper || (r?.status == .completed),
             running: item.isWhitePaperGenerating || (r?.status.isInProgress == true))
+        let googleDocVariants = r?.resolvedGoogleDocVariants ?? []
+        var googleDocKeywordParts = ["document doc google doc docx"]
+        var seenDocKeywords: Set<String> = []
+        for variant in googleDocVariants {
+            let template = variant.parsedTemplateKind
+            for phrase in [template.displayName, template.shortName] {
+                let normalized = phrase.lowercased()
+                if seenDocKeywords.insert(normalized).inserted {
+                    googleDocKeywordParts.append(phrase)
+                }
+            }
+        }
+        add("googleDoc", "Document", googleDocKeywordParts.joined(separator: " "), "doc.text.fill",
+            ready: item.hasCompletedGoogleDoc || !googleDocVariants.isEmpty,
+            running: false)
         add("sheet", "Data Sheet", "spreadsheet sheet workbook excel table", "tablecells",
             ready: item.hasCompletedGoogleSheet || (r?.hasCompletedGoogleSheet == true),
             running: item.isGeneratingGoogleSheet || (r?.isGeneratingGoogleSheet == true))
