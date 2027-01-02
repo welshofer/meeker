@@ -141,6 +141,46 @@ private extension TutorialSubject {
             return "Focus on key formulas, definitions, exam weak spots, or specific chapters..."
         }
     }
+
+    var practiceExamGuidanceHint: String {
+        switch self {
+        case .auto:
+            return "Inherits your project’s detected subject automatically (or STEM if unset) and tailors question types accordingly."
+        case .math:
+            return "Mixes symbolic/numeric calculations, multi-step free-response derivations, and concept checks with tolerance grading."
+        case .chemistry:
+            return "Includes balanced chemical & net-ionic equation questions, sig-fig & unit-checked stoichiometry, and numeric grading."
+        case .stem:
+            return "Mixes quantitative derivations, unit-checked numeric problems, conceptual MCQs, and free-response prompts."
+        case .coding:
+            return "Focuses on code tracing, algorithmic complexity, debugging edge cases, and structured short-answer rubrics."
+        case .emergencyCare:
+            return "Includes timed clinical vignettes, protocol sequences, compression/ventilation ratios, and decision checkoffs."
+        case .filmMedia:
+            return "Focuses on mise-en-scène analysis, cinematography/editing terminology, comparative prompts, and rubric-graded responses."
+        case .humanities:
+            return "Focuses on textual evidence, argument evaluation, historical/literary synthesis, and rubric-graded short responses."
+        }
+    }
+
+    var practiceExamInstructionsPlaceholder: String {
+        switch self {
+        case .chemistry:
+            return "e.g. Emphasize stoichiometry, significant figures, balanced redox equations, and acid-base equilibria"
+        case .math:
+            return "e.g. Emphasize trig identities, derivatives, and 2 multi-step proof/derivation problems"
+        case .coding:
+            return "e.g. Focus on Big-O complexity, graph traversals, recursion traces, and edge cases"
+        case .emergencyCare:
+            return "e.g. Emphasize adult/pediatric CPR ratios, AED sequencing, airway management, and shock vignettes"
+        case .filmMedia:
+            return "e.g. Focus on mise-en-scène, lighting motifs, editing continuity, and comparative director analysis"
+        case .humanities:
+            return "e.g. Focus on primary-source evidence, counterarguments, and thematic comparisons"
+        case .stem, .auto:
+            return "e.g. Emphasize stoichiometry, significant figures, and 2 multi-step derivations"
+        }
+    }
 }
 
 // MARK: - Flat Snapshot (Zero arm64 Release Stack Bloat)
@@ -165,6 +205,7 @@ private struct ArtifactCreatorSnapshot: Sendable {
     let defaultTutorialCoachingMode: TutorialCoachingMode
     let defaultStudyDeckSubject: TutorialSubject
     let defaultStudyDeckProtocolStandard: String
+    let defaultPracticeExamSubject: TutorialSubject
 
     @inline(never)
     private static func resolveArtifactCounts(from report: borrowing WhitePaperReport) -> [PeerArtifactKind: Int] {
@@ -246,6 +287,12 @@ private struct ArtifactCreatorSnapshot: Sendable {
             ?? report.activeTutorialVariant.flatMap { TutorialSubject(rawValue: $0.subject) }
             ?? .auto
         let studyDeckProtocolStandard = report.activeStudyDeckVariant?.protocolStandard ?? ""
+        let practiceExamSubject = PracticeExamCreatorDefaults.resolveDefaultSubject(
+            activeExamSubject: report.activePracticeExamVariant?.subject,
+            activeStudyDeckSubject: report.activeStudyDeckVariant?.subject,
+            activeTutorialSubject: report.activeTutorialVariant?.subject,
+            reportTutorialSubject: report.tutorialSubject
+        )
 
         return ArtifactCreatorSnapshot(
             reportId: report.id,
@@ -266,7 +313,8 @@ private struct ArtifactCreatorSnapshot: Sendable {
             defaultTutorialLearnerName: learnerName,
             defaultTutorialCoachingMode: coachingMode,
             defaultStudyDeckSubject: studyDeckSubject,
-            defaultStudyDeckProtocolStandard: studyDeckProtocolStandard
+            defaultStudyDeckProtocolStandard: studyDeckProtocolStandard,
+            defaultPracticeExamSubject: practiceExamSubject
         )
     }
 
@@ -659,6 +707,7 @@ struct ArtifactCreatorSheet: View {
         tutorialSubject = snapshot.defaultStudyDeckSubject
         studyDeckSubject = snapshot.defaultStudyDeckSubject
         studyDeckProtocolStandard = snapshot.defaultStudyDeckProtocolStandard
+        practiceExamSubject = snapshot.defaultPracticeExamSubject
     }
 
     @inline(never)
@@ -2808,6 +2857,8 @@ private struct PracticeExamCreatorOptionsView: View {
                                     .foregroundStyle(selected ? .white : .primary)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel(mode.displayName)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
                         }
                     }
                 }
@@ -2819,6 +2870,46 @@ private struct PracticeExamCreatorOptionsView: View {
             .padding(13)
             .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
 
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Subject Focus")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(selectedSubject.displayName)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(accent)
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(TutorialSubject.allCases) { subj in
+                            let selected = selectedSubject == subj
+                            Button {
+                                MeekerHaptics.lightTap()
+                                selectedSubject = subj
+                            } label: {
+                                Label(subj.shortName, systemImage: subj.iconName)
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 7)
+                                    .background(selected ? accent : MeekerTheme.groupedBackground, in: Capsule())
+                                    .foregroundStyle(selected ? .white : .primary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(subj.displayName)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+                }
+                Text(selectedSubject.practiceExamGuidanceHint)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+
             CreatorThemePickerCard(
                 theme: activeTheme,
                 accent: accent,
@@ -2827,7 +2918,7 @@ private struct PracticeExamCreatorOptionsView: View {
 
             CreatorInstructionsCard(
                 title: "Exam Scope & Focus (Optional)",
-                placeholder: "e.g. Emphasize stoichiometry, significant figures, and 2 multi-step derivations",
+                placeholder: selectedSubject.practiceExamInstructionsPlaceholder,
                 text: $instructions,
                 accent: accent
             )
