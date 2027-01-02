@@ -1231,37 +1231,98 @@ struct TodayStudySprintCard: View {
 
 enum MeekerDropReceiver {
     @MainActor
+    final class BatchCoordinator {
+        private var collector: ExternalDropBatchCollector
+        private let onURLs: @MainActor ([URL]) -> Void
+
+        init(totalCount: Int, onURLs: @escaping @MainActor ([URL]) -> Void) {
+            self.collector = ExternalDropBatchCollector(totalCount: totalCount)
+            self.onURLs = onURLs
+        }
+
+        func resolve(index: Int, url: URL?) {
+            guard let batch = collector.resolve(index: index, url: url), !batch.isEmpty else {
+                return
+            }
+            onURLs(batch)
+        }
+    }
+
+    static func directURLTypeIdentifier(for provider: NSItemProvider) -> String? {
+        if provider.hasItemConformingToTypeIdentifier("public.file-url") {
+            return "public.file-url"
+        }
+        if provider.hasItemConformingToTypeIdentifier("public.url") {
+            return "public.url"
+        }
+        return nil
+    }
+
+    static func decodeDroppedURL(from item: NSSecureCoding?) -> URL? {
+        if let url = item as? URL {
+            return url
+        }
+        if let nsurl = item as? NSURL {
+            return nsurl as URL
+        }
+        if let data = item as? Data {
+            if let str = String(data: data, encoding: .utf8)?
+                .replacingOccurrences(of: "\u{0000}", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !str.isEmpty,
+               let parsed = URL(string: str) {
+                return parsed
+            }
+            if let direct = URL(dataRepresentation: data, relativeTo: nil), direct.isFileURL {
+                return direct
+            }
+        }
+        if let str = item as? String {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, let parsed = URL(string: trimmed) {
+                return parsed
+            }
+        }
+        return nil
+    }
+
+    @MainActor
+    static func loadDirectURL(
+        from provider: NSItemProvider,
+        typeIdentifier: String,
+        index: Int,
+        coordinator: BatchCoordinator
+    ) {
+        provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
+            let resolvedURL = Self.decodeDroppedURL(from: item)
+            Task { @MainActor in
+                coordinator.resolve(index: index, url: resolvedURL)
+            }
+        }
+    }
+
+    @MainActor
     static func handleDrop(
         providers: [NSItemProvider],
         onURLs: @escaping @MainActor ([URL]) -> Void
     ) -> Bool {
-        let supported = providers.filter {
-            $0.hasItemConformingToTypeIdentifier("public.file-url") ||
-            $0.hasItemConformingToTypeIdentifier("public.url")
-        }
-        guard !supported.isEmpty else { return false }
-        for provider in supported.prefix(4) {
-            if provider.hasItemConformingToTypeIdentifier("public.file-url") {
-                provider.loadItem(forTypeIdentifier: "public.file-url", options: nil) { item, _ in
-                    let resolvedURL: URL? = {
-                        if let url = item as? URL { return url }
-                        if let data = item as? Data, let str = String(data: data, encoding: .utf8) { return URL(string: str) }
-                        return nil
-                    }()
-                    guard let resolvedURL else { return }
-                    Task { @MainActor in onURLs([resolvedURL]) }
-                }
-            } else if provider.hasItemConformingToTypeIdentifier("public.url") {
-                provider.loadItem(forTypeIdentifier: "public.url", options: nil) { item, _ in
-                    let resolvedURL: URL? = {
-                        if let url = item as? URL { return url }
-                        if let data = item as? Data, let str = String(data: data, encoding: .utf8) { return URL(string: str) }
-                        return nil
-                    }()
-                    guard let resolvedURL else { return }
-                    Task { @MainActor in onURLs([resolvedURL]) }
-                }
+        let supported: [(provider: NSItemProvider, typeIdentifier: String)] = providers.compactMap { provider in
+            guard let typeIdentifier = directURLTypeIdentifier(for: provider) else {
+                return nil
             }
+            return (provider, typeIdentifier)
+        }
+        let batch = Array(supported.prefix(CaptureStagedAttachment.maxAttachments))
+        guard !batch.isEmpty else { return false }
+
+        let coordinator = BatchCoordinator(totalCount: batch.count, onURLs: onURLs)
+        for (index, entry) in batch.enumerated() {
+            loadDirectURL(
+                from: entry.provider,
+                typeIdentifier: entry.typeIdentifier,
+                index: index,
+                coordinator: coordinator
+            )
         }
         return true
     }

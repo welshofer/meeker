@@ -123,48 +123,87 @@ enum WorkspaceExternalDropSupport {
         return list
     }()
 
+    private enum DropCandidate {
+        case directURL(provider: NSItemProvider, typeIdentifier: String)
+        case typedFile(provider: NSItemProvider, typeIdentifier: String, fallbackExt: String)
+    }
+
+    private static func matchCandidate(for provider: NSItemProvider) -> DropCandidate? {
+        if let directType = MeekerDropReceiver.directURLTypeIdentifier(for: provider) {
+            return .directURL(provider: provider, typeIdentifier: directType)
+        }
+        if let matched = typedFileCandidates.first(where: {
+            provider.hasItemConformingToTypeIdentifier($0.utType.identifier)
+        }) {
+            return .typedFile(
+                provider: provider,
+                typeIdentifier: matched.utType.identifier,
+                fallbackExt: matched.fallbackExt
+            )
+        }
+        return nil
+    }
+
+    private static func copyDroppedFileRepresentation(
+        tempURL: URL?,
+        suggestedName: String?,
+        fallbackExt: String
+    ) -> URL? {
+        guard let tempURL else { return nil }
+        let ext = tempURL.pathExtension.isEmpty ? fallbackExt : tempURL.pathExtension
+        let stem = (suggestedName?.isEmpty == false ? suggestedName! : tempURL.deletingPathExtension().lastPathComponent)
+            .replacingOccurrences(of: #"[^A-Za-z0-9._ -]"#, with: "_", options: .regularExpression)
+        let fileName = stem.lowercased().hasSuffix(".\(ext.lowercased())") ? stem : "\(stem).\(ext)"
+        let destURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meeker-drop-\(UUID().uuidString.prefix(8))-\(fileName)")
+        do {
+            if FileManager.default.fileExists(atPath: destURL.path) {
+                try? FileManager.default.removeItem(at: destURL)
+            }
+            try FileManager.default.copyItem(at: tempURL, to: destURL)
+            return destURL
+        } catch {
+            return nil
+        }
+    }
+
     @MainActor
     static func handleDrop(
         providers: [NSItemProvider],
         onURLs: @escaping @MainActor ([URL]) -> Void
     ) -> Bool {
-        let handledDirect = MeekerDropReceiver.handleDrop(providers: providers, onURLs: onURLs)
-        var handledTyped = false
-        for provider in providers.prefix(CaptureStagedAttachment.maxAttachments) {
-            if provider.hasItemConformingToTypeIdentifier("public.file-url")
-                || provider.hasItemConformingToTypeIdentifier("public.url") {
-                continue
-            }
-            guard let matched = typedFileCandidates.first(where: {
-                provider.hasItemConformingToTypeIdentifier($0.utType.identifier)
-            }) else {
-                continue
-            }
-            handledTyped = true
-            let suggestedName = provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let fallbackExt = matched.fallbackExt
-            provider.loadFileRepresentation(forTypeIdentifier: matched.utType.identifier) { tempURL, _ in
-                guard let tempURL else { return }
-                let ext = tempURL.pathExtension.isEmpty ? fallbackExt : tempURL.pathExtension
-                let stem = (suggestedName?.isEmpty == false ? suggestedName! : tempURL.deletingPathExtension().lastPathComponent)
-                    .replacingOccurrences(of: #"[^A-Za-z0-9._ -]"#, with: "_", options: .regularExpression)
-                let fileName = stem.lowercased().hasSuffix(".\(ext.lowercased())") ? stem : "\(stem).\(ext)"
-                let destURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("meeker-drop-\(UUID().uuidString.prefix(8))-\(fileName)")
-                do {
-                    if FileManager.default.fileExists(atPath: destURL.path) {
-                        try? FileManager.default.removeItem(at: destURL)
-                    }
-                    try FileManager.default.copyItem(at: tempURL, to: destURL)
+        let candidates = Array(
+            providers
+                .compactMap(matchCandidate(for:))
+                .prefix(CaptureStagedAttachment.maxAttachments)
+        )
+        guard !candidates.isEmpty else { return false }
+
+        let coordinator = MeekerDropReceiver.BatchCoordinator(totalCount: candidates.count, onURLs: onURLs)
+        for (index, candidate) in candidates.enumerated() {
+            switch candidate {
+            case let .directURL(provider, typeIdentifier):
+                MeekerDropReceiver.loadDirectURL(
+                    from: provider,
+                    typeIdentifier: typeIdentifier,
+                    index: index,
+                    coordinator: coordinator
+                )
+            case let .typedFile(provider, typeIdentifier, fallbackExt):
+                let suggestedName = provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { tempURL, _ in
+                    let destURL = Self.copyDroppedFileRepresentation(
+                        tempURL: tempURL,
+                        suggestedName: suggestedName,
+                        fallbackExt: fallbackExt
+                    )
                     Task { @MainActor in
-                        onURLs([destURL])
+                        coordinator.resolve(index: index, url: destURL)
                     }
-                } catch {
-                    // Ignore unreadable dropped representation
                 }
             }
         }
-        return handledDirect || handledTyped
+        return true
     }
 }
 
