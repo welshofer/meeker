@@ -74,10 +74,7 @@ struct PracticeExamRunnerSheet: View {
     @State private var textAnswers: [String: String] = [:]
     @State private var inkDrawings: [String: PKDrawing] = [:]
     @State private var flaggedIds: Set<String> = []
-    @State private var remainingSeconds: Int = 2700
-    @State private var elapsedSeconds: Int = 0
-    @State private var isTimerRunning = false
-    @State private var isSubmitting = false
+    @State private var timerState = PracticeExamTimerState()
     @State private var activeResult: PracticeExamAttemptResult?
     @State private var showingSubmitConfirm = false
 
@@ -86,6 +83,7 @@ struct PracticeExamRunnerSheet: View {
     @State private var shareFile: PracticeExamShareFile?
     @State private var showChemistryReference = false
     @State private var alertMessage: String?
+    @State private var alertOffersRetrySubmit = false
 
     init(
         reportId: String,
@@ -164,15 +162,15 @@ struct PracticeExamRunnerSheet: View {
                         .accessibilityLabel("Chemistry Quick Reference")
                     }
                     if activeResult == nil, payload != nil {
-                        Text(formattedClock(remainingSeconds))
+                        Text(formattedClock(timerState.remainingSeconds))
                             .font(.caption.monospacedDigit().weight(.bold))
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
                             .background(
-                                (remainingSeconds <= 120 ? MeekerTheme.coral : PracticeExamPalette.accent).opacity(0.15),
+                                (timerState.remainingSeconds <= 120 ? MeekerTheme.coral : PracticeExamPalette.accent).opacity(0.15),
                                 in: Capsule()
                             )
-                            .foregroundStyle(remainingSeconds <= 120 ? MeekerTheme.coral : PracticeExamPalette.accent)
+                            .foregroundStyle(timerState.remainingSeconds <= 120 ? MeekerTheme.coral : PracticeExamPalette.accent)
                     }
                     Menu {
                         Button {
@@ -195,7 +193,10 @@ struct PracticeExamRunnerSheet: View {
                         } else if let last = payload?.attempts.last {
                             Divider()
                             Button {
-                                isTimerRunning = false
+                                timerState.markCompleted()
+                                showingSubmitConfirm = false
+                                alertMessage = nil
+                                alertOffersRetrySubmit = false
                                 activeResult = last
                             } label: {
                                 Label("View Last Diagnostic (\(last.scorePercent)%)", systemImage: "chart.bar.doc.horizontal")
@@ -223,7 +224,7 @@ struct PracticeExamRunnerSheet: View {
             .alert("Submit Practice Exam?", isPresented: $showingSubmitConfirm) {
                 Button("Keep Working", role: .cancel) {}
                 Button("Submit & Grade") {
-                    Task { await submitExam() }
+                    requestSubmission()
                 }
             } message: {
                 let total = payload?.spec.questions.count ?? 0
@@ -232,8 +233,20 @@ struct PracticeExamRunnerSheet: View {
             }
             .alert("Notice", isPresented: Binding(
                 get: { alertMessage != nil },
-                set: { if !$0 { alertMessage = nil } }
+                set: {
+                    if !$0 {
+                        alertMessage = nil
+                        alertOffersRetrySubmit = false
+                    }
+                }
             )) {
+                if alertOffersRetrySubmit && timerState.lastSubmitFailedAtExpiry {
+                    Button("Retry Submit") {
+                        alertMessage = nil
+                        alertOffersRetrySubmit = false
+                        requestSubmission()
+                    }
+                }
                 Button("OK", role: .cancel) {}
             } message: {
                 Text(alertMessage ?? "")
@@ -248,21 +261,25 @@ struct PracticeExamRunnerSheet: View {
             .task(id: "\(reportId)|\(variant.id)") {
                 await loadExam()
             }
-            .task(id: isTimerRunning) {
-                guard isTimerRunning else { return }
-                while isTimerRunning && !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(1))
-                    guard isTimerRunning && !Task.isCancelled else { break }
-                    elapsedSeconds += 1
-                    if remainingSeconds > 0 {
-                        remainingSeconds -= 1
+            .task(id: timerState.isRunning) {
+                guard timerState.isRunning else { return }
+                while timerState.isRunning && !Task.isCancelled {
+                    do {
+                        try await Task.sleep(for: .seconds(1))
+                    } catch {
+                        break
                     }
-                    if remainingSeconds == 0 {
-                        isTimerRunning = false
-                        await submitExam()
+                    guard timerState.isRunning && !Task.isCancelled else { break }
+                    if timerState.tick() {
+                        requestSubmission()
                         break
                     }
                 }
+            }
+            .task(id: timerState.submitNonce) {
+                let nonce = timerState.submitNonce
+                guard nonce > 0, timerState.isSubmitting else { return }
+                await submitExam(for: nonce)
             }
         }
     }
@@ -412,7 +429,7 @@ struct PracticeExamRunnerSheet: View {
                     showingSubmitConfirm = true
                 } label: {
                     Group {
-                        if isSubmitting {
+                        if timerState.isSubmitting {
                             ProgressView().tint(.white)
                         } else {
                             Text("Grade Exam")
@@ -425,7 +442,7 @@ struct PracticeExamRunnerSheet: View {
                     .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)
-                .disabled(isSubmitting)
+                .disabled(timerState.isSubmitting)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -773,20 +790,35 @@ struct PracticeExamRunnerSheet: View {
         return String(format: "%d:%02d", mins, secs)
     }
 
+    private func presentAlert(_ message: String, offerRetrySubmit: Bool = false) {
+        alertOffersRetrySubmit = offerRetrySubmit
+        alertMessage = message
+    }
+
+    private func requestSubmission() {
+        if timerState.beginSubmission() {
+            showingSubmitConfirm = false
+        }
+    }
+
     private func loadExam() async {
         guard let appModel else {
+            timerState.prepareForLoad()
             loadError = "App model unavailable."
             isLoading = false
             return
         }
+        timerState.prepareForLoad()
+        activeResult = nil
+        alertMessage = nil
+        alertOffersRetrySubmit = false
+        showingSubmitConfirm = false
         isLoading = true
         loadError = nil
         do {
             let loaded = try await appModel.fetchPracticeExamPayload(reportId: reportId, variantId: variant.id)
             payload = loaded
-            remainingSeconds = max(60, loaded.spec.timeLimitMinutes * 60)
-            elapsedSeconds = 0
-            isTimerRunning = true
+            timerState.start(timeLimitMinutes: loaded.spec.timeLimitMinutes)
             isLoading = false
         } catch {
             loadError = error.localizedDescription
@@ -801,16 +833,24 @@ struct PracticeExamRunnerSheet: View {
         flaggedIds = []
         currentIndex = 0
         activeResult = nil
-        remainingSeconds = max(60, (payload?.spec.timeLimitMinutes ?? variant.timeLimitMinutes) * 60)
-        elapsedSeconds = 0
-        isTimerRunning = true
+        alertMessage = nil
+        alertOffersRetrySubmit = false
+        showingSubmitConfirm = false
+        timerState.reset(timeLimitMinutes: payload?.spec.timeLimitMinutes ?? variant.timeLimitMinutes)
     }
 
-    private func submitExam() async {
-        guard let appModel, let spec = payload?.spec else { return }
-        isTimerRunning = false
-        isSubmitting = true
-        defer { isSubmitting = false }
+    private func submitExam(for nonce: Int) async {
+        guard let appModel, let spec = payload?.spec else {
+            if timerState.failSubmission(nonce: nonce) {
+                let reason = appModel == nil ? "App model unavailable." : "Exam data unavailable."
+                presentAlert(
+                    "Could not submit exam: \(reason)",
+                    offerRetrySubmit: timerState.lastSubmitFailedAtExpiry
+                )
+            }
+            return
+        }
+        let elapsed = timerState.elapsedSeconds
         let answers: [PracticeExamAttemptAnswer] = spec.questions.map { q in
             var inkB64: String? = nil
             if let drawing = inkDrawings[q.id], !drawing.strokes.isEmpty {
@@ -832,12 +872,28 @@ struct PracticeExamRunnerSheet: View {
                 reportId: reportId,
                 variantId: variant.id,
                 answers: answers,
-                elapsedSeconds: elapsedSeconds
+                elapsedSeconds: elapsed
             )
+            guard !Task.isCancelled else {
+                timerState.cancelSubmission(nonce: nonce)
+                return
+            }
+            guard timerState.completeSubmission(nonce: nonce) else {
+                return
+            }
             activeResult = graded.result
             MeekerHaptics.actionApproved()
         } catch {
-            alertMessage = "Could not submit exam: \(error.localizedDescription)"
+            if Task.isCancelled {
+                timerState.cancelSubmission(nonce: nonce)
+                return
+            }
+            if timerState.failSubmission(nonce: nonce) {
+                presentAlert(
+                    "Could not submit exam: \(error.localizedDescription)",
+                    offerRetrySubmit: timerState.lastSubmitFailedAtExpiry
+                )
+            }
         }
     }
 
@@ -853,9 +909,9 @@ struct PracticeExamRunnerSheet: View {
             )
             MeekerHaptics.actionApproved()
             let dest = target == "tutorial" ? "Targeted Tutorial" : "Weak-Spot Study Deck"
-            alertMessage = "Started \(dest) focusing on \(res.weakTopics.joined(separator: ", ")). Check Studio shortly!"
+            presentAlert("Started \(dest) focusing on \(res.weakTopics.joined(separator: ", ")). Check Studio shortly!")
         } catch {
-            alertMessage = "Could not launch remediation: \(error.localizedDescription)"
+            presentAlert("Could not launch remediation: \(error.localizedDescription)")
         }
     }
 
@@ -879,7 +935,7 @@ struct PracticeExamRunnerSheet: View {
         if rep != nil {
             MeekerHaptics.actionApproved()
             let preview = missedTopics.prefix(3).joined(separator: ", ")
-            alertMessage = "Started Diagnostic Knowledge Map focusing on \(preview). Check Studio shortly!"
+            presentAlert("Started Diagnostic Knowledge Map focusing on \(preview). Check Studio shortly!")
         }
     }
 
@@ -899,7 +955,7 @@ struct PracticeExamRunnerSheet: View {
             )
             shareFile = PracticeExamShareFile(url: pdfURL)
         } catch {
-            alertMessage = "Export failed: \(error.localizedDescription)"
+            presentAlert("Export failed: \(error.localizedDescription)")
         }
     }
 }
