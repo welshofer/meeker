@@ -131,7 +131,10 @@ export function formatFfmpegFailure(label: string, err: any): string {
   return `FFmpeg ${label} failed${codePart}${sigPart}${killedPart}: ${detail}`.slice(0, 320);
 }
 
+let ffmpegArgvObserver: ((label: string, args: string[]) => void) | null = null;
+
 async function runFfmpeg(label: string, args: string[], timeoutMs = 180_000): Promise<void> {
+  ffmpegArgvObserver?.(label, args);
   const fullArgs = args.includes("-loglevel")
     ? args
     : ["-hide_banner", "-loglevel", "error", ...args];
@@ -3622,6 +3625,16 @@ function buildKenBurnsPanExpr(sceneIndex: number, totalFrames: number): { panX: 
 }
 
 /**
+ * Loops a decoded, scaled, and format-converted single static frame (`size=1` bounds RAM)
+ * with exact integer PTS ticks so downstream `overlay` and alpha `fade` advance at `fps`.
+ */
+export function staticLoopFilter(fps = VIDEO_FPS, timescale?: number): string {
+  return timescale != null
+    ? `loop=loop=-1:size=1:start=0,settb=1/${timescale},setpts=N*(${timescale}/${fps})`
+    : `loop=loop=-1:size=1:start=0,settb=1/${fps},setpts=N`;
+}
+
+/**
  * Renders an Explainer scene with artwork-only Ken Burns strictly clipped to the transparent
  * rounded-rectangle window cutout while the slide overlay stays 100% locked and rock-steady!
  */
@@ -3644,7 +3657,8 @@ async function renderExplainerArtworkClip(opts: {
   const filterComplex = [
     `[1:v]scale=${art.w * 2}:${art.h * 2}:force_original_aspect_ratio=increase,crop=${art.w * 2}:${art.h * 2},zoompan=z='1+0.07*(on/${totalFrames})':x='${panX}':y='${panY}':d=${totalFrames}:s=${art.w}x${art.h}:fps=${VIDEO_FPS},format=rgba[art]`,
     `[0:v][art]overlay=x=${art.x}:y=${art.y}:shortest=1[base]`,
-    `[base][2:v]overlay=0:0:shortest=1,setsar=1,fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE},setpts=PTS-STARTPTS[vout]`,
+    `[2:v]format=rgba,${staticLoopFilter(VIDEO_FPS)}[slide]`,
+    `[base][slide]overlay=0:0:shortest=1,setsar=1,fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE},setpts=PTS-STARTPTS[vout]`,
   ].join(";");
 
   await runFfmpeg(
@@ -3654,7 +3668,7 @@ async function renderExplainerArtworkClip(opts: {
       "-threads", "2",
       "-f", "lavfi", "-i", `color=c=${bgColor}:s=${width}x${height}:r=${VIDEO_FPS}:d=${durationSec.toFixed(3)}`,
       "-i", artworkPath,
-      "-loop", "1", "-t", durationSec.toFixed(3), "-i", overlayPngPath,
+      "-i", overlayPngPath,
       "-filter_complex", filterComplex,
       "-map", "[vout]",
       "-t", durationSec.toFixed(3),
@@ -3741,12 +3755,13 @@ export function buildParallaxCoverFilterComplex(opts: ParallaxCoverFilterOptions
   const midH = roundEvenUp(height + midDriftY + 8);
   const nearW = roundEvenUp(width + nearDriftX + 8);
   const nearH = roundEvenUp(height + nearDriftY + 8);
+  const staticLoop = staticLoopFilter(fps);
 
   const filters: string[] = [
     `[0:v]format=rgba[canvas]`,
-    `[1:v]scale=${sceneW}:${sceneH}:force_original_aspect_ratio=increase,crop=${sceneW}:${sceneH},format=rgba[zscene]`,
+    `[1:v]scale=${sceneW}:${sceneH}:force_original_aspect_ratio=increase,crop=${sceneW}:${sceneH},format=rgba,${staticLoop}[zscene]`,
     `[canvas][zscene]overlay=x=${buildParallaxDriftExpr(sceneDriftX, dir, durStr)}:y=${buildParallaxDriftExpr(sceneDriftY, 1, durStr)}:shortest=1[s0]`,
-    `[2:v]fps=${fps},format=rgba,fade=t=in:st=0.20:d=0.45:alpha=1[title]`,
+    `[2:v]format=rgba,${staticLoop},fade=t=in:st=0.20:d=0.45:alpha=1[title]`,
     `[s0][title]overlay=x=0:y=0:shortest=1[s1]`,
   ];
 
@@ -3756,7 +3771,7 @@ export function buildParallaxCoverFilterComplex(opts: ParallaxCoverFilterOptions
   if (hasMid) {
     const midIdx = nextInputIdx++;
     filters.push(
-      `[${midIdx}:v]scale=${midW}:${midH}:force_original_aspect_ratio=increase,crop=${midW}:${midH},format=rgba[zmid]`,
+      `[${midIdx}:v]scale=${midW}:${midH}:force_original_aspect_ratio=increase,crop=${midW}:${midH},format=rgba,${staticLoop}[zmid]`,
       `[${prevLabel}][zmid]overlay=x=${buildParallaxDriftExpr(midDriftX, dir, durStr)}:y=${buildParallaxDriftExpr(midDriftY, 1, durStr)}:shortest=1[s2]`,
     );
     prevLabel = "s2";
@@ -3765,7 +3780,7 @@ export function buildParallaxCoverFilterComplex(opts: ParallaxCoverFilterOptions
   if (hasNear) {
     const nearIdx = nextInputIdx++;
     filters.push(
-      `[${nearIdx}:v]scale=${nearW}:${nearH}:force_original_aspect_ratio=increase,crop=${nearW}:${nearH},format=rgba[znear]`,
+      `[${nearIdx}:v]scale=${nearW}:${nearH}:force_original_aspect_ratio=increase,crop=${nearW}:${nearH},format=rgba,${staticLoop}[znear]`,
       `[${prevLabel}][znear]overlay=x=${buildParallaxDriftExpr(nearDriftX, dir, durStr)}:y=${buildParallaxDriftExpr(nearDriftY, 1, durStr)}:shortest=1[s3]`,
     );
     prevLabel = "s3";
@@ -3814,14 +3829,14 @@ export async function renderParallaxCoverClip(opts: {
 
   const inputArgs: string[] = [
     "-f", "lavfi", "-i", `color=c=${bgColor}:s=${width}x${height}:r=${VIDEO_FPS}:d=${durStr}`,
-    "-loop", "1", "-framerate", String(VIDEO_FPS), "-t", durStr, "-i", scenePath,
-    "-loop", "1", "-framerate", String(VIDEO_FPS), "-t", durStr, "-i", titleOverlayPngPath,
+    "-i", scenePath,
+    "-i", titleOverlayPngPath,
   ];
   if (midPath) {
-    inputArgs.push("-loop", "1", "-framerate", String(VIDEO_FPS), "-t", durStr, "-i", midPath);
+    inputArgs.push("-i", midPath);
   }
   if (nearPath) {
-    inputArgs.push("-loop", "1", "-framerate", String(VIDEO_FPS), "-t", durStr, "-i", nearPath);
+    inputArgs.push("-i", nearPath);
   }
 
   await runFfmpeg(
@@ -3884,11 +3899,12 @@ export function buildExplainerParallaxFilterComplex(opts: ExplainerParallaxFilte
   const midH = roundEvenUp(art.h + midDriftY + 8);
   const nearW = roundEvenUp(art.w + nearDriftX + 8);
   const nearH = roundEvenUp(art.h + nearDriftY + 8);
+  const staticLoop = staticLoopFilter(fps);
 
   const filters: string[] = [
     `[0:v]format=rgba,split=2[bg][bgwin]`,
     `[bgwin]crop=${art.w}:${art.h}:${art.x}:${art.y}[wbase]`,
-    `[1:v]scale=${sceneW}:${sceneH}:force_original_aspect_ratio=increase,crop=${sceneW}:${sceneH}:(iw-${sceneW})/2:(ih-${sceneH})*0.58,format=rgba[zscene]`,
+    `[1:v]scale=${sceneW}:${sceneH}:force_original_aspect_ratio=increase,crop=${sceneW}:${sceneH}:(iw-${sceneW})/2:(ih-${sceneH})*0.58,format=rgba,${staticLoop}[zscene]`,
     `[wbase][zscene]overlay=x=${buildParallaxDriftExpr(sceneDriftX, dir, durStr)}:y=${buildParallaxDriftExpr(sceneDriftY, 1, durStr)}:shortest=1[w0]`,
   ];
 
@@ -3898,7 +3914,7 @@ export function buildExplainerParallaxFilterComplex(opts: ExplainerParallaxFilte
   if (hasMid) {
     const midIdx = nextInputIdx++;
     filters.push(
-      `[${midIdx}:v]scale=${midW}:${midH}:force_original_aspect_ratio=increase,crop=${midW}:${midH}:(iw-${midW})/2:(ih-${midH})*0.58,format=rgba[zmid]`,
+      `[${midIdx}:v]scale=${midW}:${midH}:force_original_aspect_ratio=increase,crop=${midW}:${midH}:(iw-${midW})/2:(ih-${midH})*0.58,format=rgba,${staticLoop}[zmid]`,
       `[${prevWinLabel}][zmid]overlay=x=${buildParallaxDriftExpr(midDriftX, dir, durStr)}:y=${buildParallaxDriftExpr(midDriftY, 1, durStr)}:shortest=1[w1]`,
     );
     prevWinLabel = "w1";
@@ -3907,7 +3923,7 @@ export function buildExplainerParallaxFilterComplex(opts: ExplainerParallaxFilte
   if (hasNear) {
     const nearIdx = nextInputIdx++;
     filters.push(
-      `[${nearIdx}:v]scale=${nearW}:${nearH}:force_original_aspect_ratio=increase,crop=${nearW}:${nearH}:(iw-${nearW})/2:(ih-${nearH})*0.58,format=rgba[znear]`,
+      `[${nearIdx}:v]scale=${nearW}:${nearH}:force_original_aspect_ratio=increase,crop=${nearW}:${nearH}:(iw-${nearW})/2:(ih-${nearH})*0.58,format=rgba,${staticLoop}[znear]`,
       `[${prevWinLabel}][znear]overlay=x=${buildParallaxDriftExpr(nearDriftX, dir, durStr)}:y=${buildParallaxDriftExpr(nearDriftY, 1, durStr)}:shortest=1[w2]`,
     );
     prevWinLabel = "w2";
@@ -3915,7 +3931,7 @@ export function buildExplainerParallaxFilterComplex(opts: ExplainerParallaxFilte
 
   filters.push(
     `[bg][${prevWinLabel}]overlay=x=${art.x}:y=${art.y}:shortest=1[stage]`,
-    `[2:v]format=rgba[slide]`,
+    `[2:v]format=rgba,${staticLoop}[slide]`,
     `[stage][slide]overlay=0:0:shortest=1,fps=${fps},format=yuv420p,settb=1/${timescale}[vout]`,
   );
 
@@ -3977,14 +3993,14 @@ export async function renderExplainerParallaxClip(opts: {
 
   const inputArgs: string[] = [
     "-f", "lavfi", "-i", `color=c=${bgColor}:s=${width}x${height}:r=${VIDEO_FPS}:d=${durStr}`,
-    "-loop", "1", "-framerate", String(VIDEO_FPS), "-t", durStr, "-i", scenePath,
-    "-loop", "1", "-framerate", String(VIDEO_FPS), "-t", durStr, "-i", overlayPngPath,
+    "-i", scenePath,
+    "-i", overlayPngPath,
   ];
   if (midPath) {
-    inputArgs.push("-loop", "1", "-framerate", String(VIDEO_FPS), "-t", durStr, "-i", midPath);
+    inputArgs.push("-i", midPath);
   }
   if (nearPath) {
-    inputArgs.push("-loop", "1", "-framerate", String(VIDEO_FPS), "-t", durStr, "-i", nearPath);
+    inputArgs.push("-i", nearPath);
   }
 
   await runFfmpeg(
@@ -4024,11 +4040,8 @@ async function renderLockedPlateClip(opts: {
     [
       "-y",
       "-threads", "2",
-      "-loop", "1",
-      "-framerate", String(VIDEO_FPS),
-      "-t", durationSec.toFixed(3),
       "-i", platePngPath,
-      "-vf", `setsar=1,fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE},setpts=PTS-STARTPTS`,
+      "-vf", `setsar=1,format=yuv420p,${staticLoopFilter(VIDEO_FPS, VIDEO_TIMESCALE)}`,
       "-t", durationSec.toFixed(3),
       "-r", String(VIDEO_FPS),
       "-video_track_timescale", String(VIDEO_TIMESCALE),
@@ -4064,7 +4077,7 @@ async function renderCinematicVeoClip(opts: {
   const ltFadeOutStart = Math.max(0.9, targetDurationSec - 0.55).toFixed(3);
 
   const scaleCrop = `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},format=yuv420p`;
-  const ltChain = `[1:v]fps=${VIDEO_FPS},format=rgba,fade=t=in:st=0.35:d=0.45:alpha=1,fade=t=out:st=${ltFadeOutStart}:d=0.45:alpha=1[lt]`;
+  const ltChain = `[1:v]format=rgba,${staticLoopFilter(VIDEO_FPS)},fade=t=in:st=0.35:d=0.45:alpha=1,fade=t=out:st=${ltFadeOutStart}:d=0.45:alpha=1[lt]`;
 
   let videoChain: string;
   if (targetDurationSec <= slowDur - 0.05) {
@@ -4108,7 +4121,7 @@ async function renderCinematicVeoClip(opts: {
       "-y",
       "-threads", "2",
       "-i", rawVeoPath,
-      "-loop", "1", "-t", targetDurationSec.toFixed(3), "-i", lowerThirdPngPath,
+      "-i", lowerThirdPngPath,
       "-filter_complex", filterComplex,
       "-map", "[vout]",
       "-t", targetDurationSec.toFixed(3),
@@ -4146,7 +4159,7 @@ async function renderCinematicKenBurnsFallbackClip(opts: {
 
   const filterComplex = [
     `[0:v]scale=${width * 2}:${height * 2}:force_original_aspect_ratio=increase,crop=${width * 2}:${height * 2},zoompan=z='1+0.07*(on/${totalFrames})':x='${panX}':y='${panY}':d=${totalFrames}:s=${width}x${height}:fps=${VIDEO_FPS},format=yuv420p[vid]`,
-    `[1:v]fps=${VIDEO_FPS},format=rgba,fade=t=in:st=0.35:d=0.45:alpha=1,fade=t=out:st=${ltFadeOutStart}:d=0.45:alpha=1[lt]`,
+    `[1:v]format=rgba,${staticLoopFilter(VIDEO_FPS)},fade=t=in:st=0.35:d=0.45:alpha=1,fade=t=out:st=${ltFadeOutStart}:d=0.45:alpha=1[lt]`,
     `[vid][lt]overlay=0:0:shortest=1,setsar=1,fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE},setpts=PTS-STARTPTS[vout]`,
   ].join(";");
 
@@ -4156,7 +4169,7 @@ async function renderCinematicKenBurnsFallbackClip(opts: {
       "-y",
       "-threads", "2",
       "-i", keyframePath,
-      "-loop", "1", "-t", targetDurationSec.toFixed(3), "-i", lowerThirdPngPath,
+      "-i", lowerThirdPngPath,
       "-filter_complex", filterComplex,
       "-map", "[vout]",
       "-t", targetDurationSec.toFixed(3),
@@ -6670,7 +6683,41 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   });
   assert.ok(capSvg.startsWith("<svg ") && capSvg.includes("HOST") && capSvg.endsWith("</svg>"));
 
-  // 4b. 2.5D Multi-Plane Parallax Cover SVG + Cover & Explainer Window FFmpeg Filter Builders
+  // 4b. 2.5D Multi-Plane Parallax Cover SVG + Static Loop Filter & Clip Filter Builders (PERF-1)
+  const expectedLoop30 = `loop=loop=-1:size=1:start=0,settb=1/${VIDEO_FPS},setpts=N`;
+  const expectedPlateLoop = `loop=loop=-1:size=1:start=0,settb=1/${VIDEO_TIMESCALE},setpts=N*(${VIDEO_TIMESCALE}/${VIDEO_FPS})`;
+  assert.equal(staticLoopFilter(VIDEO_FPS), expectedLoop30);
+  assert.equal(staticLoopFilter(VIDEO_FPS, VIDEO_TIMESCALE), expectedPlateLoop);
+
+  const findSeg = (fc: string, outLabel: string): string => {
+    const seg = fc.split(";").find(s => s.endsWith(`[${outLabel}]`));
+    assert.ok(seg, `Missing [${outLabel}] segment in "${fc}"`);
+    return seg;
+  };
+  const assertStaticLoopChain = (
+    chain: string,
+    loopExpr: string,
+    fmt: "rgba" | "yuv420p",
+    opts?: { scaleCrop?: boolean; fadeIn?: boolean; fadeOut?: boolean; label?: string },
+  ) => {
+    const lbl = opts?.label ?? chain;
+    const loopIdx = chain.indexOf(loopExpr);
+    assert.ok(loopIdx >= 0, `${lbl}: missing "${loopExpr}"`);
+    const fmtIdx = chain.indexOf(`format=${fmt}`);
+    assert.ok(fmtIdx >= 0 && fmtIdx < loopIdx, `${lbl}: format=${fmt} must precede loop`);
+    if (opts?.scaleCrop) {
+      const sIdx = chain.indexOf("scale=");
+      const cIdx = chain.indexOf("crop=");
+      assert.ok(sIdx >= 0 && sIdx < loopIdx && cIdx >= 0 && cIdx < loopIdx, `${lbl}: scale+crop must precede loop`);
+    }
+    const loopEnd = loopIdx + loopExpr.length;
+    if (opts?.fadeIn) assert.ok(chain.indexOf("fade=t=in:") >= loopEnd, `${lbl}: fade=t=in must follow loop+setpts`);
+    if (opts?.fadeOut) assert.ok(chain.indexOf("fade=t=out:") >= loopEnd, `${lbl}: fade=t=out must follow loop+setpts`);
+  };
+  // Negative controls: loop ahead of scale/crop/format or fade before loop must fail
+  assert.throws(() => assertStaticLoopChain(`[1:v]${expectedLoop30},scale=1920:1080,crop=1920:1080,format=rgba[zscene]`, expectedLoop30, "rgba", { scaleCrop: true }));
+  assert.throws(() => assertStaticLoopChain(`[2:v]format=rgba,fade=t=in:st=0.20:d=0.45:alpha=1,${expectedLoop30}[title]`, expectedLoop30, "rgba", { fadeIn: true }));
+
   for (const ar of ["landscape", "portrait"] as const) {
     const { width, height } = getVideoCanvasSize(ar);
     const coverSvg = renderParallaxCoverOverlaySvg({
@@ -6694,7 +6741,12 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     });
     assert.ok(!coverFilter.includes("zoompan"), "Parallax cover filter must NEVER use zoompan");
     assert.ok(coverFilter.includes("[zscene]") && coverFilter.includes("[title]") && coverFilter.includes("[zmid]") && coverFilter.includes("[znear]"));
-    assert.ok(coverFilter.includes("format=rgba[zmid]") && coverFilter.includes("format=rgba[znear]"));
+    for (const lbl of ["zscene", "zmid", "znear"] as const) {
+      assertStaticLoopChain(findSeg(coverFilter, lbl), expectedLoop30, "rgba", { scaleCrop: true, label: `cover/${ar}/${lbl}` });
+    }
+    const titleSeg = findSeg(coverFilter, "title");
+    assertStaticLoopChain(titleSeg, expectedLoop30, "rgba", { fadeIn: true, label: `cover/${ar}/title` });
+    assert.ok(titleSeg.includes("fade=t=in:st=0.20:d=0.45:alpha=1"));
     assert.ok(coverFilter.includes(`fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE}[vout]`));
     // Verify strict Z-sandwich ordering: zscene -> title -> zmid -> znear
     const idxSceneOv = coverFilter.indexOf("[canvas][zscene]overlay=");
@@ -6716,6 +6768,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       sceneIndex: 0,
     });
     assert.ok(!coverNearOnly.includes("[zmid]") && coverNearOnly.includes("[3:v]") && coverNearOnly.includes("[s1][znear]overlay="));
+    assertStaticLoopChain(findSeg(coverNearOnly, "znear"), expectedLoop30, "rgba", { scaleCrop: true, label: `cover-near/${ar}` });
 
     const winFilter = buildExplainerParallaxFilterComplex({
       aspectRatio: ar,
@@ -6726,7 +6779,10 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     });
     assert.ok(!winFilter.includes("zoompan"), "Explainer parallax filter must NEVER use zoompan");
     assert.ok(winFilter.includes("[wbase][zscene]overlay=") && winFilter.includes("[w0][zmid]overlay=") && winFilter.includes("[w1][znear]overlay="));
-    assert.ok(winFilter.includes("format=rgba[zmid]") && winFilter.includes("format=rgba[znear]"));
+    for (const lbl of ["zscene", "zmid", "znear"] as const) {
+      assertStaticLoopChain(findSeg(winFilter, lbl), expectedLoop30, "rgba", { scaleCrop: true, label: `win/${ar}/${lbl}` });
+    }
+    assertStaticLoopChain(findSeg(winFilter, "slide"), expectedLoop30, "rgba", { label: `win/${ar}/slide` });
     const art = getExplainerArtworkRect(ar);
     const idxWinPlace = winFilter.indexOf(`[bg][w2]overlay=x=${art.x}:y=${art.y}:shortest=1[stage]`);
     const idxSlideTop = winFilter.indexOf("[stage][slide]overlay=0:0:shortest=1");
@@ -6734,6 +6790,16 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     const winDrifts = [...winFilter.matchAll(/overlay=x='-4-(\d+)\*min\(1\\,t\/12\.000\)'/g)].map(m => Number(m[1]));
     assert.equal(winDrifts.length, 3, `Expected 3 distinct parallax drift layers in window (${ar})`);
     assert.ok(winDrifts[0] < winDrifts[1] && winDrifts[1] < winDrifts[2], `Window drift rates must increase monotonically: ${winDrifts.join(" < ")}`);
+
+    const winNearOnly = buildExplainerParallaxFilterComplex({
+      aspectRatio: ar,
+      durationSec: 9.0,
+      hasMid: false,
+      hasNear: true,
+      sceneIndex: 2,
+    });
+    assert.ok(!winNearOnly.includes("[zmid]") && winNearOnly.includes("[3:v]") && winNearOnly.includes("[w0][znear]overlay="));
+    assertStaticLoopChain(findSeg(winNearOnly, "znear"), expectedLoop30, "rgba", { scaleCrop: true, label: `win-near/${ar}` });
   }
 
   // 5. appendVideoVariant 6-variant rolling cap + blob eviction + deleteVideoVariant active fallback & full clear
@@ -7155,8 +7221,160 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     );
     assert.equal(nonRetryAttempts, 1, "Non-retryable 302 redirect must not be retried by withRetry");
 
+    // 9. PERF-1: Zero demuxer -loop across all six clip renderers + real FFmpeg E2E probe, fade & drift checks
+    {
+      const selfSrc = await fs.readFile(fileURLToPath(import.meta.url), "utf8");
+      const rStart = selfSrc.indexOf("async function renderExplainerArtworkClip(");
+      const rEnd = selfSrc.indexOf("async function probeVideoDimensions(");
+      assert.ok(rStart > 0 && rEnd > rStart, "Could not locate six static-image clip renderers in source");
+      const checkNoDemuxerLoopSrc = (src: string) => {
+        const hits = src.match(/["']-loop["']/g) ?? [];
+        assert.equal(hits.length, 0, `Static-image clip renderers must have zero demuxer -loop flags (found ${hits.length})`);
+      };
+      checkNoDemuxerLoopSrc(selfSrc.slice(rStart, rEnd));
+      assert.throws(() => checkNoDemuxerLoopSrc(`"-loop", "1", "-i", platePngPath`));
+    }
+
+    const loopTmp = await fs.mkdtemp(path.join(os.tmpdir(), "meeker-vid-static-loop-"));
+    const recordedArgv = new Map<string, string[][]>();
+    ffmpegArgvObserver = (label, args) => {
+      const list = recordedArgv.get(label) ?? [];
+      list.push([...args]);
+      recordedArgv.set(label, list);
+    };
+    try {
+      const targetDur = 2.0;
+      const p = (name: string) => path.join(loopTmp, name);
+      const [scenePath, midPath, nearPath, titlePath, ltPath, expOverlayPath, platePath, rawVeoPath] = [
+        "scene.jpg", "mid.png", "near.png", "title.png", "lt.png", "exp_ov.png", "plate.png", "raw_veo.mp4",
+      ].map(p);
+      const genBoxOverlay = (label: string, color: string, w: number, h: number, x: number, y: number, out: string) =>
+        runFfmpeg(label, [
+          "-y", "-f", "lavfi", "-i", "color=c=black@0.0:s=1920x1080:d=0.1,format=rgba",
+          "-f", "lavfi", "-i", `color=c=${color}:s=${w}x${h}:d=0.1,format=rgba`,
+          "-filter_complex", `[0:v][1:v]overlay=x=${x}:y=${y}:format=rgb`, "-frames:v", "1", out,
+        ], 30_000);
+      await Promise.all([
+        runFfmpeg("sc-scene", ["-y", "-f", "lavfi", "-i", "color=c=0x102848:s=1920x1080:d=0.1,drawgrid=w=120:h=120:t=12:c=0x22AACC", "-frames:v", "1", scenePath], 30_000),
+        genBoxOverlay("sc-mid", "0x00CC44", 300, 280, 1150, 280, midPath),
+        genBoxOverlay("sc-near", "0xFFCC00", 250, 220, 1450, 500, nearPath),
+        genBoxOverlay("sc-title", "0xFF0000", 400, 200, 200, 400, titlePath),
+        genBoxOverlay("sc-lt", "0xFF0000", 400, 140, 120, 120, ltPath),
+        genBoxOverlay("sc-exp", "0x1E293B", 1032, 1080, 0, 0, expOverlayPath),
+        runFfmpeg("sc-plate", ["-y", "-f", "lavfi", "-i", "color=c=0x14243B:s=1920x1080:d=0.1", "-frames:v", "1", platePath], 30_000),
+        runFfmpeg("sc-veo", ["-y", "-f", "lavfi", "-i", "color=c=0x102848:s=640x360:r=24:d=2.5", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-an", rawVeoPath], 30_000),
+      ]);
+
+      const [coverOut, expParOut, expArtOut, expFbOut, plateOut, veoOut, kbOut] = [
+        "cover.mp4", "exp_par.mp4", "exp_art.mp4", "exp_fb.mp4", "plate.mp4", "veo.mp4", "kb.mp4",
+      ].map(p);
+      await Promise.all([
+        renderParallaxCoverClip({ scenePath, midPath, nearPath, titleOverlayPngPath: titlePath, outPath: coverOut, durationSec: targetDur, aspectRatio: "landscape", canvasBgHex: "#0A0E17", sceneIndex: 0 }),
+        renderExplainerParallaxClip({ scenePath, midPath, nearPath, overlayPngPath: expOverlayPath, outPath: expParOut, durationSec: targetDur, aspectRatio: "landscape", canvasBgHex: "#0A0E17", sceneIndex: 0 }),
+        renderExplainerArtworkClip({ artworkPath: scenePath, overlayPngPath: expOverlayPath, outPath: expArtOut, durationSec: targetDur, aspectRatio: "landscape", canvasBgHex: "#0A0E17", sceneIndex: 0 }),
+        renderExplainerParallaxClip({ scenePath, overlayPngPath: expOverlayPath, outPath: expFbOut, durationSec: targetDur, aspectRatio: "landscape", canvasBgHex: "#0A0E17", sceneIndex: 1 }),
+        renderLockedPlateClip({ platePngPath: platePath, outPath: plateOut, durationSec: targetDur }),
+        renderCinematicVeoClip({ rawVeoPath, lowerThirdPngPath: ltPath, outPath: veoOut, targetDurationSec: targetDur, aspectRatio: "landscape" }),
+        renderCinematicKenBurnsFallbackClip({ keyframePath: scenePath, lowerThirdPngPath: ltPath, outPath: kbOut, targetDurationSec: targetDur, aspectRatio: "landscape", segmentIndex: 1 }),
+      ]);
+
+      // Verify recorded live FFmpeg argv across all six clip renderers
+      const assertCleanArgv = (argv: string[], label: string) => {
+        assert.ok(!argv.includes("-loop") && !argv.includes("-framerate"), `${label}: must not pass demuxer -loop/-framerate`);
+        assert.ok(argv.indexOf("-t") > argv.lastIndexOf("-i"), `${label}: -t must only appear as output flag after all -i`);
+      };
+      assert.throws(() => assertCleanArgv(["-loop", "1", "-i", "a.png", "-t", "2.000", "o.mp4"], "neg-loop-argv"));
+      const flagVal = (argv: string[], flag: string) => {
+        const i = argv.indexOf(flag);
+        assert.ok(i >= 0 && i + 1 < argv.length, `Missing ${flag}`);
+        return argv[i + 1];
+      };
+      assert.equal(recordedArgv.get("explainer-artwork")?.length, 2, "Explainer parallax without mid/near must fall back to renderExplainerArtworkClip");
+      for (const lbl of ["parallax-cover", "explainer-parallax", "explainer-artwork", "locked-plate", "cinematic-veo", "cinematic-fallback"] as const) {
+        const calls = recordedArgv.get(lbl) ?? [];
+        assert.ok(calls.length >= 1, `Expected live FFmpeg argv for ${lbl}`);
+        for (const argv of calls) assertCleanArgv(argv, lbl);
+      }
+      assertStaticLoopChain(findSeg(flagVal(recordedArgv.get("explainer-artwork")![0], "-filter_complex"), "slide"), expectedLoop30, "rgba", { label: "explainer-artwork/slide" });
+      assertStaticLoopChain(flagVal(recordedArgv.get("locked-plate")![0], "-vf"), expectedPlateLoop, "yuv420p", { label: "locked-plate/vf" });
+      for (const lbl of ["cinematic-veo", "cinematic-fallback"] as const) {
+        const ltSeg = findSeg(flagVal(recordedArgv.get(lbl)![0], "-filter_complex"), "lt");
+        assertStaticLoopChain(ltSeg, expectedLoop30, "rgba", { fadeIn: true, fadeOut: true, label: `${lbl}/lt` });
+        assert.ok(ltSeg.includes("fade=t=in:st=0.35:d=0.45:alpha=1,fade=t=out:st=1.450:d=0.45:alpha=1"));
+      }
+
+      // Probe metadata across all 7 rendered clips
+      for (const [name, clipPath] of [
+        ["parallax-cover", coverOut], ["explainer-parallax", expParOut], ["explainer-artwork", expArtOut],
+        ["explainer-parallax-fallback", expFbOut], ["locked-plate", plateOut], ["cinematic-veo", veoOut], ["cinematic-fallback", kbOut],
+      ] as const) {
+        const { stdout } = await execFileAsync("ffprobe", [
+          "-v", "error", "-select_streams", "v:0",
+          "-show_entries", "stream=width,height,pix_fmt,r_frame_rate,avg_frame_rate,time_base,color_space,color_range",
+          "-show_entries", "format=duration", "-of", "json", clipPath,
+        ], { timeout: 15_000 });
+        const parsed = JSON.parse(String(stdout));
+        const st = parsed.streams?.[0] ?? {};
+        const dur = Number.parseFloat(parsed.format?.duration ?? "0");
+        const [fNum, fDen] = String(st.avg_frame_rate || "0/1").split("/").map(Number);
+        assert.equal(st.width, 1920, `${name}: width`);
+        assert.equal(st.height, 1080, `${name}: height`);
+        assert.equal(st.pix_fmt, "yuv420p", `${name}: pix_fmt`);
+        assert.equal(st.r_frame_rate, `${VIDEO_FPS}/1`, `${name}: r_frame_rate`);
+        assert.ok(Math.abs((fDen ? fNum / fDen : fNum) - VIDEO_FPS) <= 0.5, `${name}: avg_frame_rate=${st.avg_frame_rate}`);
+        assert.equal(st.time_base, `1/${VIDEO_TIMESCALE}`, `${name}: time_base`);
+        assert.equal(st.color_space, "bt709", `${name}: color_space`);
+        assert.equal(st.color_range, "tv", `${name}: color_range`);
+        assert.ok(Math.abs(dur - targetDur) <= 0.1, `${name}: duration=${dur}s outside +/-0.1s of ${targetDur}s`);
+      }
+
+      // Sample RGB patches to prove alpha fades advance across timestamps & parallax planes drift continuously
+      const sampleRgb = async (file: string, tSec: number, x: number, y: number, w: number, h: number): Promise<Buffer> => {
+        const { stdout } = await execFileAsync("ffmpeg", [
+          "-hide_banner", "-loglevel", "error", "-ss", tSec.toFixed(3), "-i", file,
+          "-frames:v", "1", "-vf", `format=rgb24,crop=${w}:${h}:${x}:${y}`, "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ], { encoding: "buffer", maxBuffer: 16 * 1024 * 1024, timeout: 15_000 });
+        const buf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
+        assert.equal(buf.length, w * h * 3);
+        return buf;
+      };
+      const meanR = (rgb: Buffer) => {
+        let s = 0;
+        for (let i = 0; i < rgb.length; i += 3) s += rgb[i];
+        return s / (rgb.length / 3);
+      };
+      const meanDiff = (a: Buffer, b: Buffer) => {
+        let s = 0;
+        for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]);
+        return s / a.length;
+      };
+
+      const [cT0, cT1, cD0, cD1, eW0, eW1, eM0, eM1] = await Promise.all([
+        sampleRgb(coverOut, 0.05, 340, 480, 40, 40), sampleRgb(coverOut, 1.00, 340, 480, 40, 40),
+        sampleRgb(coverOut, 0.00, 1200, 300, 300, 300), sampleRgb(coverOut, 1.50, 1200, 300, 300, 300),
+        sampleRgb(expParOut, 0.00, 1150, 260, 300, 300), sampleRgb(expParOut, 1.50, 1150, 260, 300, 300),
+        sampleRgb(expParOut, 0.00, 100, 100, 20, 20), sampleRgb(expParOut, 1.50, 100, 100, 20, 20),
+      ]);
+      assert.ok(meanR(cT0) < 70 && meanR(cT1) > 200, `Cover title fade-in failed (t=0.05 meanR=${meanR(cT0).toFixed(1)}, t=1.00 meanR=${meanR(cT1).toFixed(1)})`);
+      assert.ok(meanDiff(cD0, cD1) > 8, "Parallax cover must drift between t=0.0s and t=1.5s");
+      assert.ok(meanDiff(eW0, eW1) > 8, "Explainer parallax window must drift between t=0.0s and t=1.5s");
+      assert.ok(meanDiff(eM0, eM1) < 2, "Explainer locked slide margin must remain stationary");
+
+      for (const [name, clipPath] of [["cinematic-veo", veoOut], ["cinematic-fallback", kbOut]] as const) {
+        const [lt0, lt1, lt2] = await Promise.all([
+          sampleRgb(clipPath, 0.10, 240, 170, 40, 40),
+          sampleRgb(clipPath, 1.00, 240, 170, 40, 40),
+          sampleRgb(clipPath, 1.93, 240, 170, 40, 40),
+        ]);
+        assert.ok(meanR(lt0) < 70 && meanR(lt1) > 200 && meanR(lt2) < 70, `${name} lower-third fade failed (early=${meanR(lt0).toFixed(1)}, mid=${meanR(lt1).toFixed(1)}, end=${meanR(lt2).toFixed(1)})`);
+      }
+    } finally {
+      ffmpegArgvObserver = null;
+      await fs.rm(loopTmp, { recursive: true, force: true }).catch(() => {});
+    }
+
     console.log(
-      `video-studio self-check ✓ (normalization + parallax aliases, clause-aware captions, SRT & WebVTT, 6-clip chunked mixed-SAR xfade stitch, light/dark 16:9 & 9:16 scene/chart/plate/parallax-cover SVGs, 2.5D cover & window FFmpeg filter graphs, 6-variant rolling cap + VTT blob eviction, deleteVideoVariant, refineWhitePaperVideo & SSRF/bounded-stream media fetch guards verified)`,
+      `video-studio self-check ✓ (normalization + parallax aliases, clause-aware captions, SRT & WebVTT, 6-clip chunked mixed-SAR xfade stitch, light/dark 16:9 & 9:16 scene/chart/plate/parallax-cover SVGs, static loop filter & zero demuxer -loop across all 6 clip renderers + real FFmpeg fade/drift/probe E2E, 6-variant rolling cap + VTT blob eviction, deleteVideoVariant, refineWhitePaperVideo & SSRF/bounded-stream media fetch guards verified)`,
     );
   })().catch(err => {
     console.error("[video-studio] self-check FAILED:", err);
