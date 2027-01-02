@@ -1073,9 +1073,9 @@ export function renderShareableReaderHTML(opts: {
   `;
 
   return anchoredHtml
-    .replace("</style>", `${extraCss}\n  </style>`)
-    .replace("<body>", `<body>\n  ${topRibbonHtml}`)
-    .replace("<main>", `${companionSectionHtml}\n  ${tocHtml}\n  <main>`);
+    .replace("</style>", () => `${extraCss}\n  </style>`)
+    .replace(/<body(?=[>\s])[^>]*>/, (openTag) => `${openTag}\n  ${topRibbonHtml}`)
+    .replace("<main>", () => `${companionSectionHtml}\n  ${tocHtml}\n  <main>`);
 }
 
 if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
@@ -1278,6 +1278,142 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(!htmlNoDeck.includes(`/r/${encodeURIComponent(link.token)}/deck`), "Study Deck card must omit when includeStudyDeck is false");
   assert.ok(!htmlNoDeck.includes("SPACED-REPETITION STUDY DECK"), "Study Deck header must omit when includeStudyDeck is false");
   assert.ok(!htmlNoDeck.includes("<script"), "Zero <script tags when includeStudyDeck is false");
+
+  // SEC-1: Editorial style keeps bare <body> immediately followed by .share-ribbon with brand and expiry
+  assert.match(html, /<body>\s*<div class="share-ribbon">/, "Editorial style must emit <body> followed immediately by .share-ribbon");
+  assert.equal((html.match(/<div class="share-ribbon">/g) || []).length, 1, "Editorial style must emit exactly one .share-ribbon");
+  assert.ok(html.includes("<strong>Meeker Research</strong>"), "Editorial share ribbon must display default brand name");
+  assert.ok(html.includes("Link expires 2026-12-27"), "Editorial share ribbon must display link expiry date");
+
+  // SEC-1: Literal $&, $`, $', and $$ across brandName, video chapter title/aria-label, audio transcript, and Markdown headings
+  const dollarReport: WhitePaperReport = {
+    ...sampleReport,
+    title: "<body> Pricing & Margin Study <script>alert(9)</script>",
+    markdown: "## 1. Pricing $& $` $' $$ Breakdown\nPilot yield crossed 88%.\n\n## 2. Forecast & Margins\nDry-electrode coating halves energy cost.",
+    videoChapters: [
+      { index: 0, title: "Chapter $& $` $' $$ One", kicker: "DATA", startSeconds: 0, endSeconds: 20 },
+    ],
+  };
+  const dollarTranscript: AudioTranscriptPayload = {
+    variantId: "aud_dollar_1",
+    format: "podcast",
+    title: "Dollar Pattern Episode",
+    durationSeconds: 185,
+    chapters: [
+      { index: 0, title: "Intro $& $` $' $$", startMs: 0, endMs: 15_000, turnStartIndex: 0, turnEndIndex: 0 },
+    ],
+    turns: [
+      {
+        index: 0,
+        speaker: "Host",
+        voiceName: "Aoede",
+        text: "Transcript $& $` $' $$ verbatim line.",
+        startMs: 0,
+        endMs: 15_000,
+        chapterIndex: 0,
+        chapterTitle: "Intro $& $` $' $$",
+      },
+    ],
+    createdAt: "2026-12-13T00:00:00Z",
+  };
+  const dollarHtml = renderShareableReaderHTML({
+    report: dollarReport,
+    blobs: [],
+    shareLink: link,
+    brandKit: {
+      enabled: true,
+      brandName: "Acme $& $` $' $$ Labs",
+      primaryHex: "#0F2942",
+      secondaryHex: "#0284C7",
+    },
+    audioTranscript: dollarTranscript,
+  });
+  assert.ok(!dollarHtml.includes("<script"), "Zero <script tags permitted when inputs contain $ replacement sequences");
+  assert.equal((dollarHtml.match(/<!DOCTYPE html>/g) || []).length, 1, "Exactly one <!DOCTYPE html> declaration");
+  assert.equal((dollarHtml.match(/<body(?=[>\s])/g) || []).length, 1, "Exactly one <body> open tag");
+  assert.equal((dollarHtml.match(/<\/body>/g) || []).length, 1, "Exactly one </body> close tag");
+  assert.equal((dollarHtml.match(/<main(?=[>\s])/g) || []).length, 1, "Exactly one <main> open tag");
+  assert.equal((dollarHtml.match(/<\/main>/g) || []).length, 1, "Exactly one </main> close tag");
+  assert.equal((dollarHtml.match(/<\/html>/g) || []).length, 1, "Exactly one </html> close tag");
+  assert.equal((dollarHtml.match(/<div class="share-ribbon">/g) || []).length, 1, "Exactly one .share-ribbon element");
+  assert.ok(
+    dollarHtml.includes("<strong>Acme $&amp; $ $&#39; $$ Labs</strong>"),
+    "brandKit.brandName must preserve $&/$'/$$ verbatim in share ribbon",
+  );
+  const expectedChapterEscaped = "Chapter $&amp; $` $&#39; $$ One";
+  assert.ok(
+    dollarHtml.includes(`aria-label="Jump to 0:00: ${expectedChapterEscaped}"`),
+    "Video chapter aria-label must preserve $&/$`/$'/$$ without attribute breakout or prefix splice",
+  );
+  assert.ok(
+    dollarHtml.includes(`title="Jump to 0:00: ${expectedChapterEscaped}"`),
+    "Video chapter title attribute must preserve $&/$`/$'/$$ verbatim",
+  );
+  assert.ok(
+    dollarHtml.includes(`<span class="share-chapter-title">${expectedChapterEscaped}</span>`),
+    "Video chapter pill text must preserve $&/$`/$'/$$ verbatim",
+  );
+  assert.ok(
+    dollarHtml.includes("<p>Transcript $&amp; $` $&#39; $$ verbatim line.</p>"),
+    "Audio transcript turn text must preserve $&/$`/$'/$$ verbatim",
+  );
+  assert.ok(
+    dollarHtml.includes("<strong>0:00</strong> Intro $&amp; $` $&#39; $$</span>"),
+    "Audio chapter chip must preserve $&/$`/$'/$$ verbatim",
+  );
+  assert.ok(
+    dollarHtml.includes('<li class="toc-l2"><a href="#sec-1-1-pricing-breakdown">1. Pricing $&amp; $ $&#39; $$ Breakdown</a></li>'),
+    "TOC link must preserve $&/$'/$$ from Markdown heading verbatim",
+  );
+  assert.ok(!dollarHtml.includes("<main>amp;"), "$& must never expand to <main>");
+  assert.ok(!dollarHtml.includes("<body>amp;"), "$& must never expand to <body>");
+  assert.ok(!dollarHtml.includes("<main>#39;"), "$' (escaped as $&#39;) must never expand to <main>");
+  assert.ok(!dollarHtml.includes("<body>#39;"), "$' (escaped as $&#39;) must never expand to <body>");
+  const dollarHeadEnd = dollarHtml.indexOf("</head>");
+  const dollarRibbonPos = dollarHtml.indexOf('<div class="share-ribbon">');
+  assert.ok(dollarHeadEnd > 0 && dollarRibbonPos > dollarHeadEnd, "Share ribbon must appear after </head> even when report.title contains <body>");
+  assert.match(dollarHtml, /<body>\s*<div class="share-ribbon">/, "Editorial style must place .share-ribbon immediately after <body>");
+
+  // SEC-1: Tufte and Crispy styles preserve <body class="tufte-mode"> and render the share ribbon
+  for (const styleCase of [
+    { label: "tufte", style: "tufte" as ReportStyle },
+    { label: "crispy", style: "crispy" as unknown as ReportStyle },
+  ]) {
+    const tufteHtml = renderShareableReaderHTML({
+      report: {
+        ...sampleReport,
+        title: "<body> Tufte Evidence Study <script>alert(10)</script>",
+        style: styleCase.style,
+      },
+      blobs: [],
+      shareLink: link,
+      brandKit: {
+        enabled: true,
+        brandName: "Northstar <Labs> $& $$",
+        primaryHex: "#0F2942",
+        secondaryHex: "#0284C7",
+      },
+    });
+    assert.ok(!tufteHtml.includes("<script"), `${styleCase.label} style must emit zero <script tags`);
+    assert.equal((tufteHtml.match(/<body(?=[>\s])/g) || []).length, 1, `${styleCase.label} style must contain exactly one <body> open tag`);
+    assert.equal((tufteHtml.match(/<div class="share-ribbon">/g) || []).length, 1, `${styleCase.label} style must render exactly one .share-ribbon`);
+    assert.match(
+      tufteHtml,
+      /<body class="tufte-mode">\s*<div class="share-ribbon">/,
+      `${styleCase.label} style must preserve <body class="tufte-mode"> and render .share-ribbon immediately after it`,
+    );
+    assert.ok(
+      tufteHtml.includes("<strong>Northstar Labs $&amp; $$</strong>"),
+      `${styleCase.label} share ribbon must display sanitized brand name verbatim`,
+    );
+    assert.ok(
+      tufteHtml.includes("Link expires 2026-12-27"),
+      `${styleCase.label} share ribbon must display link expiration date`,
+    );
+    const tufteHeadEnd = tufteHtml.indexOf("</head>");
+    const tufteRibbonPos = tufteHtml.indexOf('<div class="share-ribbon">');
+    assert.ok(tufteHeadEnd > 0 && tufteRibbonPos > tufteHeadEnd, `${styleCase.label} share ribbon must appear after </head>`);
+  }
 
   // FUNC-2: createOrRefreshShareLink with regenerate=false must persist updates to all 7 visibility/sync flags while keeping the token stable
   (async () => {
