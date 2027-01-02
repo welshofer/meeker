@@ -175,7 +175,10 @@ export function getKnowledgeMapVariant(
 }
 
 export function injectKnowledgeMapNonce(html: string, nonce: string): string {
-  return html.split(KMAP_CSP_NONCE_TOKEN).join(nonce);
+  const placeholderTag = `<script nonce="${KMAP_CSP_NONCE_TOKEN}">`;
+  const idx = html.lastIndexOf(placeholderTag);
+  if (idx === -1) return html;
+  return `${html.slice(0, idx)}<script nonce="${escapeHtml(nonce)}">${html.slice(idx + placeholderTag.length)}`;
 }
 
 // ---- 1. Deterministic Fallback & Normalization -----------------------------
@@ -1368,6 +1371,136 @@ if (import.meta.url && process.argv[1] && fileURLToPath(import.meta.url) === pro
 
     const html = injectKnowledgeMapNonce(renderKnowledgeMapHtml({ spec, layout, theme }), "km_nonce_1");
     assert.ok(html.includes('nonce="km_nonce_1"') && !html.includes("eval("));
+
+    // Scoped CSP nonce injection: user content containing the sentinel or fake script tag must stay untouched
+    const sentinelPayload = `${KMAP_CSP_NONCE_TOKEN} <script nonce="${KMAP_CSP_NONCE_TOKEN}">`;
+    const sentinelSpec: KnowledgeMapSpec = {
+      ...spec,
+      title: `Map ${sentinelPayload}`,
+      nodes: spec.nodes.map((node, idx) =>
+        idx === 0
+          ? {
+              ...node,
+              label: `Node ${sentinelPayload}`,
+              shortSummary: `Summary ${sentinelPayload}`,
+              excerpts: [`Excerpt ${sentinelPayload}`],
+            }
+          : node,
+      ),
+    };
+    const sentinelLayout = computeKnowledgeMapLayout(sentinelSpec);
+    const sentinelRawHtml = renderKnowledgeMapHtml({ spec: sentinelSpec, layout: sentinelLayout, theme });
+    const sentinelNonce = "km_live_nonce_1";
+    const sentinelHtml = injectKnowledgeMapNonce(sentinelRawHtml, sentinelNonce);
+    const expectedEscapedTitle = escapeHtml(sentinelSpec.title);
+
+    assert.ok(sentinelHtml.includes(`<script nonce="${sentinelNonce}">`), "Trusted script tag should receive live nonce");
+    assert.equal(sentinelHtml.split(sentinelNonce).length - 1, 1, "Live nonce must appear exactly once in rendered HTML");
+    assert.equal(sentinelHtml.includes(`<script nonce="${KMAP_CSP_NONCE_TOKEN}">`), false, "Placeholder script tag must be replaced");
+    assert.ok(sentinelHtml.includes(`<title>${expectedEscapedTitle} — Knowledge Map</title>`), "<title> must preserve sentinel and HTML-escape <");
+    assert.ok(sentinelHtml.includes(`<div class="km-title">${expectedEscapedTitle}</div>`), "Visible DOM title must preserve sentinel and HTML-escape <");
+
+    const dataMatch = sentinelHtml.match(/var DATA = (\{[^\r\n]*\});/);
+    assert.ok(dataMatch, "Embedded DATA JSON must be present");
+    assert.ok(dataMatch[1].includes(`\\u003cscript nonce=\\"${KMAP_CSP_NONCE_TOKEN}\\"`), "Embedded DATA JSON must keep < escaped as \\u003c and preserve sentinel");
+    assert.ok(!dataMatch[1].includes(sentinelNonce), "Live CSP nonce must not leak into embedded DATA JSON");
+    const parsedData = JSON.parse(dataMatch[1]) as { title: string; nodes: KnowledgeMapNode[] };
+    assert.equal(parsedData.title, sentinelSpec.title);
+    assert.equal(parsedData.nodes[0].label, sentinelSpec.nodes[0].label);
+    assert.equal(parsedData.nodes[0].shortSummary, sentinelSpec.nodes[0].shortSummary);
+    assert.equal(parsedData.nodes[0].excerpts[0], sentinelSpec.nodes[0].excerpts[0]);
+
+    // Stored HTML fallback path (missing spec blob) and stored spec re-render path
+    const fallbackVariant: KnowledgeMapVariant = {
+      id: "km_fallback_test",
+      title: sentinelSpec.title,
+      subtitle: sentinelSpec.subtitle,
+      mode: sentinelSpec.mode,
+      style: "editorial",
+      visualThemeId: theme.id,
+      visualThemeName: theme.name,
+      nodeCount: sentinelSpec.nodes.length,
+      edgeCount: sentinelSpec.edges.length,
+      clusterCount: sentinelSpec.clusters.length,
+      specAssetId: "kmap-spec-fallback-test",
+      svgAssetId: "kmap-svg-fallback-test",
+      htmlAssetId: "kmap-html-fallback-test",
+      createdAt: "2026-12-31T00:00:00Z",
+      updatedAt: "2026-12-31T00:00:00Z",
+    };
+    const reportWithVariant: WhitePaperReport = {
+      ...sampleReport,
+      knowledgeMapActiveVariantId: fallbackVariant.id,
+      knowledgeMapVariants: [fallbackVariant],
+    };
+    await store.saveWhitePaperAssetBlob("u_km", sampleReport.id, {
+      assetId: fallbackVariant.htmlAssetId,
+      fileName: "fallback-map.html",
+      mimeType: "text/html; charset=utf-8",
+      data: Buffer.from(sentinelRawHtml, "utf8"),
+    });
+    const storedFallback = await renderStoredKnowledgeMapHtml({
+      store,
+      userId: "u_km",
+      report: reportWithVariant,
+      cspNonce: sentinelNonce,
+    });
+    assert.ok(storedFallback, "Stored HTML fallback should return rendered HTML");
+    assert.equal(storedFallback.html, sentinelHtml, "Stored HTML fallback must scope nonce injection identically to fresh render");
+
+    await store.saveWhitePaperAssetBlob("u_km", sampleReport.id, {
+      assetId: fallbackVariant.specAssetId,
+      fileName: "spec-map.json",
+      mimeType: "application/json",
+      data: Buffer.from(JSON.stringify(sentinelSpec), "utf8"),
+    });
+    const storedFromSpec = await renderStoredKnowledgeMapHtml({
+      store,
+      userId: "u_km",
+      report: reportWithVariant,
+      cspNonce: sentinelNonce,
+    });
+    assert.ok(storedFromSpec, "Stored spec re-render should return rendered HTML");
+    assert.ok(storedFromSpec.html.includes(`<script nonce="${sentinelNonce}">`));
+    assert.equal(storedFromSpec.html.split(sentinelNonce).length - 1, 1);
+    assert.ok(storedFromSpec.html.includes(`<title>${expectedEscapedTitle} — Knowledge Map</title>`));
+
+    // Direct helper hardening: HTML attribute escaping, literal $& / $$ preservation, trailing tag targeting, placeholder-free pass-through
+    const directTemplate = `<div>${KMAP_CSP_NONCE_TOKEN}</div><script nonce="${KMAP_CSP_NONCE_TOKEN}">console.log(1);</script>`;
+    const escapedInjected = injectKnowledgeMapNonce(directTemplate, '" onclick="x');
+    assert.equal(
+      escapedInjected,
+      `<div>${KMAP_CSP_NONCE_TOKEN}</div><script nonce="&quot; onclick=&quot;x">console.log(1);</script>`,
+    );
+    assert.ok(!escapedInjected.includes('nonce="" onclick="x"'), "Unescaped quote must not break out of nonce attribute");
+
+    const dollarAmpInjected = injectKnowledgeMapNonce(directTemplate, "$&");
+    assert.equal(
+      dollarAmpInjected,
+      `<div>${KMAP_CSP_NONCE_TOKEN}</div><script nonce="$&amp;">console.log(1);</script>`,
+    );
+    assert.equal(
+      dollarAmpInjected.split(KMAP_CSP_NONCE_TOKEN).length - 1,
+      1,
+      "$& must not expand to the matched placeholder script tag",
+    );
+
+    const doubleDollarInjected = injectKnowledgeMapNonce(directTemplate, "$$");
+    assert.equal(
+      doubleDollarInjected,
+      `<div>${KMAP_CSP_NONCE_TOKEN}</div><script nonce="$$">console.log(1);</script>`,
+    );
+
+    const trailingOnlyTemplate = `<script nonce="${KMAP_CSP_NONCE_TOKEN}">a</script><script nonce="${KMAP_CSP_NONCE_TOKEN}">b</script>`;
+    assert.equal(
+      injectKnowledgeMapNonce(trailingOnlyTemplate, "km_last"),
+      `<script nonce="${KMAP_CSP_NONCE_TOKEN}">a</script><script nonce="km_last">b</script>`,
+    );
+
+    const bareSentinelHtml = `<!DOCTYPE html><html><body><p>${KMAP_CSP_NONCE_TOKEN}</p></body></html>`;
+    assert.equal(injectKnowledgeMapNonce(bareSentinelHtml, "km_unused"), bareSentinelHtml);
+    const plainHtml = "<!DOCTYPE html><html><body><p>No placeholder</p></body></html>";
+    assert.equal(injectKnowledgeMapNonce(plainHtml, "km_unused"), plainHtml);
 
     const thumb = renderKnowledgeMapThumbnailSvg(spec, theme);
     assert.ok(thumb.startsWith("<svg") && thumb.includes("KNOWLEDGE MAP"));
