@@ -315,6 +315,450 @@ struct StudioChainPromptBuilderTests {
         #expect(liveResults.first?.destination == .command(.openLiveCompanion))
     }
 
+    @Test("QuickSwitcherEngine breaks equal-score ties by category priority, alphabetical commands, newest updatedAt, and item id")
+    func quickSwitcherTieBreakOrdering() {
+        let subprojects = ActionItem(
+            id: "act_subprojects",
+            userId: "u1",
+            sessionId: "s1",
+            kind: .searchQuery,
+            title: "Subprojects",
+            status: .created,
+            uncertain: false,
+            explicitCommand: true,
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-31T14:00:00Z"
+        )
+        let oliverNotes = ActionItem(
+            id: "act_oliver",
+            userId: "u1",
+            sessionId: "s1",
+            kind: .searchQuery,
+            title: "Oliver's Notes",
+            status: .created,
+            uncertain: false,
+            explicitCommand: true,
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-31T15:00:00Z"
+        )
+        var q4Battery = ActionItem(
+            id: "act_q4_battery",
+            userId: "u1",
+            sessionId: "s1",
+            kind: .searchQuery,
+            title: "Q4 Battery",
+            status: .created,
+            uncertain: false,
+            explicitCommand: true,
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-31T10:00:00Z"
+        )
+        q4Battery.googleSlidesStatus = .completed
+
+        var atlasProject = ActionItem(
+            id: "act_atlas",
+            userId: "u1",
+            sessionId: "s1",
+            kind: .searchQuery,
+            title: "Atlas",
+            status: .created,
+            uncertain: false,
+            explicitCommand: true,
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-31T01:00:00Z"
+        )
+        atlasProject.condensedAnswer = "p_p_t_x"
+
+        let q4Alpha = ActionItem(
+            id: "act_q4_z_alpha",
+            userId: "u1",
+            sessionId: "s1",
+            kind: .searchQuery,
+            title: "Q4 Alpha",
+            status: .created,
+            uncertain: false,
+            explicitCommand: true,
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-31T12:00:00Z"
+        )
+        let q4Beta = ActionItem(
+            id: "act_q4_a_beta",
+            userId: "u1",
+            sessionId: "s1",
+            kind: .searchQuery,
+            title: "Q4 Beta",
+            status: .created,
+            uncertain: false,
+            explicitCommand: true,
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-31T08:00:00Z"
+        )
+        let q4SameTimeB = ActionItem(
+            id: "act_q4_tie_b",
+            userId: "u1",
+            sessionId: "s1",
+            kind: .searchQuery,
+            title: "Q4 Delta",
+            status: .created,
+            uncertain: false,
+            explicitCommand: true,
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-31T06:00:00Z"
+        )
+        let q4SameTimeA = ActionItem(
+            id: "act_q4_tie_a",
+            userId: "u1",
+            sessionId: "s1",
+            kind: .searchQuery,
+            title: "Q4 Echo",
+            status: .created,
+            uncertain: false,
+            explicitCommand: true,
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-31T06:00:00Z"
+        )
+
+        let deckSession = MeekerSession(
+            id: "sess_deck",
+            userId: "u1",
+            title: "Deck Review",
+            rawText: "Walk through slides before board meeting.",
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-31T16:00:00Z"
+        )
+        let deckSessionMid = MeekerSession(
+            id: "sess_c",
+            userId: "u1",
+            title: "Deck Prep",
+            rawText: "Outline notes.",
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-31T07:00:00Z"
+        )
+        let deckSessionTieB = MeekerSession(
+            id: "sess_b",
+            userId: "u1",
+            title: "Deck Notes B",
+            rawText: "Older tie B.",
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-31T05:00:00Z"
+        )
+        let deckSessionTieA = MeekerSession(
+            id: "sess_a",
+            userId: "u1",
+            title: "Deck Notes A",
+            rawText: "Older tie A.",
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-31T05:00:00Z"
+        )
+
+        let allProjects = [
+            subprojects,
+            oliverNotes,
+            q4Battery,
+            atlasProject,
+            q4Beta,
+            q4Alpha,
+            q4SameTimeB,
+            q4SameTimeA,
+        ]
+        let allSessions = [deckSessionTieB, deckSessionTieA, deckSessionMid, deckSession]
+
+        // 1. Command (0) beats Project (1) on equal score 95 ("Go to Projects" vs "Subprojects", "Talk Live" vs "Oliver's Notes").
+        let projectsResults = QuickSwitcherEngine.search(
+            query: "projects",
+            actionItems: allProjects,
+            reportsById: [:],
+            sessions: allSessions
+        )
+        let cmdProjectsIdx = projectsResults.firstIndex { $0.id == "cmd:projects" }
+        let projSubprojectsIdx = projectsResults.firstIndex { $0.id == "proj:act_subprojects" }
+        #expect(cmdProjectsIdx != nil)
+        #expect(projSubprojectsIdx != nil)
+        #expect(cmdProjectsIdx! < projSubprojectsIdx!)
+
+        let liveResults = QuickSwitcherEngine.search(
+            query: "live",
+            actionItems: allProjects,
+            reportsById: [:],
+            sessions: allSessions
+        )
+        let cmdLiveIdx = liveResults.firstIndex { $0.id == "cmd:liveCompanion" }
+        let projOliverIdx = liveResults.firstIndex { $0.id == "proj:act_oliver" }
+        #expect(cmdLiveIdx != nil)
+        #expect(projOliverIdx != nil)
+        #expect(cmdLiveIdx! < projOliverIdx!)
+
+        // 2. Project (1) beats Artifact (2) on equal score 45 (secondary subsequence 10+35 vs keyword hit 30+15).
+        let pptxResults = QuickSwitcherEngine.search(
+            query: "pptx",
+            actionItems: allProjects,
+            reportsById: [:],
+            sessions: allSessions
+        )
+        let projAtlasIdx = pptxResults.firstIndex { $0.id == "proj:act_atlas" }
+        let artSlidesIdx = pptxResults.firstIndex { $0.id == "art:act_q4_battery:slides" }
+        #expect(projAtlasIdx != nil)
+        #expect(artSlidesIdx != nil)
+        #expect(projAtlasIdx! < artSlidesIdx!)
+
+        // 3. Artifact (2) beats Session (3) on equal score 90 ("Slides Deck — Q4 Battery" vs "Deck Review"),
+        // and tied sessions sort newest updatedAt first with deterministic item.id ascending fallback.
+        let deckResults = QuickSwitcherEngine.search(
+            query: "deck",
+            actionItems: allProjects,
+            reportsById: [:],
+            sessions: allSessions
+        )
+        let deckArtifactIdx = deckResults.firstIndex { $0.id == "art:act_q4_battery:slides" }
+        let deckSessionIdx = deckResults.firstIndex { $0.id == "sess:sess_deck" }
+        let deckMidIdx = deckResults.firstIndex { $0.id == "sess:sess_c" }
+        let deckTieAIdx = deckResults.firstIndex { $0.id == "sess:sess_a" }
+        let deckTieBIdx = deckResults.firstIndex { $0.id == "sess:sess_b" }
+        #expect(deckArtifactIdx != nil)
+        #expect(deckSessionIdx != nil)
+        #expect(deckMidIdx != nil)
+        #expect(deckTieAIdx != nil)
+        #expect(deckTieBIdx != nil)
+        #expect(deckArtifactIdx! < deckSessionIdx!)
+        #expect(deckSessionIdx! < deckMidIdx!)
+        #expect(deckMidIdx! < deckTieAIdx!)
+        #expect(deckTieAIdx! < deckTieBIdx!)
+
+        // 4. Tied commands sort alphabetically A -> Z ("Go to Projects" ahead of "Go to Today" on "go", both 110).
+        let goResults = QuickSwitcherEngine.search(
+            query: "go",
+            actionItems: allProjects,
+            reportsById: [:],
+            sessions: allSessions
+        )
+        let goProjectsIdx = goResults.firstIndex { $0.id == "cmd:projects" }
+        let goTodayIdx = goResults.firstIndex { $0.id == "cmd:today" }
+        #expect(goProjectsIdx != nil)
+        #expect(goTodayIdx != nil)
+        #expect(goProjectsIdx! < goTodayIdx!)
+
+        // 5. Tied projects sort descending by updatedAt ("Q4 Alpha" ahead of "Q4 Beta"),
+        // with deterministic item.id ascending fallback when updatedAt is also equal.
+        let q4Results = QuickSwitcherEngine.search(
+            query: "q4",
+            actionItems: allProjects,
+            reportsById: [:],
+            sessions: allSessions
+        )
+        let alphaIdx = q4Results.firstIndex { $0.id == "proj:act_q4_z_alpha" }
+        let betaIdx = q4Results.firstIndex { $0.id == "proj:act_q4_a_beta" }
+        let tieAIdx = q4Results.firstIndex { $0.id == "proj:act_q4_tie_a" }
+        let tieBIdx = q4Results.firstIndex { $0.id == "proj:act_q4_tie_b" }
+        #expect(alphaIdx != nil)
+        #expect(betaIdx != nil)
+        #expect(tieAIdx != nil)
+        #expect(tieBIdx != nil)
+        #expect(alphaIdx! < betaIdx!)
+        #expect(betaIdx! < tieAIdx!)
+        #expect(tieAIdx! < tieBIdx!)
+    }
+
+    @Test("QuickSwitcherEngine indexes Document Studio googleDoc artifacts, badges, and template-scoped keywords")
+    func quickSwitcherGoogleDocArtifactIndexing() {
+        var projectA = ActionItem(
+            id: "act_doc_a",
+            userId: "u1",
+            sessionId: "s1",
+            kind: .searchQuery,
+            title: "Northstar Strategy",
+            status: .created,
+            uncertain: false,
+            explicitCommand: true,
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-31T12:00:00Z"
+        )
+        projectA.whitePaperId = "wp_doc_a"
+        projectA.googleDocUrl = "https://docs.google.com/document/d/doc_a"
+
+        var projectB = ActionItem(
+            id: "act_doc_b",
+            userId: "u1",
+            sessionId: "s1",
+            kind: .searchQuery,
+            title: "Titration Analysis",
+            status: .created,
+            uncertain: false,
+            explicitCommand: true,
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-31T11:00:00Z"
+        )
+        projectB.whitePaperId = "wp_doc_b"
+
+        var projectC = ActionItem(
+            id: "act_doc_c",
+            userId: "u1",
+            sessionId: "s1",
+            kind: .searchQuery,
+            title: "Count Only Plan",
+            status: .created,
+            uncertain: false,
+            explicitCommand: true,
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-31T10:00:00Z"
+        )
+        projectC.googleDocVariantCount = 1
+
+        let projectD = ActionItem(
+            id: "act_no_doc",
+            userId: "u1",
+            sessionId: "s1",
+            kind: .searchQuery,
+            title: "Plain Research",
+            status: .created,
+            uncertain: false,
+            explicitCommand: true,
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-31T09:00:00Z"
+        )
+
+        let execMemoVariant = GoogleDocVariant(
+            id: "gd_exec",
+            title: "Northstar Decision Memo",
+            style: .consulting,
+            visualThemeId: "consulting_clean",
+            visualThemeName: "Boardroom",
+            templateKind: "executive_memo",
+            docxAssetId: "doc-gd_exec-docx",
+            syncedToGoogleDocs: false
+        )
+        let labReportVariant = GoogleDocVariant(
+            id: "gd_lab",
+            title: "Titration Lab Report",
+            style: .editorial,
+            visualThemeId: "editorial",
+            visualThemeName: "Editorial",
+            templateKind: "lab_report",
+            docxAssetId: "doc-gd_lab-docx",
+            syncedToGoogleDocs: false
+        )
+
+        // Use .failed so neither report registers a White Paper artifact and googleDoc is the sole artifact.
+        let reportA = WhitePaperReport(
+            id: "wp_doc_a",
+            userId: "u1",
+            actionItemId: "act_doc_a",
+            query: "Northstar strategy",
+            title: "Northstar Strategy",
+            status: .failed,
+            googleDocVariants: [execMemoVariant]
+        )
+        let reportB = WhitePaperReport(
+            id: "wp_doc_b",
+            userId: "u1",
+            actionItemId: "act_doc_b",
+            query: "Titration analysis",
+            title: "Titration Analysis",
+            status: .failed,
+            googleDocVariants: [labReportVariant]
+        )
+
+        let items = [projectA, projectB, projectC, projectD]
+        let reportsById = ["wp_doc_a": reportA, "wp_doc_b": reportB]
+
+        // 1. Empty-query defaults: projects with googleDoc show "1 artifact" badge; project without artifacts has nil badge.
+        let emptyDefaults = QuickSwitcherEngine.search(
+            query: "",
+            actionItems: items,
+            reportsById: reportsById,
+            sessions: []
+        )
+        #expect(emptyDefaults.first { $0.id == "proj:act_doc_a" }?.badge == "1 artifact")
+        #expect(emptyDefaults.first { $0.id == "proj:act_doc_b" }?.badge == "1 artifact")
+        #expect(emptyDefaults.first { $0.id == "proj:act_doc_c" }?.badge == "1 artifact")
+        #expect(emptyDefaults.first { $0.id == "proj:act_no_doc" }?.badge == nil)
+
+        // ActionItem-only metadata (unhydrated reportsById) still reports badge for googleDocUrl & googleDocVariantCount.
+        let unhydratedDefaults = QuickSwitcherEngine.search(
+            query: "",
+            actionItems: items,
+            reportsById: [:],
+            sessions: []
+        )
+        #expect(unhydratedDefaults.first { $0.id == "proj:act_doc_a" }?.badge == "1 artifact")
+        #expect(unhydratedDefaults.first { $0.id == "proj:act_doc_c" }?.badge == "1 artifact")
+        #expect(unhydratedDefaults.first { $0.id == "proj:act_doc_b" }?.badge == nil)
+
+        // 2. Query "doc" returns googleDoc artifacts for A, B, and C with .project(..., openArtifactsTab: true) destination.
+        let docResults = QuickSwitcherEngine.search(
+            query: "doc",
+            actionItems: items,
+            reportsById: reportsById,
+            sessions: []
+        )
+        let docA = docResults.first { $0.id == "art:act_doc_a:googleDoc" }
+        let docB = docResults.first { $0.id == "art:act_doc_b:googleDoc" }
+        let docC = docResults.first { $0.id == "art:act_doc_c:googleDoc" }
+        #expect(docA != nil)
+        #expect(docB != nil)
+        #expect(docC != nil)
+        #expect(!docResults.contains { $0.id == "art:act_no_doc:googleDoc" })
+        #expect(docA?.title == "Document — Northstar Strategy")
+        #expect(docA?.iconName == "doc.text.fill")
+        #expect(docA?.subtitle == "Ready in Artifacts")
+        #expect(docA?.badge == nil)
+        #expect(docA?.destination == .project(itemId: "act_doc_a", openArtifactsTab: true))
+        #expect(docB?.destination == .project(itemId: "act_doc_b", openArtifactsTab: true))
+        #expect(docC?.destination == .project(itemId: "act_doc_c", openArtifactsTab: true))
+
+        // Recency tie-break among equal-score googleDoc artifacts orders A (12:00) -> B (11:00) -> C (10:00).
+        let docAIdx = docResults.firstIndex { $0.id == "art:act_doc_a:googleDoc" }!
+        let docBIdx = docResults.firstIndex { $0.id == "art:act_doc_b:googleDoc" }!
+        let docCIdx = docResults.firstIndex { $0.id == "art:act_doc_c:googleDoc" }!
+        #expect(docAIdx < docBIdx)
+        #expect(docBIdx < docCIdx)
+
+        // 3. Variant-scoped template keywords ("executive memo" / "exec memo" match A only; "lab report" matches B only).
+        let execMemoResults = QuickSwitcherEngine.search(
+            query: "executive memo",
+            actionItems: items,
+            reportsById: reportsById,
+            sessions: []
+        )
+        #expect(execMemoResults.contains {
+            $0.id == "art:act_doc_a:googleDoc"
+                && $0.destination == .project(itemId: "act_doc_a", openArtifactsTab: true)
+        })
+        #expect(!execMemoResults.contains { $0.id == "art:act_doc_b:googleDoc" })
+        #expect(!execMemoResults.contains { $0.id == "art:act_doc_c:googleDoc" })
+
+        let execShortResults = QuickSwitcherEngine.search(
+            query: "exec memo",
+            actionItems: items,
+            reportsById: reportsById,
+            sessions: []
+        )
+        #expect(execShortResults.contains { $0.id == "art:act_doc_a:googleDoc" })
+        #expect(!execShortResults.contains { $0.id == "art:act_doc_b:googleDoc" })
+
+        let labResults = QuickSwitcherEngine.search(
+            query: "lab report",
+            actionItems: items,
+            reportsById: reportsById,
+            sessions: []
+        )
+        #expect(labResults.contains {
+            $0.id == "art:act_doc_b:googleDoc"
+                && $0.destination == .project(itemId: "act_doc_b", openArtifactsTab: true)
+        })
+        #expect(!labResults.contains { $0.id == "art:act_doc_a:googleDoc" })
+
+        // Base keyword "docx" matches all three googleDoc artifacts.
+        let docxResults = QuickSwitcherEngine.search(
+            query: "docx",
+            actionItems: items,
+            reportsById: reportsById,
+            sessions: []
+        )
+        #expect(docxResults.contains { $0.id == "art:act_doc_a:googleDoc" })
+        #expect(docxResults.contains { $0.id == "art:act_doc_b:googleDoc" })
+        #expect(docxResults.contains { $0.id == "art:act_doc_c:googleDoc" })
+    }
+
     @Test("QuickSwitcherEngine clamps and steps selection indices safely across empty, negative, and dynamically shrunk results")
     func quickSwitcherSelectionClampingAndStepping() {
         // Empty / non-positive counts always clamp and step to 0.
