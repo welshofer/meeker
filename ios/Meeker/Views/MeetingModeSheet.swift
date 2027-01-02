@@ -22,10 +22,11 @@ struct MeetingModeSheet: View {
     @State private var pdfURL: URL?
     @State private var isExportingPDF = false
     @State private var startTask: Task<Void, Never>?
+    @State private var finalizeTask: Task<Void, Never>?
     @FocusState private var editingTitle: Bool
 
     private var completed: Bool { engine.finalizedReport != nil }
-    private var locked: Bool { engine.isStarting || engine.isFinalizing || engine.isRetryingFailedChunks }
+    private var locked: Bool { engine.isStarting || engine.isFinalizing || engine.isRetryingFailedChunks || finalizeTask != nil }
     private var needsDecision: Bool { hasStarted && !completed }
     private var title: String { engine.meeting?.title ?? meetingTitle }
     private var speakerLimit: Int { max(2, min(6, model.preferences.maxSpeakers)) }
@@ -64,6 +65,8 @@ struct MeetingModeSheet: View {
                 Button("Discard recording", role: .destructive) {
                     startTask?.cancel()
                     startTask = nil
+                    finalizeTask?.cancel()
+                    finalizeTask = nil
                     engine.cancelAndCleanup()
                     dismiss()
                 }
@@ -93,13 +96,20 @@ struct MeetingModeSheet: View {
         .presentationDragIndicator(.visible)
         .interactiveDismissDisabled(locked || needsDecision)
         .onDisappear {
+            let hadFinalizeTask = finalizeTask != nil
             startTask?.cancel()
             startTask = nil
-            if engine.isRecording || engine.isStarting { engine.cancelAndCleanup() }
+            finalizeTask?.cancel()
+            finalizeTask = nil
+            if engine.isRecording || engine.isStarting || engine.isFinalizing || hadFinalizeTask {
+                engine.cancelAndCleanup()
+            }
         }
         .onChange(of: model.accountBoundaryToken) { _, _ in
             startTask?.cancel()
             startTask = nil
+            finalizeTask?.cancel()
+            finalizeTask = nil
             engine.cancelAndCleanup()
             dismiss()
         }
@@ -324,8 +334,19 @@ struct MeetingModeSheet: View {
     }
 
     private func finishMeeting() {
-        Task {
-            await engine.finishAndSynthesize(titleOverride: meetingTitle.isEmpty ? nil : meetingTitle, model: model)
+        guard !engine.isFinalizing, finalizeTask == nil else { return }
+        let titleSnapshot = meetingTitle.isEmpty ? nil : meetingTitle
+        let expectedBoundaryToken = model.accountBoundaryToken
+        finalizeTask = Task {
+            await engine.finishAndSynthesize(titleOverride: titleSnapshot, model: model)
+            guard MeetingFinalizationPolicy.acceptsAccountBoundary(
+                expectedToken: expectedBoundaryToken,
+                currentToken: model.accountBoundaryToken,
+                isTaskCancelled: Task.isCancelled
+            ) else {
+                return
+            }
+            finalizeTask = nil
             if completed { showSummary = true }
         }
     }

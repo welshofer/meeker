@@ -16815,9 +16815,28 @@ final class MeekerAppModel {
         }
     }
 
-    func finalizeCloudMeetingSession(meetingId: String, title: String?) async throws -> MeetingFinalizeResponse {
+    func finalizeCloudMeetingSession(
+        meetingId: String,
+        title: String?,
+        expectedAccountBoundaryToken: UUID? = nil
+    ) async throws -> MeetingFinalizeResponse {
+        guard MeetingFinalizationPolicy.acceptsAccountBoundary(
+            expectedToken: expectedAccountBoundaryToken,
+            currentToken: accountBoundaryToken,
+            isTaskCancelled: Task.isCancelled
+        ) else {
+            throw CancellationError()
+        }
+        let boundaryToken = expectedAccountBoundaryToken ?? accountBoundaryToken
         let res = try await performAuthedCloudCall {
             try await self.api.finalizeMeetingSession(meetingId: meetingId, title: title)
+        }
+        guard MeetingFinalizationPolicy.acceptsAccountBoundary(
+            expectedToken: boundaryToken,
+            currentToken: accountBoundaryToken,
+            isTaskCancelled: Task.isCancelled
+        ) else {
+            throw CancellationError()
         }
         if let idx = sessions.firstIndex(where: { $0.id == res.session.id }) {
             sessions[idx] = res.session

@@ -427,7 +427,26 @@ final class MeetingCaptureEngine {
 
     func finishAndSynthesize(titleOverride: String?, model: MeekerAppModel) async {
         guard let mtgId = meeting?.id, !isFinalizing else { return }
+        let finalizeGuard = MeetingStartGuard(
+            sessionGeneration: uploadSessionGeneration,
+            accountBoundaryToken: model.accountBoundaryToken
+        )
+        let finalizationPolicy = MeetingFinalizationPolicy(guard: finalizeGuard)
+        func evaluatePolicy() -> MeetingFinalizationPolicy.Evaluation {
+            finalizationPolicy.evaluate(
+                currentGeneration: uploadSessionGeneration,
+                currentAccountBoundaryToken: model.accountBoundaryToken,
+                isTaskCancelled: Task.isCancelled
+            )
+        }
+        guard evaluatePolicy().canProceed else { return }
+
         isFinalizing = true
+        defer {
+            if evaluatePolicy().shouldClearFinalizing {
+                isFinalizing = false
+            }
+        }
         microphoneError = nil
         lastError = nil
         statusMessage = "Flushing final audio segment..."
@@ -454,17 +473,27 @@ final class MeetingCaptureEngine {
         if let worker = uploadWorkerTask {
             await worker.value
         }
-        uploadWorkerTask = nil
+        let postDrain = evaluatePolicy()
+        if postDrain.shouldClearUploadWorkerTask {
+            uploadWorkerTask = nil
+        }
+        guard postDrain.shouldRetryQueuedSegments else { return }
 
         // Retry any network-queued segments before final synthesis so nothing spoken during a Wi-Fi blip is lost
         if !failedChunks.isEmpty {
             statusMessage = "Uploading \(failedChunks.count) queued segment\(failedChunks.count == 1 ? "" : "s") before finalizing..."
             await retryFailedChunks(model: model)
         }
+        guard evaluatePolicy().shouldFinalize else { return }
 
         statusMessage = "Synthesizing executive Meeting Minutes & Memory..."
         do {
-            let result = try await model.finalizeCloudMeetingSession(meetingId: mtgId, title: titleOverride)
+            let result = try await model.finalizeCloudMeetingSession(
+                meetingId: mtgId,
+                title: titleOverride,
+                expectedAccountBoundaryToken: finalizeGuard.accountBoundaryToken
+            )
+            guard evaluatePolicy().shouldApplyResult else { return }
             self.meeting = result.meeting
             self.extractedActions = result.actionItems
             self.finalizedReport = result.report
@@ -472,24 +501,40 @@ final class MeetingCaptureEngine {
             statusMessage = "Minutes saved! Export to Google Docs or Slides below."
             MeekerHaptics.actionApproved()
         } catch {
+            let isCancellationError = (error is CancellationError)
+                || ((error as? URLError)?.code == .cancelled)
+            guard evaluatePolicy().shouldSurfaceError(isCancellationError: isCancellationError) else {
+                return
+            }
             lastError = error.localizedDescription
             statusMessage = "Could not finalize minutes."
         }
-        isFinalizing = false
     }
 
     func retryFailedChunks(model: MeekerAppModel) async {
         guard let mtgId = meeting?.id ?? activeMeetingId, !failedChunks.isEmpty, !isRetryingFailedChunks else { return }
-        let generation = uploadSessionGeneration
+        let retryGuard = MeetingStartGuard(
+            sessionGeneration: uploadSessionGeneration,
+            accountBoundaryToken: model.accountBoundaryToken
+        )
+        let generation = retryGuard.sessionGeneration
         isRetryingFailedChunks = true
-        defer { isRetryingFailedChunks = false }
+        defer {
+            if uploadSessionGeneration == generation {
+                isRetryingFailedChunks = false
+            }
+        }
 
         let queued = failedChunks
         failedChunks.removeAll()
         failedChunksCount = 0
 
         for chunk in queued {
-            if Task.isCancelled || uploadSessionGeneration != generation {
+            if !retryGuard.canProceed(
+                currentGeneration: uploadSessionGeneration,
+                currentAccountBoundaryToken: model.accountBoundaryToken,
+                isTaskCancelled: Task.isCancelled
+            ) {
                 try? FileManager.default.removeItem(at: chunk.fileURL)
                 continue
             }
@@ -500,10 +545,12 @@ final class MeetingCaptureEngine {
                 maxAttempts: 2,
                 sessionGeneration: generation
             )
+            let isSessionActive = uploadSessionGeneration == generation
+                && model.accountBoundaryToken == retryGuard.accountBoundaryToken
             let disposition = MeetingChunkRetryPolicy.disposition(
                 for: outcome,
                 isTaskCancelled: Task.isCancelled,
-                isSessionActive: uploadSessionGeneration == generation
+                isSessionActive: isSessionActive
             )
             switch disposition {
             case .deleteTempFile:
@@ -512,7 +559,11 @@ final class MeetingCaptureEngine {
                 retainFailedChunk(chunk)
             }
         }
-        if uploadSessionGeneration == generation && failedChunks.isEmpty {
+        if retryGuard.canProceed(
+            currentGeneration: uploadSessionGeneration,
+            currentAccountBoundaryToken: model.accountBoundaryToken,
+            isTaskCancelled: Task.isCancelled
+        ) && failedChunks.isEmpty {
             lastError = nil
         }
     }
@@ -526,6 +577,8 @@ final class MeetingCaptureEngine {
         clearFailedChunks()
         LiveActivityManager.shared.end()
         isStarting = false
+        isFinalizing = false
+        isRetryingFailedChunks = false
         isRecording = false
         isPaused = false
         userRequestedPause = false
