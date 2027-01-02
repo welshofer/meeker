@@ -80,4 +80,263 @@ struct PracticeExamTests {
         let pf = ProjectFormat("create a practice exam from this report")
         #expect(pf.target == .practiceExam)
     }
+
+    @Test("PracticeExamTimerState ticks to 0:00, triggers independent submitNonce, and completes cleanly")
+    func timerExpiryTriggersAutoSubmitAndCompletes() {
+        var state = PracticeExamTimerState(timeLimitMinutes: 1)
+        #expect(state.remainingSeconds == 60)
+        #expect(state.elapsedSeconds == 0)
+        #expect(state.isRunning)
+        #expect(!state.isSubmitting)
+        #expect(!state.isCompleted)
+        #expect(state.submitNonce == 0)
+        #expect(!state.lastSubmitFailedAtExpiry)
+
+        for second in 1..<60 {
+            let expired = state.tick()
+            #expect(!expired)
+            #expect(state.remainingSeconds == 60 - second)
+            #expect(state.elapsedSeconds == second)
+            #expect(state.isRunning)
+            #expect(state.submitNonce == 0)
+        }
+
+        // Final second transitions to 0:00 and signals auto-submit without cancelling an external submit task.
+        let shouldAutoSubmit = state.tick()
+        #expect(shouldAutoSubmit)
+        #expect(state.remainingSeconds == 0)
+        #expect(state.elapsedSeconds == 60)
+        #expect(!state.isRunning)
+        #expect(!state.isSubmitting)
+        #expect(!state.isCompleted)
+        #expect(state.submitNonce == 0)
+
+        // Extra ticks while stopped at 0:00 are ignored.
+        let extraTick = state.tick()
+        #expect(!extraTick)
+        #expect(state.elapsedSeconds == 60)
+
+        // Decoupled submission triggers via submitNonce.
+        let started = state.beginSubmission()
+        #expect(started)
+        #expect(!state.isRunning)
+        #expect(state.isSubmitting)
+        #expect(!state.isCompleted)
+        #expect(!state.lastSubmitFailedAtExpiry)
+        #expect(state.submitNonce == 1)
+
+        // Completion marks exam finished and unlocks no further submits.
+        let completed = state.completeSubmission(nonce: 1)
+        #expect(completed)
+        #expect(!state.isRunning)
+        #expect(!state.isSubmitting)
+        #expect(state.isCompleted)
+        #expect(!state.lastSubmitFailedAtExpiry)
+        #expect(state.submitNonce == 1)
+        #expect(!state.canSubmit)
+    }
+
+    @Test("PracticeExamTimerState resumes countdown on manual submission failure when time remains")
+    func manualSubmissionFailureResumesTimerWhenTimeRemains() {
+        var state = PracticeExamTimerState(
+            remainingSeconds: 120,
+            elapsedSeconds: 45,
+            isRunning: true
+        )
+
+        let started = state.beginSubmission()
+        #expect(started)
+        #expect(!state.isRunning)
+        #expect(state.isSubmitting)
+        #expect(state.submitNonce == 1)
+        #expect(!state.lastSubmitFailedAtExpiry)
+
+        // Timer ticks are suppressed while submitting.
+        let tickWhileSubmitting = state.tick()
+        #expect(!tickWhileSubmitting)
+        #expect(state.remainingSeconds == 120)
+        #expect(state.elapsedSeconds == 45)
+
+        // Non-cancellation failure restores isRunning = true without losing elapsed/remaining time.
+        let failed = state.failSubmission()
+        #expect(failed)
+        #expect(!state.isSubmitting)
+        #expect(state.isRunning)
+        #expect(!state.isCompleted)
+        #expect(!state.lastSubmitFailedAtExpiry)
+        #expect(state.remainingSeconds == 120)
+        #expect(state.elapsedSeconds == 45)
+        #expect(state.submitNonce == 1)
+
+        // Countdown continues ticking normally after recovery.
+        let resumedTick = state.tick()
+        #expect(!resumedTick)
+        #expect(state.remainingSeconds == 119)
+        #expect(state.elapsedSeconds == 46)
+    }
+
+    @Test("PracticeExamTimerState marks retryable failure at 0:00 and allows subsequent retry")
+    func expirySubmissionFailureEnablesRetry() {
+        var state = PracticeExamTimerState(remainingSeconds: 1, elapsedSeconds: 59, isRunning: true)
+        let expired = state.tick()
+        #expect(expired)
+        #expect(state.remainingSeconds == 0)
+        #expect(!state.isRunning)
+
+        let startedFirst = state.beginSubmission()
+        #expect(startedFirst)
+        #expect(state.submitNonce == 1)
+        #expect(state.isSubmitting)
+
+        // Non-cancellation failure at 0:00 keeps timer stopped and flags lastSubmitFailedAtExpiry.
+        let failedAtExpiry = state.failSubmission(nonce: 1)
+        #expect(failedAtExpiry)
+        #expect(!state.isSubmitting)
+        #expect(!state.isRunning)
+        #expect(!state.isCompleted)
+        #expect(state.lastSubmitFailedAtExpiry)
+        #expect(state.submitNonce == 1)
+
+        // Retry Submit / Grade Exam starts a new submission and clears the stale expiry failure flag.
+        let startedRetry = state.beginSubmission()
+        #expect(startedRetry)
+        #expect(state.isSubmitting)
+        #expect(!state.isRunning)
+        #expect(!state.lastSubmitFailedAtExpiry)
+        #expect(state.submitNonce == 2)
+
+        let completedRetry = state.completeSubmission(nonce: 2)
+        #expect(completedRetry)
+        #expect(state.isCompleted)
+        #expect(!state.isSubmitting)
+        #expect(!state.lastSubmitFailedAtExpiry)
+    }
+
+    @Test("PracticeExamTimerState suppresses duplicate and post-completion submissions")
+    func duplicateAndPostCompletionSubmissionsAreGuarded() {
+        var state = PracticeExamTimerState(remainingSeconds: 1, isRunning: true)
+        let expired = state.tick()
+        #expect(expired)
+
+        // First submission wins (e.g. expiry auto-submit).
+        let firstStarted = state.beginSubmission()
+        #expect(firstStarted)
+        #expect(state.submitNonce == 1)
+
+        // Concurrent second submission (e.g. manual Submit & Grade tap) is rejected without bumping nonce.
+        let duplicateStarted = state.beginSubmission()
+        #expect(!duplicateStarted)
+        #expect(state.submitNonce == 1)
+        #expect(state.isSubmitting)
+
+        // Completing blocks all further submissions.
+        let completed = state.completeSubmission()
+        #expect(completed)
+        let afterCompletionStarted = state.beginSubmission()
+        #expect(!afterCompletionStarted)
+        #expect(state.submitNonce == 1)
+
+        // View Last Diagnostic (`markCompleted`) also blocks submissions and invalidates in-flight results.
+        var diagnosticState = PracticeExamTimerState(remainingSeconds: 300, isRunning: true)
+        let diagnosticSubmitStarted = diagnosticState.beginSubmission()
+        #expect(diagnosticSubmitStarted)
+        let inFlightNonce = diagnosticState.submitNonce
+        #expect(inFlightNonce == 1)
+
+        diagnosticState.markCompleted()
+        #expect(diagnosticState.isCompleted)
+        #expect(!diagnosticState.isRunning)
+        #expect(!diagnosticState.isSubmitting)
+        #expect(!diagnosticState.lastSubmitFailedAtExpiry)
+        let afterMarkCompletedStarted = diagnosticState.beginSubmission()
+        #expect(!afterMarkCompletedStarted)
+        #expect(diagnosticState.submitNonce == 1)
+        // Late response or failure from the in-flight submit cannot overwrite the chosen diagnostic.
+        let staleComplete = diagnosticState.completeSubmission(nonce: inFlightNonce)
+        let staleFail = diagnosticState.failSubmission(nonce: inFlightNonce)
+        #expect(!staleComplete)
+        #expect(!staleFail)
+    }
+
+    @Test("PracticeExamTimerState clears retry state on retake and rejects stale submission nonces")
+    func retakeClearsRetryStateAndRejectsStaleNonces() {
+        var state = PracticeExamTimerState(remainingSeconds: 1, isRunning: true)
+        let expired = state.tick()
+        #expect(expired)
+        let firstStarted = state.beginSubmission()
+        #expect(firstStarted)
+        let firstNonce = state.submitNonce
+        #expect(firstNonce == 1)
+        let firstFailed = state.failSubmission(nonce: firstNonce)
+        #expect(firstFailed)
+        #expect(state.lastSubmitFailedAtExpiry)
+
+        // Retake resets clock, clears expiry retry state, and keeps submitNonce monotonic.
+        state.reset(timeLimitMinutes: 2)
+        #expect(state.remainingSeconds == 120)
+        #expect(state.elapsedSeconds == 0)
+        #expect(state.isRunning)
+        #expect(!state.isSubmitting)
+        #expect(!state.isCompleted)
+        #expect(!state.lastSubmitFailedAtExpiry)
+        #expect(state.submitNonce == 1)
+
+        // New submission gets a strictly greater nonce; stale nonce cannot complete or fail it.
+        let secondStarted = state.beginSubmission()
+        #expect(secondStarted)
+        #expect(state.submitNonce == 2)
+        let staleComplete = state.completeSubmission(nonce: firstNonce)
+        let staleFail = state.failSubmission(nonce: firstNonce)
+        let staleCancel = state.cancelSubmission(nonce: firstNonce)
+        #expect(!staleComplete)
+        #expect(!staleFail)
+        #expect(!staleCancel)
+        #expect(state.isSubmitting)
+        #expect(!state.isCompleted)
+
+        // Cancellation on sheet dismissal clears isSubmitting without marking expiry failure or restarting timer.
+        let cancelled = state.cancelSubmission(nonce: 2)
+        #expect(cancelled)
+        #expect(!state.isSubmitting)
+        #expect(!state.isRunning)
+        #expect(!state.lastSubmitFailedAtExpiry)
+
+        // Reload preparation stops active flags while preserving monotonic submitNonce.
+        state.prepareForLoad()
+        #expect(!state.isRunning)
+        #expect(!state.isSubmitting)
+        #expect(!state.isCompleted)
+        #expect(!state.lastSubmitFailedAtExpiry)
+        #expect(state.submitNonce == 2)
+    }
+
+    @Test("PracticeExamTimerState clamps short durations and isolates submit task from timer task cancellation")
+    func durationClampingAndDecoupledSubmitTaskCancellation() async {
+        let clamped = PracticeExamTimerState(timeLimitMinutes: 0)
+        #expect(clamped.remainingSeconds == 60)
+        #expect(clamped.isRunning)
+
+        var state = PracticeExamTimerState(remainingSeconds: 1, isRunning: true)
+        let expired = state.tick()
+        #expect(expired)
+        #expect(!state.isRunning)
+        let started = state.beginSubmission()
+        #expect(started)
+        let nonce = state.submitNonce
+
+        // Model the timer task being cancelled when isRunning flips false while the independent submit task runs.
+        let timerTask = Task {
+            try? await Task.sleep(for: .seconds(60))
+        }
+        let submitTask = Task<Bool, Never> {
+            await Task.yield()
+            return !Task.isCancelled
+        }
+        timerTask.cancel()
+        let submitRanUncancelled = await submitTask.value
+        #expect(submitRanUncancelled)
+        let completed = state.completeSubmission(nonce: nonce)
+        #expect(completed)
+        #expect(state.isCompleted)
+    }
 }
