@@ -18,6 +18,8 @@ import {
   LARGE_JSON_BODY_LIMIT,
   MAX_AUDIO_BASE64_CHARS,
   MAX_QUERY_CHARS,
+  MAX_SSE_BUFFER_BYTES,
+  MAX_SSE_PER_USER,
   MAX_TRANSCRIPT_CHARS,
   STANDARD_JSON_BODY_LIMIT,
   type ResearchDepth,
@@ -32,6 +34,7 @@ import {
   computeMemoryArchiveStats,
   computeShareReaderETag,
   createKeyedSingleflight,
+  createSseStreamRegistry,
   deriveSessionTitle,
   evaluateGzipCompression,
   formatQuickCaptureSpokenSummary,
@@ -7725,84 +7728,15 @@ api.put("/preferences", asyncHandler(async (req, res) => {
 }));
 
 // Track active SSE streams with per-user concurrency caps, backpressure guards, and clean shutdown closing.
-const MAX_SSE_PER_USER = 6;
-const MAX_SSE_BUFFER_BYTES = 512 * 1024;
-const activeSseResponses = new Set<express.Response>();
-const activeSseByUser = new Map<string, Set<express.Response>>();
-
-function registerSseStream(
-  userId: string,
-  req: express.Request,
-  res: express.Response,
-  pingMs: number,
-  onCleanup: () => void,
-): { send: (payload: unknown) => void; close: () => void } | null {
-  let userSet = activeSseByUser.get(userId);
-  if (userSet && userSet.size >= MAX_SSE_PER_USER) {
-    res.status(429).json({ error: "Too many concurrent event streams for this account." });
-    return null;
-  }
-  if (!userSet) {
-    userSet = new Set();
-    activeSseByUser.set(userId, userSet);
-  }
-  userSet.add(res);
-  activeSseResponses.add(res);
-  req.setTimeout(0);
-  res.setTimeout(0);
-
-  let closed = false;
-  const close = () => {
-    if (closed) return;
-    closed = true;
-    clearInterval(ping);
-    activeSseResponses.delete(res);
-    const set = activeSseByUser.get(userId);
-    if (set) {
-      set.delete(res);
-      if (set.size === 0) activeSseByUser.delete(userId);
-    }
-    try { onCleanup(); } catch {}
-    if (!res.writableEnded && !res.destroyed) {
-      try { res.end(); } catch {}
-    }
-  };
-
-  const safeWrite = (chunk: string) => {
-    if (closed || res.writableEnded || res.destroyed) {
-      close();
-      return;
-    }
-    if (res.writableLength > MAX_SSE_BUFFER_BYTES) {
-      console.warn(`[sse] Closing stalled SSE client for ${userId} (writableLength=${res.writableLength} B)`);
-      close();
-      try { res.destroy(); } catch {}
-      return;
-    }
-    try {
-      res.write(chunk);
-    } catch {
-      close();
-    }
-  };
-
-  const ping = setInterval(() => safeWrite(": ping\n\n"), pingMs);
-  ping.unref?.();
-  res.once("close", close);
-  res.once("error", close);
-  req.once("aborted", close);
-
-  return {
-    send: (payload: unknown) => safeWrite(`data: ${JSON.stringify(payload)}\n\n`),
-    close,
-  };
-}
+const sseStreamRegistry = createSseStreamRegistry({
+  maxPerUser: MAX_SSE_PER_USER,
+  maxBufferBytes: MAX_SSE_BUFFER_BYTES,
+});
 
 // Real-Time Multi-Device Sync Stream (per-user authenticated SSE)
 api.get("/events/stream", (req, res) => {
   const { userId } = getAuthContext(req);
-  let unsub: (() => void) | null = null;
-  const stream = registerSseStream(userId, req, res, 20_000, () => { unsub?.(); });
+  const stream = sseStreamRegistry.register(userId, req, res, 20_000);
   if (!stream) return;
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache, no-transform");
@@ -7810,7 +7744,9 @@ api.get("/events/stream", (req, res) => {
   res.setHeader("X-Accel-Buffering", "no");
   res.flushHeaders();
   stream.send({ type: "connected", userId, timestamp: new Date().toISOString() });
-  unsub = subscribeToUserSyncEvents(userId, event => stream.send(event));
+  if (stream.isClosed()) return;
+  const unsub = subscribeToUserSyncEvents(userId, event => stream.send(event));
+  stream.attachCleanup(unsub);
 });
 
 // ADK Observability Events (strictly scoped to the authenticated userId)
@@ -7833,8 +7769,7 @@ api.post("/adk/events/clear", (req, res) => {
 
 api.get("/adk/events/stream", (req, res) => {
   const { userId } = getAuthContext(req);
-  let unsub: (() => void) | null = null;
-  const stream = registerSseStream(userId, req, res, 15_000, () => { unsub?.(); });
+  const stream = sseStreamRegistry.register(userId, req, res, 15_000);
   if (!stream) return;
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache");
@@ -7842,7 +7777,9 @@ api.get("/adk/events/stream", (req, res) => {
   res.setHeader("X-Accel-Buffering", "no");
   res.flushHeaders();
   stream.send({ type: "init", events: getAdkEvents({ userId, limit: 50 }) });
-  unsub = subscribeToAdkEvents(event => stream.send({ type: "event", event }), { userId });
+  if (stream.isClosed()) return;
+  const unsub = subscribeToAdkEvents(event => stream.send({ type: "event", event }), { userId });
+  stream.attachCleanup(unsub);
 });
 
 app.use("/api", api);
@@ -7915,7 +7852,7 @@ const server = app.listen(PORT, "0.0.0.0", () => {
 });
 // Match Google Frontend keep-alive (>60s) to prevent 502 races and bound HTTP request ingestion
 // at 120s to mitigate Slowloris attacks (GET SSE routes finish request intake immediately and
-// disable socket timeouts via registerSseStream; WebSocket upgrades detach from HTTP timers).
+// disable socket timeouts via sseStreamRegistry.register; WebSocket upgrades detach from HTTP timers).
 server.keepAliveTimeout = 65_000;
 server.headersTimeout = 66_000;
 server.requestTimeout = 120_000;
@@ -7940,11 +7877,7 @@ const gracefulShutdown = (signal: string, exitCode = 0) => {
       detachFirestoreSyncBridge();
     } catch {}
     try {
-      for (const sseRes of Array.from(activeSseResponses)) {
-        try { sseRes.end(); } catch {}
-      }
-      activeSseResponses.clear();
-      activeSseByUser.clear();
+      sseStreamRegistry.closeAll();
     } catch {}
     try {
       for (const client of liveWss.clients) {

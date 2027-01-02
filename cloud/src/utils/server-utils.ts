@@ -1161,6 +1161,219 @@ export function preservedSessionArtifacts(
   return out;
 }
 
+export const MAX_SSE_PER_USER = 6;
+export const MAX_SSE_BUFFER_BYTES = 512 * 1024;
+
+export interface SseRequestLike {
+  aborted?: boolean;
+  setTimeout(msecs: number): unknown;
+  once(event: "aborted", listener: () => void): unknown;
+}
+
+export interface SseResponseLike {
+  writableEnded: boolean;
+  destroyed: boolean;
+  writableLength: number;
+  socket?: { destroyed?: boolean } | null;
+  setTimeout(msecs: number): unknown;
+  status(code: number): { json(body: unknown): unknown };
+  write(chunk: string): unknown;
+  end(): unknown;
+  destroy(): unknown;
+  once(event: "close" | "error", listener: () => void): unknown;
+}
+
+export interface SseTimerHandle {
+  unref?: () => unknown;
+}
+
+export interface SseStreamHandle {
+  send: (payload: unknown) => void;
+  close: () => void;
+  isClosed: () => boolean;
+  attachCleanup: (fn: () => void) => void;
+}
+
+export interface SseStreamRegistryOptions {
+  maxPerUser?: number;
+  maxBufferBytes?: number;
+  onStalledWarn?: (userId: string, writableLength: number) => void;
+  setIntervalFn?: (fn: () => void, ms: number) => SseTimerHandle;
+  clearIntervalFn?: (handle: SseTimerHandle) => void;
+}
+
+export interface SseStreamRegistry {
+  register: (
+    userId: string,
+    req: SseRequestLike,
+    res: SseResponseLike,
+    pingMs: number,
+    onCleanup?: () => void,
+  ) => SseStreamHandle | null;
+  closeAll: () => void;
+  activeCount: () => number;
+  activeCountForUser: (userId: string) => number;
+  activeUserCount: () => number;
+}
+
+// Never check req.destroyed: on Node 16+/22+, healthy GET SSE requests finish body intake
+// immediately and mark IncomingMessage.destroyed === true while res remains open and writable.
+export function isSseStreamDisconnected(req: SseRequestLike, res: SseResponseLike): boolean {
+  return res.writableEnded || res.destroyed || Boolean(res.socket?.destroyed) || Boolean(req.aborted);
+}
+
+/**
+ * Tracks active SSE streams with per-user concurrency caps, early-disconnect rejection,
+ * stalled-client backpressure protection, idempotent cleanup attachment, and synchronous closeAll().
+ */
+export function createSseStreamRegistry(opts?: SseStreamRegistryOptions): SseStreamRegistry {
+  const maxPerUser = opts?.maxPerUser ?? MAX_SSE_PER_USER;
+  const maxBufferBytes = opts?.maxBufferBytes ?? MAX_SSE_BUFFER_BYTES;
+  const warnStalled =
+    opts?.onStalledWarn ??
+    ((userId: string, writableLength: number) => {
+      console.warn(`[sse] Closing stalled SSE client for ${userId} (writableLength=${writableLength} B)`);
+    });
+  const setIntervalFn = opts?.setIntervalFn ?? ((fn: () => void, ms: number) => setInterval(fn, ms));
+  const clearIntervalFn =
+    opts?.clearIntervalFn ?? ((handle: SseTimerHandle) => clearInterval(handle as ReturnType<typeof setInterval>));
+
+  const activeClosers = new Map<SseResponseLike, () => void>();
+  const activeByUser = new Map<string, Set<SseResponseLike>>();
+
+  const register = (
+    userId: string,
+    req: SseRequestLike,
+    res: SseResponseLike,
+    pingMs: number,
+    onCleanup?: () => void,
+  ): SseStreamHandle | null => {
+    if (isSseStreamDisconnected(req, res)) {
+      return null;
+    }
+
+    let userSet = activeByUser.get(userId);
+    if (userSet && userSet.size >= maxPerUser) {
+      res.status(429).json({ error: "Too many concurrent event streams for this account." });
+      return null;
+    }
+
+    let closed = false;
+    const cleanups = new Set<() => void>();
+    const ranCleanups = new WeakSet<() => void>();
+    if (onCleanup) cleanups.add(onCleanup);
+
+    const runCleanupOnce = (fn: () => void) => {
+      if (ranCleanups.has(fn)) return;
+      ranCleanups.add(fn);
+      try {
+        fn();
+      } catch {}
+    };
+
+    let ping: SseTimerHandle | null = null;
+
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      if (ping !== null) {
+        clearIntervalFn(ping);
+        ping = null;
+      }
+      activeClosers.delete(res);
+      const set = activeByUser.get(userId);
+      if (set) {
+        set.delete(res);
+        if (set.size === 0) activeByUser.delete(userId);
+      }
+      const pending = Array.from(cleanups);
+      cleanups.clear();
+      for (const fn of pending) {
+        runCleanupOnce(fn);
+      }
+      if (!res.writableEnded && !res.destroyed) {
+        try {
+          res.end();
+        } catch {}
+      }
+    };
+
+    const attachCleanup = (fn: () => void) => {
+      if (closed) {
+        runCleanupOnce(fn);
+        return;
+      }
+      cleanups.add(fn);
+    };
+
+    const safeWrite = (chunk: string) => {
+      if (closed || isSseStreamDisconnected(req, res)) {
+        close();
+        return;
+      }
+      if (res.writableLength > maxBufferBytes) {
+        warnStalled(userId, res.writableLength);
+        close();
+        try {
+          res.destroy();
+        } catch {}
+        return;
+      }
+      try {
+        res.write(chunk);
+      } catch {
+        close();
+      }
+    };
+
+    req.setTimeout(0);
+    res.setTimeout(0);
+    if (!userSet) {
+      userSet = new Set();
+      activeByUser.set(userId, userSet);
+    }
+    userSet.add(res);
+    activeClosers.set(res, close);
+
+    ping = setIntervalFn(() => safeWrite(": ping\n\n"), pingMs);
+    ping.unref?.();
+    res.once("close", close);
+    res.once("error", close);
+    req.once("aborted", close);
+
+    return {
+      send: (payload: unknown) => {
+        if (closed || isSseStreamDisconnected(req, res)) {
+          close();
+          return;
+        }
+        safeWrite(`data: ${JSON.stringify(payload)}\n\n`);
+      },
+      close,
+      isClosed: () => closed,
+      attachCleanup,
+    };
+  };
+
+  const closeAll = () => {
+    for (const close of Array.from(activeClosers.values())) {
+      try {
+        close();
+      } catch {}
+    }
+    activeClosers.clear();
+    activeByUser.clear();
+  };
+
+  return {
+    register,
+    closeAll,
+    activeCount: () => activeClosers.size,
+    activeCountForUser: (userId: string) => activeByUser.get(userId)?.size ?? 0,
+    activeUserCount: () => activeByUser.size,
+  };
+}
+
 // Self-check
 if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   (async () => {
@@ -1817,6 +2030,448 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     LARGE_JSON_BODY_LIMIT_BYTES < CLOUD_RUN_HTTP1_MAX_REQUEST_BYTES,
     "largeJsonParser limit must remain below Cloud Run's 32 MiB HTTP/1.1 ceiling",
   );
+
+  // STAB-1: SSE stream registry lifecycle, early disconnect, sync close, closeAll, and Node 22 GET semantics
+  interface MockTimer extends SseTimerHandle {
+    id: number;
+    fn: () => void;
+    ms: number;
+    unreffed: boolean;
+    cleared: boolean;
+  }
+  const createMockTimers = () => {
+    let nextId = 1;
+    const all: MockTimer[] = [];
+    const active = new Set<MockTimer>();
+    return {
+      all,
+      active,
+      setIntervalFn: (fn: () => void, ms: number): SseTimerHandle => {
+        const timer: MockTimer = {
+          id: nextId++,
+          fn,
+          ms,
+          unreffed: false,
+          cleared: false,
+          unref() {
+            this.unreffed = true;
+            return this;
+          },
+        };
+        all.push(timer);
+        active.add(timer);
+        return timer;
+      },
+      clearIntervalFn: (handle: SseTimerHandle) => {
+        const timer = handle as MockTimer;
+        timer.cleared = true;
+        active.delete(timer);
+      },
+    };
+  };
+
+  const createMockSsePair = (init?: {
+    reqDestroyed?: boolean;
+    reqAborted?: boolean;
+    resDestroyed?: boolean;
+    resWritableEnded?: boolean;
+    socketDestroyed?: boolean;
+    writableLength?: number;
+    throwOnWrite?: boolean;
+    throwOnEnd?: boolean;
+  }) => {
+    const reqListeners: Array<{ event: string; fn: () => void }> = [];
+    const resListeners: Array<{ event: string; fn: () => void }> = [];
+    const reqTimeouts: number[] = [];
+    const resTimeouts: number[] = [];
+    const statusCalls: Array<{ code: number; body: unknown }> = [];
+    const chunks: string[] = [];
+    let endCalls = 0;
+    let destroyCalls = 0;
+
+    const req = {
+      destroyed: init?.reqDestroyed ?? true, // Healthy Node 16+/22 GET default after intake ends
+      aborted: init?.reqAborted ?? false,
+      setTimeout(ms: number) {
+        reqTimeouts.push(ms);
+        return this;
+      },
+      once(event: "aborted", listener: () => void) {
+        reqListeners.push({ event, fn: listener });
+        return this;
+      },
+    };
+
+    const res = {
+      writableEnded: init?.resWritableEnded ?? false,
+      destroyed: init?.resDestroyed ?? false,
+      writableLength: init?.writableLength ?? 0,
+      socket: { destroyed: init?.socketDestroyed ?? false },
+      setTimeout(ms: number) {
+        resTimeouts.push(ms);
+        return this;
+      },
+      status(code: number) {
+        return {
+          json(body: unknown) {
+            statusCalls.push({ code, body });
+            return res;
+          },
+        };
+      },
+      write(chunk: string) {
+        if (init?.throwOnWrite) throw new Error("EPIPE: write after end");
+        chunks.push(chunk);
+        return true;
+      },
+      end() {
+        endCalls++;
+        if (init?.throwOnEnd) throw new Error("ERR_STREAM_DESTROYED");
+        this.writableEnded = true;
+        return this;
+      },
+      destroy() {
+        destroyCalls++;
+        this.destroyed = true;
+        this.socket.destroyed = true;
+        return this;
+      },
+      once(event: "close" | "error", listener: () => void) {
+        resListeners.push({ event, fn: listener });
+        return this;
+      },
+    };
+
+    const emitRes = (event: "close" | "error") => {
+      const matching = resListeners.filter(l => l.event === event);
+      for (const item of matching) {
+        const idx = resListeners.indexOf(item);
+        if (idx !== -1) resListeners.splice(idx, 1);
+        item.fn();
+      }
+    };
+    const emitReq = (event: "aborted") => {
+      const matching = reqListeners.filter(l => l.event === event);
+      for (const item of matching) {
+        const idx = reqListeners.indexOf(item);
+        if (idx !== -1) reqListeners.splice(idx, 1);
+        item.fn();
+      }
+    };
+
+    return {
+      req,
+      res,
+      reqListeners,
+      resListeners,
+      reqTimeouts,
+      resTimeouts,
+      statusCalls,
+      chunks,
+      getEndCalls: () => endCalls,
+      getDestroyCalls: () => destroyCalls,
+      emitRes,
+      emitReq,
+    };
+  };
+
+  // Acceptance 1: Early disconnect before registration returns null without tracking, 429, timers, or listeners
+  {
+    const timers = createMockTimers();
+    const stalledWarnings: Array<{ userId: string; bytes: number }> = [];
+    const registry = createSseStreamRegistry({
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+      onStalledWarn: (userId, bytes) => stalledWarnings.push({ userId, bytes }),
+    });
+
+    const disconnectedCases = [
+      { label: "res.destroyed", init: { resDestroyed: true } },
+      { label: "res.writableEnded", init: { resWritableEnded: true } },
+      { label: "res.socket.destroyed", init: { socketDestroyed: true } },
+      { label: "req.aborted", init: { reqAborted: true } },
+    ];
+    let subscribeCalls = 0;
+    for (const tc of disconnectedCases) {
+      const pair = createMockSsePair(tc.init);
+      let cleanupCalls = 0;
+      const stream = registry.register("u-early", pair.req, pair.res, 20_000, () => {
+        cleanupCalls++;
+      });
+      assert.equal(stream, null, `${tc.label}: must return null`);
+      if (stream) subscribeCalls++;
+      assert.equal(registry.activeCount(), 0, `${tc.label}: activeCount must stay 0`);
+      assert.equal(registry.activeUserCount(), 0, `${tc.label}: activeUserCount must stay 0`);
+      assert.equal(pair.statusCalls.length, 0, `${tc.label}: must not write HTTP 429`);
+      assert.equal(pair.chunks.length, 0, `${tc.label}: must not write chunks`);
+      assert.equal(pair.reqTimeouts.length, 0, `${tc.label}: must not set req timeout`);
+      assert.equal(pair.resTimeouts.length, 0, `${tc.label}: must not set res timeout`);
+      assert.equal(pair.reqListeners.length, 0, `${tc.label}: must not attach req listeners`);
+      assert.equal(pair.resListeners.length, 0, `${tc.label}: must not attach res listeners`);
+      assert.equal(timers.all.length, 0, `${tc.label}: must not create ping timer`);
+      assert.equal(cleanupCalls, 0, `${tc.label}: must not invoke onCleanup on rejected registration`);
+    }
+    assert.equal(subscribeCalls, 0);
+    assert.equal(stalledWarnings.length, 0);
+  }
+
+  // Acceptance 2: Synchronous close during flushHeaders() or initial send() skips subscribe & enforces post-close attachCleanup idempotency
+  {
+    const timers = createMockTimers();
+    const stalledWarnings: Array<{ userId: string; bytes: number }> = [];
+    const registry = createSseStreamRegistry({
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+      onStalledWarn: (userId, bytes) => stalledWarnings.push({ userId, bytes }),
+    });
+    let activeSubscribers = 0;
+    const mockSubscribe = () => {
+      activeSubscribers++;
+      let unsubscribed = false;
+      return () => {
+        if (!unsubscribed) {
+          unsubscribed = true;
+          activeSubscribers--;
+        }
+      };
+    };
+
+    // 2a: Close fires synchronously during flushHeaders() before initial send()
+    {
+      const pair = createMockSsePair();
+      const stream = registry.register("u-sync-close", pair.req, pair.res, 20_000);
+      assert.ok(stream);
+      pair.emitRes("close");
+      stream.send({ type: "connected" });
+      assert.equal(stream.isClosed(), true);
+      assert.equal(pair.chunks.length, 0);
+      if (!stream.isClosed()) {
+        stream.attachCleanup(mockSubscribe());
+      }
+      assert.equal(activeSubscribers, 0);
+      assert.equal(timers.active.size, 0);
+      assert.equal(registry.activeCount(), 0);
+      assert.equal(registry.activeUserCount(), 0);
+    }
+
+    // 2b: res.write throws during initial send() + post-close attachCleanup idempotency
+    {
+      const pair = createMockSsePair({ throwOnWrite: true });
+      const stream = registry.register("u-write-throw", pair.req, pair.res, 20_000);
+      assert.ok(stream);
+      stream.send({ type: "connected" });
+      assert.equal(stream.isClosed(), true);
+      assert.equal(timers.active.size, 0);
+      assert.equal(registry.activeCount(), 0);
+      assert.equal(registry.activeUserCount(), 0);
+      if (!stream.isClosed()) {
+        stream.attachCleanup(mockSubscribe());
+      }
+      assert.equal(activeSubscribers, 0);
+
+      // Even if a caller attaches an unsubscribe after close(), it runs immediately exactly once
+      let lateUnsubCalls = 0;
+      const lateUnsub = () => {
+        lateUnsubCalls++;
+      };
+      stream.attachCleanup(lateUnsub);
+      assert.equal(lateUnsubCalls, 1, "post-close attachCleanup must invoke fn immediately");
+      stream.attachCleanup(lateUnsub);
+      stream.close();
+      assert.equal(lateUnsubCalls, 1, "post-close attachCleanup and repeat close() must be idempotent");
+    }
+
+    // 2c: Backpressure guard (writableLength > MAX_SSE_BUFFER_BYTES) during initial send()
+    {
+      const pair = createMockSsePair({ writableLength: MAX_SSE_BUFFER_BYTES + 1 });
+      const stream = registry.register("u-stalled", pair.req, pair.res, 15_000);
+      assert.ok(stream);
+      stream.send({ type: "init", events: [] });
+      assert.equal(stream.isClosed(), true);
+      assert.equal(pair.getDestroyCalls(), 1, "stalled client must call res.destroy()");
+      assert.equal(stalledWarnings.length, 1);
+      assert.equal(stalledWarnings[0].userId, "u-stalled");
+      assert.equal(stalledWarnings[0].bytes, MAX_SSE_BUFFER_BYTES + 1);
+      assert.equal(timers.active.size, 0);
+      assert.equal(registry.activeCount(), 0);
+      assert.equal(registry.activeUserCount(), 0);
+      if (!stream.isClosed()) {
+        stream.attachCleanup(mockSubscribe());
+      }
+      assert.equal(activeSubscribers, 0);
+    }
+
+    // 2d: res.destroyed flips true before initial send() without emitting 'close'
+    {
+      const pair = createMockSsePair();
+      const stream = registry.register("u-destroyed-mid", pair.req, pair.res, 20_000);
+      assert.ok(stream);
+      pair.res.destroyed = true;
+      stream.send({ type: "connected" });
+      assert.equal(stream.isClosed(), true);
+      assert.equal(pair.chunks.length, 0);
+      assert.equal(timers.active.size, 0);
+      assert.equal(registry.activeCount(), 0);
+      assert.equal(registry.activeUserCount(), 0);
+      if (!stream.isClosed()) {
+        stream.attachCleanup(mockSubscribe());
+      }
+      assert.equal(activeSubscribers, 0);
+    }
+  }
+
+  // Acceptance 3: registry.closeAll() during gracefulShutdown closes all streams synchronously
+  {
+    const timers = createMockTimers();
+    const registry = createSseStreamRegistry({
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+    });
+    let activeSubscribers = 0;
+    const cleanupCounts = [0, 0, 0, 0];
+    const pairs = [
+      createMockSsePair(),
+      createMockSsePair({ throwOnEnd: true }), // res.end() throws on one stream; others must still close
+      createMockSsePair(),
+      createMockSsePair(),
+    ];
+    const users = ["acct-a", "acct-a", "acct-b", "acct-b"];
+    const streams = pairs.map((pair, idx) => {
+      const stream = registry.register(users[idx], pair.req, pair.res, idx % 2 === 0 ? 20_000 : 15_000);
+      assert.ok(stream);
+      activeSubscribers++;
+      stream.attachCleanup(() => {
+        cleanupCounts[idx]++;
+        activeSubscribers--;
+        if (idx === 2) throw new Error("cleanup fault should not stop remaining streams");
+      });
+      return stream;
+    });
+
+    assert.equal(registry.activeCount(), 4);
+    assert.equal(registry.activeUserCount(), 2);
+    assert.equal(registry.activeCountForUser("acct-a"), 2);
+    assert.equal(registry.activeCountForUser("acct-b"), 2);
+    assert.equal(timers.active.size, 4);
+    assert.equal(activeSubscribers, 4);
+
+    assert.doesNotThrow(() => registry.closeAll());
+
+    assert.equal(registry.activeCount(), 0);
+    assert.equal(registry.activeUserCount(), 0);
+    assert.equal(registry.activeCountForUser("acct-a"), 0);
+    assert.equal(registry.activeCountForUser("acct-b"), 0);
+    assert.equal(timers.active.size, 0, "all ping intervals must be cleared synchronously by closeAll()");
+    assert.equal(activeSubscribers, 0, "all subscribers must be unsubscribed synchronously by closeAll()");
+    assert.deepEqual(cleanupCounts, [1, 1, 1, 1]);
+    for (let i = 0; i < streams.length; i++) {
+      assert.equal(streams[i].isClosed(), true);
+      assert.equal(pairs[i].getEndCalls(), 1);
+      // Late socket 'close' events after closeAll() must be no-ops
+      pairs[i].emitRes("close");
+    }
+    assert.deepEqual(cleanupCounts, [1, 1, 1, 1]);
+  }
+
+  // Acceptance 4: Healthy Node 16+/22 GET requests (req.destroyed === true) up to MAX_SSE_PER_USER, 429 on 7th, slot release on close
+  {
+    const timers = createMockTimers();
+    const registry = createSseStreamRegistry({
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+    });
+    const listeners = new Set<(payload: unknown) => void>();
+    const livePairs: Array<ReturnType<typeof createMockSsePair>> = [];
+    const liveStreams: SseStreamHandle[] = [];
+
+    for (let i = 0; i < MAX_SSE_PER_USER; i++) {
+      const pair = createMockSsePair({
+        reqDestroyed: true,
+        reqAborted: false,
+        resDestroyed: false,
+        resWritableEnded: false,
+        socketDestroyed: false,
+      });
+      const stream = registry.register("user-healthy", pair.req, pair.res, 20_000);
+      assert.ok(stream, `healthy GET stream ${i + 1} with req.destroyed=true must register`);
+      assert.equal(stream.isClosed(), false);
+      assert.deepEqual(pair.reqTimeouts, [0]);
+      assert.deepEqual(pair.resTimeouts, [0]);
+      stream.send({ type: "connected", index: i });
+      assert.equal(stream.isClosed(), false);
+      const listener = (payload: unknown) => stream.send(payload);
+      listeners.add(listener);
+      stream.attachCleanup(() => {
+        listeners.delete(listener);
+      });
+      livePairs.push(pair);
+      liveStreams.push(stream);
+    }
+
+    assert.equal(registry.activeCountForUser("user-healthy"), MAX_SSE_PER_USER);
+    assert.equal(listeners.size, MAX_SSE_PER_USER);
+    assert.equal(timers.active.size, MAX_SSE_PER_USER);
+    assert.ok(timers.all.every(t => t.ms === 20_000 && t.unreffed));
+
+    // A disconnected 7th arrival must return null WITHOUT writing HTTP 429
+    const disconnectedSeventh = createMockSsePair({ resDestroyed: true });
+    assert.equal(registry.register("user-healthy", disconnectedSeventh.req, disconnectedSeventh.res, 20_000), null);
+    assert.equal(disconnectedSeventh.statusCalls.length, 0);
+
+    // A live 7th connection receives HTTP 429 JSON and creates no timer/listeners
+    const liveSeventh = createMockSsePair({ reqDestroyed: true });
+    assert.equal(registry.register("user-healthy", liveSeventh.req, liveSeventh.res, 20_000), null);
+    assert.deepEqual(liveSeventh.statusCalls, [
+      { code: 429, body: { error: "Too many concurrent event streams for this account." } },
+    ]);
+    assert.equal(liveSeventh.resListeners.length, 0);
+    assert.equal(timers.active.size, MAX_SSE_PER_USER);
+
+    // Emit a live event and a keep-alive ping to active streams
+    for (const fn of listeners) fn({ type: "action_upsert", seq: 1 });
+    timers.all[0].fn();
+    assert.equal(livePairs[0].chunks.length, 3);
+    assert.equal(livePairs[0].chunks[0], 'data: {"type":"connected","index":0}\n\n');
+    assert.equal(livePairs[0].chunks[1], 'data: {"type":"action_upsert","seq":1}\n\n');
+    assert.equal(livePairs[0].chunks[2], ": ping\n\n");
+    for (let i = 1; i < MAX_SSE_PER_USER; i++) {
+      assert.equal(livePairs[i].chunks.length, 2);
+      assert.equal(livePairs[i].chunks[1], 'data: {"type":"action_upsert","seq":1}\n\n');
+    }
+
+    // Closing one stream releases its subscriber and frees the per-user slot
+    livePairs[0].emitRes("close");
+    assert.equal(liveStreams[0].isClosed(), true);
+    assert.equal(listeners.size, MAX_SSE_PER_USER - 1);
+    assert.equal(registry.activeCountForUser("user-healthy"), MAX_SSE_PER_USER - 1);
+    assert.equal(timers.active.size, MAX_SSE_PER_USER - 1);
+
+    const replacement = createMockSsePair({ reqDestroyed: true });
+    const replacementStream = registry.register("user-healthy", replacement.req, replacement.res, 15_000);
+    assert.ok(replacementStream, "slot freed by 'close' must accept a new live stream");
+    assert.equal(registry.activeCountForUser("user-healthy"), MAX_SSE_PER_USER);
+
+    registry.closeAll();
+    assert.equal(registry.activeCount(), 0);
+    assert.equal(registry.activeUserCount(), 0);
+    assert.equal(timers.active.size, 0);
+    assert.equal(listeners.size, 0);
+  }
+
+  // Real Node timer smoke check with default createSseStreamRegistry()
+  {
+    const realRegistry = createSseStreamRegistry();
+    const pair = createMockSsePair({ reqDestroyed: true });
+    const stream = realRegistry.register("user-real-timer", pair.req, pair.res, 20_000);
+    assert.ok(stream);
+    let cleaned = 0;
+    stream.attachCleanup(() => {
+      cleaned++;
+    });
+    realRegistry.closeAll();
+    assert.equal(cleaned, 1);
+    assert.equal(realRegistry.activeCount(), 0);
+  }
 
   console.log("server-utils self-check ✓");
   })().catch(err => {
