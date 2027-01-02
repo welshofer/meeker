@@ -304,7 +304,14 @@ final class EventKitBridge: @unchecked Sendable {
                 let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
                 let blocks = store.events(matching: predicate)
                     .filter { $0.eventIdentifier != excludingIdentifier && Self.blocksTime($0) && Self.isVisible($0) }
-                    .map { BusyBlock(title: $0.title ?? "Calendar event", start: $0.startDate, end: $0.endDate) }
+                    .map {
+                        BusyBlock(
+                            title: $0.title ?? "Calendar event",
+                            start: $0.startDate,
+                            end: $0.endDate,
+                            sourceIdentifier: $0.eventIdentifier ?? $0.calendarItemIdentifier
+                        )
+                    }
                 continuation.resume(returning: blocks)
             }
         }

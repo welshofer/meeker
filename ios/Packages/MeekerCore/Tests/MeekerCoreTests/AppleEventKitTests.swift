@@ -356,4 +356,156 @@ struct AppleEventKitTests {
             ) == .clearAll
         )
     }
+
+    @Test func excludingSourceDropsLinkedEventAfterTitleRenameOrTimeShift() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = try #require(TimeZone(identifier: "UTC"))
+        let ten = try #require(DateFormatting.parseISO("2026-12-21T10:00:00Z"))
+        let eleven = try #require(DateFormatting.parseISO("2026-12-21T11:00:00Z"))
+
+        let staleAppleBlocks = [
+            BusyBlock(title: "Design Review", start: ten, end: eleven, sourceIdentifier: "ev-1"),
+        ]
+
+        // 1. Renamed linked event must not self-conflict with its stale EventKit snapshot.
+        let renamed = ActionItem(
+            id: "act_rename",
+            kind: .calendarEvent,
+            title: "Design Review — Mobile",
+            status: .scheduled,
+            start: "2026-12-21T10:00:00Z",
+            end: "2026-12-21T11:00:00Z",
+            allDay: false,
+            appleEventId: "ev-1"
+        )
+        #expect(ScheduleConflictEngine.detectConflict(for: renamed, against: staleAppleBlocks, calendar: cal)?.conflictingTitle == "Design Review")
+        let filteredForRename = ScheduleConflictEngine.excludingSource(staleAppleBlocks, identifier: renamed.appleEventId)
+        #expect(filteredForRename.isEmpty)
+        #expect(ScheduleConflictEngine.detectConflict(for: renamed, against: filteredForRename, calendar: cal) == nil)
+
+        // 2. Time-shifted linked event (>= 60 s) must not self-conflict with its stale EventKit snapshot.
+        let shifted = ActionItem(
+            id: "act_shift",
+            kind: .calendarEvent,
+            title: "Design Review",
+            status: .scheduled,
+            start: "2026-12-21T10:15:00Z",
+            end: "2026-12-21T11:15:00Z",
+            allDay: false,
+            appleEventId: "ev-1"
+        )
+        #expect(ScheduleConflictEngine.detectConflict(for: shifted, against: staleAppleBlocks, calendar: cal)?.conflictingTitle == "Design Review")
+        let filteredForShift = ScheduleConflictEngine.excludingSource(staleAppleBlocks, identifier: shifted.appleEventId)
+        #expect(filteredForShift.isEmpty)
+        #expect(ScheduleConflictEngine.detectConflict(for: shifted, against: filteredForShift, calendar: cal) == nil)
+    }
+
+    @Test func excludingSourceRetainsDistinctSameTitleSameTimeAppleEvent() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = try #require(TimeZone(identifier: "UTC"))
+        let ten = try #require(DateFormatting.parseISO("2026-12-21T10:00:00Z"))
+        let eleven = try #require(DateFormatting.parseISO("2026-12-21T11:00:00Z"))
+
+        let linked = ActionItem(
+            id: "act_sync",
+            kind: .calendarEvent,
+            title: "Team Sync",
+            status: .scheduled,
+            start: "2026-12-21T10:00:00Z",
+            end: "2026-12-21T11:00:00Z",
+            allDay: false,
+            appleEventId: "ev-1"
+        )
+        let appleBlocks = [
+            BusyBlock(title: "Team Sync", start: ten, end: eleven, sourceIdentifier: "ev-1"),
+            BusyBlock(title: "Team Sync", start: ten, end: eleven, sourceIdentifier: "ev-2"),
+        ]
+
+        let filtered = ScheduleConflictEngine.excludingSource(appleBlocks, identifier: linked.appleEventId)
+        #expect(filtered.count == 1)
+        #expect(filtered.first?.sourceIdentifier == "ev-2")
+
+        let assessment = try #require(
+            ScheduleConflictEngine.detectConflict(for: linked, against: filtered, calendar: cal)
+        )
+        #expect(assessment.conflictingTitle == "Team Sync")
+        #expect(assessment.warning.contains("Team Sync"))
+    }
+
+    @Test func excludingSourcePreservesAllBlocksWhenIdentifierIsNilOrEmptyAndDefaultsSourceIdentifierToNil() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = try #require(TimeZone(identifier: "UTC"))
+        let ten = try #require(DateFormatting.parseISO("2026-12-21T10:00:00Z"))
+        let eleven = try #require(DateFormatting.parseISO("2026-12-21T11:00:00Z"))
+
+        // Legacy 3-argument initializer and busyBlocks(from:) default sourceIdentifier to nil.
+        let legacyBlock = BusyBlock(title: "Legacy Block", start: ten, end: eleven)
+        #expect(legacyBlock.sourceIdentifier == nil)
+
+        let localEvent = ActionItem(
+            id: "act_local",
+            kind: .calendarEvent,
+            title: "Local Event",
+            status: .scheduled,
+            start: "2026-12-21T10:00:00Z",
+            end: "2026-12-21T11:00:00Z",
+            allDay: false
+        )
+        let extractedLocal = ScheduleConflictEngine.busyBlocks(from: [localEvent])
+        #expect(extractedLocal.count == 1)
+        #expect(extractedLocal.first?.sourceIdentifier == nil)
+
+        let mixedBlocks = [
+            BusyBlock(title: "Linked External", start: ten, end: eleven, sourceIdentifier: "ev-1"),
+            legacyBlock,
+        ]
+
+        // Nil identifier preserves every block (never matches nil == nil).
+        let unlinkedNil = ActionItem(
+            id: "act_unlinked_nil",
+            kind: .calendarEvent,
+            title: "Proposed Meeting",
+            status: .pending,
+            start: "2026-12-21T10:00:00Z",
+            end: "2026-12-21T11:00:00Z",
+            allDay: false,
+            appleEventId: nil
+        )
+        let keptForNil = ScheduleConflictEngine.excludingSource(mixedBlocks, identifier: unlinkedNil.appleEventId)
+        #expect(keptForNil == mixedBlocks)
+        let nilOnlyConflict = try #require(
+            ScheduleConflictEngine.detectConflict(
+                for: unlinkedNil,
+                against: ScheduleConflictEngine.excludingSource([legacyBlock], identifier: nil),
+                calendar: cal
+            )
+        )
+        #expect(nilOnlyConflict.conflictingTitle == "Legacy Block")
+
+        // Empty identifier also preserves every block unchanged.
+        let unlinkedEmpty = ActionItem(
+            id: "act_unlinked_empty",
+            kind: .calendarEvent,
+            title: "Proposed Meeting",
+            status: .pending,
+            start: "2026-12-21T10:00:00Z",
+            end: "2026-12-21T11:00:00Z",
+            allDay: false,
+            appleEventId: ""
+        )
+        let keptForEmpty = ScheduleConflictEngine.excludingSource(mixedBlocks, identifier: unlinkedEmpty.appleEventId)
+        #expect(keptForEmpty == mixedBlocks)
+        let emptyOnlyConflict = try #require(
+            ScheduleConflictEngine.detectConflict(
+                for: unlinkedEmpty,
+                against: ScheduleConflictEngine.excludingSource([legacyBlock], identifier: ""),
+                calendar: cal
+            )
+        )
+        #expect(emptyOnlyConflict.conflictingTitle == "Legacy Block")
+
+        // Filtering by a non-empty identifier removes only that identifier and retains nil-identifier blocks.
+        let keptAfterEv1 = ScheduleConflictEngine.excludingSource(mixedBlocks, identifier: "ev-1")
+        #expect(keptAfterEv1 == [legacyBlock])
+    }
 }
