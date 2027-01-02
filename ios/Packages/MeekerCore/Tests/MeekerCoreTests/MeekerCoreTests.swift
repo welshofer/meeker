@@ -7529,4 +7529,570 @@ struct MeekerCoreTests {
         #expect(artifacts[0].kind == .whitePaper)
         #expect(artifacts[0].subtitle == "Crispy · 20 min read")
     }
+
+    @Test("REL-1: parseRetryAfterSeconds and rateLimitError handle delta-seconds, RFC 9110 HTTP-dates, clamping, and JSON fallbacks")
+    func liftUpRel1RetryAfterParsingAndRateLimitError() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .gmt
+        // Sunday, Dec 13, 2026 10:00:00 GMT
+        let fixedNow = try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 13, hour: 10, minute: 0, second: 0)))
+        // Sunday, Dec 6, 2026 10:00:00 GMT (single-digit day for asctime double-space format)
+        let singleDigitDayNow = try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 6, hour: 10, minute: 0, second: 0)))
+
+        // Integer & fractional delta-seconds (trimming, ceiling, clamped >= 1)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("0", now: fixedNow) == 1)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("-5", now: fixedNow) == 1)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("-0.5", now: fixedNow) == 1)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds(" 12 ", now: fixedNow) == 12)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("1.5", now: fixedNow) == 2)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("1.0", now: fixedNow) == 1)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("0.1", now: fixedNow) == 1)
+
+        // RFC 9110 HTTP-date formats: IMF-fixdate, RFC 850, and asctime (1-digit & 2-digit day)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("Sun, 13 Dec 2026 10:00:23 GMT", now: fixedNow) == 23)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("  Sun, 13 Dec 2026 10:00:23 GMT  ", now: fixedNow) == 23)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("Sunday, 13-Dec-26 10:00:23 GMT", now: fixedNow) == 23)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("Sun Dec 13 10:00:23 2026", now: fixedNow) == 23)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("Sun Dec  6 10:00:23 2026", now: singleDigitDayNow) == 23)
+
+        // Past HTTP-date clamps >= 1
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("Sun, 13 Dec 2026 09:59:00 GMT", now: fixedNow) == 1)
+
+        // Malformed / blank / non-finite strings return nil
+        #expect(MeekerAPIClient.parseRetryAfterSeconds(nil, now: fixedNow) == nil)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("", now: fixedNow) == nil)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("   \t\n ", now: fixedNow) == nil)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("not-a-retry-after", now: fixedNow) == nil)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("12s", now: fixedNow) == nil)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("NaN", now: fixedNow) == nil)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("Infinity", now: fixedNow) == nil)
+        #expect(MeekerAPIClient.parseRetryAfterSeconds("Sun, 13 Dec 2026 10:00:23 GMT trailing", now: fixedNow) == nil)
+
+        // rateLimitError fallback chain: malformed header -> JSON retryAfterSeconds -> default 30, ignoring empty/whitespace error strings
+        let url = try #require(URL(string: "https://meeker.test/api/test"))
+        let malformedWithJSON = MeekerAPIClient.rateLimitError(
+            HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "bogus"])!,
+            data: Data(#"{"error":"Slow down","retryAfterSeconds":19}"#.utf8),
+            now: fixedNow
+        )
+        if case .rateLimited(let secs, let msg) = malformedWithJSON {
+            #expect(secs == 19)
+            #expect(msg == "Slow down")
+        } else {
+            Issue.record("Expected .rateLimited, got \(malformedWithJSON)")
+        }
+
+        let malformedNoJSON = MeekerAPIClient.rateLimitError(
+            HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "bogus"])!,
+            data: Data(),
+            now: fixedNow
+        )
+        if case .rateLimited(let secs, let msg) = malformedNoJSON {
+            #expect(secs == 30)
+            #expect(msg == "Rate limit exceeded. Retry in 30s.")
+        } else {
+            Issue.record("Expected .rateLimited, got \(malformedNoJSON)")
+        }
+
+        let whitespaceErrorWithFallback = MeekerAPIClient.rateLimitError(
+            HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "1.5"])!,
+            data: Data(#"{"error":"   \n  ","retryAfterSeconds":0}"#.utf8),
+            fallbackMessage: "Custom limit fallback.",
+            now: fixedNow
+        )
+        if case .rateLimited(let secs, let msg) = whitespaceErrorWithFallback {
+            #expect(secs == 2)
+            #expect(msg == "Custom limit fallback.")
+        } else {
+            Issue.record("Expected .rateLimited, got \(whitespaceErrorWithFallback)")
+        }
+
+        let httpDateError = MeekerAPIClient.rateLimitError(
+            HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil, headerFields: ["retry-after": "Sun, 13 Dec 2026 10:00:23 GMT"])!,
+            data: Data(#"{"error":""}"#.utf8),
+            now: fixedNow
+        )
+        if case .rateLimited(let secs, let msg) = httpDateError {
+            #expect(secs == 23)
+            #expect(msg == "Rate limit exceeded. Retry in 23s.")
+        } else {
+            Issue.record("Expected .rateLimited, got \(httpDateError)")
+        }
+    }
+
+    @Test("REL-1: streamUserSyncEvents and streamLivePipeline parse 429 rate limits, cap error bodies at 64 KiB, and preserve 401/403/404/200 behavior")
+    func liftUpRel1StreamingRateLimitsBoundedErrorBodyAndRegressions() async throws {
+        final class StreamRel1StubProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) private static var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
+
+            static func setHandler(_ block: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)) {
+                lock.lock()
+                defer { lock.unlock() }
+                handler = block
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                Self.lock.lock()
+                let fn = Self.handler
+                Self.lock.unlock()
+                guard let fn else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                    return
+                }
+                do {
+                    let (resp, data) = try fn(request)
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    if !data.isEmpty {
+                        client?.urlProtocol(self, didLoad: data)
+                    }
+                    client?.urlProtocolDidFinishLoading(self)
+                } catch {
+                    client?.urlProtocol(self, didFailWithError: error)
+                }
+            }
+
+            override func stopLoading() {}
+        }
+
+        // Direct bounded async byte reader check: stops pulling at exactly 64 KiB out of 128 KiB.
+        final class CountedByteStream: AsyncSequence, @unchecked Sendable {
+            typealias Element = UInt8
+            private let totalBytes: Int
+            private let lock = NSLock()
+            private var consumed = 0
+
+            init(totalBytes: Int) {
+                self.totalBytes = totalBytes
+            }
+
+            var bytesConsumed: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return consumed
+            }
+
+            fileprivate func recordByte() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                guard consumed < totalBytes else { return false }
+                consumed += 1
+                return true
+            }
+
+            struct Iterator: AsyncIteratorProtocol {
+                let owner: CountedByteStream
+                mutating func next() async -> UInt8? {
+                    guard owner.recordByte() else { return nil }
+                    return UInt8(ascii: "x")
+                }
+            }
+
+            func makeAsyncIterator() -> Iterator {
+                Iterator(owner: self)
+            }
+        }
+
+        let oversizedSequence = CountedByteStream(totalBytes: 128 * 1024)
+        let boundedData = try await MeekerAPIClient.readBoundedErrorBody(oversizedSequence)
+        #expect(boundedData.count == 64 * 1024)
+        #expect(oversizedSequence.bytesConsumed == 64 * 1024)
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [StreamRel1StubProtocol.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.test", userId: "u1", firebaseIdToken: "tok"),
+            session: URLSession(configuration: cfg),
+            maxGetRetries: 0,
+            baseRetryDelayNanos: 0
+        )
+
+        // 1a. GET /api/events/stream HTTP 429 without Retry-After defaults to 30s and preserves server JSON message.
+        StreamRel1StubProtocol.setHandler { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 429, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(#"{"error":"Too many concurrent event streams for this account."}"#.utf8))
+        }
+        do {
+            for try await _ in client.streamUserSyncEvents() {}
+            Issue.record("Expected rateLimited error for streamUserSyncEvents without Retry-After")
+        } catch let err as MeekerAPIError {
+            #expect(err.isRateLimited)
+            if case .rateLimited(let secs, let msg) = err {
+                #expect(secs == 30)
+                #expect(msg == "Too many concurrent event streams for this account.")
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+
+        // 1b. GET /api/events/stream HTTP 429 with Retry-After: 45 honors header and preserves message.
+        StreamRel1StubProtocol.setHandler { req in
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 429,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json", "Retry-After": "45"]
+            )!
+            return (resp, Data(#"{"error":"Too many concurrent event streams for this account."}"#.utf8))
+        }
+        do {
+            for try await _ in client.streamUserSyncEvents() {}
+            Issue.record("Expected rateLimited error for streamUserSyncEvents with Retry-After: 45")
+        } catch let err as MeekerAPIError {
+            #expect(err.isRateLimited)
+            if case .rateLimited(let secs, let msg) = err {
+                #expect(secs == 45)
+                #expect(msg == "Too many concurrent event streams for this account.")
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+
+        // 2a. POST /api/live HTTP 429 with Retry-After: 14 and JSON error/retryAfterSeconds.
+        StreamRel1StubProtocol.setHandler { req in
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 429,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json", "Retry-After": "14"]
+            )!
+            return (resp, Data(#"{"error":"Rate limit exceeded. Retry in 14s.","retryAfterSeconds":14}"#.utf8))
+        }
+        do {
+            for try await _ in client.streamLivePipeline(text: "hello", liveSummary: "", withPlan: false, sessionId: "s1") {}
+            Issue.record("Expected rateLimited error for streamLivePipeline")
+        } catch let err as MeekerAPIError {
+            #expect(err.isRateLimited)
+            if case .rateLimited(let secs, let msg) = err {
+                #expect(secs == 14)
+                #expect(msg == "Rate limit exceeded. Retry in 14s.")
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+
+        // 2b. POST /api/live HTTP 429 with oversized (>64 KiB) JSON body truncates cleanly at 64 KiB and still honors Retry-After.
+        let oversizedPayload = Data((#"{"error":""# + String(repeating: "a", count: 72 * 1024) + #""}"#).utf8)
+        StreamRel1StubProtocol.setHandler { req in
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 429,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json", "Retry-After": "14"]
+            )!
+            return (resp, oversizedPayload)
+        }
+        do {
+            for try await _ in client.streamLivePipeline(text: "hello", liveSummary: "", withPlan: false, sessionId: "s1") {}
+            Issue.record("Expected rateLimited error for oversized streamLivePipeline 429")
+        } catch let err as MeekerAPIError {
+            if case .rateLimited(let secs, let msg) = err {
+                #expect(secs == 14)
+                #expect(msg == "Rate limit exceeded. Retry in 14s.")
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+
+        // 3a. Non-429 regression checks on streamUserSyncEvents (401 JSON message, 403 empty fallback, 404 non-JSON fallback).
+        StreamRel1StubProtocol.setHandler { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 401, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(#"{"error":"Firebase token expired"}"#.utf8))
+        }
+        do {
+            for try await _ in client.streamUserSyncEvents() {}
+            Issue.record("Expected 401 httpError")
+        } catch let err as MeekerAPIError {
+            #expect(err.isUnauthorized)
+            #expect(!err.isRateLimited)
+            if case .httpError(let code, let msg) = err {
+                #expect(code == 401)
+                #expect(msg == "Firebase token expired")
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+
+        StreamRel1StubProtocol.setHandler { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!
+            return (resp, Data())
+        }
+        do {
+            for try await _ in client.streamUserSyncEvents() {}
+            Issue.record("Expected 403 httpError")
+        } catch let err as MeekerAPIError {
+            if case .httpError(let code, let msg) = err {
+                #expect(code == 403)
+                #expect(msg == "Sync event stream rejected")
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+
+        StreamRel1StubProtocol.setHandler { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            return (resp, Data("Not found".utf8))
+        }
+        do {
+            for try await _ in client.streamUserSyncEvents() {}
+            Issue.record("Expected 404 httpError")
+        } catch let err as MeekerAPIError {
+            if case .httpError(let code, let msg) = err {
+                #expect(code == 404)
+                #expect(msg == "Sync event stream rejected")
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+
+        // 3b. Non-429 regression checks on streamLivePipeline (401 JSON message, 403 whitespace-only JSON fallback, 404 empty fallback).
+        StreamRel1StubProtocol.setHandler { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 401, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(#"{"error":"Session unauthorized"}"#.utf8))
+        }
+        do {
+            for try await _ in client.streamLivePipeline(text: "hi", liveSummary: "", withPlan: false, sessionId: "s1") {}
+            Issue.record("Expected 401 httpError")
+        } catch let err as MeekerAPIError {
+            #expect(err.isUnauthorized)
+            if case .httpError(let code, let msg) = err {
+                #expect(code == 401)
+                #expect(msg == "Session unauthorized")
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+
+        StreamRel1StubProtocol.setHandler { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 403, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(#"{"error":"   "}"#.utf8))
+        }
+        do {
+            for try await _ in client.streamLivePipeline(text: "hi", liveSummary: "", withPlan: false, sessionId: "s1") {}
+            Issue.record("Expected 403 httpError")
+        } catch let err as MeekerAPIError {
+            if case .httpError(let code, let msg) = err {
+                #expect(code == 403)
+                #expect(msg == "Live stream rejected")
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+
+        StreamRel1StubProtocol.setHandler { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            return (resp, Data())
+        }
+        do {
+            for try await _ in client.streamLivePipeline(text: "hi", liveSummary: "", withPlan: false, sessionId: "s1") {}
+            Issue.record("Expected 404 httpError")
+        } catch let err as MeekerAPIError {
+            if case .httpError(let code, let msg) = err {
+                #expect(code == 404)
+                #expect(msg == "Live stream rejected")
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+
+        // 4a. Valid HTTP 200 SSE stream still yields decoded LiveSyncEvent frames.
+        StreamRel1StubProtocol.setHandler { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!
+            let sse = """
+            : heartbeat
+            data: {"type":"connected","userId":"u1"}
+
+            data: {"type":"action_delete","itemId":"act_42"}
+
+            """
+            return (resp, Data(sse.utf8))
+        }
+        var syncEvents: [LiveSyncEvent] = []
+        for try await event in client.streamUserSyncEvents() {
+            syncEvents.append(event)
+        }
+        #expect(syncEvents.count == 2)
+        if case .connected(let uid) = syncEvents.first {
+            #expect(uid == "u1")
+        } else {
+            Issue.record("Expected .connected event first")
+        }
+        if case .actionDelete(let itemId) = syncEvents.last {
+            #expect(itemId == "act_42")
+        } else {
+            Issue.record("Expected .actionDelete event second")
+        }
+
+        // 4b. Valid HTTP 200 NDJSON stream still yields decoded LiveStreamFrame items.
+        StreamRel1StubProtocol.setHandler { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/x-ndjson"])!
+            let ndjson = """
+            {"stage":"summary","sessionId":"s1","summary":"- Pick up espresso beans"}
+            {"stage":"done","sessionId":"s1"}
+            """
+            return (resp, Data(ndjson.utf8))
+        }
+        var liveFrames: [LiveStreamFrame] = []
+        for try await frame in client.streamLivePipeline(text: "Pick up espresso beans", liveSummary: "", withPlan: false, sessionId: "s1") {
+            liveFrames.append(frame)
+        }
+        #expect(liveFrames.count == 2)
+        #expect(liveFrames[0].stage == "summary")
+        #expect(liveFrames[0].summary == "- Pick up espresso beans")
+        #expect(liveFrames[1].stage == "done")
+    }
+
+    @Test("REL-1: synthesizeSpeech and refreshFirebaseIdToken share rateLimitError clamping, whitespace/fractional/HTTP-date Retry-After, and JSON fallbacks")
+    func liftUpRel1TtsAndTokenRefreshRateLimits() async throws {
+        final class TtsAndRefresh429StubProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) private static var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
+
+            static func setHandler(_ block: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)) {
+                lock.lock()
+                defer { lock.unlock() }
+                handler = block
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                Self.lock.lock()
+                let fn = Self.handler
+                Self.lock.unlock()
+                guard let fn else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                    return
+                }
+                do {
+                    let (resp, data) = try fn(request)
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    if !data.isEmpty {
+                        client?.urlProtocol(self, didLoad: data)
+                    }
+                    client?.urlProtocolDidFinishLoading(self)
+                } catch {
+                    client?.urlProtocol(self, didFailWithError: error)
+                }
+            }
+
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [TtsAndRefresh429StubProtocol.self]
+        let session = URLSession(configuration: cfg)
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.test", userId: "u1", firebaseIdToken: "tok"),
+            session: session,
+            maxGetRetries: 0,
+            baseRetryDelayNanos: 0
+        )
+
+        // 1a. synthesizeSpeech clamps Retry-After: 0 to 1s.
+        TtsAndRefresh429StubProtocol.setHandler { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "0"])!
+            return (resp, Data())
+        }
+        do {
+            _ = try await client.synthesizeSpeech(text: "Hello")
+            Issue.record("Expected rateLimited error")
+        } catch let err as MeekerAPIError {
+            if case .rateLimited(let secs, let msg) = err {
+                #expect(secs == 1)
+                #expect(msg == "Rate limit exceeded. Retry in 1s.")
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+
+        // 1b. synthesizeSpeech decodes JSON retryAfterSeconds and error message when Retry-After header is absent/malformed.
+        TtsAndRefresh429StubProtocol.setHandler { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "malformed"])!
+            return (resp, Data(#"{"error":"Slow down","retryAfterSeconds":19}"#.utf8))
+        }
+        do {
+            _ = try await client.synthesizeSpeech(text: "Hello")
+            Issue.record("Expected rateLimited error")
+        } catch let err as MeekerAPIError {
+            if case .rateLimited(let secs, let msg) = err {
+                #expect(secs == 19)
+                #expect(msg == "Slow down")
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+
+        // 1c. synthesizeSpeech supports fractional Retry-After and ignores whitespace-only JSON error.
+        TtsAndRefresh429StubProtocol.setHandler { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "1.5"])!
+            return (resp, Data(#"{"error":"   "}"#.utf8))
+        }
+        do {
+            _ = try await client.synthesizeSpeech(text: "Hello")
+            Issue.record("Expected rateLimited error")
+        } catch let err as MeekerAPIError {
+            if case .rateLimited(let secs, let msg) = err {
+                #expect(secs == 2)
+                #expect(msg == "Rate limit exceeded. Retry in 2s.")
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+
+        // 2a. refreshFirebaseIdToken trims whitespace Retry-After and preserves fallback message on empty body.
+        TtsAndRefresh429StubProtocol.setHandler { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": " 12 "])!
+            return (resp, Data())
+        }
+        do {
+            _ = try await MeekerAPIClient.refreshFirebaseIdToken(refreshToken: "ref", webApiKey: "key", session: session)
+            Issue.record("Expected rateLimited error")
+        } catch let err as MeekerAPIError {
+            if case .rateLimited(let secs, let msg) = err {
+                #expect(secs == 12)
+                #expect(msg == "Firebase token refresh rate limited.")
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+
+        // 2b. refreshFirebaseIdToken parses fractional Retry-After and JSON error/retryAfterSeconds fallback.
+        TtsAndRefresh429StubProtocol.setHandler { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "not-a-number"])!
+            return (resp, Data(#"{"error":"Slow down","retryAfterSeconds":19}"#.utf8))
+        }
+        do {
+            _ = try await MeekerAPIClient.refreshFirebaseIdToken(refreshToken: "ref", webApiKey: "key", session: session)
+            Issue.record("Expected rateLimited error")
+        } catch let err as MeekerAPIError {
+            if case .rateLimited(let secs, let msg) = err {
+                #expect(secs == 19)
+                #expect(msg == "Slow down")
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+
+        // 2c. refreshFirebaseIdToken clamps negative delta-seconds and decodes nested Firebase error message.
+        TtsAndRefresh429StubProtocol.setHandler { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "-5"])!
+            return (resp, Data(#"{"error":{"code":429,"message":"TOO_MANY_ATTEMPTS_TRY_LATER"}}"#.utf8))
+        }
+        do {
+            _ = try await MeekerAPIClient.refreshFirebaseIdToken(refreshToken: "ref", webApiKey: "key", session: session)
+            Issue.record("Expected rateLimited error")
+        } catch let err as MeekerAPIError {
+            if case .rateLimited(let secs, let msg) = err {
+                #expect(secs == 1)
+                #expect(msg == "TOO_MANY_ATTEMPTS_TRY_LATER")
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+    }
 }
