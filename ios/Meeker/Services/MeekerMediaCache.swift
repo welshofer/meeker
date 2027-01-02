@@ -193,16 +193,53 @@ final class MeekerMediaCache {
     private static let minPruneInterval: TimeInterval = 30
     private nonisolated static let targetHeadroomRatio: Double = 0.80
 
+    private enum DiskPruneMode: Sendable {
+        case flatFiles
+        case bundleDirectories
+    }
+
     private let ioQueue = DispatchQueue(label: "com.meeker.mediacache.prune", qos: .utility)
     private var lastPruneScheduledUptime: [String: TimeInterval] = [:]
     private var pendingTrailingPrunes: [String: Task<Void, Never>] = [:]
+    private var pendingTrailingProtectedDirectories: [String: URL] = [:]
 
     private init() {}
 
-    /// Schedules an asynchronous LRU disk prune for `directory` if it exceeds `maxBytes`.
+    /// Schedules an asynchronous flat file-level LRU disk prune for `directory` if it exceeds `maxBytes`.
     /// Throttled per directory path to at most once every 30 seconds (leading-edge immediate
     /// on first call, plus a single trailing coalesced pass if writes occur during cooldown).
     func scheduleDiskPrune(directory: URL, maxBytes: Int64) {
+        scheduleDiskPrune(
+            directory: directory,
+            maxBytes: maxBytes,
+            mode: .flatFiles,
+            protectedDirectory: nil
+        )
+    }
+
+    /// Schedules an asynchronous bundle-directory LRU disk prune for `directory` if it exceeds `maxBytes`.
+    /// Evicts whole immediate report subdirectories (plus any stray top-level regular files) as atomic units
+    /// while preserving `protectedDirectory` if provided. Shares the 30-second per-directory coalescing
+    /// throttle and 0.80 headroom ratio.
+    func scheduleBundleDiskPrune(
+        directory: URL,
+        maxBytes: Int64,
+        protectedDirectory: URL? = nil
+    ) {
+        scheduleDiskPrune(
+            directory: directory,
+            maxBytes: maxBytes,
+            mode: .bundleDirectories,
+            protectedDirectory: protectedDirectory
+        )
+    }
+
+    private func scheduleDiskPrune(
+        directory: URL,
+        maxBytes: Int64,
+        mode: DiskPruneMode,
+        protectedDirectory: URL?
+    ) {
         guard maxBytes > 0 else { return }
 
         let key = directory.standardizedFileURL.path
@@ -211,13 +248,23 @@ final class MeekerMediaCache {
         if let last = lastPruneScheduledUptime[key] {
             let elapsed = now - last
             if elapsed < Self.minPruneInterval {
+                if let protectedDirectory {
+                    pendingTrailingProtectedDirectories[key] = protectedDirectory
+                }
                 if pendingTrailingPrunes[key] == nil {
                     let remainingSeconds = max(0.5, Self.minPruneInterval - elapsed)
                     pendingTrailingPrunes[key] = Task { @MainActor [weak self] in
                         try? await Task.sleep(for: .seconds(remainingSeconds))
                         guard let self, !Task.isCancelled else { return }
                         self.pendingTrailingPrunes.removeValue(forKey: key)
-                        self.enqueueDiskPruneNow(directory: directory, key: key, maxBytes: maxBytes)
+                        let trailingProtected = self.pendingTrailingProtectedDirectories.removeValue(forKey: key)
+                        self.enqueueDiskPruneNow(
+                            directory: directory,
+                            key: key,
+                            maxBytes: maxBytes,
+                            mode: mode,
+                            protectedDirectory: trailingProtected
+                        )
                     }
                 }
                 return
@@ -225,25 +272,33 @@ final class MeekerMediaCache {
         }
 
         pendingTrailingPrunes.removeValue(forKey: key)?.cancel()
-        enqueueDiskPruneNow(directory: directory, key: key, maxBytes: maxBytes)
+        pendingTrailingProtectedDirectories.removeValue(forKey: key)
+        enqueueDiskPruneNow(
+            directory: directory,
+            key: key,
+            maxBytes: maxBytes,
+            mode: mode,
+            protectedDirectory: protectedDirectory
+        )
     }
 
     /// Schedules background LRU pruning across all known Meeker media cache directories
     /// inside `Caches` and temporary share/backup directories inside `tmp`.
     func pruneAllKnownCachesInBackground() {
         if let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
-            let knownCaches: [(folder: String, maxBytes: Int64)] = [
+            let knownFlatCaches: [(folder: String, maxBytes: Int64)] = [
                 ("MeekerVideos", Self.maxVideoDiskBytes),
                 ("MeekerInfographics", Self.maxInfographicDiskBytes),
                 ("MeekerVideoThumbs", Self.maxVideoThumbDiskBytes),
                 ("MeekerFullAudio", Self.maxAudioDiskBytes),
                 ("MeekerAudioCache", 40 * 1024 * 1024),
-                ("meeker-whitepapers", Self.maxWhitePaperDiskBytes),
             ]
-            for entry in knownCaches {
+            for entry in knownFlatCaches {
                 let dir = cachesDir.appendingPathComponent(entry.folder, isDirectory: true)
                 scheduleDiskPrune(directory: dir, maxBytes: entry.maxBytes)
             }
+            let whitePapersDir = cachesDir.appendingPathComponent("meeker-whitepapers", isDirectory: true)
+            scheduleBundleDiskPrune(directory: whitePapersDir, maxBytes: Self.maxWhitePaperDiskBytes)
         }
         scheduleDiskPrune(
             directory: TemporaryExport.exportsRootDirectory,
@@ -262,10 +317,26 @@ final class MeekerMediaCache {
         }
     }
 
-    private func enqueueDiskPruneNow(directory: URL, key: String, maxBytes: Int64) {
+    private func enqueueDiskPruneNow(
+        directory: URL,
+        key: String,
+        maxBytes: Int64,
+        mode: DiskPruneMode,
+        protectedDirectory: URL?
+    ) {
         lastPruneScheduledUptime[key] = ProcessInfo.processInfo.systemUptime
         ioQueue.async {
-            Self.pruneDirectoryOnIOQueue(directory: directory, maxBytes: maxBytes)
+            switch mode {
+            case .flatFiles:
+                Self.pruneDirectoryOnIOQueue(directory: directory, maxBytes: maxBytes)
+            case .bundleDirectories:
+                _ = ByteBoundedLRUPolicy.pruneBundleDirectories(
+                    in: directory,
+                    maxBytes: maxBytes,
+                    targetHeadroomRatio: Self.targetHeadroomRatio,
+                    protectedDirectory: protectedDirectory
+                )
+            }
         }
     }
 

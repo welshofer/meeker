@@ -182,8 +182,18 @@ final class WhitePaperAssetCache {
         }
     }
 
+    private func touchReportDiskRecencyAsync(reportId: String) {
+        let url = reportDirectory(reportId: reportId).appendingPathComponent("report.json")
+        ioQueue.async {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        }
+    }
+
     func loadReport(reportId: String) -> WhitePaperReport? {
-        if let cached = memoryReport(reportId: reportId) { return cached }
+        if let cached = memoryReport(reportId: reportId) {
+            touchReportDiskRecencyAsync(reportId: reportId)
+            return cached
+        }
         if missingReportIds.contains(reportId) { return nil }
         let url = reportDirectory(reportId: reportId).appendingPathComponent("report.json")
         guard let data = try? Data(contentsOf: url),
@@ -191,13 +201,20 @@ final class WhitePaperAssetCache {
             missingReportIds.insert(reportId)
             return nil
         }
+        // Touch modification date asynchronously on ioQueue so bundle-level LRU retains actively loaded reports.
+        ioQueue.async {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        }
         storeMemoryReport(decoded)
         return decoded
     }
 
     /// Loads a cached report from memory or off-main disk I/O (`ioQueue`) without blocking `@MainActor`.
     func loadReportAsync(reportId: String) async -> WhitePaperReport? {
-        if let cached = memoryReport(reportId: reportId) { return cached }
+        if let cached = memoryReport(reportId: reportId) {
+            touchReportDiskRecencyAsync(reportId: reportId)
+            return cached
+        }
         if missingReportIds.contains(reportId) { return nil }
         let generation = cacheGeneration
         let startEpoch = reportMutationEpoch[reportId] ?? 0
@@ -211,6 +228,7 @@ final class WhitePaperAssetCache {
                     continuation.resume(returning: nil)
                     return
                 }
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
                 continuation.resume(returning: report)
             }
         }
@@ -288,10 +306,12 @@ final class WhitePaperAssetCache {
             try? FileManager.default.createDirectory(at: resolved.assetsDir, withIntermediateDirectories: true)
             try? data.write(to: resolved.fileURL, options: AppleDataProtection.cacheWriteOptions)
             AppleDataProtection.applyProtection(to: resolved.fileURL, excludeFromBackup: true)
+            let reportDir = Self.reportDirectory(rootURL: root, reportId: reportId)
             Task { @MainActor in
-                MeekerMediaCache.shared.scheduleDiskPrune(
+                MeekerMediaCache.shared.scheduleBundleDiskPrune(
                     directory: root,
-                    maxBytes: MeekerMediaCache.maxWhitePaperDiskBytes
+                    maxBytes: MeekerMediaCache.maxWhitePaperDiskBytes,
+                    protectedDirectory: reportDir
                 )
             }
         }
