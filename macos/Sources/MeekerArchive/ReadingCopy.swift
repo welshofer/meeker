@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 
 /// Share exactly the bytes that the user reviewed. The transfer has no URL
 /// pointing to the backup, alternate text flavor or title in its filename.
-struct ReadingCopy: Transferable {
+struct ReadingCopy: Transferable, Sendable {
     let data: Data
     let pageCount: Int
 
@@ -68,21 +68,46 @@ struct ReadingCopy: Transferable {
         }
     }
 
+    typealias PrintRenderer = @MainActor (Archive.Entry) async throws -> ReadingCopy
+    typealias PrintPresenter = @MainActor (ReadingCopy, String) throws -> Void
+    typealias PrintErrorPresenter = @MainActor (Error) -> Void
+
     @MainActor
-    static func printEntry(_ entry: Archive.Entry) {
+    static func presentPrintOperation(for copy: ReadingCopy, title: String) throws {
+        let operation = try copy.makePrintOperation(title: title)
+        if let window = NSApp.keyWindow {
+            operation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
+        } else {
+            operation.run()
+        }
+    }
+
+    @MainActor
+    @discardableResult
+    static func printEntry(
+        _ entry: Archive.Entry,
+        isCurrent: @escaping @MainActor () -> Bool = { true },
+        render: @escaping PrintRenderer = { try await ReadingCopy.make(for: $0) },
+        present: @escaping PrintPresenter = { copy, title in
+            try presentPrintOperation(for: copy, title: title)
+        },
+        presentError: @escaping PrintErrorPresenter = { error in
+            presentPrintError(error)
+        },
+        onComplete: @escaping @MainActor () -> Void = {}
+    ) -> Task<Void, Never> {
         Task { @MainActor in
+            defer { onComplete() }
+            guard !Task.isCancelled, isCurrent() else { return }
             do {
-                let copy = try await ReadingCopy.make(for: entry)
-                let operation = try copy.makePrintOperation(title: entry.title)
-                if let window = NSApp.keyWindow {
-                    operation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
-                } else {
-                    operation.run()
-                }
+                let copy = try await render(entry)
+                guard !Task.isCancelled, isCurrent() else { return }
+                try present(copy, entry.title)
             } catch is CancellationError {
                 return
             } catch {
-                presentPrintError(error)
+                guard !Task.isCancelled, isCurrent() else { return }
+                presentError(error)
             }
         }
     }
