@@ -73,6 +73,44 @@ async function deleteBlobsBestEffort(
   );
 }
 
+function collectRetainedAssetIds(report: WhitePaperReport): Set<string> {
+  const retained = new Set<string>();
+  const add = (...ids: Array<string | undefined | null>) => {
+    for (const raw of ids) {
+      const id = String(raw || "").trim();
+      if (id) retained.add(id);
+    }
+  };
+  for (const a of report.assets || []) add(a.id);
+  for (const s of report.userSources || []) add(s.blobAssetId);
+  add(
+    report.googleSheetSpecAssetId, report.googleSheetXlsxAssetId, report.googleSheetHtmlAssetId,
+    report.infographicAssetId, report.videoAssetId, report.videoThumbnailAssetId, report.videoVttAssetId,
+    report.parallaxStoryThumbnailAssetId, report.tutorialPdfAssetId, report.tutorialHtmlAssetId,
+    report.tutorialTexAssetId, report.tutorialThumbnailAssetId, report.explainerThumbnailAssetId,
+    report.knowledgeMapThumbnailAssetId, report.practiceExamThumbnailAssetId,
+    report.decisionMatrixThumbnailAssetId, report.fullAudioAssetId,
+  );
+  for (const v of report.whitePaperVariants || []) add(v.markdownAssetId);
+  for (const v of report.googleDocVariants || []) add(v.markdownAssetId, v.htmlAssetId, v.docxAssetId);
+  for (const v of report.slidesVariants || []) add(v.storyboardAssetId, v.htmlAssetId, v.handoutAssetId, v.pptxAssetId, v.thumbnailAssetId);
+  for (const v of report.sheetVariants || []) add(v.specAssetId, v.xlsxAssetId, v.htmlAssetId);
+  for (const v of report.infographicVariants || []) add(v.assetId, v.svgAssetId, v.planAssetId, ...(v.carouselAssetIds || []));
+  for (const v of report.videoVariants || []) add(v.assetId, v.thumbnailAssetId, v.vttAssetId);
+  for (const v of report.parallaxStoryVariants || []) {
+    add(v.thumbnailAssetId);
+    for (const sc of v.scenes || []) add(sc.sceneAssetId, sc.midAssetId, sc.nearAssetId);
+  }
+  for (const v of report.tutorialVariants || []) add(...getAllowedTutorialAssetIds(v));
+  for (const v of report.studyDeckVariants || []) add(v.cardsAssetId, v.htmlAssetId, v.thumbnailAssetId);
+  for (const v of report.explainerVariants || []) add(v.specAssetId, v.htmlAssetId, v.thumbnailAssetId);
+  for (const v of report.knowledgeMapVariants || []) add(v.specAssetId, v.svgAssetId, v.htmlAssetId, v.thumbnailAssetId);
+  for (const v of report.practiceExamVariants || []) add(v.specAssetId, v.packetAssetId, v.answerKeyAssetId, v.htmlAssetId, v.thumbnailAssetId, v.attemptsAssetId);
+  for (const v of report.decisionMatrixVariants || []) add(v.specAssetId, v.memoAssetId, v.htmlAssetId, v.thumbnailAssetId);
+  for (const v of report.audioVariants || []) add(v.assetId, v.transcriptAssetId);
+  return retained;
+}
+
 async function mirrorActionItemPatch(
   store: DataStore,
   userId: string,
@@ -107,12 +145,39 @@ export async function deleteReportArtifact(opts: {
     return deleteInfographicVariant({ store, userId, reportId, variantId: cleanVariantId });
   }
 
-  const report = await store.getWhitePaperReport(userId, reportId);
-  if (!report) {
+  let candidateBlobs: Array<string | undefined | null> = [];
+  let actionPatch: Partial<ActionItemRecord> = {};
+  const saved = await store.updateWhitePaperReport(userId, reportId, latest => {
+    candidateBlobs = [];
+    actionPatch = {};
+    const res = computeArtifactDeletion(latest, kind, cleanVariantId, new Date().toISOString());
+    candidateBlobs = res.candidateBlobs;
+    actionPatch = res.actionPatch;
+    return res.updatedReport;
+  });
+  if (!saved) {
     throw new Error("Report not found");
   }
+  const retained = collectRetainedAssetIds(saved);
+  const safeBlobs = candidateBlobs
+    .map(x => String(x || "").trim())
+    .filter(id => id.length > 0 && !retained.has(id));
+  await deleteBlobsBestEffort(store, userId, saved.id, safeBlobs);
+  emitUserSyncEvent(userId, { type: "report_update", report: saved });
+  await mirrorActionItemPatch(store, userId, saved.actionItemId, actionPatch);
+  return saved;
+}
 
-  const now = new Date().toISOString();
+function computeArtifactDeletion(
+  report: WhitePaperReport,
+  kind: Exclude<DeletableArtifactKind, "video" | "infographic">,
+  cleanVariantId: string,
+  now: string,
+): { updatedReport: WhitePaperReport; actionPatch: Partial<ActionItemRecord>; candidateBlobs: Array<string | undefined | null> } {
+  const candidateBlobs: Array<string | undefined | null> = [];
+  const queueBlobs = (ids: Array<string | undefined | null>) => {
+    candidateBlobs.push(...ids);
+  };
   let updatedReport: WhitePaperReport = { ...report, updatedAt: now };
   let actionPatch: Partial<ActionItemRecord> = {};
 
@@ -123,11 +188,11 @@ export async function deleteReportArtifact(opts: {
         ? variants.findIndex(v => v.id === cleanVariantId)
         : variants.length - 1;
       if (targetIdx === -1) {
-        if (!report.tutorialStatus && variants.length === 0) {
+        if (variants.length > 0 || !report.tutorialStatus) {
           throw new Error("Tutorial variant not found");
         }
         // Clear orphan legacy tutorial fields
-        await deleteBlobsBestEffort(store, userId, reportId, [
+        queueBlobs([
           report.tutorialPdfAssetId,
           report.tutorialHtmlAssetId,
           report.tutorialTexAssetId,
@@ -167,7 +232,7 @@ export async function deleteReportArtifact(opts: {
       }
 
       const target = variants[targetIdx];
-      await deleteBlobsBestEffort(store, userId, reportId, getAllowedTutorialAssetIds(target));
+      queueBlobs(getAllowedTutorialAssetIds(target));
 
       const remaining = variants.filter((_, idx) => idx !== targetIdx);
       if (remaining.length === 0) {
@@ -239,7 +304,7 @@ export async function deleteReportArtifact(opts: {
         throw new Error("Study deck variant not found");
       }
       const target = variants[targetIdx];
-      await deleteBlobsBestEffort(store, userId, reportId, [
+      queueBlobs([
         target.cardsAssetId,
         target.htmlAssetId,
         target.thumbnailAssetId,
@@ -295,7 +360,7 @@ export async function deleteReportArtifact(opts: {
         throw new Error("Interactive explainer variant not found");
       }
       const target = variants[targetIdx];
-      await deleteBlobsBestEffort(store, userId, reportId, [
+      queueBlobs([
         target.specAssetId,
         target.htmlAssetId,
         target.thumbnailAssetId,
@@ -356,7 +421,7 @@ export async function deleteReportArtifact(opts: {
         throw new Error("Knowledge map variant not found");
       }
       const target = variants[targetIdx];
-      await deleteBlobsBestEffort(store, userId, reportId, [
+      queueBlobs([
         target.specAssetId,
         target.svgAssetId,
         target.htmlAssetId,
@@ -415,7 +480,7 @@ export async function deleteReportArtifact(opts: {
         throw new Error("Practice exam variant not found");
       }
       const target = variants[targetIdx];
-      await deleteBlobsBestEffort(store, userId, reportId, [
+      queueBlobs([
         target.specAssetId,
         target.packetAssetId,
         target.answerKeyAssetId,
@@ -476,7 +541,7 @@ export async function deleteReportArtifact(opts: {
         throw new Error("Decision matrix variant not found");
       }
       const target = variants[targetIdx];
-      await deleteBlobsBestEffort(store, userId, reportId, [
+      queueBlobs([
         target.specAssetId,
         target.memoAssetId,
         target.htmlAssetId,
@@ -539,7 +604,7 @@ export async function deleteReportArtifact(opts: {
         if (sc.midAssetId) sceneBlobs.push(sc.midAssetId);
         if (sc.nearAssetId) sceneBlobs.push(sc.nearAssetId);
       }
-      await deleteBlobsBestEffort(store, userId, reportId, [
+      queueBlobs([
         target.thumbnailAssetId,
         ...sceneBlobs,
       ]);
@@ -595,7 +660,7 @@ export async function deleteReportArtifact(opts: {
           throw new Error("White paper variant not found");
         }
         const target = variants[targetIdx];
-        await deleteBlobsBestEffort(store, userId, reportId, [target.markdownAssetId]);
+        queueBlobs([target.markdownAssetId]);
         const remaining = variants.filter((_, idx) => idx !== targetIdx);
         if (remaining.length === 0) {
           updatedReport = {
@@ -654,7 +719,7 @@ export async function deleteReportArtifact(opts: {
           throw new Error("Slides variant not found");
         }
         const target = variants[targetIdx];
-        await deleteBlobsBestEffort(store, userId, reportId, [
+        queueBlobs([
           target.storyboardAssetId,
           target.htmlAssetId,
           target.handoutAssetId,
@@ -744,7 +809,7 @@ export async function deleteReportArtifact(opts: {
           throw new Error("Google Doc variant not found");
         }
         const target = variants[targetIdx];
-        await deleteBlobsBestEffort(store, userId, reportId, [
+        queueBlobs([
           target.markdownAssetId,
           target.htmlAssetId,
           target.docxAssetId,
@@ -804,14 +869,14 @@ export async function deleteReportArtifact(opts: {
           throw new Error("Data workbook variant not found");
         }
         const target = variants[targetIdx];
-        await deleteBlobsBestEffort(store, userId, reportId, [
+        queueBlobs([
           target.specAssetId,
           target.xlsxAssetId,
           target.htmlAssetId,
         ]);
         const remaining = variants.filter((_, idx) => idx !== targetIdx);
         if (remaining.length === 0) {
-          await deleteBlobsBestEffort(store, userId, reportId, [
+          queueBlobs([
             "sheet-workbook-json",
             report.googleSheetSpecAssetId,
             report.googleSheetXlsxAssetId,
@@ -868,7 +933,7 @@ export async function deleteReportArtifact(opts: {
           };
         }
       } else {
-        await deleteBlobsBestEffort(store, userId, reportId, [
+        queueBlobs([
           "sheet-workbook-json",
           report.googleSheetSpecAssetId,
           report.googleSheetXlsxAssetId,
@@ -914,10 +979,10 @@ export async function deleteReportArtifact(opts: {
           throw new Error("Audio edition not found");
         }
         const target = variants[targetIdx];
-        await deleteBlobsBestEffort(store, userId, reportId, [target.assetId, target.transcriptAssetId]);
+        queueBlobs([target.assetId, target.transcriptAssetId]);
         const remaining = variants.filter((_, idx) => idx !== targetIdx);
         if (remaining.length === 0) {
-          await deleteBlobsBestEffort(store, userId, reportId, [report.fullAudioAssetId]);
+          queueBlobs([report.fullAudioAssetId]);
           updatedReport = {
             ...updatedReport,
             audioVariants: [],
@@ -975,7 +1040,7 @@ export async function deleteReportArtifact(opts: {
           };
         }
       } else {
-        await deleteBlobsBestEffort(store, userId, reportId, [report.fullAudioAssetId]);
+        queueBlobs([report.fullAudioAssetId]);
         updatedReport = {
           ...updatedReport,
           audioVariants: [],
@@ -1007,22 +1072,13 @@ export async function deleteReportArtifact(opts: {
       }
       break;
     }
-  }
 
-  const reportDelta: Partial<WhitePaperReport> = { updatedAt: now };
-  for (const key of Object.keys(updatedReport) as Array<keyof WhitePaperReport>) {
-    if (updatedReport[key] !== report[key]) {
-      (reportDelta as Record<string, unknown>)[key] = updatedReport[key];
+    default: {
+      const _exhaustive: never = kind;
+      throw new Error(`Invalid artifact kind: ${String(_exhaustive)}`);
     }
   }
-  const saved = (await store.updateWhitePaperReport(userId, reportId, latest => ({
-    ...latest,
-    ...reportDelta,
-    updatedAt: now,
-  }))) || await store.upsertWhitePaperReport(updatedReport);
-  emitUserSyncEvent(userId, { type: "report_update", report: saved });
-  await mirrorActionItemPatch(store, userId, saved.actionItemId, actionPatch);
-  return saved;
+  return { updatedReport, actionPatch, candidateBlobs };
 }
 
 // ---- Offline Self-Check (`npx tsx src/services/artifact-delete.ts`) --------
@@ -1247,6 +1303,162 @@ if (import.meta.url && process.argv[1] && fileURLToPath(import.meta.url) === pro
     const r9 = await deleteReportArtifact({ store, userId, reportId: "wp_del_1", kind: "whitepaper", variantId: "wpv_primary" });
     assert.equal(r9.wordCount, 0);
     assert.equal(r9.markdown, "");
+
+    const wrapStore = (ov: Partial<Pick<DataStore, "updateWhitePaperReport" | "upsertWhitePaperReport" | "deleteWhitePaperAssetBlob">>): DataStore =>
+      new Proxy(store, { get: (t, p, r) => (p in ov ? ov[p as keyof typeof ov] : typeof Reflect.get(t, p, r) === "function" ? Reflect.get(t, p, r).bind(t) : Reflect.get(t, p, r)) });
+    const seedBlobs = (rid: string, ids: string[]) => Promise.all(ids.map(assetId =>
+      store.saveWhitePaperAssetBlob(userId, rid, { assetId, fileName: `${assetId}.bin`, mimeType: "application/octet-stream", data: Buffer.from(assetId) }),
+    ));
+    const hasBlobs = (rid: string, ids: string[]) => Promise.all(ids.map(async id => (await store.getWhitePaperAssetBlob(userId, rid, id)) !== null));
+    const mkReport = (id: string, actionItemId: string, over: Partial<WhitePaperReport>): WhitePaperReport => ({
+      id, userId, actionItemId, query: id, title: id, abstract: "A", markdown: "# R", sources: [], assets: [],
+      style: "tufte", engine: "deep-research", status: "completed", stageLabel: "Complete", progressPercent: 100,
+      wordCount: 50, estimatedReadMinutes: 1, createdAt: now, updatedAt: now, ...over,
+    });
+    const mkAction = (id: string, whitePaperId: string, over: Partial<ActionItemRecord>): ActionItemRecord => ({
+      id, userId, sessionId: `s_${id}`, kind: "searchQuery", title: id, notes: "", status: "completed",
+      uncertain: false, explicitCommand: false, whitePaperId, createdAt: now, updatedAt: now, ...over,
+    });
+    const mkTut = (id: string, problemCount: number, pdfAssetId?: string, htmlAssetId = `${id}_html`) => ({
+      id, title: id, subject: "chemistry" as const, coachingMode: "tutor" as const, style: "tufte" as const,
+      visualThemeId: "alex_tutor", visualThemeName: "AlexTutor", problemCount, plotCount: 1,
+      pdfEngine: "xelatex" as const, pdfAssetId, htmlAssetId, verifiedMath: true, createdAt: now,
+    });
+    const mkDeck = (id: string, cardsAssetId: string) => ({
+      id, title: id, subject: "chemistry" as const, visualThemeId: "alex_tutor", visualThemeName: "AlexTutor",
+      cardCount: 10, dueCount: 5, masteredCount: 5, cardsAssetId, createdAt: now, updatedAt: now,
+    });
+
+    // 10. Concurrent variant append + sibling delete + sibling status/runId update preservation
+    await store.upsertActionItem(mkAction("act_conc", "wp_conc", { tutorialStatus: "completed", tutorialCount: 2, tutorialProblemCount: 6 }));
+    await seedBlobs("wp_conc", ["c_t1_pdf", "c_t1_html", "c_t2_pdf", "c_t2_html"]);
+    await store.upsertWhitePaperReport(mkReport("wp_conc", "act_conc", {
+      tutorialStatus: "completed", tutorialActiveVariantId: "tut_1", tutorialPdfAssetId: "c_t1_pdf",
+      tutorialVariants: [mkTut("tut_1", 6, "c_t1_pdf", "c_t1_html"), mkTut("tut_other", 3)],
+      fullAudioStatus: "synthesizing", fullAudioRunId: "run_old",
+    }));
+    let injected = false;
+    const concStore = wrapStore({
+      async updateWhitePaperReport(uid, rid, mutator) {
+        if (!injected && rid === "wp_conc") {
+          injected = true;
+          await store.updateWhitePaperReport(uid, rid, cur => ({
+            ...cur,
+            tutorialVariants: [...(cur.tutorialVariants || []).filter(v => v.id !== "tut_other"), mkTut("tut_2", 9, "c_t2_pdf", "c_t2_html")],
+            fullAudioStatus: "completed", fullAudioRunId: "run_new", studyDeckStatus: "generating",
+          }));
+        }
+        return store.updateWhitePaperReport(uid, rid, mutator);
+      },
+    });
+    const rConc = await deleteReportArtifact({ store: concStore, userId, reportId: "wp_conc", kind: "tutorial", variantId: "tut_1" });
+    assert.deepEqual(rConc.tutorialVariants?.map(v => v.id), ["tut_2"]);
+    assert.deepEqual([rConc.tutorialActiveVariantId, rConc.fullAudioStatus, rConc.fullAudioRunId, rConc.studyDeckStatus], ["tut_2", "completed", "run_new", "generating"]);
+    const actConc = await store.getActionItem(userId, "act_conc");
+    assert.deepEqual([actConc?.tutorialCount, actConc?.tutorialProblemCount], [1, 9]);
+    assert.deepEqual(await hasBlobs("wp_conc", ["c_t1_pdf", "c_t1_html", "c_t2_pdf", "c_t2_html"]), [false, false, true, true]);
+
+    // 11. Failed/aborted commit preserves blobs, report, and action item
+    await store.upsertActionItem(mkAction("act_fail", "wp_fail", { studyDeckStatus: "completed", studyDeckCount: 1 }));
+    await seedBlobs("wp_fail", ["deck_fail_cards"]);
+    await store.upsertWhitePaperReport(mkReport("wp_fail", "act_fail", {
+      studyDeckStatus: "completed", studyDeckActiveVariantId: "deck_fail", studyDeckVariants: [mkDeck("deck_fail", "deck_fail_cards")],
+    }));
+    const failDeletes: string[] = [];
+    const failingStore = wrapStore({
+      async updateWhitePaperReport(uid, rid, mutator) { const cur = await store.getWhitePaperReport(uid, rid); if (cur) mutator(cur); throw new Error("ABORTED: transient tx error"); },
+      async deleteWhitePaperAssetBlob(uid, rid, aid) { failDeletes.push(aid); return store.deleteWhitePaperAssetBlob(uid, rid, aid); },
+    });
+    await assert.rejects(() => deleteReportArtifact({ store: failingStore, userId, reportId: "wp_fail", kind: "study_deck", variantId: "deck_fail" }), /ABORTED: transient tx error/);
+    assert.deepEqual(failDeletes, []);
+    assert.deepEqual(await hasBlobs("wp_fail", ["deck_fail_cards"]), [true]);
+    assert.equal((await store.getWhitePaperReport(userId, "wp_fail"))?.studyDeckVariants?.length, 1);
+    assert.equal((await store.getActionItem(userId, "act_fail"))?.studyDeckCount, 1);
+
+    // 12. Concurrently deleted report (null commit) throws 'Report not found', never resurrects, never deletes blobs
+    await seedBlobs("wp_deleted", ["orphan_del_blob"]);
+    await seedBlobs("wp_deleted_mid", ["deck_mid_cards"]);
+    await store.upsertWhitePaperReport(mkReport("wp_deleted_mid", "", { studyDeckStatus: "completed", studyDeckActiveVariantId: "deck_mid", studyDeckVariants: [mkDeck("deck_mid", "deck_mid_cards")] }));
+    let upsertCalls = 0;
+    const nullDeletes: string[] = [];
+    const nullStore = wrapStore({
+      async updateWhitePaperReport(uid, rid, mutator) { const cur = await store.getWhitePaperReport(uid, rid); if (cur) mutator(cur); return null; },
+      async upsertWhitePaperReport(rep) { upsertCalls += 1; return store.upsertWhitePaperReport(rep); },
+      async deleteWhitePaperAssetBlob(uid, rid, aid) { nullDeletes.push(aid); return store.deleteWhitePaperAssetBlob(uid, rid, aid); },
+    });
+    await assert.rejects(() => deleteReportArtifact({ store: nullStore, userId, reportId: "wp_deleted", kind: "study_deck", variantId: "deck_1" }), /Report not found/);
+    await assert.rejects(() => deleteReportArtifact({ store: nullStore, userId, reportId: "wp_deleted_mid", kind: "study_deck", variantId: "deck_mid" }), /Report not found/);
+    assert.deepEqual([upsertCalls, nullDeletes.length, await store.getWhitePaperReport(userId, "wp_deleted")], [0, 0, null]);
+    assert.deepEqual([...await hasBlobs("wp_deleted", ["orphan_del_blob"]), ...await hasBlobs("wp_deleted_mid", ["deck_mid_cards"])], [true, true]);
+
+    // 13. Shared blob ID retention across variants, legacy sheet IDs, and saved.assets
+    await seedBlobs("wp_shared", ["aud_1_mp3", "aud_2_mp3", "shared-meta", "sheet-workbook-json", "sh_1_xlsx", "sh_2_xlsx", "dm_1_spec", "dm_1_memo", "dm_1_html", "shared_fig_thumb"]);
+    await store.upsertWhitePaperReport(mkReport("wp_shared", "", {
+      assets: [{ id: "shared_fig_thumb", kind: "chart", title: "Fig", caption: "Cap", fileName: "fig.png", mimeType: "image/png", createdAt: now }],
+      fullAudioStatus: "completed", audioActiveVariantId: "aud_1", fullAudioAssetId: "aud_1_mp3",
+      audioVariants: [
+        { id: "aud_1", title: "A1", format: "podcast", assetId: "aud_1_mp3", transcriptAssetId: "shared-meta", durationSeconds: 120, createdAt: now, updatedAt: now },
+        { id: "aud_2", title: "A2", format: "audiobook", assetId: "aud_2_mp3", transcriptAssetId: "shared-meta", durationSeconds: 180, createdAt: now, updatedAt: now },
+      ],
+      googleSheetStatus: "completed", googleSheetSpecAssetId: "sheet-workbook-json", googleSheetXlsxAssetId: "sh_1_xlsx",
+      sheetVariants: [
+        { id: "sh_1", title: "W1", style: "tufte", tabCount: 2, rowCount: 20, specAssetId: "sheet-workbook-json", xlsxAssetId: "sh_1_xlsx", createdAt: now },
+        { id: "sh_2", title: "W2", style: "tufte", tabCount: 3, rowCount: 30, specAssetId: "sheet-workbook-json", xlsxAssetId: "sh_2_xlsx", createdAt: now },
+      ],
+      decisionMatrixStatus: "completed", decisionMatrixActiveVariantId: "dm_1", decisionMatrixThumbnailAssetId: "shared_fig_thumb",
+      decisionMatrixVariants: [{ id: "dm_1", title: "M1", decisionQuestion: "Q?", style: "tufte", visualThemeId: "tufte", visualThemeName: "Crispy", optionCount: 3, criterionCount: 4, specAssetId: "dm_1_spec", memoAssetId: "dm_1_memo", htmlAssetId: "dm_1_html", thumbnailAssetId: "shared_fig_thumb", createdAt: now, updatedAt: now }],
+    }));
+    await deleteReportArtifact({ store, userId, reportId: "wp_shared", kind: "audio", variantId: "aud_1" });
+    assert.deepEqual(await hasBlobs("wp_shared", ["aud_1_mp3", "shared-meta", "aud_2_mp3"]), [false, true, true]);
+    await deleteReportArtifact({ store, userId, reportId: "wp_shared", kind: "google_sheet", variantId: "sh_1" });
+    assert.deepEqual(await hasBlobs("wp_shared", ["sh_1_xlsx", "sheet-workbook-json"]), [false, true]);
+    await deleteReportArtifact({ store, userId, reportId: "wp_shared", kind: "google_sheet", variantId: "sh_2" });
+    assert.deepEqual(await hasBlobs("wp_shared", ["sh_2_xlsx", "sheet-workbook-json"]), [false, false]);
+    await deleteReportArtifact({ store, userId, reportId: "wp_shared", kind: "decision_matrix", variantId: "dm_1" });
+    assert.deepEqual(await hasBlobs("wp_shared", ["dm_1_spec", "dm_1_memo", "dm_1_html", "shared_fig_thumb"]), [false, false, false, true]);
+
+    // 14. Stale tutorial variantId rejected without wiping remaining variants/blobs; orphan legacy still cleans up
+    await seedBlobs("wp_stale_tut", ["stale_t1_pdf", "stale_t1_html", "stale_t2_html"]);
+    await store.upsertWhitePaperReport(mkReport("wp_stale_tut", "", {
+      tutorialStatus: "completed", tutorialActiveVariantId: "tut_1", tutorialPdfAssetId: "stale_t1_pdf",
+      tutorialVariants: [mkTut("tut_1", 5, "stale_t1_pdf", "stale_t1_html"), mkTut("tut_2", 8, undefined, "stale_t2_html")],
+    }));
+    await assert.rejects(() => deleteReportArtifact({ store, userId, reportId: "wp_stale_tut", kind: "tutorial", variantId: "tut_missing" }), /Tutorial variant not found/);
+    const afterStale = await store.getWhitePaperReport(userId, "wp_stale_tut");
+    assert.deepEqual(afterStale?.tutorialVariants?.map(v => v.id), ["tut_1", "tut_2"]);
+    assert.equal(afterStale?.tutorialStatus, "completed");
+    assert.deepEqual(await hasBlobs("wp_stale_tut", ["stale_t1_pdf", "stale_t2_html"]), [true, true]);
+    await seedBlobs("wp_orphan_tut", ["orphan_tut_pdf"]);
+    await store.upsertWhitePaperReport(mkReport("wp_orphan_tut", "", { tutorialStatus: "completed", tutorialPdfAssetId: "orphan_tut_pdf", tutorialVariants: [] }));
+    const rOrphan = await deleteReportArtifact({ store, userId, reportId: "wp_orphan_tut", kind: "tutorial" });
+    assert.deepEqual([rOrphan.tutorialStatus, ...(await hasBlobs("wp_orphan_tut", ["orphan_tut_pdf"]))], [undefined, false]);
+    await assert.rejects(() => deleteReportArtifact({ store, userId, reportId: "wp_orphan_tut", kind: "tutorial" }), /Tutorial variant not found/);
+
+    // 15. Simulated 2-attempt Firestore transaction retry resets candidateBlobs & actionPatch
+    await store.upsertActionItem(mkAction("act_retry", "wp_retry", { tutorialStatus: "completed", tutorialProgress: 100, tutorialCount: 1, tutorialProblemCount: 4 }));
+    await seedBlobs("wp_retry", ["r_a_pdf", "r_a_html", "r_b_pdf", "r_b_html", "r_c_pdf", "r_c_html"]);
+    await store.upsertWhitePaperReport(mkReport("wp_retry", "act_retry", {
+      tutorialStatus: "completed", tutorialProgress: 100, tutorialActiveVariantId: "tut_a",
+      tutorialPdfAssetId: "r_a_pdf", tutorialVariants: [mkTut("tut_a", 4, "r_a_pdf", "r_a_html")],
+    }));
+    const retryDeleted: string[] = [];
+    const retryStore = wrapStore({
+      async updateWhitePaperReport(uid, rid, mutator) {
+        const snap1 = await store.getWhitePaperReport(uid, rid);
+        assert.ok(snap1);
+        mutator(snap1); // aborted attempt 1 sees [tut_a] (last-variant clear)
+        await store.updateWhitePaperReport(uid, rid, cur => ({ ...cur, tutorialActiveVariantId: "tut_b", tutorialVariants: [mkTut("tut_b", 7, "r_b_pdf", "r_b_html"), mkTut("tut_c", 11, "r_c_pdf", "r_c_html")] }));
+        return store.updateWhitePaperReport(uid, rid, mutator); // attempt 2 deletes tut_c, keeps tut_b
+      },
+      async deleteWhitePaperAssetBlob(uid, rid, aid) { retryDeleted.push(aid); return store.deleteWhitePaperAssetBlob(uid, rid, aid); },
+    });
+    const rRetry = await deleteReportArtifact({ store: retryStore, userId, reportId: "wp_retry", kind: "tutorial" });
+    assert.deepEqual(rRetry.tutorialVariants?.map(v => v.id), ["tut_b"]);
+    assert.equal(rRetry.tutorialActiveVariantId, "tut_b");
+    assert.deepEqual([...retryDeleted].sort(), ["r_c_html", "r_c_pdf"]);
+    assert.deepEqual(await hasBlobs("wp_retry", ["r_c_pdf", "r_b_pdf", "r_a_pdf"]), [false, true, true]);
+    const retryAction = await store.getActionItem(userId, "act_retry");
+    assert.deepEqual([retryAction?.tutorialStatus, retryAction?.tutorialProgress, retryAction?.tutorialCount, retryAction?.tutorialProblemCount], ["completed", 100, 1, 7]);
 
     console.log("artifact-delete self-check ✓");
   })().catch(err => {
