@@ -42,7 +42,7 @@ import {
 import type { DataStore } from "./firebase";
 import { notifyUserJobCompletePush } from "./push-notifications";
 import { normalizeReportStyle } from "./report-html";
-import { emitUserSyncEvent } from "./sync-events";
+import { emitUserSyncEvent, subscribeToUserSyncEvents } from "./sync-events";
 import {
   getVisualThemeById,
   normalizeVisualThemeId,
@@ -2078,6 +2078,45 @@ export async function refineWhitePaperInfographic(opts: {
   return queued;
 }
 
+function collectRetainedAssetIds(report: WhitePaperReport): Set<string> {
+  const retained = new Set<string>();
+  const add = (...ids: Array<string | undefined | null>) => {
+    for (const raw of ids) {
+      const id = String(raw || "").trim();
+      if (id) retained.add(id);
+    }
+  };
+  for (const a of report.assets || []) add(a.id);
+  for (const s of report.userSources || []) add(s.blobAssetId);
+  add(
+    report.googleSheetSpecAssetId, report.googleSheetXlsxAssetId, report.googleSheetHtmlAssetId,
+    report.infographicAssetId, report.videoAssetId, report.videoThumbnailAssetId, report.videoVttAssetId,
+    report.parallaxStoryThumbnailAssetId, report.tutorialPdfAssetId, report.tutorialHtmlAssetId,
+    report.tutorialTexAssetId, report.tutorialThumbnailAssetId, report.explainerThumbnailAssetId,
+    report.knowledgeMapThumbnailAssetId, report.practiceExamThumbnailAssetId,
+    report.decisionMatrixThumbnailAssetId, report.fullAudioAssetId,
+  );
+  for (const v of report.whitePaperVariants || []) add(v.markdownAssetId);
+  for (const v of report.googleDocVariants || []) add(v.markdownAssetId, v.htmlAssetId, v.docxAssetId);
+  for (const v of report.slidesVariants || []) add(v.storyboardAssetId, v.htmlAssetId, v.handoutAssetId, v.pptxAssetId, v.thumbnailAssetId);
+  for (const v of report.sheetVariants || []) add(v.specAssetId, v.xlsxAssetId, v.htmlAssetId);
+  for (const v of report.infographicVariants || []) add(v.assetId, v.svgAssetId, v.planAssetId, v.id ? `infographic-plan-${v.id}` : undefined, ...(v.carouselAssetIds || []));
+  if ((report.infographicVariants || []).length > 0 || report.infographicAssetId) add(INFOGRAPHIC_PLAN_ASSET_ID);
+  for (const v of report.videoVariants || []) add(v.assetId, v.thumbnailAssetId, v.vttAssetId);
+  for (const v of report.parallaxStoryVariants || []) {
+    add(v.thumbnailAssetId);
+    for (const sc of v.scenes || []) add(sc.sceneAssetId, sc.midAssetId, sc.nearAssetId);
+  }
+  for (const v of report.tutorialVariants || []) add(v.pdfAssetId, v.worksheetPdfAssetId, v.worksheetTexAssetId, v.htmlAssetId, v.texAssetId, v.jsonAssetId, v.thumbnailAssetId, v.audioWalkthroughAssetId);
+  for (const v of report.studyDeckVariants || []) add(v.cardsAssetId, v.htmlAssetId, v.thumbnailAssetId);
+  for (const v of report.explainerVariants || []) add(v.specAssetId, v.htmlAssetId, v.thumbnailAssetId);
+  for (const v of report.knowledgeMapVariants || []) add(v.specAssetId, v.svgAssetId, v.htmlAssetId, v.thumbnailAssetId);
+  for (const v of report.practiceExamVariants || []) add(v.specAssetId, v.packetAssetId, v.answerKeyAssetId, v.htmlAssetId, v.thumbnailAssetId, v.attemptsAssetId);
+  for (const v of report.decisionMatrixVariants || []) add(v.specAssetId, v.memoAssetId, v.htmlAssetId, v.thumbnailAssetId);
+  for (const v of report.audioVariants || []) add(v.assetId, v.transcriptAssetId);
+  return retained;
+}
+
 export async function deleteInfographicVariant(opts: {
   store: DataStore;
   userId: string;
@@ -2090,44 +2129,36 @@ export async function deleteInfographicVariant(opts: {
     throw new Error("Infographic variant ID is required");
   }
 
-  const report = await store.getWhitePaperReport(userId, reportId);
-  if (!report) {
-    throw new Error("White paper report not found");
-  }
-
-  const currentVariants = ensureLegacyVariantSeeded(report);
-  const targetIndex = currentVariants.findIndex(
-    v => v.id === cleanVariantId || v.assetId === cleanVariantId,
-  );
-  if (targetIndex === -1) {
-    throw new Error("Infographic variant not found");
-  }
-
-  const target = currentVariants[targetIndex];
-  const blobsToDelete = [
-    target.assetId,
-    `infographic-plan-${target.id}`,
-    ...(target.planAssetId ? [target.planAssetId] : []),
-    ...(target.svgAssetId ? [target.svgAssetId] : []),
-    ...(target.carouselAssetIds || []),
-  ];
-  if (
-    currentVariants.length === 1
-    && (target.id === "legacy-main" || target.assetId === INFOGRAPHIC_ASSET_ID)
-  ) {
-    blobsToDelete.push(INFOGRAPHIC_PLAN_ASSET_ID);
-  }
-  await Promise.all(
-    blobsToDelete.map(aid => store.deleteWhitePaperAssetBlob(userId, reportId, aid).catch(() => {})),
-  );
-
+  let candidateBlobs: Array<string | undefined | null> = [];
   let actionPatch: Partial<ActionItemRecord> = {};
-  const now = new Date().toISOString();
-  const saved = (await store.updateWhitePaperReport(userId, reportId, latest => {
+  const saved = await store.updateWhitePaperReport(userId, reportId, latest => {
+    candidateBlobs = [];
+    actionPatch = {};
+    const now = new Date().toISOString();
     const latestVariants = ensureLegacyVariantSeeded(latest);
-    const remaining = latestVariants.filter(
-      v => v.id !== target.id && v.assetId !== target.assetId,
+    const targetIndex = latestVariants.findIndex(
+      v => v.id === cleanVariantId || v.assetId === cleanVariantId,
     );
+    if (targetIndex === -1) {
+      throw new Error("Infographic variant not found");
+    }
+
+    const target = latestVariants[targetIndex];
+    candidateBlobs = [
+      target.assetId,
+      `infographic-plan-${target.id}`,
+      target.planAssetId,
+      target.svgAssetId,
+      ...(target.carouselAssetIds || []),
+    ];
+    if (
+      latestVariants.length === 1
+      && (target.id === "legacy-main" || target.assetId === INFOGRAPHIC_ASSET_ID)
+    ) {
+      candidateBlobs.push(INFOGRAPHIC_PLAN_ASSET_ID);
+    }
+
+    const remaining = latestVariants.filter((_, idx) => idx !== targetIndex);
     if (remaining.length === 0) {
       actionPatch = {
         infographicStatus: undefined,
@@ -2187,7 +2218,25 @@ export async function deleteInfographicVariant(opts: {
       infographicVariants: remaining,
       updatedAt: now,
     };
-  })) || report;
+  });
+
+  if (!saved) {
+    throw new Error("White paper report not found");
+  }
+
+  const retained = collectRetainedAssetIds(saved);
+  const safeBlobs = Array.from(
+    new Set(
+      candidateBlobs
+        .map(x => String(x || "").trim())
+        .filter(id => id.length > 0 && !retained.has(id)),
+    ),
+  );
+  if (safeBlobs.length > 0) {
+    await Promise.all(
+      safeBlobs.map(aid => store.deleteWhitePaperAssetBlob(userId, saved.id, aid).catch(() => {})),
+    );
+  }
   emitUserSyncEvent(userId, { type: "report_update", report: saved });
   await mirrorInfographicStateToActionItem(store, userId, saved.actionItemId, actionPatch);
   return saved;
@@ -2794,7 +2843,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     const actionAfter0 = await store.getActionItem(userId, actionItemId);
     assert.equal(actionAfter0?.infographicVariantCount, 0);
 
-    // Direct delete of "legacy-main" on an unmigrated legacy report clears active fields & blobs
+    // Direct delete of "legacy-main" on an unmigrated legacy report clears active fields & blobs (including INFOGRAPHIC_PLAN_ASSET_ID)
     const unmigratedId = "wp_legacy_direct_del";
     await store.upsertWhitePaperReport({ ...legacyReport, id: unmigratedId, infographicVariants: undefined });
     await store.saveWhitePaperAssetBlob(userId, unmigratedId, {
@@ -2802,6 +2851,12 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       fileName: "legacy-direct.png",
       mimeType: "image/png",
       data: Buffer.from("legacy-direct"),
+    });
+    await store.saveWhitePaperAssetBlob(userId, unmigratedId, {
+      assetId: INFOGRAPHIC_PLAN_ASSET_ID,
+      fileName: "infographic-plan.json",
+      mimeType: "application/json",
+      data: Buffer.from("{}"),
     });
     const afterDirectLegacyDel = await deleteInfographicVariant({
       store,
@@ -2813,6 +2868,157 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(afterDirectLegacyDel.infographicAssetId, undefined);
     assert.equal(afterDirectLegacyDel.infographicStatus, undefined);
     assert.equal(await store.getWhitePaperAssetBlob(userId, unmigratedId, INFOGRAPHIC_ASSET_ID), null);
+    assert.equal(await store.getWhitePaperAssetBlob(userId, unmigratedId, INFOGRAPHIC_PLAN_ASSET_ID), null);
+
+    // 7b. Transactional deleteInfographicVariant guarantees (REL-1)
+    {
+      const wrapStore = (ov: Partial<Pick<DataStore, "getWhitePaperReport" | "updateWhitePaperReport" | "upsertWhitePaperReport" | "deleteWhitePaperAssetBlob">>): DataStore =>
+        new Proxy(store, { get: (t, p, r) => (p in ov ? ov[p as keyof typeof ov] : typeof Reflect.get(t, p, r) === "function" ? Reflect.get(t, p, r).bind(t) : Reflect.get(t, p, r)) });
+      const seedBlobs = (rid: string, ids: string[]) => Promise.all(ids.map(assetId =>
+        store.saveWhitePaperAssetBlob(userId, rid, { assetId, fileName: `${assetId}.bin`, mimeType: "application/octet-stream", data: Buffer.from(assetId) }),
+      ));
+      const hasBlobs = (rid: string, ids: string[]) => Promise.all(ids.map(async id => (await store.getWhitePaperAssetBlob(userId, rid, id)) !== null));
+      const mkInfo = (id: string, over: Partial<InfographicVariant> = {}): InfographicVariant => ({
+        id, assetId: `infographic-${id}`, planAssetId: `infographic-plan-${id}`, svgAssetId: `infographic-svg-${id}`,
+        carouselAssetIds: [`infographic-card-${id}-1`], orientation: "portrait", style: "editorial",
+        visualThemeId: "editorial_magazine", visualThemeName: "Editorial Magazine", title: `Title ${id}`, createdAt: now, ...over,
+      });
+      const mkAct = (id: string, whitePaperId: string, over: Partial<ActionItemRecord> = {}): ActionItemRecord => ({
+        id, userId, sessionId: `sess_${id}`, kind: "searchQuery", title: id, notes: "", status: "completed",
+        uncertain: false, explicitCommand: false, whitePaperId, createdAt: now, updatedAt: now, ...over,
+      });
+      const syncEvents: Array<{ type: string; id: string }> = [];
+      const unsubSync = subscribeToUserSyncEvents(userId, evt => {
+        if (evt.type === "report_update") syncEvents.push({ type: evt.type, id: evt.report.id });
+        else if (evt.type === "action_upsert") syncEvents.push({ type: evt.type, id: evt.item.id });
+      });
+      try {
+        // (a) Transient tx abort: 0 pre-tx reads, 0 blob deletes, 0 sync events; blobs/report/action unchanged
+        const iFail = mkInfo("info_1", { driveUrl: "https://drive.google.com/info1" });
+        const failIds = [iFail.assetId, iFail.planAssetId!, iFail.svgAssetId!, ...iFail.carouselAssetIds!];
+        await store.upsertActionItem(mkAct("act_i_fail", "wp_i_fail", { infographicStatus: "completed", infographicProgress: 100, infographicOrientation: "portrait", infographicDriveUrl: iFail.driveUrl, infographicVariantCount: 1 }));
+        await seedBlobs("wp_i_fail", failIds);
+        await store.upsertWhitePaperReport({ ...legacyReport, id: "wp_i_fail", actionItemId: "act_i_fail", infographicStatus: "completed", infographicProgress: 100, infographicAssetId: iFail.assetId, infographicVariants: [iFail] });
+        let failGets = 0;
+        const failDels: string[] = [];
+        syncEvents.length = 0;
+        const failStore = wrapStore({
+          async getWhitePaperReport(uid, rid) { failGets++; return store.getWhitePaperReport(uid, rid); },
+          async updateWhitePaperReport(uid, rid, mutator) { const cur = await store.getWhitePaperReport(uid, rid); if (cur) mutator(cur); throw new Error("ABORTED: transient tx error"); },
+          async deleteWhitePaperAssetBlob(uid, rid, aid) { failDels.push(aid); return store.deleteWhitePaperAssetBlob(uid, rid, aid); },
+        });
+        await assert.rejects(() => deleteInfographicVariant({ store: failStore, userId, reportId: "wp_i_fail", variantId: "info_1" }), /ABORTED: transient tx error/);
+        assert.deepEqual([failGets, failDels.length, syncEvents.length], [0, 0, 0]);
+        assert.deepEqual(await hasBlobs("wp_i_fail", failIds), [true, true, true, true]);
+        assert.equal((await store.getWhitePaperReport(userId, "wp_i_fail"))?.infographicVariants?.length, 1);
+        assert.equal((await store.getActionItem(userId, "act_i_fail"))?.infographicVariantCount, 1);
+
+        // (b) Concurrently deleted report (null commit): rejects /not found/i, 0 upserts/deletes/events, preserves blobs/action
+        const iMid = mkInfo("info_mid");
+        const midIds = [iMid.assetId, iMid.planAssetId!, iMid.svgAssetId!, ...iMid.carouselAssetIds!];
+        await store.upsertActionItem(mkAct("act_i_null", "wp_i_null_mid", { infographicStatus: "completed", infographicVariantCount: 1 }));
+        await seedBlobs("wp_i_null_missing", ["orphan-info-png"]);
+        await seedBlobs("wp_i_null_mid", midIds);
+        await store.upsertWhitePaperReport({ ...legacyReport, id: "wp_i_null_mid", actionItemId: "act_i_null", infographicStatus: "completed", infographicAssetId: iMid.assetId, infographicVariants: [iMid] });
+        let nullUpserts = 0;
+        const nullDels: string[] = [];
+        syncEvents.length = 0;
+        const nullStore = wrapStore({
+          async updateWhitePaperReport(uid, rid, mutator) { const cur = await store.getWhitePaperReport(uid, rid); if (cur) mutator(cur); return null; },
+          async upsertWhitePaperReport(rep) { nullUpserts++; return store.upsertWhitePaperReport(rep); },
+          async deleteWhitePaperAssetBlob(uid, rid, aid) { nullDels.push(aid); return store.deleteWhitePaperAssetBlob(uid, rid, aid); },
+        });
+        await assert.rejects(() => deleteInfographicVariant({ store: nullStore, userId, reportId: "wp_i_null_missing", variantId: "info_1" }), /not found/i);
+        await assert.rejects(() => deleteInfographicVariant({ store: nullStore, userId, reportId: "wp_i_null_mid", variantId: "info_mid" }), /not found/i);
+        assert.deepEqual([nullUpserts, nullDels.length, syncEvents.length, await store.getWhitePaperReport(userId, "wp_i_null_missing")], [0, 0, 0, null]);
+        assert.equal((await store.getActionItem(userId, "act_i_null"))?.infographicVariantCount, 1);
+        assert.deepEqual([...await hasBlobs("wp_i_null_missing", ["orphan-info-png"]), ...await hasBlobs("wp_i_null_mid", midIds)], [true, true, true, true, true]);
+
+        // (c1) Concurrent target removal throws /variant not found/i with 0 blob deletes and 0 events
+        const iGone = mkInfo("info_gone"), iKeep = mkInfo("info_keep");
+        await seedBlobs("wp_i_gone", [iGone.assetId, iGone.planAssetId!, iGone.svgAssetId!, iKeep.assetId]);
+        await store.upsertWhitePaperReport({ ...legacyReport, id: "wp_i_gone", actionItemId: "", infographicStatus: "completed", infographicAssetId: iKeep.assetId, infographicVariants: [iGone, iKeep] });
+        const goneDels: string[] = [];
+        let injGone = false;
+        syncEvents.length = 0;
+        const concGoneStore = wrapStore({
+          async updateWhitePaperReport(uid, rid, mutator) {
+            if (!injGone && rid === "wp_i_gone") {
+              injGone = true;
+              await store.updateWhitePaperReport(uid, rid, cur => ({ ...cur, infographicVariants: (cur.infographicVariants || []).filter(v => v.id !== "info_gone") }));
+            }
+            return store.updateWhitePaperReport(uid, rid, mutator);
+          },
+          async deleteWhitePaperAssetBlob(uid, rid, aid) { goneDels.push(aid); return store.deleteWhitePaperAssetBlob(uid, rid, aid); },
+        });
+        await assert.rejects(() => deleteInfographicVariant({ store: concGoneStore, userId, reportId: "wp_i_gone", variantId: "info_gone" }), /variant not found/i);
+        assert.deepEqual([goneDels.length, syncEvents.length], [0, 0]);
+        assert.deepEqual(await hasBlobs("wp_i_gone", [iGone.assetId, iGone.planAssetId!, iGone.svgAssetId!, iKeep.assetId]), [true, true, true, true]);
+
+        // (c2) Concurrent sibling append before deleting legacy-main preserves INFOGRAPHIC_PLAN_ASSET_ID & new sibling
+        const iSib = mkInfo("info_sib", { orientation: "landscape", driveUrl: "https://drive.google.com/info-sib" });
+        const sibBlobs = [INFOGRAPHIC_ASSET_ID, "infographic-plan-legacy-main", INFOGRAPHIC_PLAN_ASSET_ID, iSib.assetId, iSib.planAssetId!, iSib.svgAssetId!, ...iSib.carouselAssetIds!];
+        await store.upsertActionItem(mkAct("act_i_sib", "wp_i_sib", { infographicStatus: "completed", infographicVariantCount: 1 }));
+        await seedBlobs("wp_i_sib", sibBlobs);
+        await store.upsertWhitePaperReport({ ...legacyReport, id: "wp_i_sib", actionItemId: "act_i_sib", infographicStatus: "completed", infographicAssetId: INFOGRAPHIC_ASSET_ID, infographicVariants: undefined });
+        let injSib = false;
+        const concSibStore = wrapStore({
+          async updateWhitePaperReport(uid, rid, mutator) {
+            if (!injSib && rid === "wp_i_sib") {
+              injSib = true;
+              await store.updateWhitePaperReport(uid, rid, cur => ({ ...cur, infographicVariants: appendInfographicVariant(cur, iSib).nextVariants }));
+            }
+            return store.updateWhitePaperReport(uid, rid, mutator);
+          },
+        });
+        const afterSib = await deleteInfographicVariant({ store: concSibStore, userId, reportId: "wp_i_sib", variantId: "legacy-main" });
+        assert.deepEqual([afterSib.infographicVariants?.map(v => v.id), afterSib.infographicAssetId, afterSib.infographicStatus], [["info_sib"], iSib.assetId, "completed"]);
+        assert.deepEqual(await hasBlobs("wp_i_sib", sibBlobs), [false, false, true, true, true, true, true]);
+        const actSib = await store.getActionItem(userId, "act_i_sib");
+        assert.deepEqual([actSib?.infographicVariantCount, actSib?.infographicOrientation, actSib?.infographicDriveUrl], [1, "landscape", iSib.driveUrl]);
+
+        // (c3) Retained-asset filtering protects blobs referenced by remaining variants, saved.assets, and saved.userSources
+        const iSDel = mkInfo("info_sdel", { assetId: "shared-i-src-png", planAssetId: "shared-i-rem-plan", svgAssetId: "shared-i-asset-svg", carouselAssetIds: ["shared-i-rem-card", "info-sdel-unique-card"] });
+        const iSRem = mkInfo("info_srem", { assetId: "info-srem-png", planAssetId: "shared-i-rem-plan", svgAssetId: "info-srem-svg", carouselAssetIds: ["shared-i-rem-card"] });
+        await seedBlobs("wp_i_shared", ["shared-i-src-png", "shared-i-rem-plan", "shared-i-asset-svg", "shared-i-rem-card", "info-sdel-unique-card", "infographic-plan-info_sdel", "info-srem-png", "info-srem-svg"]);
+        await store.upsertWhitePaperReport({
+          ...legacyReport, id: "wp_i_shared", actionItemId: "", infographicStatus: "completed", infographicAssetId: iSRem.assetId, infographicVariants: [iSDel, iSRem],
+          assets: [{ id: "shared-i-asset-svg", kind: "diagram", title: "Diag", caption: "C", fileName: "d.svg", mimeType: "image/svg+xml", createdAt: now }],
+          userSources: [{ id: "src_i1", kind: "image", title: "Src", summary: "S", extractedExcerpt: "E", wordCount: 5, blobAssetId: "shared-i-src-png", addedAt: now }],
+        });
+        await deleteInfographicVariant({ store, userId, reportId: "wp_i_shared", variantId: "info_sdel" });
+        assert.deepEqual(await hasBlobs("wp_i_shared", ["shared-i-src-png", "shared-i-rem-plan", "shared-i-asset-svg", "shared-i-rem-card", "info-sdel-unique-card", "infographic-plan-info_sdel", "info-srem-png"]), [true, true, true, true, false, false, true]);
+
+        // (d) 2-attempt Firestore tx retry resets candidateBlobs (incl. INFOGRAPHIC_PLAN_ASSET_ID) & actionPatch
+        const iA1 = mkInfo("legacy-main", { assetId: INFOGRAPHIC_ASSET_ID, planAssetId: undefined, svgAssetId: "ir-svg-a1", carouselAssetIds: ["ir-card-a1"], orientation: "portrait", driveUrl: "https://drive.google.com/info-a1" });
+        const iA2 = mkInfo("legacy-main", { assetId: INFOGRAPHIC_ASSET_ID, planAssetId: undefined, svgAssetId: "ir-svg-a2", carouselAssetIds: ["ir-card-a2"], orientation: "portrait" });
+        const iKeep2 = mkInfo("info_keep_a2", { orientation: "landscape", driveUrl: "https://drive.google.com/info-keep-a2" });
+        await store.upsertActionItem(mkAct("act_i_retry", "wp_i_retry", { infographicStatus: "completed", infographicProgress: 100, infographicOrientation: "portrait", infographicDriveUrl: iA1.driveUrl, infographicVariantCount: 1 }));
+        await seedBlobs("wp_i_retry", [INFOGRAPHIC_ASSET_ID, "infographic-plan-legacy-main", INFOGRAPHIC_PLAN_ASSET_ID, "ir-svg-a1", "ir-card-a1", "ir-svg-a2", "ir-card-a2", iKeep2.assetId, iKeep2.planAssetId!]);
+        await store.upsertWhitePaperReport({ ...legacyReport, id: "wp_i_retry", actionItemId: "act_i_retry", infographicStatus: "completed", infographicProgress: 100, infographicAssetId: INFOGRAPHIC_ASSET_ID, infographicVariants: [iA1] });
+        const retryDels: string[] = [];
+        syncEvents.length = 0;
+        const retryStore = wrapStore({
+          async updateWhitePaperReport(uid, rid, mutator) {
+            const snap1 = await store.getWhitePaperReport(uid, rid);
+            assert.ok(snap1);
+            mutator(snap1); // aborted attempt 1 sees [legacy-main] (length 1 -> queues INFOGRAPHIC_PLAN_ASSET_ID + a1 blobs + last-variant clear)
+            await store.updateWhitePaperReport(uid, rid, cur => ({ ...cur, infographicAssetId: INFOGRAPHIC_ASSET_ID, infographicVariants: [iA2, iKeep2] }));
+            return store.updateWhitePaperReport(uid, rid, mutator); // committed attempt 2 preserves INFOGRAPHIC_PLAN_ASSET_ID & a1 blobs, mirrors iKeep2
+          },
+          async deleteWhitePaperAssetBlob(uid, rid, aid) { retryDels.push(aid); return store.deleteWhitePaperAssetBlob(uid, rid, aid); },
+        });
+        const afterRetry = await deleteInfographicVariant({ store: retryStore, userId, reportId: "wp_i_retry", variantId: "legacy-main" });
+        assert.deepEqual([afterRetry.infographicVariants?.map(v => v.id), afterRetry.infographicAssetId], [["info_keep_a2"], iKeep2.assetId]);
+        assert.deepEqual([...retryDels].sort(), [INFOGRAPHIC_ASSET_ID, "infographic-plan-legacy-main", "ir-card-a2", "ir-svg-a2"].sort());
+        assert.deepEqual(await hasBlobs("wp_i_retry", [INFOGRAPHIC_ASSET_ID, "infographic-plan-legacy-main", INFOGRAPHIC_PLAN_ASSET_ID, "ir-svg-a1", "ir-card-a1", "ir-svg-a2", "ir-card-a2", iKeep2.assetId]), [false, false, true, true, true, false, false, true]);
+        const actRetry = await store.getActionItem(userId, "act_i_retry");
+        assert.deepEqual([actRetry?.infographicStatus, actRetry?.infographicProgress, actRetry?.infographicOrientation, actRetry?.infographicDriveUrl, actRetry?.infographicVariantCount], ["completed", 100, "landscape", "https://drive.google.com/info-keep-a2", 1]);
+        assert.ok(syncEvents.some(e => e.type === "report_update" && e.id === "wp_i_retry"));
+      } finally {
+        unsubSync();
+      }
+    }
 
     // 8. Bounded carousel SVG rasterization helper (MAX_CAROUSEL_RASTER_CONCURRENCY = 2),
     // deterministic 1..8 ordering under out-of-order completion, null/reject SVG fallback,

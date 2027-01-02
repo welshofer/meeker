@@ -67,7 +67,7 @@ import type { DataStore } from "./firebase";
 import { DEFAULT_VOICE_NAME, normalizeVoiceName } from "./live-companion";
 import { notifyUserJobCompletePush } from "./push-notifications";
 import { normalizeReportStyle } from "./report-html";
-import { emitUserSyncEvent } from "./sync-events";
+import { emitUserSyncEvent, subscribeToUserSyncEvents } from "./sync-events";
 import { ensureWavBuffer, synthesizeSpeechWav } from "./tts";
 import {
   getVisualThemeById,
@@ -6471,6 +6471,45 @@ export async function refineWhitePaperVideo(opts: {
   });
 }
 
+function collectRetainedAssetIds(report: WhitePaperReport): Set<string> {
+  const retained = new Set<string>();
+  const add = (...ids: Array<string | undefined | null>) => {
+    for (const raw of ids) {
+      const id = String(raw || "").trim();
+      if (id) retained.add(id);
+    }
+  };
+  for (const a of report.assets || []) add(a.id);
+  for (const s of report.userSources || []) add(s.blobAssetId);
+  add(
+    report.googleSheetSpecAssetId, report.googleSheetXlsxAssetId, report.googleSheetHtmlAssetId,
+    report.infographicAssetId, report.videoAssetId, report.videoThumbnailAssetId, report.videoVttAssetId,
+    report.parallaxStoryThumbnailAssetId, report.tutorialPdfAssetId, report.tutorialHtmlAssetId,
+    report.tutorialTexAssetId, report.tutorialThumbnailAssetId, report.explainerThumbnailAssetId,
+    report.knowledgeMapThumbnailAssetId, report.practiceExamThumbnailAssetId,
+    report.decisionMatrixThumbnailAssetId, report.fullAudioAssetId,
+  );
+  for (const v of report.whitePaperVariants || []) add(v.markdownAssetId);
+  for (const v of report.googleDocVariants || []) add(v.markdownAssetId, v.htmlAssetId, v.docxAssetId);
+  for (const v of report.slidesVariants || []) add(v.storyboardAssetId, v.htmlAssetId, v.handoutAssetId, v.pptxAssetId, v.thumbnailAssetId);
+  for (const v of report.sheetVariants || []) add(v.specAssetId, v.xlsxAssetId, v.htmlAssetId);
+  for (const v of report.infographicVariants || []) add(v.assetId, v.svgAssetId, v.planAssetId, v.id ? `infographic-plan-${v.id}` : undefined, ...(v.carouselAssetIds || []));
+  if ((report.infographicVariants || []).length > 0 || report.infographicAssetId) add("infographic-plan");
+  for (const v of report.videoVariants || []) add(v.assetId, v.thumbnailAssetId, v.vttAssetId);
+  for (const v of report.parallaxStoryVariants || []) {
+    add(v.thumbnailAssetId);
+    for (const sc of v.scenes || []) add(sc.sceneAssetId, sc.midAssetId, sc.nearAssetId);
+  }
+  for (const v of report.tutorialVariants || []) add(v.pdfAssetId, v.worksheetPdfAssetId, v.worksheetTexAssetId, v.htmlAssetId, v.texAssetId, v.jsonAssetId, v.thumbnailAssetId, v.audioWalkthroughAssetId);
+  for (const v of report.studyDeckVariants || []) add(v.cardsAssetId, v.htmlAssetId, v.thumbnailAssetId);
+  for (const v of report.explainerVariants || []) add(v.specAssetId, v.htmlAssetId, v.thumbnailAssetId);
+  for (const v of report.knowledgeMapVariants || []) add(v.specAssetId, v.svgAssetId, v.htmlAssetId, v.thumbnailAssetId);
+  for (const v of report.practiceExamVariants || []) add(v.specAssetId, v.packetAssetId, v.answerKeyAssetId, v.htmlAssetId, v.thumbnailAssetId, v.attemptsAssetId);
+  for (const v of report.decisionMatrixVariants || []) add(v.specAssetId, v.memoAssetId, v.htmlAssetId, v.thumbnailAssetId);
+  for (const v of report.audioVariants || []) add(v.assetId, v.transcriptAssetId);
+  return retained;
+}
+
 export async function deleteVideoVariant(opts: {
   store: DataStore;
   userId: string;
@@ -6483,38 +6522,24 @@ export async function deleteVideoVariant(opts: {
     throw new Error("Video variant ID is required");
   }
 
-  const report = await store.getWhitePaperReport(userId, reportId);
-  if (!report) {
-    throw new Error("White paper report not found");
-  }
-
-  const currentVariants = ensureLegacyVideoVariantSeeded(report);
-  const targetIndex = currentVariants.findIndex(
-    v => v.id === cleanVariantId || v.assetId === cleanVariantId,
-  );
-  if (targetIndex === -1) {
-    throw new Error("Video variant not found");
-  }
-
-  const target = currentVariants[targetIndex];
-  const blobsToDelete: string[] = [target.assetId];
-  if (target.thumbnailAssetId) {
-    blobsToDelete.push(target.thumbnailAssetId);
-  }
-  if (target.vttAssetId) {
-    blobsToDelete.push(target.vttAssetId);
-  }
-  await Promise.all(
-    blobsToDelete.map(aid => store.deleteWhitePaperAssetBlob(userId, reportId, aid).catch(() => {})),
-  );
-
+  let candidateBlobs: Array<string | undefined | null> = [];
   let actionPatch: Partial<ActionItemRecord> = {};
-  const now = new Date().toISOString();
-  const saved = (await store.updateWhitePaperReport(userId, reportId, latest => {
+  const saved = await store.updateWhitePaperReport(userId, reportId, latest => {
+    candidateBlobs = [];
+    actionPatch = {};
+    const now = new Date().toISOString();
     const latestVariants = ensureLegacyVideoVariantSeeded(latest);
-    const remaining = latestVariants.filter(
-      v => v.id !== target.id && v.assetId !== target.assetId,
+    const targetIndex = latestVariants.findIndex(
+      v => v.id === cleanVariantId || v.assetId === cleanVariantId,
     );
+    if (targetIndex === -1) {
+      throw new Error("Video variant not found");
+    }
+
+    const target = latestVariants[targetIndex];
+    candidateBlobs = [target.assetId, target.thumbnailAssetId, target.vttAssetId];
+
+    const remaining = latestVariants.filter((_, idx) => idx !== targetIndex);
     if (remaining.length === 0) {
       actionPatch = {
         videoStatus: undefined,
@@ -6592,7 +6617,25 @@ export async function deleteVideoVariant(opts: {
       videoVariants: remaining,
       updatedAt: now,
     };
-  })) || report;
+  });
+
+  if (!saved) {
+    throw new Error("White paper report not found");
+  }
+
+  const retained = collectRetainedAssetIds(saved);
+  const safeBlobs = Array.from(
+    new Set(
+      candidateBlobs
+        .map(x => String(x || "").trim())
+        .filter(id => id.length > 0 && !retained.has(id)),
+    ),
+  );
+  if (safeBlobs.length > 0) {
+    await Promise.all(
+      safeBlobs.map(aid => store.deleteWhitePaperAssetBlob(userId, saved.id, aid).catch(() => {})),
+    );
+  }
   emitUserSyncEvent(userId, { type: "report_update", report: saved });
   await mirrorVideoStateToActionItem(store, userId, saved.actionItemId, actionPatch);
   return saved;
@@ -7158,6 +7201,156 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     const actAfter0 = await store.getActionItem(userId, actionItemId);
     assert.equal(actAfter0?.videoVariantCount, 0);
     assert.equal(actAfter0?.videoStatus, undefined);
+
+    // 5b. Transactional deleteVideoVariant guarantees (REL-1)
+    {
+      const wrapStore = (ov: Partial<Pick<DataStore, "getWhitePaperReport" | "updateWhitePaperReport" | "upsertWhitePaperReport" | "deleteWhitePaperAssetBlob">>): DataStore =>
+        new Proxy(store, { get: (t, p, r) => (p in ov ? ov[p as keyof typeof ov] : typeof Reflect.get(t, p, r) === "function" ? Reflect.get(t, p, r).bind(t) : Reflect.get(t, p, r)) });
+      const seedBlobs = (rid: string, ids: string[]) => Promise.all(ids.map(assetId =>
+        store.saveWhitePaperAssetBlob(userId, rid, { assetId, fileName: `${assetId}.bin`, mimeType: "application/octet-stream", data: Buffer.from(assetId) }),
+      ));
+      const hasBlobs = (rid: string, ids: string[]) => Promise.all(ids.map(async id => (await store.getWhitePaperAssetBlob(userId, rid, id)) !== null));
+      const mkVid = (id: string, over: Partial<VideoVariant> = {}): VideoVariant => ({
+        id, assetId: `video-${id}`, thumbnailAssetId: `video-thumb-${id}`, vttAssetId: `video-vtt-${id}`,
+        mode: "explainer", aspectRatio: "landscape", narrationFormat: "two_host", burnCaptions: false,
+        style: "editorial", visualThemeId: "editorial_magazine", visualThemeName: "Editorial Magazine",
+        title: `Title ${id}`, durationSeconds: 45, createdAt: now, ...over,
+      });
+      const mkAct = (id: string, whitePaperId: string, over: Partial<ActionItemRecord> = {}): ActionItemRecord => ({
+        id, userId, sessionId: `sess_${id}`, kind: "searchQuery", title: id, notes: "", status: "completed",
+        uncertain: false, explicitCommand: false, whitePaperId, createdAt: now, updatedAt: now, ...over,
+      });
+      const syncEvents: Array<{ type: string; id: string }> = [];
+      const unsubSync = subscribeToUserSyncEvents(userId, evt => {
+        if (evt.type === "report_update") syncEvents.push({ type: evt.type, id: evt.report.id });
+        else if (evt.type === "action_upsert") syncEvents.push({ type: evt.type, id: evt.item.id });
+      });
+      try {
+        // (a) Transient tx abort: 0 pre-tx reads, 0 blob deletes, 0 sync events; blobs/report/action unchanged
+        const vFail = mkVid("vid_1", { durationSeconds: 50, driveUrl: "https://drive.google.com/vid1" });
+        await store.upsertActionItem(mkAct("act_v_fail", "wp_v_fail", { videoStatus: "completed", videoProgress: 100, videoMode: "explainer", videoDurationSeconds: 50, videoDriveUrl: vFail.driveUrl, videoVariantCount: 1 }));
+        await seedBlobs("wp_v_fail", [vFail.assetId, vFail.thumbnailAssetId!, vFail.vttAssetId!]);
+        await store.upsertWhitePaperReport({ ...report, id: "wp_v_fail", actionItemId: "act_v_fail", videoStatus: "completed", videoProgress: 100, videoAssetId: vFail.assetId, videoThumbnailAssetId: vFail.thumbnailAssetId, videoVttAssetId: vFail.vttAssetId, videoVariants: [vFail] });
+        let failGets = 0;
+        const failDels: string[] = [];
+        syncEvents.length = 0;
+        const failStore = wrapStore({
+          async getWhitePaperReport(uid, rid) { failGets++; return store.getWhitePaperReport(uid, rid); },
+          async updateWhitePaperReport(uid, rid, mutator) { const cur = await store.getWhitePaperReport(uid, rid); if (cur) mutator(cur); throw new Error("ABORTED: transient tx error"); },
+          async deleteWhitePaperAssetBlob(uid, rid, aid) { failDels.push(aid); return store.deleteWhitePaperAssetBlob(uid, rid, aid); },
+        });
+        await assert.rejects(() => deleteVideoVariant({ store: failStore, userId, reportId: "wp_v_fail", variantId: "vid_1" }), /ABORTED: transient tx error/);
+        assert.deepEqual([failGets, failDels.length, syncEvents.length], [0, 0, 0]);
+        assert.deepEqual(await hasBlobs("wp_v_fail", [vFail.assetId, vFail.thumbnailAssetId!, vFail.vttAssetId!]), [true, true, true]);
+        assert.equal((await store.getWhitePaperReport(userId, "wp_v_fail"))?.videoVariants?.length, 1);
+        assert.equal((await store.getActionItem(userId, "act_v_fail"))?.videoVariantCount, 1);
+
+        // (b) Concurrently deleted report (null commit): rejects /not found/i, 0 upserts/deletes/events, preserves blobs/action
+        const vMid = mkVid("vid_mid");
+        await store.upsertActionItem(mkAct("act_v_null", "wp_v_null_mid", { videoStatus: "completed", videoVariantCount: 1 }));
+        await seedBlobs("wp_v_null_missing", ["orphan-vid-mp4"]);
+        await seedBlobs("wp_v_null_mid", [vMid.assetId, vMid.thumbnailAssetId!, vMid.vttAssetId!]);
+        await store.upsertWhitePaperReport({ ...report, id: "wp_v_null_mid", actionItemId: "act_v_null", videoStatus: "completed", videoAssetId: vMid.assetId, videoVariants: [vMid] });
+        let nullUpserts = 0;
+        const nullDels: string[] = [];
+        syncEvents.length = 0;
+        const nullStore = wrapStore({
+          async updateWhitePaperReport(uid, rid, mutator) { const cur = await store.getWhitePaperReport(uid, rid); if (cur) mutator(cur); return null; },
+          async upsertWhitePaperReport(rep) { nullUpserts++; return store.upsertWhitePaperReport(rep); },
+          async deleteWhitePaperAssetBlob(uid, rid, aid) { nullDels.push(aid); return store.deleteWhitePaperAssetBlob(uid, rid, aid); },
+        });
+        await assert.rejects(() => deleteVideoVariant({ store: nullStore, userId, reportId: "wp_v_null_missing", variantId: "vid_1" }), /not found/i);
+        await assert.rejects(() => deleteVideoVariant({ store: nullStore, userId, reportId: "wp_v_null_mid", variantId: "vid_mid" }), /not found/i);
+        assert.deepEqual([nullUpserts, nullDels.length, syncEvents.length, await store.getWhitePaperReport(userId, "wp_v_null_missing")], [0, 0, 0, null]);
+        assert.equal((await store.getActionItem(userId, "act_v_null"))?.videoVariantCount, 1);
+        assert.deepEqual([...await hasBlobs("wp_v_null_missing", ["orphan-vid-mp4"]), ...await hasBlobs("wp_v_null_mid", [vMid.assetId, vMid.thumbnailAssetId!, vMid.vttAssetId!])], [true, true, true, true]);
+
+        // (c1) Concurrent target removal throws /variant not found/i with 0 blob deletes and 0 events
+        const vGone = mkVid("vid_gone"), vKeep = mkVid("vid_keep");
+        await seedBlobs("wp_v_gone", [vGone.assetId, vGone.thumbnailAssetId!, vGone.vttAssetId!, vKeep.assetId]);
+        await store.upsertWhitePaperReport({ ...report, id: "wp_v_gone", actionItemId: "", videoStatus: "completed", videoAssetId: vKeep.assetId, videoVariants: [vGone, vKeep] });
+        const goneDels: string[] = [];
+        let injGone = false;
+        syncEvents.length = 0;
+        const concGoneStore = wrapStore({
+          async updateWhitePaperReport(uid, rid, mutator) {
+            if (!injGone && rid === "wp_v_gone") {
+              injGone = true;
+              await store.updateWhitePaperReport(uid, rid, cur => ({ ...cur, videoVariants: (cur.videoVariants || []).filter(v => v.id !== "vid_gone") }));
+            }
+            return store.updateWhitePaperReport(uid, rid, mutator);
+          },
+          async deleteWhitePaperAssetBlob(uid, rid, aid) { goneDels.push(aid); return store.deleteWhitePaperAssetBlob(uid, rid, aid); },
+        });
+        await assert.rejects(() => deleteVideoVariant({ store: concGoneStore, userId, reportId: "wp_v_gone", variantId: "vid_gone" }), /variant not found/i);
+        assert.deepEqual([goneDels.length, syncEvents.length], [0, 0]);
+        assert.deepEqual(await hasBlobs("wp_v_gone", [vGone.assetId, vGone.thumbnailAssetId!, vGone.vttAssetId!, vKeep.assetId]), [true, true, true, true]);
+
+        // (c2) Concurrent sibling append before deleting legacy-main preserves new sibling & updates fallback metadata
+        const vSib = mkVid("vid_sib", { mode: "parallax", durationSeconds: 82 });
+        await store.upsertActionItem(mkAct("act_v_sib", "wp_v_sib", { videoStatus: "completed", videoVariantCount: 1 }));
+        await seedBlobs("wp_v_sib", [VIDEO_ASSET_ID, vSib.assetId, vSib.thumbnailAssetId!, vSib.vttAssetId!]);
+        await store.upsertWhitePaperReport({ ...report, id: "wp_v_sib", actionItemId: "act_v_sib", videoStatus: "completed", videoAssetId: VIDEO_ASSET_ID, videoThumbnailAssetId: undefined, videoVttAssetId: undefined, videoVariants: undefined });
+        let injSib = false;
+        const concSibStore = wrapStore({
+          async updateWhitePaperReport(uid, rid, mutator) {
+            if (!injSib && rid === "wp_v_sib") {
+              injSib = true;
+              await store.updateWhitePaperReport(uid, rid, cur => ({ ...cur, videoVariants: appendVideoVariant(cur, vSib).nextVariants }));
+            }
+            return store.updateWhitePaperReport(uid, rid, mutator);
+          },
+        });
+        const afterSib = await deleteVideoVariant({ store: concSibStore, userId, reportId: "wp_v_sib", variantId: "legacy-main" });
+        assert.deepEqual([afterSib.videoVariants?.map(v => v.id), afterSib.videoAssetId, afterSib.videoStatus], [["vid_sib"], vSib.assetId, "completed"]);
+        assert.deepEqual(await hasBlobs("wp_v_sib", [VIDEO_ASSET_ID, vSib.assetId, vSib.thumbnailAssetId!, vSib.vttAssetId!]), [false, true, true, true]);
+        assert.equal((await store.getActionItem(userId, "act_v_sib"))?.videoVariantCount, 1);
+
+        // (c3) Retained-asset filtering protects blobs referenced by remaining variants, saved.assets, and saved.userSources
+        const vS1 = mkVid("vid_s1", { assetId: "vid-s1-unique", thumbnailAssetId: "shared-vid-rem-thumb", vttAssetId: "shared-vid-asset-vtt" });
+        const vS2 = mkVid("vid_s2", { assetId: "shared-vid-src-mp4", thumbnailAssetId: "vid-s2-unique", vttAssetId: undefined });
+        const vSRem = mkVid("vid_srem", { assetId: "vid-srem-mp4", thumbnailAssetId: "shared-vid-rem-thumb", vttAssetId: "vid-srem-vtt" });
+        await seedBlobs("wp_v_shared", ["vid-s1-unique", "shared-vid-rem-thumb", "shared-vid-asset-vtt", "shared-vid-src-mp4", "vid-s2-unique", "vid-srem-mp4", "vid-srem-vtt"]);
+        await store.upsertWhitePaperReport({
+          ...report, id: "wp_v_shared", actionItemId: "", videoStatus: "completed", videoAssetId: vSRem.assetId, videoVariants: [vS1, vS2, vSRem],
+          assets: [{ id: "shared-vid-asset-vtt", kind: "chart", title: "Fig", caption: "C", fileName: "f.vtt", mimeType: "text/vtt", createdAt: now }],
+          userSources: [{ id: "src_v1", kind: "text", title: "Src", summary: "S", extractedExcerpt: "E", wordCount: 5, blobAssetId: "shared-vid-src-mp4", addedAt: now }],
+        });
+        await deleteVideoVariant({ store, userId, reportId: "wp_v_shared", variantId: "vid_s1" });
+        assert.deepEqual(await hasBlobs("wp_v_shared", ["vid-s1-unique", "shared-vid-rem-thumb", "shared-vid-asset-vtt"]), [false, true, true]);
+        await deleteVideoVariant({ store, userId, reportId: "wp_v_shared", variantId: "vid_s2" });
+        assert.deepEqual(await hasBlobs("wp_v_shared", ["vid-s2-unique", "shared-vid-src-mp4", "vid-srem-mp4"]), [false, true, true]);
+
+        // (d) 2-attempt Firestore tx retry resets candidateBlobs & actionPatch
+        const vA1 = mkVid("vid_retry", { assetId: "vr-a1", thumbnailAssetId: "vr-t1", vttAssetId: "vr-v1", mode: "explainer", durationSeconds: 30, driveUrl: "https://drive.google.com/a1" });
+        const vA2 = mkVid("vid_retry", { assetId: "vr-a2", thumbnailAssetId: "vr-t2", vttAssetId: "vr-v2", mode: "explainer", durationSeconds: 40 });
+        const vKeep2 = mkVid("vid_keep_a2", { assetId: "vk-a2", thumbnailAssetId: "vk-t2", vttAssetId: "vk-v2", mode: "parallax", durationSeconds: 75, driveUrl: "https://drive.google.com/keep-a2" });
+        await store.upsertActionItem(mkAct("act_v_retry", "wp_v_retry", { videoStatus: "completed", videoProgress: 100, videoMode: "explainer", videoDurationSeconds: 30, videoDriveUrl: vA1.driveUrl, videoVariantCount: 1 }));
+        await seedBlobs("wp_v_retry", ["vr-a1", "vr-t1", "vr-v1", "vr-a2", "vr-t2", "vr-v2", "vk-a2", "vk-t2", "vk-v2"]);
+        await store.upsertWhitePaperReport({ ...report, id: "wp_v_retry", actionItemId: "act_v_retry", videoStatus: "completed", videoProgress: 100, videoAssetId: vA1.assetId, videoThumbnailAssetId: vA1.thumbnailAssetId, videoVttAssetId: vA1.vttAssetId, videoVariants: [vA1] });
+        const retryDels: string[] = [];
+        syncEvents.length = 0;
+        const retryStore = wrapStore({
+          async updateWhitePaperReport(uid, rid, mutator) {
+            const snap1 = await store.getWhitePaperReport(uid, rid);
+            assert.ok(snap1);
+            mutator(snap1); // aborted attempt 1 sees [vA1] (last-variant clear + a1 blobs)
+            await store.updateWhitePaperReport(uid, rid, cur => ({ ...cur, videoAssetId: vA2.assetId, videoThumbnailAssetId: vA2.thumbnailAssetId, videoVttAssetId: vA2.vttAssetId, videoVariants: [vA2, vKeep2] }));
+            return store.updateWhitePaperReport(uid, rid, mutator); // committed attempt 2 deletes only a2 blobs & mirrors vKeep2
+          },
+          async deleteWhitePaperAssetBlob(uid, rid, aid) { retryDels.push(aid); return store.deleteWhitePaperAssetBlob(uid, rid, aid); },
+        });
+        const afterRetry = await deleteVideoVariant({ store: retryStore, userId, reportId: "wp_v_retry", variantId: "vid_retry" });
+        assert.deepEqual([afterRetry.videoVariants?.map(v => v.id), afterRetry.videoAssetId], [["vid_keep_a2"], vKeep2.assetId]);
+        assert.deepEqual([...retryDels].sort(), ["vr-a2", "vr-t2", "vr-v2"]);
+        assert.deepEqual(await hasBlobs("wp_v_retry", ["vr-a1", "vr-t1", "vr-v1", "vr-a2", "vr-t2", "vr-v2", "vk-a2"]), [true, true, true, false, false, false, true]);
+        const actRetry = await store.getActionItem(userId, "act_v_retry");
+        assert.deepEqual([actRetry?.videoStatus, actRetry?.videoProgress, actRetry?.videoMode, actRetry?.videoDurationSeconds, actRetry?.videoDriveUrl, actRetry?.videoVariantCount], ["completed", 100, "parallax", 75, "https://drive.google.com/keep-a2", 1]);
+        assert.ok(syncEvents.some(e => e.type === "report_update" && e.id === "wp_v_retry"));
+      } finally {
+        unsubSync();
+      }
+    }
 
     // 6. PERF-1: Cache-hit probe must use openWhitePaperAssetStream without downloading full MP4 blob
     {
