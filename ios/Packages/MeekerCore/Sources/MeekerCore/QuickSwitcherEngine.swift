@@ -54,8 +54,97 @@ public struct QuickSwitcherItem: Identifiable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Identifies which top-level surface currently owns modal presentation when ⌘K is invoked.
+public enum QuickSwitcherPresenter: Equatable, Hashable, Sendable {
+    case root
+    case settings
+    case project(itemId: String)
+
+    /// Resolves the active presenter from root-level modal presentation flags.
+    public static func active(
+        showingSettings: Bool,
+        presentedProjectId: String?
+    ) -> QuickSwitcherPresenter {
+        if showingSettings {
+            return .settings
+        }
+        if let projectId = presentedProjectId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !projectId.isEmpty {
+            return .project(itemId: projectId)
+        }
+        return .root
+    }
+}
+
+/// Deterministic post-selection handoff plan for the ⌘K Quick Switcher.
+public enum QuickSwitcherPresentationPlan: Equatable, Hashable, Sendable {
+    /// Dismiss Quick Switcher without mutating the underlying presenter or launching a follow-up.
+    case dismissOnly
+    /// Dismiss Quick Switcher, then execute `destination` inside Quick Switcher's `onDismiss`
+    /// callback while keeping the underlying presenter intact.
+    case deferUntilDismiss(QuickSwitcherDestination)
+    /// Dismiss Quick Switcher, then in its `onDismiss` callback dismiss the active presenter
+    /// (Settings or Project) and execute `destination` inside that presenter's `onDismiss` callback.
+    case dismissPresenterThenRun(QuickSwitcherDestination)
+
+    /// Resolves the transition plan for activating `destination` from `activePresenter`.
+    public static func resolve(
+        destination: QuickSwitcherDestination,
+        activePresenter: QuickSwitcherPresenter
+    ) -> QuickSwitcherPresentationPlan {
+        if case .command(.openQuickSwitcher) = destination {
+            return .dismissOnly
+        }
+
+        switch activePresenter {
+        case .root:
+            return .deferUntilDismiss(destination)
+
+        case .settings:
+            switch destination {
+            case .command(.openSettings):
+                return .dismissOnly
+            case .syncNow:
+                return .deferUntilDismiss(destination)
+            case .command(let route) where !route.clearsPresentedContext:
+                return .deferUntilDismiss(destination)
+            case .command, .project, .session:
+                return .dismissPresenterThenRun(destination)
+            }
+
+        case .project(let currentItemId):
+            switch destination {
+            case .project(let targetId, let openArtifactsTab)
+                where targetId == currentItemId && !openArtifactsTab:
+                return .dismissOnly
+            case .syncNow:
+                return .deferUntilDismiss(destination)
+            case .command(let route) where !route.clearsPresentedContext:
+                return .deferUntilDismiss(destination)
+            case .command, .project, .session:
+                return .dismissPresenterThenRun(destination)
+            }
+        }
+    }
+}
+
 /// Pure, fast, deterministic ranking engine for the ⌘K Global Quick Switcher / Command Palette.
 public enum QuickSwitcherEngine: Sendable {
+    /// Clamps a selection index into `0 ..< count`, returning `0` when `count <= 0`.
+    public static func clampedIndex(_ index: Int, count: Int) -> Int {
+        guard count > 0 else { return 0 }
+        return min(max(0, index), count - 1)
+    }
+
+    /// Advances a selection index by `delta` with wrap-around after clamping `current`
+    /// into the live `0 ..< count` range so dynamic result shrinkage wraps predictably.
+    public static func steppedIndex(current: Int, delta: Int, count: Int) -> Int {
+        guard count > 0 else { return 0 }
+        let base = clampedIndex(current, count: count)
+        let remainder = (base + delta) % count
+        return remainder >= 0 ? remainder : remainder + count
+    }
+
     public static func search(
         query rawQuery: String,
         actionItems: [ActionItem],

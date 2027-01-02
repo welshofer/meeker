@@ -500,6 +500,10 @@ struct MeekerApp: App {
     @State private var darwinNotifier = AppleDarwinNotifier()
     @State private var biometricLock = BiometricLockManager.shared
     @State private var hasStartedUnlockedSession = false
+    @State private var quickSwitcherPresenter: QuickSwitcherPresenter?
+    @State private var pendingQuickSwitcherPlan = PendingModalTransition<QuickSwitcherPresentationPlan>()
+    @State private var pendingSettingsDismissFollowUp = PendingModalTransition<QuickSwitcherDestination>()
+    @State private var pendingProjectDismissFollowUp = PendingModalTransition<QuickSwitcherDestination>()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -608,6 +612,116 @@ struct MeekerApp: App {
             userInfo: activity.userInfo
         ) {
             routeDeepLink(url)
+        }
+    }
+
+    private func quickSwitcherBinding(for presenter: QuickSwitcherPresenter) -> Binding<Bool> {
+        Binding(
+            get: { quickSwitcherPresenter == presenter },
+            set: { isPresented in
+                if !isPresented, quickSwitcherPresenter == presenter {
+                    quickSwitcherPresenter = nil
+                    model.showQuickSwitcher = false
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func quickSwitcherContent(presenter: QuickSwitcherPresenter) -> some View {
+        QuickSwitcherSheet(
+            model: model,
+            presenter: presenter,
+            onSelectPlan: { plan in
+                if plan == .dismissOnly {
+                    pendingQuickSwitcherPlan.cancel()
+                } else {
+                    pendingQuickSwitcherPlan.schedule(plan)
+                }
+            },
+            onCancelPending: {
+                pendingQuickSwitcherPlan.cancel()
+            }
+        )
+        .environment(model)
+        .modifier(WorkspaceStyle())
+    }
+
+    private func handleQuickSwitcherDismiss(from presenter: QuickSwitcherPresenter) {
+        if quickSwitcherPresenter == presenter {
+            quickSwitcherPresenter = nil
+            model.showQuickSwitcher = false
+        }
+        guard let plan = pendingQuickSwitcherPlan.consume() else { return }
+        switch plan {
+        case .dismissOnly:
+            break
+        case .deferUntilDismiss(let destination):
+            executeQuickSwitcherDestination(destination)
+        case .dismissPresenterThenRun(let destination):
+            switch presenter {
+            case .root:
+                executeQuickSwitcherDestination(destination)
+            case .settings:
+                if model.showSettings {
+                    pendingSettingsDismissFollowUp.schedule(destination)
+                    model.showSettings = false
+                } else if model.deepLinkedResearchItem == nil {
+                    executeQuickSwitcherDestination(destination)
+                }
+            case .project:
+                if model.deepLinkedResearchItem != nil {
+                    pendingProjectDismissFollowUp.schedule(destination)
+                    model.deepLinkedResearchItem = nil
+                } else if !model.showSettings {
+                    executeQuickSwitcherDestination(destination)
+                }
+            }
+        }
+    }
+
+    private func handleSettingsDismiss() {
+        if quickSwitcherPresenter == .settings {
+            quickSwitcherPresenter = nil
+            model.showQuickSwitcher = false
+            pendingQuickSwitcherPlan.cancel()
+        }
+        guard let destination = pendingSettingsDismissFollowUp.consume() else { return }
+        executeQuickSwitcherDestination(destination)
+    }
+
+    private func handleProjectDismiss() {
+        if case .project = quickSwitcherPresenter {
+            quickSwitcherPresenter = nil
+            model.showQuickSwitcher = false
+            pendingQuickSwitcherPlan.cancel()
+        }
+        guard let destination = pendingProjectDismissFollowUp.consume() else { return }
+        executeQuickSwitcherDestination(destination)
+    }
+
+    private func cancelAllPendingQuickSwitcherTransitions() {
+        pendingQuickSwitcherPlan.cancel()
+        pendingSettingsDismissFollowUp.cancel()
+        pendingProjectDismissFollowUp.cancel()
+        quickSwitcherPresenter = nil
+        model.showQuickSwitcher = false
+    }
+
+    private func executeQuickSwitcherDestination(_ destination: QuickSwitcherDestination) {
+        switch destination {
+        case .command(let route):
+            model.handleDeepLink(route.url)
+        case .syncNow:
+            Task { await model.checkCloudHealthAndSync() }
+        case .project(let itemId, let openArtifactsTab):
+            if let item = model.actionItems.first(where: { $0.id == itemId }) {
+                model.openProject(item, initialLaunch: openArtifactsTab ? .tab(.artifacts) : .defaultTab)
+            }
+        case .session(let sessionId):
+            if let url = AppleCommandRoute.memorySessionURL(id: sessionId) {
+                model.handleDeepLink(url)
+            }
         }
     }
 
@@ -775,23 +889,70 @@ struct MeekerApp: App {
                     routeDeepLink(url)
                 }
             }
-            .sheet(isPresented: $model.showSettings) {
+            .sheet(isPresented: $model.showSettings, onDismiss: handleSettingsDismiss) {
                 SettingsView(model: model)
                     .environment(model)
                     .modifier(WorkspaceStyle())
+                    .sheet(
+                        isPresented: quickSwitcherBinding(for: .settings),
+                        onDismiss: { handleQuickSwitcherDismiss(from: .settings) }
+                    ) {
+                        quickSwitcherContent(presenter: .settings)
+                    }
             }
-            .sheet(isPresented: $model.showQuickSwitcher) {
-                QuickSwitcherSheet(model: model)
-                    .environment(model)
-                    .modifier(WorkspaceStyle())
+            .sheet(
+                isPresented: quickSwitcherBinding(for: .root),
+                onDismiss: { handleQuickSwitcherDismiss(from: .root) }
+            ) {
+                quickSwitcherContent(presenter: .root)
             }
-            .projectWorkspacePresentation(item: $model.deepLinkedResearchItem) { item in
+            .projectWorkspacePresentation(
+                item: $model.deepLinkedResearchItem,
+                onDismiss: handleProjectDismiss
+            ) { item in
+                let projectPresenter = QuickSwitcherPresenter.project(itemId: item.id)
                 ResearchReportSheet(item: item, initialLaunch: model.deepLinkedResearchLaunch) { depth in
                     await model.rerunResearch(item, depth: depth)
                 }
                 .environment(model)
+                .sheet(
+                    isPresented: quickSwitcherBinding(for: projectPresenter),
+                    onDismiss: { handleQuickSwitcherDismiss(from: projectPresenter) }
+                ) {
+                    quickSwitcherContent(presenter: projectPresenter)
+                }
             }
             .modifier(WorkspaceStyle())
+            .onChange(of: model.showQuickSwitcher, initial: true) { _, isShown in
+                if isShown {
+                    if quickSwitcherPresenter == nil {
+                        pendingQuickSwitcherPlan.cancel()
+                        quickSwitcherPresenter = QuickSwitcherPresenter.active(
+                            showingSettings: model.showSettings,
+                            presentedProjectId: model.deepLinkedResearchItem?.id
+                        )
+                    }
+                } else {
+                    quickSwitcherPresenter = nil
+                }
+            }
+            .onChange(of: model.showSettings) { _, isShowing in
+                if !isShowing, quickSwitcherPresenter == .settings {
+                    pendingQuickSwitcherPlan.cancel()
+                    quickSwitcherPresenter = nil
+                    model.showQuickSwitcher = false
+                }
+            }
+            .onChange(of: model.deepLinkedResearchItem?.id) { _, projectId in
+                if case .project(let ownerId) = quickSwitcherPresenter, ownerId != projectId {
+                    pendingQuickSwitcherPlan.cancel()
+                    quickSwitcherPresenter = nil
+                    model.showQuickSwitcher = false
+                }
+            }
+            .onChange(of: model.accountBoundaryToken) { _, _ in
+                cancelAllPendingQuickSwitcherTransitions()
+            }
             .onChange(of: scenePhase) { _, phase in
                 switch phase {
                 case .active:
@@ -969,7 +1130,11 @@ private struct MeekerMenuCommands: Commands {
 /// Projects, Studio artifacts, Capture sessions, and quick actions.
 private struct QuickSwitcherSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let model: MeekerAppModel
+    let presenter: QuickSwitcherPresenter
+    let onSelectPlan: (QuickSwitcherPresentationPlan) -> Void
+    let onCancelPending: () -> Void
 
     @State private var query = ""
     @State private var selectedIndex = 0
@@ -988,6 +1153,7 @@ private struct QuickSwitcherSheet: View {
 
     var body: some View {
         let items = results
+        let activeIndex = QuickSwitcherEngine.clampedIndex(selectedIndex, count: items.count)
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass")
@@ -1013,6 +1179,7 @@ private struct QuickSwitcherSheet: View {
                     .accessibilityLabel("Clear search")
                 }
                 Button("Esc") {
+                    onCancelPending()
                     dismiss()
                 }
                 .font(.caption.weight(.semibold))
@@ -1047,7 +1214,7 @@ private struct QuickSwitcherSheet: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 4) {
                             ForEach(Array(items.enumerated()), id: \.element.id) { idx, entry in
-                                let isSelected = idx == min(selectedIndex, items.count - 1)
+                                let isSelected = idx == activeIndex
                                 Button {
                                     activate(entry)
                                 } label: {
@@ -1111,8 +1278,9 @@ private struct QuickSwitcherSheet: View {
                         .padding(10)
                     }
                     .onChange(of: selectedIndex) { _, newIdx in
-                        guard items.indices.contains(newIdx) else { return }
-                        proxy.scrollTo(items[newIdx].id, anchor: .center)
+                        guard !items.isEmpty else { return }
+                        let clamped = QuickSwitcherEngine.clampedIndex(newIdx, count: items.count)
+                        proxy.scrollTo(items[clamped].id, anchor: .center)
                     }
                 }
             }
@@ -1131,18 +1299,26 @@ private struct QuickSwitcherSheet: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
         }
-        .frame(minWidth: 460, idealWidth: 580, minHeight: 380, idealHeight: 460)
+        .modifier(QuickSwitcherFrameModifier(isCompactWidth: horizontalSizeClass == .compact))
         .background {
             Group {
                 Button("Move Down") {
                     guard !items.isEmpty else { return }
-                    selectedIndex = (selectedIndex + 1) % items.count
+                    selectedIndex = QuickSwitcherEngine.steppedIndex(
+                        current: selectedIndex,
+                        delta: 1,
+                        count: items.count
+                    )
                 }
                 .keyboardShortcut(.downArrow, modifiers: [])
 
                 Button("Move Up") {
                     guard !items.isEmpty else { return }
-                    selectedIndex = (selectedIndex - 1 + items.count) % items.count
+                    selectedIndex = QuickSwitcherEngine.steppedIndex(
+                        current: selectedIndex,
+                        delta: -1,
+                        count: items.count
+                    )
                 }
                 .keyboardShortcut(.upArrow, modifiers: [])
             }
@@ -1153,6 +1329,16 @@ private struct QuickSwitcherSheet: View {
         .onChange(of: query) { _, _ in
             selectedIndex = 0
         }
+        .onChange(of: items.count) { _, newCount in
+            let clamped = QuickSwitcherEngine.clampedIndex(selectedIndex, count: newCount)
+            if selectedIndex != clamped {
+                selectedIndex = clamped
+            }
+        }
+        .onChange(of: model.accountBoundaryToken) { _, _ in
+            onCancelPending()
+            dismiss()
+        }
         .onAppear {
             searchFocused = true
         }
@@ -1160,26 +1346,31 @@ private struct QuickSwitcherSheet: View {
 
     private func activateSelected(in items: [QuickSwitcherItem]) {
         guard !items.isEmpty else { return }
-        let clamped = min(max(0, selectedIndex), items.count - 1)
+        let clamped = QuickSwitcherEngine.clampedIndex(selectedIndex, count: items.count)
         activate(items[clamped])
     }
 
     private func activate(_ entry: QuickSwitcherItem) {
         MeekerHaptics.lightTap()
+        let plan = QuickSwitcherPresentationPlan.resolve(
+            destination: entry.destination,
+            activePresenter: presenter
+        )
+        onSelectPlan(plan)
         dismiss()
-        switch entry.destination {
-        case .command(let route):
-            model.handleDeepLink(route.url)
-        case .syncNow:
-            Task { await model.checkCloudHealthAndSync() }
-        case .project(let itemId, let openArtifactsTab):
-            if let item = model.actionItems.first(where: { $0.id == itemId }) {
-                model.openProject(item, initialLaunch: openArtifactsTab ? .tab(.artifacts) : .defaultTab)
-            }
-        case .session(let sessionId):
-            if let url = AppleCommandRoute.memorySessionURL(id: sessionId) {
-                model.handleDeepLink(url)
-            }
+    }
+}
+
+private struct QuickSwitcherFrameModifier: ViewModifier {
+    let isCompactWidth: Bool
+
+    func body(content: Content) -> some View {
+        if isCompactWidth {
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            content
+                .frame(minWidth: 460, idealWidth: 580, minHeight: 380, idealHeight: 460)
         }
     }
 }
