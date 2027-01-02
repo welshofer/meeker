@@ -142,6 +142,276 @@ struct StudioChainPromptBuilderTests {
         #expect(!mastered.contains("Concept scope:"))
     }
 
+    private func assertBoundedValidUnicode(_ prompt: String, maxUTF16: Int = StudioChainPromptBuilder.maxInstructionsUTF16Length) {
+        #expect(prompt.utf16.count <= maxUTF16)
+        #expect(!prompt.unicodeScalars.contains("\u{FFFD}"))
+        var iter = prompt.utf16.makeIterator()
+        var codec = UTF16()
+        var scalars: [Unicode.Scalar] = []
+        loop: while true {
+            switch codec.decode(&iter) {
+            case .scalarValue(let s): scalars.append(s)
+            case .emptyInput: break loop
+            case .error: Issue.record("Invalid UTF-16 surrogate pair in bounded prompt"); break loop
+            }
+        }
+        #expect(String(String.UnicodeScalarView(scalars)) == prompt)
+        #expect(String(decoding: Data(prompt.utf8), as: UTF8.self) == prompt)
+    }
+
+    @Test("Decision Matrix chaining bounds fallback, typical 5-option, and max-size 7x8 specs to 1,200 UTF-16 code units")
+    func decisionMatrixChainingRespectsUTF16Budget() {
+        let memoHead = "Write an Executive Decision Memo recommending the top-ranked option from this weighted decision analysis."
+        let slidesHead = "Build an executive strategy pitch deck presenting this decision recommendation."
+
+        // 1. Fallback spec (3 options, 4 criteria, 1 unknown, 3 actions — 1,278 memo / 1,286 slides on baseline)
+        let fallbackSpec = DecisionMatrixSpec(
+            title: "Enterprise Platform Architecture Modernization — Decision Matrix",
+            subtitle: "Weighted multi-criteria trade-off analysis",
+            decisionQuestion: "Which path best satisfies the core goals and constraints in \"Enterprise Platform Architecture Modernization\"?",
+            executiveSummary: "Weighted comparison evaluating cost efficiency, speed, capability ceiling, and operational risk across three candidate rollout paths.",
+            options: [
+                DecisionOption(id: "a", name: "Option A — Phased Core Rollout", tagline: "", summary: "", pros: [], cons: []),
+                DecisionOption(id: "b", name: "Option B — Full Platform Build", tagline: "", summary: "", pros: [], cons: []),
+                DecisionOption(id: "c", name: "Option C — Managed Partner Hybrid", tagline: "", summary: "", pros: [], cons: []),
+            ],
+            criteria: [
+                DecisionCriterion(id: "c1", name: "Total Cost Efficiency", weight: 30, direction: "lower_better", description: nil, isDealbreaker: false),
+                DecisionCriterion(id: "c2", name: "Time to Impact", weight: 25, direction: "higher_better", description: nil, isDealbreaker: false),
+                DecisionCriterion(id: "c3", name: "Capability & Scale", weight: 25, direction: "higher_better", description: nil, isDealbreaker: false),
+                DecisionCriterion(id: "c4", name: "Operational Risk & Compliance", weight: 20, direction: "pass_fail", description: nil, isDealbreaker: true),
+            ],
+            cells: [],
+            dealbreakers: ["Operational Risk & Compliance"],
+            unknowns: ["Confirm final vendor pricing quotes and team bandwidth before locking commitment."],
+            recommendedActions: [
+                "Validate final cost assumptions for Option A — Phased Core Rollout",
+                "Confirm compliance sign-off on dealbreaker constraints",
+                "Schedule stakeholder decision review with 1-page Decision Memo",
+            ]
+        )
+        let fallbackRanked = [
+            StudioChainPromptBuilder.RankedDecisionOption(name: "Option A — Phased Core Rollout", score: 81.8, disqualified: false),
+            StudioChainPromptBuilder.RankedDecisionOption(name: "Option C — Managed Partner Hybrid", score: 76.4, disqualified: false),
+            StudioChainPromptBuilder.RankedDecisionOption(name: "Option B — Full Platform Build", score: 67.0, disqualified: false),
+        ]
+        for (prompt, head) in [
+            (StudioChainPromptBuilder.decisionMatrixToMemoInstructions(spec: fallbackSpec, rankedOptions: fallbackRanked, weightsByCriterion: ["c1": 30, "c2": 25, "c3": 25, "c4": 20], activeDealbreakers: ["c4"]), memoHead),
+            (StudioChainPromptBuilder.decisionMatrixToSlidesInstructions(spec: fallbackSpec, rankedOptions: fallbackRanked, weightsByCriterion: ["c1": 30, "c2": 25, "c3": 25, "c4": 20], activeDealbreakers: ["c4"]), slidesHead),
+        ] {
+            assertBoundedValidUnicode(prompt)
+            #expect(prompt.hasPrefix(head))
+            #expect(prompt.contains(fallbackSpec.decisionQuestion))
+            #expect(prompt.contains("81.8/100") && prompt.contains("76.4/100") && prompt.contains("67.0/100"))
+            #expect(prompt.contains("Total Cost Efficiency: 30% weight"))
+            #expect(prompt.contains("Operational Risk & Compliance: 20% weight [DEALBREAKER]"))
+            #expect(prompt.contains("Summary:") && prompt.contains("Key Unknowns:"))
+        }
+
+        // 2. Typical 5-option / 6-criterion matrix (2,006 memo / 2,014 slides on baseline)
+        let typicalCriteria = [
+            ("k1", "P99 Streaming Latency", 28.0, false), ("k2", "Unit Cost per Million Tokens", 24.0, false),
+            ("k3", "Autoscaling Burst Headroom", 18.0, false), ("k4", "Operational Simplicity", 12.0, false),
+            ("k5", "Model Portability & Lock-In", 10.0, false), ("k6", "Regional Data Residency & SOC2", 8.0, true),
+        ].map { DecisionCriterion(id: $0.0, name: $0.1, weight: $0.2, direction: $0.3 ? "pass_fail" : "higher_better", description: nil, isDealbreaker: $0.3) }
+        let typicalSpec = DecisionMatrixSpec(
+            title: "Inference Runtime",
+            subtitle: "",
+            decisionQuestion: "Which inference hosting platform should serve real-time Meeker Studio requests in 2027?",
+            executiveSummary: "Dedicated GPU clusters minimize p99 latency under peak traffic while serverless lowers idle spend; single-region providers fail residency.",
+            options: (1...5).map { DecisionOption(id: "o\($0)", name: "Runtime \($0)", tagline: "", summary: "", pros: [], cons: []) },
+            criteria: typicalCriteria,
+            cells: [],
+            dealbreakers: ["Regional Data Residency & SOC2"],
+            unknowns: ["Verify Q2 committed-use GPU reservation discounts.", "Benchmark cold-start latency after image layering.", "Confirm burst quota timelines."],
+            recommendedActions: ["Run 7-day shadow replay.", "Lock SOC2 residency addendum.", "Finalize rollback runbook."]
+        )
+        let typicalRanked = [
+            StudioChainPromptBuilder.RankedDecisionOption(name: "Cloud Run GPU Multi-Region", score: 87.6, disqualified: false),
+            StudioChainPromptBuilder.RankedDecisionOption(name: "Vertex AI Dedicated Endpoints", score: 83.2, disqualified: false),
+            StudioChainPromptBuilder.RankedDecisionOption(name: "GKE Autopilot Inference Pool", score: 79.5, disqualified: false),
+            StudioChainPromptBuilder.RankedDecisionOption(name: "Self-Hosted Bare-Metal Colocation", score: 64.1, disqualified: false),
+            StudioChainPromptBuilder.RankedDecisionOption(name: "Managed Third-Party Serverless", score: 77.8, disqualified: true, disqualifiedBy: ["Regional Data Residency & SOC2"]),
+        ]
+        let typicalWeights = Dictionary(uniqueKeysWithValues: typicalCriteria.map { ($0.id, $0.weight) })
+        for (prompt, head) in [
+            (StudioChainPromptBuilder.decisionMatrixToMemoInstructions(spec: typicalSpec, rankedOptions: typicalRanked, weightsByCriterion: typicalWeights, activeDealbreakers: ["k6"]), memoHead),
+            (StudioChainPromptBuilder.decisionMatrixToSlidesInstructions(spec: typicalSpec, rankedOptions: typicalRanked, weightsByCriterion: typicalWeights, activeDealbreakers: ["k6"]), slidesHead),
+        ] {
+            assertBoundedValidUnicode(prompt)
+            #expect(prompt.hasPrefix(head))
+            #expect(prompt.contains(typicalSpec.decisionQuestion))
+            for s in ["87.6/100", "83.2/100", "79.5/100", "64.1/100", "77.8/100", "DISQUALIFIED"] { #expect(prompt.contains(s)) }
+            #expect(prompt.contains("P99 Streaming Latency: 28% weight"))
+            #expect(prompt.contains("Regional Data Residency & SOC2: 8% weight [DEALBREAKER]"))
+        }
+
+        // 3. Max-size normalized matrix (7x64 options, 8x56 criteria, 260q, 500s, 6 unknowns, 6 actions)
+        let maxQ = String(("Which multi-region transactional storage and analytics architecture best balances global write latency, five-nines failover guarantees, predictable five-year total cost of ownership, regulatory data residency, and engineering migration velocity across all units?").prefix(260))
+        #expect(maxQ.count == 260)
+        let maxSummary = String(String(repeating: "Comprehensive architectural resilience, total cost, migration effort, and regulatory readiness comparison. ", count: 6).prefix(500))
+        let maxOptNames = (1...7).map { String(("Option \($0) Enterprise Multi-Region Distributed Storage Platform " + String(repeating: "X", count: 64)).prefix(64)) }
+        let maxCritNames = [
+            "Global Active-Active Availability & Five-Nines SLA Tier!",
+            "Predictable Five-Year Total Cost Of Ownership & License!",
+            "Peak Write Throughput & P99 Tail Latency Under Failover!",
+            "Zero-Downtime Schema Migration & Rollback Engineering Ux",
+            "SQL Ecosystem Compatibility & Standard Driver Maturity!!",
+            "Observability, Query Diagnostics & Incident Response SLA",
+            "Multi-Cloud Portability & Open-Standard Export Readiness",
+            "Strict Sovereign Data Residency & Zero-Trust Compliance!",
+        ].map { String($0.prefix(56)) }
+        let maxWeightsList: [Double] = [24, 18, 15, 12, 10, 8, 7, 6]
+        let maxCriteria = maxCritNames.indices.map { i in
+            DecisionCriterion(id: "mc\(i + 1)", name: maxCritNames[i], weight: maxWeightsList[i], direction: i == 7 ? "pass_fail" : "higher_better", description: nil, isDealbreaker: i == 7)
+        }
+        let maxSpec = DecisionMatrixSpec(
+            title: "Global Storage",
+            subtitle: "",
+            decisionQuestion: maxQ,
+            executiveSummary: maxSummary,
+            options: maxOptNames.enumerated().map { DecisionOption(id: "mo\($0)", name: $1, tagline: "", summary: "", pros: [], cons: []) },
+            criteria: maxCriteria,
+            cells: [],
+            dealbreakers: [maxCritNames[7]],
+            unknowns: (1...6).map { "Unknown \($0): Confirm vendor multi-region failover SLA credit terms and discount schedules." },
+            recommendedActions: (1...6).map { "Action \($0): Complete benchmark validation milestone and security review packet." }
+        )
+        let maxScores: [Double] = [91.4, 86.7, 81.2, 76.8, 72.3, 68.5, 64.9]
+        let maxRanked = maxOptNames.enumerated().map { i, n in
+            StudioChainPromptBuilder.RankedDecisionOption(name: n, score: maxScores[i], disqualified: i >= 5, disqualifiedBy: i >= 5 ? [maxCritNames[7]] : [])
+        }
+        let maxWeights = Dictionary(uniqueKeysWithValues: maxCriteria.map { ($0.id, $0.weight) })
+        for (prompt, head) in [
+            (StudioChainPromptBuilder.decisionMatrixToMemoInstructions(spec: maxSpec, rankedOptions: maxRanked, weightsByCriterion: maxWeights, activeDealbreakers: ["mc8"]), memoHead),
+            (StudioChainPromptBuilder.decisionMatrixToSlidesInstructions(spec: maxSpec, rankedOptions: maxRanked, weightsByCriterion: maxWeights, activeDealbreakers: ["mc8"]), slidesHead),
+        ] {
+            assertBoundedValidUnicode(prompt)
+            #expect(prompt.hasPrefix(head))
+            #expect(prompt.contains(maxQ))
+            for s in ["91.4/100", "86.7/100", "81.2/100", "76.8/100", "72.3/100", "68.5/100", "64.9/100", "DISQUALIFIED"] { #expect(prompt.contains(s)) }
+            #expect(prompt.contains(maxCritNames[0]))
+            #expect(prompt.contains(maxCritNames[7]))
+            #expect(prompt.contains("[DEALBREAKER]"))
+        }
+
+        // Multi-dealbreaker + unnormalized 12-option stress check
+        let stressRanked = (1...12).map { i in
+            StudioChainPromptBuilder.RankedDecisionOption(name: "Stress Option \(i) " + String(repeating: "Z", count: 50), score: Double(95 - i * 3), disqualified: i >= 11, disqualifiedBy: i >= 11 ? [maxCritNames[7]] : [])
+        }
+        let stressSlides = StudioChainPromptBuilder.decisionMatrixToSlidesInstructions(spec: maxSpec, rankedOptions: stressRanked, weightsByCriterion: maxWeights, activeDealbreakers: ["mc1", "mc5", "mc7", "mc8"])
+        assertBoundedValidUnicode(stressSlides)
+        #expect(stressSlides.hasPrefix(slidesHead) && stressSlides.contains("92.0/100") && stressSlides.contains("DISQUALIFIED") && stressSlides.contains("[DEALBREAKER]"))
+    }
+
+    @Test("Practice Exam Knowledge Map prompt bounds 6-missed-question diagnostics to 1,200 UTF-16 code units")
+    func practiceExamKnowledgeMapSixMissedQuestionsBounded() {
+        let missedTopics = [
+            "Thermodynamic Spontaneity", "Electrochemical Cell Potentials",
+            "Nernst Equation Non-Standard", "Acid-Base Buffer Capacity",
+            "Titration Equivalence Curves", "Reaction Rate Laws & Order",
+            "Arrhenius Activation Energy", "Le Chatelier Pressure Shifts",
+        ]
+        let feedback140 = "Applied standard-state cell potential without adjusting for non-unit ion concentrations or inverting the reaction quotient logarithm term!!!"
+        #expect(feedback140.count == 140)
+        let grades = (1...6).map { n in
+            PracticeExamQuestionGrade(
+                questionId: "q\(n)", number: n, topic: missedTopics[n - 1], kind: "numeric",
+                pointsEarned: 0, pointsPossible: 5, correct: false,
+                errorCategory: n <= 3 ? "conceptual_gap" : (n <= 5 ? "sign_error" : "unit_conversion"),
+                feedback: feedback140, modelAnswer: "1.18 V", explanation: "Use E = E0 - (RT/nF) ln Q."
+            )
+        }
+        let result = PracticeExamAttemptResult(
+            attemptId: "att_6", variantId: "v2", submittedAt: "2027-01-02T00:00:00Z", elapsedSeconds: 2400,
+            scorePoints: 20, totalPoints: 50, scorePercent: 40, passed: false,
+            questionGrades: grades, topicBreakdown: [],
+            errorBreakdown: ["conceptual_gap": 3, "sign_error": 2, "unit_conversion": 1],
+            weakTopics: missedTopics, summaryFeedback: "Review electrochemistry."
+        )
+
+        let prompt = StudioChainPromptBuilder.practiceExamKnowledgeMapInstructions(examTitle: "CHEM 202 Midterm", result: result, missedTopics: missedTopics)
+        assertBoundedValidUnicode(prompt)
+        #expect(prompt.contains("CHEM 202 Midterm") && prompt.contains("(score: 40%)"))
+        for topic in missedTopics { #expect(prompt.contains(topic)) }
+        #expect(prompt.contains("conceptual gap: 3") && prompt.contains("sign error: 2") && prompt.contains("unit conversion: 1"))
+        let diagLines = prompt.components(separatedBy: "\n").filter { $0.hasPrefix("- Q") }
+        #expect(diagLines.count == 6)
+        for (i, line) in diagLines.enumerated() {
+            #expect(line.hasPrefix("- Q\(i + 1) (\(missedTopics[i])): "))
+            #expect(line.hasSuffix("…") || line.contains(feedback140))
+        }
+    }
+
+    @Test("Knowledge Map node drill and all builders stay UTF-16 bounded and grapheme-safe on oversized and non-BMP emoji inputs")
+    func oversizedAndNonBMPEmojiInputsBoundedAndGraphemeSafe() {
+        let asciiSummary = String(repeating: "Detailed explanation of Nernst potentials, Gibbs free energy, and galvanic equilibria. ", count: 19)
+        #expect(asciiSummary.utf16.count > 1_500)
+        let asciiStuck = StudioChainPromptBuilder.knowledgeMapNodeToExamInstructions(nodeLabel: "Electrochemical Potentials", summary: asciiSummary, masteryStatus: "stuck")
+        assertBoundedValidUnicode(asciiStuck)
+        #expect(asciiStuck.contains("Electrochemical Potentials") && asciiStuck.contains("foundational diagnostic questions") && asciiStuck.contains("Concept scope:"))
+
+        // 700 non-BMP emojis: Swift count == 700 < 1,200, but UTF-16 == 1,400 > 1,200
+        let emoji700 = String(repeating: "🧪", count: 700)
+        #expect(emoji700.count == 700 && emoji700.utf16.count == 1_400)
+        let emojiMastered = StudioChainPromptBuilder.knowledgeMapNodeToExamInstructions(nodeLabel: "Organic Synthesis 🧪", summary: emoji700, masteryStatus: "mastered")
+        assertBoundedValidUnicode(emojiMastered)
+        #expect(emojiMastered.contains("stress-test mastery") && emojiMastered.contains("Concept scope: 🧪"))
+
+        // Multi-scalar ZWJ, skin-tone, regional flag, and combining-mark clusters never split
+        let scientist = "👩🏽‍🔬", family = "👨‍👩‍👧‍👦", flag = "🇺🇸", accent = "e\u{0301}"
+        let revisit = StudioChainPromptBuilder.knowledgeMapNodeToExamInstructions(
+            nodeLabel: String(repeating: "\(scientist)\(flag)", count: 120),
+            summary: String(repeating: "\(family)\(accent)🧪", count: 120),
+            masteryStatus: "revisit"
+        )
+        assertBoundedValidUnicode(revisit)
+        #expect(revisit.contains("solidify retention"))
+        for ch in revisit {
+            let s = Array(ch.unicodeScalars)
+            if s.contains("\u{200D}") { #expect(ch == Character(scientist) || ch == Character(family)) }
+            if s.contains("\u{1F3FD}") { #expect(ch == Character(scientist)) }
+            if s.contains("\u{1F1FA}") || s.contains("\u{1F1F8}") { #expect(ch == Character(flag)) }
+        }
+
+        // Direct grapheme-safe truncation checks
+        #expect(StudioChainPromptBuilder.truncateUTF16("🧪🧪🧪🧪🧪", maxUTF16: 5) == "🧪🧪…")
+        #expect(StudioChainPromptBuilder.truncateUTF16(family + family, maxUTF16: 12) == "\(family)…")
+        #expect(StudioChainPromptBuilder.truncateUTF16(family, maxUTF16: 5) == "")
+        #expect(StudioChainPromptBuilder.truncateUTF16(flag + flag, maxUTF16: 5) == "\(flag)…")
+        #expect(StudioChainPromptBuilder.truncateUTF16(String(repeating: accent, count: 10), maxUTF16: 7) == "\(accent)\(accent)\(accent)…")
+        #expect(StudioChainPromptBuilder.truncateUTF16("Hello world from Meeker", maxUTF16: 16) == "Hello world…")
+
+        // Non-BMP emoji inputs through Decision Matrix and Practice Exam builders
+        let emojiSpec = DecisionMatrixSpec(
+            title: "Emoji", subtitle: "",
+            decisionQuestion: String(repeating: "🚀", count: 300),
+            executiveSummary: String(repeating: family, count: 100),
+            options: [DecisionOption(id: "e1", name: String(repeating: "🧪", count: 100), tagline: "", summary: "", pros: [], cons: [])],
+            criteria: [DecisionCriterion(id: "ec1", name: String(repeating: flag, count: 50), weight: 100, direction: "pass_fail", description: nil, isDealbreaker: true)],
+            cells: [], dealbreakers: [], unknowns: [String(repeating: "🧪", count: 200)], recommendedActions: []
+        )
+        let emojiMemo = StudioChainPromptBuilder.decisionMatrixToMemoInstructions(
+            spec: emojiSpec,
+            rankedOptions: [StudioChainPromptBuilder.RankedDecisionOption(name: emojiSpec.options[0].name, score: 90.0, disqualified: true, disqualifiedBy: [emojiSpec.criteria[0].name])],
+            weightsByCriterion: ["ec1": 100],
+            activeDealbreakers: ["ec1"]
+        )
+        assertBoundedValidUnicode(emojiMemo)
+        #expect(emojiMemo.contains("DISQUALIFIED") && emojiMemo.contains("[DEALBREAKER]"))
+
+        let emojiExam = PracticeExamAttemptResult(
+            attemptId: "e", variantId: "v", submittedAt: "2027-01-02T00:00:00Z", elapsedSeconds: 600,
+            scorePoints: 4, totalPoints: 10, scorePercent: 40, passed: false,
+            questionGrades: (1...6).map { PracticeExamQuestionGrade(questionId: "q\($0)", number: $0, topic: "T\($0) \(flag)", kind: "numeric", pointsEarned: 0, pointsPossible: 2, correct: false, errorCategory: "conceptual_gap", feedback: String(repeating: "🧪", count: 140), modelAnswer: "", explanation: "") },
+            topicBreakdown: [], errorBreakdown: ["conceptual_gap": 6],
+            weakTopics: (1...8).map { "W\($0) " + String(repeating: "🧪", count: 30) }, summaryFeedback: ""
+        )
+        let emojiExamPrompt = StudioChainPromptBuilder.practiceExamKnowledgeMapInstructions(examTitle: String(repeating: "🔬", count: 200), result: emojiExam, missedTopics: emojiExam.weakTopics)
+        assertBoundedValidUnicode(emojiExamPrompt)
+        #expect(emojiExamPrompt.contains("(score: 40%)") && emojiExamPrompt.contains("conceptual gap: 6"))
+    }
+
     @Test("MeekerAPIClient.fetchWhitePaperReportConditional captures ETag on 200 and short-circuits 304 without JSON decode")
     func apiClientConditionalWhitePaperReportETag() async throws {
         final class ReportETagStubProtocol: URLProtocol, @unchecked Sendable {
