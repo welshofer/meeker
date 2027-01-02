@@ -795,4 +795,584 @@ struct ArchiveTests {
         #expect(same.canCopyTranscript)
         #expect(same.canExportMarkdown)
     }
+
+    @Test func archiveSearchCancelsMidTermBeforeFieldsExactPhraseAndActionFields() async throws {
+        let search = ArchiveSearch()
+        let query = "alpha beta gamma"
+        let terms = Archive.searchTerms(in: query)
+        #expect(terms == ["alpha", "beta", "gamma"])
+
+        let richEntry = Archive.Entry(
+            id: 1,
+            title: "alpha kickoff",
+            date: nil,
+            summary: "beta summary",
+            transcript: "First sentence notes gamma. Second sentence keeps alpha and beta separate.",
+            actions: [
+                .init(
+                    id: 10,
+                    title: "Action alpha step",
+                    symbol: "checklist",
+                    status: "Pending",
+                    notes: "Action beta note",
+                    scheduleLabel: "Due gamma",
+                    tags: ["Travel", "urgent"],
+                    answer: "Research answer with alpha beta gamma"
+                ),
+                .init(
+                    id: 11,
+                    title: "Second action alpha beta gamma",
+                    symbol: "checklist",
+                    status: "Pending"
+                )
+            ]
+        )
+
+        // 1. Cancel before entry.title: zero scans, distinct .cancelled outcome.
+        do {
+            var scans: [(ArchiveSearch.ScanField, String, Bool)] = []
+            let outcome = search.matchEntry(
+                richEntry,
+                query: query,
+                terms: terms,
+                isCancelled: { true },
+                onScan: { scans.append(($0, $1, $2)) }
+            )
+            guard case .cancelled = outcome else {
+                Issue.record("Expected .cancelled before entry.title")
+                return
+            }
+            #expect(scans.isEmpty)
+        }
+
+        // 2. Cancel inside multi-term loop after 1st term scan (even though term 0 hit title).
+        do {
+            var scans: [(ArchiveSearch.ScanField, String, Bool)] = []
+            let outcome = search.matchEntry(
+                richEntry,
+                query: query,
+                terms: terms,
+                isCancelled: { scans.count >= 1 },
+                onScan: { scans.append(($0, $1, $2)) }
+            )
+            guard case .cancelled = outcome else {
+                Issue.record("Expected .cancelled after first term scan")
+                return
+            }
+            #expect(scans.count == 1)
+            #expect(scans[0].0 == .title)
+            #expect(scans[0].1 == "alpha")
+            #expect(scans[0].2 == false)
+        }
+
+        // 3. Cancel before entry.summary after title completes (never returns partial title hit).
+        do {
+            var scans: [(ArchiveSearch.ScanField, String, Bool)] = []
+            let outcome = search.matchEntry(
+                richEntry,
+                query: query,
+                terms: terms,
+                isCancelled: { scans.count >= 3 },
+                onScan: { scans.append(($0, $1, $2)) }
+            )
+            guard case .cancelled = outcome else {
+                Issue.record("Expected .cancelled before entry.summary")
+                return
+            }
+            #expect(scans.count == 3)
+            #expect(scans.allSatisfy { $0.0 == .title })
+        }
+
+        // 4. Cancel before entry.transcript even when title + summary already matched all 3 terms
+        //    (must return .cancelled, never an earlier scattered partial match).
+        do {
+            let earlyMatchEntry = Archive.Entry(
+                id: 2,
+                title: "alpha and beta",
+                date: nil,
+                summary: "mentions gamma",
+                transcript: "Full alpha beta gamma phrase here.",
+                actions: richEntry.actions
+            )
+            var scans: [(ArchiveSearch.ScanField, String, Bool)] = []
+            let outcome = search.matchEntry(
+                earlyMatchEntry,
+                query: query,
+                terms: terms,
+                isCancelled: { scans.count >= 6 },
+                onScan: { scans.append(($0, $1, $2)) }
+            )
+            guard case .cancelled = outcome else {
+                Issue.record("Expected .cancelled before entry.transcript despite earlier hits")
+                return
+            }
+            #expect(scans.count == 6)
+            #expect(scans.filter { $0.0 == .title }.count == 3)
+            #expect(scans.filter { $0.0 == .summary }.count == 3)
+            #expect(!scans.contains { $0.0 == .transcript })
+        }
+
+        // 5. Cancel right before conditional exact-phrase scan when all 3 terms matched a field.
+        do {
+            let phraseEntry = Archive.Entry(
+                id: 3,
+                title: "Exact alpha beta gamma title",
+                date: nil,
+                summary: "unused",
+                transcript: "unused",
+                actions: []
+            )
+            var scans: [(ArchiveSearch.ScanField, String, Bool)] = []
+            let outcome = search.matchEntry(
+                phraseEntry,
+                query: query,
+                terms: terms,
+                isCancelled: { scans.count >= 3 },
+                onScan: { scans.append(($0, $1, $2)) }
+            )
+            guard case .cancelled = outcome else {
+                Issue.record("Expected .cancelled before conditional exact-phrase scan")
+                return
+            }
+            #expect(scans.count == 3)
+            #expect(scans.allSatisfy { !$0.2 })
+        }
+
+        // 6. Cancel between action fields (before notes, scheduleLabel, tags, mid-tags, answer, and next action).
+        let entryForActions = Archive.Entry(
+            id: 4,
+            title: "alpha kickoff",
+            date: nil,
+            summary: "beta summary",
+            transcript: "gamma transcript without exact phrase",
+            actions: [
+                .init(
+                    id: 20,
+                    title: "Action alpha",
+                    symbol: "checklist",
+                    status: "Pending",
+                    notes: "Action beta",
+                    scheduleLabel: "Due gamma",
+                    tags: ["Travel", "urgent"],
+                    answer: "Only alpha here"
+                ),
+                .init(
+                    id: 21,
+                    title: "Second action alpha beta gamma",
+                    symbol: "checklist",
+                    status: "Pending"
+                )
+            ]
+        )
+
+        // Entry fields: title (3) + summary (3) + transcript (3) = 9 scans.
+        // Action 0 fields: title (3 -> 12), notes (3 -> 15), scheduleLabel (3 -> 18),
+        // tags (3 terms * 2 tags = 6 -> 24), answer (3 -> 27).
+        let stopPoints: [(limit: Int, forbidden: ArchiveSearch.ScanField)] = [
+            (9, .actionTitle(0)),
+            (12, .actionNotes(0)),
+            (15, .actionScheduleLabel(0)),
+            (18, .actionTags(0)),
+            (19, .actionAnswer(0)),
+            (24, .actionAnswer(0)),
+            (27, .actionTitle(1)),
+        ]
+        for stop in stopPoints {
+            var scans: [(ArchiveSearch.ScanField, String, Bool)] = []
+            var tagFormats = 0
+            let outcome = search.matchEntry(
+                entryForActions,
+                query: query,
+                terms: terms,
+                isCancelled: { scans.count >= stop.limit },
+                onScan: { scans.append(($0, $1, $2)) },
+                onFormatTags: { tagFormats += 1 }
+            )
+            guard case .cancelled = outcome else {
+                Issue.record("Expected .cancelled at scan limit \(stop.limit)")
+                return
+            }
+            #expect(scans.count == stop.limit)
+            #expect(!scans.contains { $0.0 == stop.forbidden })
+            #expect(tagFormats == 0)
+        }
+
+        // 7. ArchiveSearch.find(_:in:) respects Task cancellation and returns nil.
+        let bytes = try MeekerBackupCodec.encode(
+            sessions: [MeekerSession(id: "s1", title: "alpha beta gamma", rawText: "alpha beta gamma")],
+            actionItems: [],
+            preferences: .init()
+        )
+        let url = try fixture(bytes)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let archive = try Archive(url: url)
+
+        let cancelledTask = Task<ArchiveSearch.Page?, Never> {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await search.find(query, in: archive)
+        }
+        #expect(await cancelledTask.value == nil)
+        let livePage = await search.find(query, in: archive)
+        #expect(livePage?.entries.count == 1)
+    }
+
+    @Test func archiveSearchSkipsExactPhraseScanOnMissingTermsWhilePreservingExactPhrasePriority() throws {
+        let search = ArchiveSearch()
+        let query = "alpha beta gamma"
+        let terms = Archive.searchTerms(in: query)
+        #expect(terms.count == 3)
+
+        // Entry 1: every field is missing at least one term (though all 3 appear across the entry).
+        let scatteredEntry = Archive.Entry(
+            id: 1,
+            title: "alpha only",
+            date: nil,
+            summary: "beta only",
+            transcript: "alpha and gamma together without second word",
+            actions: [
+                .init(
+                    id: 1,
+                    title: "no hits here",
+                    symbol: "checklist",
+                    status: "Pending",
+                    notes: "beta notes",
+                    scheduleLabel: "Due tomorrow",
+                    tags: ["Travel", "urgent"],
+                    answer: "gamma and beta answer"
+                )
+            ]
+        )
+
+        var scatteredScans: [(field: ArchiveSearch.ScanField, needle: String, isExactPhrase: Bool)] = []
+        var scatteredTagFormats = 0
+        let scatteredOutcome = search.matchEntry(
+            scatteredEntry,
+            query: query,
+            terms: terms,
+            onScan: { scatteredScans.append(($0, $1, $2)) },
+            onFormatTags: { scatteredTagFormats += 1 }
+        )
+
+        guard case .match(let scatteredMatch) = scatteredOutcome else {
+            Issue.record("Expected scattered multi-field match")
+            return
+        }
+        // transcript and actionAnswer each have 2 hits; transcript has higher priority (2 < 3).
+        #expect(scatteredMatch.source == .note)
+        #expect(scatteredTagFormats == 0)
+        #expect(scatteredScans.allSatisfy { !$0.isExactPhrase })
+
+        let checkedFields: [ArchiveSearch.ScanField] = [
+            .title, .summary, .transcript,
+            .actionTitle(0), .actionNotes(0), .actionScheduleLabel(0), .actionAnswer(0)
+        ]
+        for field in checkedFields {
+            let count = scatteredScans.filter { $0.field == field }.count
+            #expect(count == terms.count, "Expected exactly \(terms.count) scans for \(field), got \(count)")
+        }
+
+        // Entry 2a: scattered 3-term hits in title and summary, exact contiguous phrase in transcript.
+        let transcriptExactEntry = Archive.Entry(
+            id: 2,
+            title: "gamma before alpha then beta",
+            date: nil,
+            summary: "beta with alpha and gamma",
+            transcript: "Confirmed: alpha beta gamma is verbatim in transcript.",
+            actions: [
+                .init(id: 2, title: "alpha beta gamma", symbol: "checklist", status: "Pending")
+            ]
+        )
+        var transcriptScans: [(field: ArchiveSearch.ScanField, needle: String, isExactPhrase: Bool)] = []
+        let transcriptOutcome = search.matchEntry(
+            transcriptExactEntry,
+            query: query,
+            terms: terms,
+            onScan: { transcriptScans.append(($0, $1, $2)) }
+        )
+        guard case .match(let transcriptMatch) = transcriptOutcome else {
+            Issue.record("Expected exact-phrase transcript match")
+            return
+        }
+        #expect(transcriptMatch.source == .note)
+        #expect(transcriptMatch.excerpt.match == "alpha beta gamma")
+        #expect(transcriptScans.filter { $0.field == .title && $0.isExactPhrase }.count == 1)
+        #expect(transcriptScans.filter { $0.field == .summary && $0.isExactPhrase }.count == 1)
+        #expect(transcriptScans.filter { $0.field == .transcript && $0.isExactPhrase }.count == 1)
+        // Exact match in transcript stops before scanning actions.
+        #expect(!transcriptScans.contains { $0.field == .actionTitle(0) })
+
+        // Entry 2b: scattered 3-term hit in title, partial hits in summary/transcript, exact phrase in action answer.
+        let actionAnswerExactEntry = Archive.Entry(
+            id: 3,
+            title: "gamma before alpha then beta",
+            date: nil,
+            summary: "only alpha here",
+            transcript: "only beta and gamma here",
+            actions: [
+                .init(
+                    id: 3,
+                    title: "Verify itinerary",
+                    symbol: "checklist",
+                    status: "Completed",
+                    notes: "alpha only",
+                    scheduleLabel: "Tomorrow",
+                    tags: ["Travel", "urgent"],
+                    answer: "Research confirmed alpha beta gamma works."
+                )
+            ]
+        )
+        var actionScans: [(field: ArchiveSearch.ScanField, needle: String, isExactPhrase: Bool)] = []
+        var actionTagFormats = 0
+        let actionOutcome = search.matchEntry(
+            actionAnswerExactEntry,
+            query: query,
+            terms: terms,
+            onScan: { actionScans.append(($0, $1, $2)) },
+            onFormatTags: { actionTagFormats += 1 }
+        )
+        guard case .match(let actionMatch) = actionOutcome else {
+            Issue.record("Expected exact-phrase action answer match")
+            return
+        }
+        #expect(actionMatch.source == .action)
+        #expect(actionMatch.excerpt.match == "alpha beta gamma")
+        #expect(actionTagFormats == 0)
+
+        // Fields missing at least one term run exactly 3 scans (never 4).
+        for field: ArchiveSearch.ScanField in [.summary, .transcript, .actionTitle(0), .actionNotes(0), .actionScheduleLabel(0)] {
+            let fieldEvents = actionScans.filter { $0.field == field }
+            #expect(fieldEvents.count == 3)
+            #expect(fieldEvents.allSatisfy { !$0.isExactPhrase })
+        }
+        // Title (all 3 scattered) and actionAnswer (all 3 + exact phrase) each run 4 scans.
+        #expect(actionScans.filter { $0.field == .title }.count == 4)
+        #expect(actionScans.filter { $0.field == .actionAnswer(0) }.count == 4)
+        #expect(actionScans.filter { $0.field == .actionAnswer(0) && $0.isExactPhrase }.count == 1)
+    }
+
+    @MainActor @Test func actionTagMatchingAvoidsFormattingOnMissesAndPreservesHashAndDiacriticQueries() async throws {
+        let session = MeekerSession(
+            id: "trip",
+            title: "Itinerary check",
+            rawText: "Prepare documents before flight.",
+            liveSummary: "Checklist for departure.",
+            actionItemIds: ["a1", "a2"],
+            updatedAt: "2026-08-14T15:30:00Z"
+        )
+        let prefixOnlySession = MeekerSession(
+            id: "prefix",
+            title: "Other note",
+            rawText: "Nothing about flights.",
+            actionItemIds: ["a3"],
+            updatedAt: "2026-08-13T15:30:00Z"
+        )
+        let items = [
+            ActionItem(
+                id: "a1",
+                sessionId: "trip",
+                kind: .task,
+                title: "Renew passport",
+                notes: "Bring two biometric photos",
+                status: .pending,
+                dueDate: "2026-08-15",
+                tags: ["#Travel", "urgent", "Café"]
+            ),
+            ActionItem(
+                id: "a2",
+                sessionId: "trip",
+                kind: .searchQuery,
+                title: "Compiler note",
+                status: .completed,
+                detailedAnswer: "Use strict concurrency.",
+                tags: ["C#dev"]
+            ),
+            ActionItem(
+                id: "a3",
+                sessionId: "prefix",
+                kind: .task,
+                title: "Pack charger",
+                status: .pending,
+                tags: ["pretravel"]
+            )
+        ]
+
+        let bytes = try MeekerBackupCodec.encode(
+            sessions: [session, prefixOnlySession],
+            actionItems: items,
+            preferences: .init()
+        )
+        let url = try fixture(bytes)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let archive = try Archive(url: url)
+        let trip = try #require(archive.entries.first { $0.title == "Itinerary check" })
+        let prefixOnly = try #require(archive.entries.first { $0.title == "Other note" })
+        let search = ArchiveSearch()
+
+        // 1. Non-matching queries without '#' perform zero tag-string formatting/joining work.
+        for missQuery in ["nonexistent", "nonexistent missing absent"] {
+            var matchingTagFormats = 0
+            #expect(archive.matching(missQuery, onFormatTag: { matchingTagFormats += 1 }).isEmpty)
+            #expect(matchingTagFormats == 0)
+
+            var searchTagFormats = 0
+            let outcome = search.matchEntry(
+                trip,
+                query: missQuery,
+                terms: Archive.searchTerms(in: missQuery),
+                onFormatTags: { searchTagFormats += 1 }
+            )
+            guard case .noMatch = outcome else {
+                Issue.record("Expected .noMatch for \(missQuery)")
+                return
+            }
+            #expect(searchTagFormats == 0)
+        }
+
+        // 2. Non-matching '#' queries also avoid tag formatting/joining work.
+        for hashMiss in ["#nonexistent", "#nonexistent #missing"] {
+            var matchingTagFormats = 0
+            #expect(archive.matching(hashMiss, onFormatTag: { matchingTagFormats += 1 }).isEmpty)
+            #expect(matchingTagFormats == 0)
+
+            var searchTagFormats = 0
+            let outcome = search.matchEntry(
+                trip,
+                query: hashMiss,
+                terms: Archive.searchTerms(in: hashMiss),
+                onFormatTags: { searchTagFormats += 1 }
+            )
+            guard case .noMatch = outcome else {
+                Issue.record("Expected .noMatch for \(hashMiss)")
+                return
+            }
+            #expect(searchTagFormats == 0)
+        }
+
+        // 3. Negative control: '#travel' must NOT match 'pretravel', while 'travel' does.
+        #expect(archive.matching("#travel").map(\.title) == ["Itinerary check"])
+        #expect(archive.matching("travel").map(\.title) == ["Itinerary check", "Other note"])
+        if case .match = search.matchEntry(prefixOnly, query: "#travel", terms: ["#travel"]) {
+            Issue.record("Expected '#travel' not to match tag 'pretravel'")
+        }
+
+        // 4. Case/diacritic variants without '#' match tags without formatting in Archive.matching(_:).
+        var cafeMatchFormats = 0
+        #expect(archive.matching("cafe", onFormatTag: { cafeMatchFormats += 1 }).map(\.title) == ["Itinerary check"])
+        #expect(cafeMatchFormats == 0)
+
+        var csharpMatchFormats = 0
+        #expect(archive.matching("c#dev", onFormatTag: { csharpMatchFormats += 1 }).map(\.title) == ["Itinerary check"])
+        #expect(csharpMatchFormats == 0)
+
+        // 4b. Partial multi-word hit on tags formats tags once and skips exact-phrase scan.
+        do {
+            var tagPartialScans: [(ArchiveSearch.ScanField, String, Bool)] = []
+            var tagPartialFormats = 0
+            let outcome = search.matchEntry(
+                trip,
+                query: "travel missing",
+                terms: Archive.searchTerms(in: "travel missing"),
+                onScan: { tagPartialScans.append(($0, $1, $2)) },
+                onFormatTags: { tagPartialFormats += 1 }
+            )
+            guard case .noMatch = outcome else {
+                Issue.record("Expected .noMatch for 'travel missing'")
+                return
+            }
+            #expect(tagPartialFormats == 1)
+            #expect(tagPartialScans.allSatisfy { !$0.2 })
+        }
+
+        // 4c. Cancellation before exact-phrase scan on multi-tag hit returns .cancelled (never partial match).
+        do {
+            let tagOnlyEntry = Archive.Entry(
+                id: 100,
+                title: "",
+                date: nil,
+                summary: "",
+                transcript: "",
+                actions: [
+                    .init(id: 1, title: "", symbol: "checklist", status: "Pending", tags: ["Travel", "urgent"])
+                ]
+            )
+            var scans: [(ArchiveSearch.ScanField, String, Bool)] = []
+            let outcome = search.matchEntry(
+                tagOnlyEntry,
+                query: "#travel #urgent",
+                terms: Archive.searchTerms(in: "#travel #urgent"),
+                isCancelled: { scans.count >= 2 },
+                onScan: { scans.append(($0, $1, $2)) }
+            )
+            guard case .cancelled = outcome else {
+                Issue.record("Expected .cancelled before multi-tag exact-phrase scan")
+                return
+            }
+            #expect(scans.count == 2)
+            #expect(scans.allSatisfy { !$0.2 })
+        }
+
+        // 5. Multi-tag and single-tag queries through Archive.matching(_:).
+        #expect(archive.matching("#travel #urgent").map(\.title) == ["Itinerary check"])
+        #expect(archive.matching("#urgent #travel").map(\.title) == ["Itinerary check"])
+        #expect(archive.matching("#cafe").map(\.title) == ["Itinerary check"])
+        #expect(archive.matching("#").count == 2)
+
+        // 6. ArchiveReader end-to-end verification of '#Travel' excerpts and multi-tag exact phrase.
+        let reader = ArchiveReader()
+        await reader.open(url).value
+        defer { reader.close() }
+
+        reader.search = "#travel"
+        await reader.searchTask?.value
+        #expect(reader.results.map(\.title) == ["Itinerary check"])
+        let singleTagMatch = try #require(reader.match(for: trip))
+        #expect(singleTagMatch.source == .action)
+        #expect(singleTagMatch.excerpt.match == "#Travel")
+
+        reader.search = "cafe"
+        await reader.searchTask?.value
+        #expect(reader.results.map(\.title) == ["Itinerary check"])
+        let cafeMatch = try #require(reader.match(for: trip))
+        #expect(cafeMatch.source == .action)
+        #expect(cafeMatch.excerpt.match == "Café")
+        #expect(cafeMatch.excerpt.prefix.hasSuffix("#"))
+
+        reader.search = "#travel #urgent"
+        await reader.searchTask?.value
+        #expect(reader.results.map(\.title) == ["Itinerary check"])
+        let multiTagMatch = try #require(reader.match(for: trip))
+        #expect(multiTagMatch.source == .action)
+        #expect(multiTagMatch.excerpt.match == "#Travel #urgent")
+
+        reader.search = "#urgent #travel"
+        await reader.searchTask?.value
+        #expect(reader.results.map(\.title) == ["Itinerary check"])
+        let reversedTagMatch = try #require(reader.match(for: trip))
+        #expect(reversedTagMatch.source == .action)
+        #expect(reversedTagMatch.excerpt.match == "#Travel")
+
+        // 7. Exact multi-tag phrase in action tags outranks scattered '#urgent ... #travel' in title.
+        let tagPhrasePriorityEntry = Archive.Entry(
+            id: 99,
+            title: "Plan #urgent details for #travel",
+            date: nil,
+            summary: "",
+            transcript: "",
+            actions: [
+                .init(id: 1, title: "Book flight", symbol: "checklist", status: "Pending", tags: ["Travel", "urgent"])
+            ]
+        )
+        let priorityOutcome = search.matchEntry(
+            tagPhrasePriorityEntry,
+            query: "#travel #urgent",
+            terms: Archive.searchTerms(in: "#travel #urgent")
+        )
+        guard case .match(let winningTagMatch) = priorityOutcome else {
+            Issue.record("Expected exact multi-tag phrase to win")
+            return
+        }
+        #expect(winningTagMatch.source == .action)
+        #expect(winningTagMatch.excerpt.match == "#Travel #urgent")
+    }
 }
