@@ -144,7 +144,10 @@ export function getDecisionMatrixVariant(
 }
 
 export function injectDecisionMatrixNonce(html: string, nonce: string): string {
-  return html.split(DECISION_CSP_NONCE_TOKEN).join(nonce);
+  const placeholderTag = `<script nonce="${DECISION_CSP_NONCE_TOKEN}">`;
+  const idx = html.lastIndexOf(placeholderTag);
+  if (idx === -1) return html;
+  return `${html.slice(0, idx)}<script nonce="${escapeHtml(nonce)}">${html.slice(idx + placeholderTag.length)}`;
 }
 
 // ---- 1. Deterministic Weighted Scoring & Sensitivity Flip Calculator -------
@@ -1052,6 +1055,136 @@ if (import.meta.url && process.argv[1] && fileURLToPath(import.meta.url) === pro
 
     const store = new InMemoryStore();
     assert.ok(store);
+
+    // Scoped CSP nonce injection: user content containing the sentinel or fake script tag must stay untouched
+    const sentinelPayload = `${DECISION_CSP_NONCE_TOKEN} <script nonce="${DECISION_CSP_NONCE_TOKEN}">`;
+    const sentinelSpec: DecisionMatrixSpec = {
+      ...fallback,
+      title: `Decision ${sentinelPayload}`,
+      decisionQuestion: `Question ${sentinelPayload}`,
+      options: fallback.options.map((opt, idx) =>
+        idx === 0 ? { ...opt, name: `Option ${sentinelPayload}` } : opt,
+      ),
+      cells: fallback.cells.map((cell, idx) =>
+        idx === 0 ? { ...cell, note: `Note ${sentinelPayload}` } : cell,
+      ),
+    };
+    const sentinelRawHtml = renderDecisionMatrixInteractiveHtml(sentinelSpec, theme);
+    const sentinelNonce = "dm_live_nonce_1";
+    const sentinelHtml = injectDecisionMatrixNonce(sentinelRawHtml, sentinelNonce);
+    const expectedEscapedTitle = escapeHtml(sentinelSpec.title);
+    const expectedEscapedQuestion = escapeHtml(sentinelSpec.decisionQuestion);
+
+    assert.ok(sentinelHtml.includes(`<script nonce="${sentinelNonce}">`), "Trusted script tag should receive live nonce");
+    assert.equal(sentinelHtml.split(sentinelNonce).length - 1, 1, "Live nonce must appear exactly once in rendered HTML");
+    assert.equal(sentinelHtml.includes(`<script nonce="${DECISION_CSP_NONCE_TOKEN}">`), false, "Placeholder script tag must be replaced");
+    assert.ok(sentinelHtml.includes(`<title>${expectedEscapedTitle}</title>`), "<title> must preserve sentinel and HTML-escape <");
+    assert.ok(sentinelHtml.includes(`<h1 style="margin:4px 0 6px;font-size:22px;">${expectedEscapedTitle}</h1>`), "Visible DOM heading must preserve sentinel and HTML-escape <");
+    assert.ok(sentinelHtml.includes(`<p style="margin:0;color:var(--muted);">${expectedEscapedQuestion}</p>`), "Visible DOM decision question must preserve sentinel and HTML-escape <");
+
+    const specMatch = sentinelHtml.match(/var SPEC = (\{[^\r\n]*\});/);
+    assert.ok(specMatch, "Embedded SPEC JSON must be present");
+    assert.ok(specMatch[1].includes(`\\u003cscript nonce=\\"${DECISION_CSP_NONCE_TOKEN}\\"\\u003e`), "Embedded SPEC JSON must keep < and > escaped and preserve sentinel");
+    assert.ok(!specMatch[1].includes(sentinelNonce), "Live CSP nonce must not leak into embedded SPEC JSON");
+    const parsedSpec = JSON.parse(specMatch[1]) as DecisionMatrixSpec;
+    assert.equal(parsedSpec.title, sentinelSpec.title);
+    assert.equal(parsedSpec.decisionQuestion, sentinelSpec.decisionQuestion);
+    assert.equal(parsedSpec.options[0].name, sentinelSpec.options[0].name);
+    assert.equal(parsedSpec.cells[0].note, sentinelSpec.cells[0].note);
+
+    // Stored HTML path via renderStoredDecisionMatrixHtml
+    const storedVariant: DecisionMatrixVariant = {
+      id: "dm_stored_test",
+      title: sentinelSpec.title,
+      subtitle: sentinelSpec.subtitle,
+      decisionQuestion: sentinelSpec.decisionQuestion,
+      style: "consulting",
+      visualThemeId: theme.id,
+      visualThemeName: theme.name,
+      optionCount: sentinelSpec.options.length,
+      criterionCount: sentinelSpec.criteria.length,
+      winnerName: evalRes.winnerName || undefined,
+      specAssetId: "dec-spec-stored",
+      memoAssetId: "dec-memo-stored",
+      htmlAssetId: "dec-html-stored",
+      createdAt: "2026-12-31T00:00:00Z",
+      updatedAt: "2026-12-31T00:00:00Z",
+    };
+    const storedReport: WhitePaperReport = {
+      id: "wp_dm_test",
+      userId: "u_dm",
+      actionItemId: "act_dm",
+      query: sentinelSpec.title,
+      title: sentinelSpec.title,
+      subtitle: sentinelSpec.subtitle,
+      abstract: sentinelSpec.executiveSummary,
+      markdown: "## Decision\nComparison",
+      sources: [],
+      assets: [],
+      style: "consulting",
+      engine: "test",
+      status: "completed",
+      stageLabel: "Complete",
+      progressPercent: 100,
+      wordCount: 10,
+      estimatedReadMinutes: 1,
+      decisionMatrixActiveVariantId: storedVariant.id,
+      decisionMatrixVariants: [storedVariant],
+      createdAt: "2026-12-31T00:00:00Z",
+      updatedAt: "2026-12-31T00:00:00Z",
+    };
+    await store.saveWhitePaperAssetBlob("u_dm", storedReport.id, {
+      assetId: storedVariant.htmlAssetId,
+      fileName: "stored-workbench.html",
+      mimeType: "text/html; charset=utf-8",
+      data: Buffer.from(sentinelRawHtml, "utf8"),
+    });
+    const storedInteractive = await renderStoredDecisionMatrixHtml({
+      store,
+      userId: "u_dm",
+      report: storedReport,
+      kind: "interactive",
+      cspNonce: sentinelNonce,
+    });
+    assert.ok(storedInteractive, "Stored interactive decision matrix HTML should render");
+    assert.equal(storedInteractive.html, sentinelHtml, "Stored HTML path must scope nonce injection identically to fresh render");
+
+    // Direct helper hardening: HTML attribute escaping, literal $& / $$ preservation, trailing tag targeting, placeholder-free pass-through
+    const directTemplate = `<div>${DECISION_CSP_NONCE_TOKEN}</div><script nonce="${DECISION_CSP_NONCE_TOKEN}">console.log(1);</script>`;
+    const escapedInjected = injectDecisionMatrixNonce(directTemplate, '" onclick="x');
+    assert.equal(
+      escapedInjected,
+      `<div>${DECISION_CSP_NONCE_TOKEN}</div><script nonce="&quot; onclick=&quot;x">console.log(1);</script>`,
+    );
+    assert.ok(!escapedInjected.includes('nonce="" onclick="x"'), "Unescaped quote must not break out of nonce attribute");
+
+    const dollarAmpInjected = injectDecisionMatrixNonce(directTemplate, "$&");
+    assert.equal(
+      dollarAmpInjected,
+      `<div>${DECISION_CSP_NONCE_TOKEN}</div><script nonce="$&amp;">console.log(1);</script>`,
+    );
+    assert.equal(
+      dollarAmpInjected.split(DECISION_CSP_NONCE_TOKEN).length - 1,
+      1,
+      "$& must not expand to the matched placeholder script tag",
+    );
+
+    const doubleDollarInjected = injectDecisionMatrixNonce(directTemplate, "$$");
+    assert.equal(
+      doubleDollarInjected,
+      `<div>${DECISION_CSP_NONCE_TOKEN}</div><script nonce="$$">console.log(1);</script>`,
+    );
+
+    const trailingOnlyTemplate = `<script nonce="${DECISION_CSP_NONCE_TOKEN}">a</script><script nonce="${DECISION_CSP_NONCE_TOKEN}">b</script>`;
+    assert.equal(
+      injectDecisionMatrixNonce(trailingOnlyTemplate, "dm_last"),
+      `<script nonce="${DECISION_CSP_NONCE_TOKEN}">a</script><script nonce="dm_last">b</script>`,
+    );
+
+    const bareSentinelHtml = `<!doctype html><html><body><p>${DECISION_CSP_NONCE_TOKEN}</p></body></html>`;
+    assert.equal(injectDecisionMatrixNonce(bareSentinelHtml, "dm_unused"), bareSentinelHtml);
+    const plainHtml = "<!doctype html><html><body><p>No placeholder</p></body></html>";
+    assert.equal(injectDecisionMatrixNonce(plainHtml, "dm_unused"), plainHtml);
     console.log("decision-matrix-studio self-check ✓ (weighted scorer, dealbreaker filter, sensitivity flip calculator, 1-page memo, nonce-CSP workbench & SVG thumb verified)");
   })().catch(err => {
     console.error(err);
