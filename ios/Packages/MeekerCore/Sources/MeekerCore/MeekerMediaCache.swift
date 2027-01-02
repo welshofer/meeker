@@ -385,115 +385,12 @@ public final class ParallaxStoryCache: @unchecked Sendable {
     }
 
     private func evictStoriesIfNeededLocked(preserving protectedDir: URL?) {
-        guard maxDiskBytes > 0 else { return }
-
-        let fm = FileManager.default
-
-        struct StoryBundleEntry {
-            let directory: URL
-            let totalBytes: Int64
-            let lastUsedDate: Date
-        }
-
-        let protectedPath = protectedDir?.standardizedFileURL.path
-        var bundles: [StoryBundleEntry] = []
-        var totalBytes: Int64 = 0
-
-        for cacheRoot in allCacheRootDirectories {
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: cacheRoot.path, isDirectory: &isDir), isDir.boolValue else {
-                continue
-            }
-            guard let entries = try? fm.contentsOfDirectory(
-                at: cacheRoot,
-                includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey, .contentAccessDateKey],
-                options: [.skipsHiddenFiles]
-            ) else {
-                continue
-            }
-            for entryURL in entries {
-                guard let values = try? entryURL.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey, .contentAccessDateKey]),
-                      values.isDirectory == true else {
-                    continue
-                }
-                let stats = Self.measureBundleDirectory(entryURL, directoryValues: values)
-                bundles.append(StoryBundleEntry(
-                    directory: entryURL,
-                    totalBytes: stats.totalBytes,
-                    lastUsedDate: stats.lastUsedDate
-                ))
-                totalBytes += stats.totalBytes
-            }
-        }
-
-        guard totalBytes > maxDiskBytes else { return }
-
-        let targetBytes = Int64(Double(maxDiskBytes) * Self.targetHeadroomRatio)
-        bundles.sort { lhs, rhs in
-            if lhs.lastUsedDate != rhs.lastUsedDate {
-                return lhs.lastUsedDate < rhs.lastUsedDate
-            }
-            return lhs.directory.path < rhs.directory.path
-        }
-
-        for bundle in bundles {
-            guard totalBytes > targetBytes else { break }
-            if let protectedPath, bundle.directory.standardizedFileURL.path == protectedPath {
-                continue
-            }
-            do {
-                try fm.removeItem(at: bundle.directory)
-                totalBytes = max(0, totalBytes - bundle.totalBytes)
-            } catch {
-                // Best-effort eviction; continue to next oldest bundle.
-            }
-        }
-    }
-
-    private static func measureBundleDirectory(
-        _ directory: URL,
-        directoryValues: URLResourceValues
-    ) -> (totalBytes: Int64, lastUsedDate: Date) {
-        let fm = FileManager.default
-        let keys: Set<URLResourceKey> = [
-            .isRegularFileKey,
-            .fileSizeKey,
-            .totalFileAllocatedSizeKey,
-            .contentAccessDateKey,
-            .contentModificationDateKey,
-        ]
-
-        var totalBytes: Int64 = 0
-        var latestDate = maxDate(directoryValues.contentAccessDate, directoryValues.contentModificationDate) ?? .distantPast
-
-        if let enumerator = fm.enumerator(
-            at: directory,
-            includingPropertiesForKeys: Array(keys),
-            options: [.skipsHiddenFiles]
-        ) {
-            while let item = enumerator.nextObject() as? URL {
-                guard let vals = try? item.resourceValues(forKeys: keys),
-                      vals.isRegularFile == true else {
-                    continue
-                }
-                let size = max(0, Int64(vals.fileSize ?? vals.totalFileAllocatedSize ?? 0))
-                totalBytes += size
-                if let fileDate = maxDate(vals.contentAccessDate, vals.contentModificationDate),
-                   fileDate > latestDate {
-                    latestDate = fileDate
-                }
-            }
-        }
-        return (totalBytes, latestDate)
-    }
-
-    private static func maxDate(_ lhs: Date?, _ rhs: Date?) -> Date? {
-        switch (lhs, rhs) {
-        case let (a?, b?): return max(a, b)
-        case let (a?, nil): return a
-        case let (nil, b?): return b
-        case (nil, nil): return nil
-        }
+        _ = ByteBoundedLRUPolicy.pruneBundleDirectories(
+            in: allCacheRootDirectories,
+            maxBytes: maxDiskBytes,
+            targetHeadroomRatio: Self.targetHeadroomRatio,
+            protectedDirectory: protectedDir
+        )
     }
 
     private static func isNonEmptyRegularFile(at url: URL) -> Bool {
@@ -757,20 +654,39 @@ public enum ByteBoundedLRUPolicy {
         targetHeadroomRatio: Double = defaultDiskHeadroomRatio,
         protectedDirectory: URL? = nil
     ) -> DiskBundlePruneResult {
-        guard maxBytes > 0 else {
+        pruneBundleDirectories(
+            in: [directory],
+            maxBytes: maxBytes,
+            targetHeadroomRatio: targetHeadroomRatio,
+            protectedDirectory: protectedDirectory
+        )
+    }
+
+    /// Evicts oldest immediate bundle subdirectories (and any stray top-level regular files)
+    /// across `directories` as atomic units under one shared `maxBytes` budget whenever combined
+    /// regular-file bytes exceed `maxBytes`, pruning down to `Int64(Double(maxBytes) * targetHeadroomRatio)`.
+    ///
+    /// - Skips missing, non-directory, and symlinked root entries, and deduplicates roots by
+    ///   symlink-resolved standardized path so overlapping spellings are counted once.
+    /// - Skips hidden entries and symbolic links at both the top level and inside bundle subtrees
+    ///   without following symlink targets or counting their bytes.
+    /// - Measures each immediate subdirectory by total non-hidden regular descendant file bytes and
+    ///   the maximum `contentAccessDate` / `contentModificationDate` across the directory and its
+    ///   non-hidden, non-symlink descendants.
+    /// - Never evicts `protectedDirectory` (matched by symlink-resolved standardized path), even if
+    ///   it exceeds `maxBytes` on its own.
+    @discardableResult
+    public static func pruneBundleDirectories(
+        in directories: [URL],
+        maxBytes: Int64,
+        targetHeadroomRatio: Double = defaultDiskHeadroomRatio,
+        protectedDirectory: URL? = nil
+    ) -> DiskBundlePruneResult {
+        guard maxBytes > 0, !directories.isEmpty else {
             return DiskBundlePruneResult(initialTotalBytes: 0, remainingBytes: 0, evictedURLs: [])
         }
 
         let fm = FileManager.default
-        guard (try? directory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else {
-            return DiskBundlePruneResult(initialTotalBytes: 0, remainingBytes: 0, evictedURLs: [])
-        }
-        var isDirectory: ObjCBool = false
-        guard fm.fileExists(atPath: directory.path, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
-            return DiskBundlePruneResult(initialTotalBytes: 0, remainingBytes: 0, evictedURLs: [])
-        }
-
         let resourceKeys: Set<URLResourceKey> = [
             .isSymbolicLinkKey,
             .isDirectoryKey,
@@ -781,14 +697,6 @@ public enum ByteBoundedLRUPolicy {
             .contentModificationDateKey,
         ]
 
-        guard let topLevelEntries = try? fm.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: Array(resourceKeys),
-            options: [.skipsHiddenFiles]
-        ) else {
-            return DiskBundlePruneResult(initialTotalBytes: 0, remainingBytes: 0, evictedURLs: [])
-        }
-
         struct EvictionUnit {
             let url: URL
             let resolvedPath: String
@@ -797,43 +705,70 @@ public enum ByteBoundedLRUPolicy {
             let lastUsedDate: Date
         }
 
+        var seenRootPaths: Set<String> = []
+        seenRootPaths.reserveCapacity(directories.count)
         var units: [EvictionUnit] = []
-        units.reserveCapacity(topLevelEntries.count)
         var totalBytes: Int64 = 0
 
-        for entryURL in topLevelEntries {
-            guard let values = try? entryURL.resourceValues(forKeys: resourceKeys) else {
+        for directory in directories {
+            guard directory.isFileURL else { continue }
+            let standardizedDirectory = directory.standardizedFileURL
+            guard (try? directory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true,
+                  (try? standardizedDirectory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else {
                 continue
             }
-            guard values.isSymbolicLink != true else { continue }
+            var isDirectory: ObjCBool = false
+            guard fm.fileExists(atPath: standardizedDirectory.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else {
+                continue
+            }
+            let canonicalRootPath = standardizedDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+            guard seenRootPaths.insert(canonicalRootPath).inserted else {
+                continue
+            }
+            guard let topLevelEntries = try? fm.contentsOfDirectory(
+                at: standardizedDirectory,
+                includingPropertiesForKeys: Array(resourceKeys),
+                options: [.skipsHiddenFiles]
+            ) else {
+                continue
+            }
 
-            let resolvedPath = entryURL.resolvingSymlinksInPath().standardizedFileURL.path
-            if values.isDirectory == true {
-                let stats = measureBundleSubtree(
-                    entryURL,
-                    directoryValues: values,
-                    resourceKeys: resourceKeys,
-                    fileManager: fm
-                )
-                units.append(EvictionUnit(
-                    url: entryURL,
-                    resolvedPath: resolvedPath,
-                    isDirectory: true,
-                    totalBytes: stats.totalBytes,
-                    lastUsedDate: stats.lastUsedDate
-                ))
-                totalBytes = saturatingAdd(totalBytes, stats.totalBytes)
-            } else if values.isRegularFile == true {
-                let size = max(0, Int64(values.fileSize ?? values.totalFileAllocatedSize ?? 0))
-                let lastUsedDate = latestDate(values.contentAccessDate, values.contentModificationDate) ?? .distantPast
-                units.append(EvictionUnit(
-                    url: entryURL,
-                    resolvedPath: resolvedPath,
-                    isDirectory: false,
-                    totalBytes: size,
-                    lastUsedDate: lastUsedDate
-                ))
-                totalBytes = saturatingAdd(totalBytes, size)
+            units.reserveCapacity(units.count + topLevelEntries.count)
+            for entryURL in topLevelEntries {
+                guard let values = try? entryURL.resourceValues(forKeys: resourceKeys) else {
+                    continue
+                }
+                guard values.isSymbolicLink != true else { continue }
+
+                let resolvedPath = entryURL.resolvingSymlinksInPath().standardizedFileURL.path
+                if values.isDirectory == true {
+                    let stats = measureBundleSubtree(
+                        entryURL,
+                        directoryValues: values,
+                        resourceKeys: resourceKeys,
+                        fileManager: fm
+                    )
+                    units.append(EvictionUnit(
+                        url: entryURL,
+                        resolvedPath: resolvedPath,
+                        isDirectory: true,
+                        totalBytes: stats.totalBytes,
+                        lastUsedDate: stats.lastUsedDate
+                    ))
+                    totalBytes = saturatingAdd(totalBytes, stats.totalBytes)
+                } else if values.isRegularFile == true {
+                    let size = max(0, Int64(values.fileSize ?? values.totalFileAllocatedSize ?? 0))
+                    let lastUsedDate = latestDate(values.contentAccessDate, values.contentModificationDate) ?? .distantPast
+                    units.append(EvictionUnit(
+                        url: entryURL,
+                        resolvedPath: resolvedPath,
+                        isDirectory: false,
+                        totalBytes: size,
+                        lastUsedDate: lastUsedDate
+                    ))
+                    totalBytes = saturatingAdd(totalBytes, size)
+                }
             }
         }
 
