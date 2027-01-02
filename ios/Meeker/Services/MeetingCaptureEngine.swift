@@ -270,6 +270,19 @@ final class MeetingCaptureEngine {
 
     func startMeeting(title: String, model: MeekerAppModel) async {
         guard !isRecording, !isStarting else { return }
+        let startGuard = MeetingStartGuard(
+            sessionGeneration: uploadSessionGeneration,
+            accountBoundaryToken: model.accountBoundaryToken
+        )
+        func canProceed() -> Bool {
+            startGuard.canProceed(
+                currentGeneration: uploadSessionGeneration,
+                currentAccountBoundaryToken: model.accountBoundaryToken,
+                isTaskCancelled: Task.isCancelled
+            )
+        }
+        guard canProceed() else { return }
+
         DispatchQueue.global(qos: .utility).async {
             _ = AccountBoundaryCleanup.purgeTransientAudioFiles(olderThanSeconds: 86_400)
         }
@@ -281,26 +294,49 @@ final class MeetingCaptureEngine {
         elapsedSeconds = 0
         statusMessage = "Requesting microphone & opening meeting room..."
 
-        defer { isStarting = false }
+        defer {
+            if uploadSessionGeneration == startGuard.sessionGeneration {
+                isStarting = false
+            }
+        }
 
         let micGranted = await AVAudioApplication.requestRecordPermission()
+        guard canProceed() else { return }
         guard micGranted else {
             lastError = "Microphone access is required for Live Meeting Mode. Enable it in \(MeekerPlatform.settingsAppName) → Meeker."
             statusMessage = "Microphone permission needed."
             return
         }
 
+        var attemptedAudioCapture = false
         do {
             let started = try await model.startCloudMeetingSession(title: title.trimmingCharacters(in: .whitespacesAndNewlines))
+            guard canProceed() else { return }
+            await prepareForSessionActivation()
+            guard canProceed() else { return }
+
             self.meeting = started
             self.activeModel = model
             self.activeMeetingId = started.id
             self.nextChunkIndexSeed = 0
             self.totalCapturedSecondsSeed = 0
             self.userRequestedPause = false
+            self.isPaused = false
             self.clearFailedChunks()
-            await prepareForSessionActivation()
+
+            attemptedAudioCapture = true
             try startAudioCapture(meetingId: started.id, model: model)
+            guard canProceed() else {
+                if uploadSessionGeneration == startGuard.sessionGeneration {
+                    self.meeting = nil
+                    self.activeModel = nil
+                    self.activeMeetingId = nil
+                    stopAudioInternal()
+                    LiveActivityManager.shared.end()
+                }
+                return
+            }
+
             installAudioSessionObservers()
             isRecording = true
             isPaused = false
@@ -311,10 +347,22 @@ final class MeetingCaptureEngine {
             updateMeetingLiveActivity(audioLevel: 0.14)
             MeekerHaptics.recordingStarted()
         } catch {
+            if uploadSessionGeneration == startGuard.sessionGeneration {
+                self.meeting = nil
+                self.activeModel = nil
+                self.activeMeetingId = nil
+                if attemptedAudioCapture {
+                    stopAudioInternal()
+                    LiveActivityManager.shared.end()
+                }
+            }
+            guard canProceed() else { return }
             lastError = error.localizedDescription
             statusMessage = "Could not start meeting."
-            stopAudioInternal()
-            LiveActivityManager.shared.end()
+            if !attemptedAudioCapture {
+                stopAudioInternal()
+                LiveActivityManager.shared.end()
+            }
         }
     }
 
@@ -477,6 +525,7 @@ final class MeetingCaptureEngine {
         stopAudioInternal()
         clearFailedChunks()
         LiveActivityManager.shared.end()
+        isStarting = false
         isRecording = false
         isPaused = false
         userRequestedPause = false
