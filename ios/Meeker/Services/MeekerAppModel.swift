@@ -13511,15 +13511,27 @@ final class MeekerAppModel {
     /// Downloads (or returns cached) standalone offline-capable 16:9 HTML5 native slide deck file URL.
     func ensureNativeSlidesHTMLCached(reportId: String, variantId: String, forceRefresh: Bool = false) async throws -> (indexURL: URL, bundleDir: URL) {
         let cache = ParallaxStoryCache.shared
-        if !forceRefresh, let cached = cache.cachedSlidesHTMLURL(reportId: reportId, variantId: variantId) {
-            return (cached, cache.slidesDirectory(reportId: reportId, variantId: variantId))
+        let bundleDir = cache.slidesDirectory(reportId: reportId, variantId: variantId)
+        if !forceRefresh {
+            let cached = await Task.detached(priority: .userInitiated) {
+                cache.cachedSlidesHTMLURL(reportId: reportId, variantId: variantId)
+            }.value
+            try Task.checkCancellation()
+            if let cached {
+                return (cached, bundleDir)
+            }
         }
         await ensureFirebaseAuthSession()
+        try Task.checkCancellation()
         let htmlData = try await performAuthedCloudCall {
             try await self.api.downloadNativeSlidesHTML(reportId: reportId, variantId: variantId)
         }
-        let saved = try cache.writeSlidesHTML(reportId: reportId, variantId: variantId, data: htmlData)
-        return (saved, cache.slidesDirectory(reportId: reportId, variantId: variantId))
+        try Task.checkCancellation()
+        let saved = try await Task.detached(priority: .userInitiated) {
+            try cache.writeSlidesHTML(reportId: reportId, variantId: variantId, data: htmlData)
+        }.value
+        try Task.checkCancellation()
+        return (saved, bundleDir)
     }
 
     /// Downloads printable 2-up speaker-notes handout HTML for a slide variant.

@@ -467,5 +467,312 @@ struct ByteBoundedLRUPolicyTests {
         let fileRootResult = ByteBoundedLRUPolicy.pruneBundleDirectories(in: reportJSON, maxBytes: 1_024)
         #expect(fileRootResult == ByteBoundedLRUPolicy.DiskBundlePruneResult(initialTotalBytes: 0, remainingBytes: 0, evictedURLs: []))
         #expect(fm.fileExists(atPath: reportJSON.path))
+
+        let emptyListResult = ByteBoundedLRUPolicy.pruneBundleDirectories(in: [], maxBytes: 1_024)
+        #expect(emptyListResult == ByteBoundedLRUPolicy.DiskBundlePruneResult(initialTotalBytes: 0, remainingBytes: 0, evictedURLs: []))
+    }
+
+    @Test("Multi-root LRU enforces one shared budget across all five studio roots, deduplicates canonical roots, skips symlinked roots, and evicts stray top-level files")
+    func multiRootSharedBudgetDeduplicationSymlinkRootsAndStrayFiles() throws {
+        let fm = FileManager.default
+        let base = try makeTempCacheRoot("multi-root-shared")
+        let outside = try makeTempCacheRoot("multi-root-outside")
+        defer {
+            try? fm.removeItem(at: base)
+            try? fm.removeItem(at: outside)
+        }
+
+        let cache = ParallaxStoryCache(rootDirectory: base, maxDiskBytes: ParallaxStoryCache.defaultMaxDiskBytes)
+        for root in cache.allCacheRootDirectories {
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        }
+
+        let now = Date()
+        let tMinus20d = now.addingTimeInterval(-20 * 86_400)
+        let tMinus9d = now.addingTimeInterval(-9 * 86_400)
+        let tMinus7d = now.addingTimeInterval(-7 * 86_400)
+        let tMinus5d = now.addingTimeInterval(-5 * 86_400)
+        let tMinus3d = now.addingTimeInterval(-3 * 86_400)
+        let kb = 1_024
+
+        // External target behind a symlinked root URL; must never be counted or modified.
+        let externalStudio = outside.appendingPathComponent("externalStudio", isDirectory: true)
+        let externalHuge = externalStudio.appendingPathComponent("extBundle/huge.bin")
+        try writeSizedFile(40 * kb, byte: 0x91, to: externalHuge, timestamp: tMinus20d)
+        let symlinkStudio = base.appendingPathComponent("symlinkStudio", isDirectory: false)
+        try fm.createSymbolicLink(at: symlinkStudio, withDestinationURL: externalStudio)
+        let symlinkStudioDirURL = base.appendingPathComponent("symlinkStudio", isDirectory: true)
+        let symlinkStudioDotURL = symlinkStudioDirURL.appendingPathComponent(".", isDirectory: true)
+
+        // Symlinked ancestor pointing to `base` to create canonical-duplicate root spellings.
+        let aliasBase = outside.appendingPathComponent("aliasBase", isDirectory: false)
+        try fm.createSymbolicLink(at: aliasBase, withDestinationURL: base)
+
+        // Populate all five studio roots with real countable bundles + one stray top-level regular file (20 KB total).
+        let oldStoryDir = cache.storiesRootDirectory.appendingPathComponent("wp_1_story", isDirectory: true)
+        try writeSizedFile(4 * kb, byte: 0x11, to: oldStoryDir.appendingPathComponent("index.html"), timestamp: tMinus9d)
+        try setFileTimestamps(tMinus9d, at: oldStoryDir)
+
+        let strayExplainerFile = cache.explainersRootDirectory.appendingPathComponent("stray.tmp")
+        try writeSizedFile(4 * kb, byte: 0x12, to: strayExplainerFile, timestamp: tMinus7d)
+
+        let oldTutDir = cache.tutorialsRootDirectory.appendingPathComponent("wp_1_tut", isDirectory: true)
+        let oldTutSubdir = oldTutDir.appendingPathComponent("html", isDirectory: true)
+        try writeSizedFile(4 * kb, byte: 0x13, to: oldTutSubdir.appendingPathComponent("tutorial.html"), timestamp: tMinus5d)
+        try setFileTimestamps(tMinus5d, at: oldTutSubdir)
+        try setFileTimestamps(tMinus5d, at: oldTutDir)
+
+        let midSlidesDir = cache.slidesRootDirectory.appendingPathComponent("wp_1_slides", isDirectory: true)
+        try writeSizedFile(4 * kb, byte: 0x14, to: midSlidesDir.appendingPathComponent("index.html"), timestamp: tMinus3d)
+        try setFileTimestamps(tMinus3d, at: midSlidesDir)
+
+        let freshMapDir = cache.knowledgeMapsRootDirectory.appendingPathComponent("wp_1_kmap", isDirectory: true)
+        try writeSizedFile(4 * kb, byte: 0x15, to: freshMapDir.appendingPathComponent("index.html"), timestamp: now)
+        try setFileTimestamps(now, at: freshMapDir)
+
+        // Supply duplicate root spellings (trailing slash, dot, symlinked ancestor) plus symlinked & missing roots.
+        let roots: [URL] = [
+            cache.storiesRootDirectory,
+            URL(fileURLWithPath: cache.storiesRootDirectory.path + "/", isDirectory: true),
+            aliasBase.appendingPathComponent("stories", isDirectory: true),
+            cache.tutorialsRootDirectory,
+            cache.explainersRootDirectory,
+            cache.explainersRootDirectory.appendingPathComponent(".", isDirectory: true),
+            cache.slidesRootDirectory,
+            cache.knowledgeMapsRootDirectory,
+            symlinkStudioDirURL,
+            symlinkStudioDotURL,
+            base.appendingPathComponent("nonexistent_root", isDirectory: true),
+        ]
+
+        // Shared cap: 15 KB, 0.80 headroom target = 12 KB.
+        // Without root deduplication or symlink-root skipping, initialTotalBytes would exceed 20 KB
+        // and externalHuge (40 KB at tMinus20d) or duplicates would break accounting/eviction.
+        let result = ByteBoundedLRUPolicy.pruneBundleDirectories(
+            in: roots,
+            maxBytes: Int64(15 * kb),
+            targetHeadroomRatio: 0.80
+        )
+
+        #expect(result.initialTotalBytes == Int64(20 * kb))
+        #expect(result.remainingBytes == Int64(12 * kb))
+        #expect(result.remainingBytes <= Int64(12 * kb))
+        #expect(result.evictedURLs.map(\.lastPathComponent) == ["wp_1_story", "stray.tmp"])
+
+        #expect(!fm.fileExists(atPath: oldStoryDir.path))
+        #expect(!fm.fileExists(atPath: strayExplainerFile.path))
+        #expect(fm.fileExists(atPath: oldTutDir.path))
+        #expect(fm.fileExists(atPath: midSlidesDir.path))
+        #expect(fm.fileExists(atPath: freshMapDir.path))
+
+        // Symlinked root and external target remain completely untouched.
+        #expect((try? symlinkStudio.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true)
+        #expect(fm.fileExists(atPath: externalHuge.path))
+    }
+
+    @Test("Multi-root LRU honors symlink-resolved protectedDirectory even when oversized alone; unprotected negative control evicts it")
+    func multiRootProtectedDirectoryAcrossSymlinkedPaths() throws {
+        let fm = FileManager.default
+        let base = try makeTempCacheRoot("multi-root-protected")
+        let outside = try makeTempCacheRoot("multi-root-protected-links")
+        defer {
+            try? fm.removeItem(at: base)
+            try? fm.removeItem(at: outside)
+        }
+
+        let cache = ParallaxStoryCache(rootDirectory: base)
+        let stories = cache.storiesRootDirectory
+        let explainers = cache.explainersRootDirectory
+        let slides = cache.slidesRootDirectory
+        for root in [stories, explainers, slides] {
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        }
+
+        let now = Date()
+        let tMinus10d = now.addingTimeInterval(-10 * 86_400)
+        let tMinus5d = now.addingTimeInterval(-5 * 86_400)
+        let tMinus2d = now.addingTimeInterval(-2 * 86_400)
+        let kb = 1_024
+
+        // Oversized (14 KB > 10 KB cap) AND oldest bundle under stories/.
+        let oversizedProtectedDir = stories.appendingPathComponent("wp_giant_v1", isDirectory: true)
+        try writeSizedFile(14 * kb, byte: 0x61, to: oversizedProtectedDir.appendingPathComponent("index.html"), timestamp: tMinus10d)
+        try setFileTimestamps(tMinus10d, at: oversizedProtectedDir)
+
+        let explainerSibling = explainers.appendingPathComponent("wp_exp_v1", isDirectory: true)
+        try writeSizedFile(4 * kb, byte: 0x62, to: explainerSibling.appendingPathComponent("index.html"), timestamp: tMinus5d)
+        try setFileTimestamps(tMinus5d, at: explainerSibling)
+
+        let slidesSibling = slides.appendingPathComponent("wp_slides_v1", isDirectory: true)
+        try writeSizedFile(4 * kb, byte: 0x63, to: slidesSibling.appendingPathComponent("index.html"), timestamp: tMinus2d)
+        try setFileTimestamps(tMinus2d, at: slidesSibling)
+
+        // Direct symlink pointing to the protected bundle directory.
+        let directProtectedLink = outside.appendingPathComponent("directProtectedLink", isDirectory: false)
+        try fm.createSymbolicLink(at: directProtectedLink, withDestinationURL: oversizedProtectedDir)
+
+        let firstResult = ByteBoundedLRUPolicy.pruneBundleDirectories(
+            in: [stories, explainers, slides],
+            maxBytes: Int64(10 * kb),
+            targetHeadroomRatio: 0.80,
+            protectedDirectory: directProtectedLink
+        )
+
+        #expect(firstResult.initialTotalBytes == Int64(22 * kb))
+        #expect(firstResult.remainingBytes == Int64(14 * kb))
+        #expect(firstResult.evictedURLs.map(\.lastPathComponent) == ["wp_exp_v1", "wp_slides_v1"])
+        #expect(fm.fileExists(atPath: oversizedProtectedDir.path))
+        #expect(!fm.fileExists(atPath: explainerSibling.path))
+        #expect(!fm.fileExists(atPath: slidesSibling.path))
+
+        // Also match protectedDirectory via a symlinked ancestor path with trailing slash.
+        let aliasBase = outside.appendingPathComponent("aliasBase", isDirectory: false)
+        try fm.createSymbolicLink(at: aliasBase, withDestinationURL: base)
+        let anotherSibling = explainers.appendingPathComponent("wp_exp_v2", isDirectory: true)
+        try writeSizedFile(4 * kb, byte: 0x64, to: anotherSibling.appendingPathComponent("index.html"), timestamp: now)
+        try setFileTimestamps(now, at: anotherSibling)
+
+        let ancestorProtectedURL = URL(
+            fileURLWithPath: aliasBase.appendingPathComponent("stories/wp_giant_v1").path + "/",
+            isDirectory: true
+        )
+        let secondResult = ByteBoundedLRUPolicy.pruneBundleDirectories(
+            in: [stories, explainers, slides],
+            maxBytes: Int64(10 * kb),
+            targetHeadroomRatio: 0.80,
+            protectedDirectory: ancestorProtectedURL
+        )
+
+        #expect(secondResult.initialTotalBytes == Int64(18 * kb))
+        #expect(secondResult.remainingBytes == Int64(14 * kb))
+        #expect(secondResult.evictedURLs.map(\.lastPathComponent) == ["wp_exp_v2"])
+        #expect(fm.fileExists(atPath: oversizedProtectedDir.path))
+
+        // Negative control: without protectedDirectory, oversized bundle is evicted cleanly.
+        let unprotectedResult = ByteBoundedLRUPolicy.pruneBundleDirectories(
+            in: [stories, explainers, slides],
+            maxBytes: Int64(10 * kb),
+            targetHeadroomRatio: 0.80,
+            protectedDirectory: nil
+        )
+        #expect(unprotectedResult.evictedURLs.map(\.lastPathComponent) == ["wp_giant_v1"])
+        #expect(unprotectedResult.remainingBytes == 0)
+        #expect(!fm.fileExists(atPath: oversizedProtectedDir.path))
+    }
+
+    @Test("ParallaxStoryCache integration: ignores top-level and nested symlinks, evicts stray files and oldest real bundle across studios, and protects active tutorial variantBundleDir")
+    func parallaxStoryCacheMultiRootSymlinkSafetyAndIntegration() throws {
+        let fm = FileManager.default
+        let cacheRoot = try makeTempCacheRoot("parallax-cache-integration")
+        let outside = try makeTempCacheRoot("parallax-cache-external")
+        defer {
+            try? fm.removeItem(at: cacheRoot)
+            try? fm.removeItem(at: outside)
+        }
+
+        #expect(ParallaxStoryCache.defaultMaxDiskBytes == 150 * 1024 * 1024)
+
+        let now = Date()
+        let tMinus20d = now.addingTimeInterval(-20 * 86_400)
+        let tMinus6d = now.addingTimeInterval(-6 * 86_400)
+        let tMinus5d = now.addingTimeInterval(-5 * 86_400)
+        let kb = 1_024
+
+        // External 20 KB symlink targets backdated older than every real cache bundle.
+        let externalFile = outside.appendingPathComponent("external_20kb.bin")
+        try writeSizedFile(20 * kb, byte: 0xA1, to: externalFile, timestamp: tMinus20d)
+        let externalDir = outside.appendingPathComponent("external_dir", isDirectory: true)
+        let externalDirPayload = externalDir.appendingPathComponent("big_20kb.bin")
+        try writeSizedFile(20 * kb, byte: 0xA2, to: externalDirPayload, timestamp: tMinus20d)
+
+        let cache = ParallaxStoryCache(rootDirectory: cacheRoot, maxDiskBytes: Int64(12 * kb))
+
+        // 1. Write an older real explainer bundle (5 KB) and backdate it to tMinus5d.
+        let oldExplainerURL = try cache.writeExplainerHTML(
+            reportId: "wp_old",
+            variantId: "e1",
+            data: Data(repeating: 0x21, count: 5 * kb)
+        )
+        let oldExplainerDir = oldExplainerURL.deletingLastPathComponent()
+        try setFileTimestamps(tMinus5d, at: oldExplainerURL)
+        try setFileTimestamps(tMinus5d, at: oldExplainerDir)
+
+        // 2. Plant top-level symlinks (file + directory) inside studio cache roots pointing to 20 KB external targets.
+        let topFileSymlink = cache.explainersRootDirectory.appendingPathComponent("symlink_old_file.html")
+        try fm.createSymbolicLink(at: topFileSymlink, withDestinationURL: externalFile)
+        try fm.createDirectory(at: cache.storiesRootDirectory, withIntermediateDirectories: true)
+        let topDirSymlink = cache.storiesRootDirectory.appendingPathComponent("symlink_old_bundle")
+        try fm.createSymbolicLink(at: topDirSymlink, withDestinationURL: externalDir)
+
+        // 3. Plant a stray top-level regular file (2 KB, tMinus6d — older than oldExplainerDir) inside slides/.
+        try fm.createDirectory(at: cache.slidesRootDirectory, withIntermediateDirectories: true)
+        let straySlideFile = cache.slidesRootDirectory.appendingPathComponent("stray_slide.tmp")
+        try writeSizedFile(2 * kb, byte: 0x22, to: straySlideFile, timestamp: tMinus6d)
+
+        // 4. Write a fresh 5 KB parallax story bundle (total real bytes = 5 + 2 + 5 = 12 KB == maxDiskBytes).
+        // Under the pre-unification implementation that followed symlinks, the 20 KB symlink targets would push
+        // total bytes past 12 KB here and prematurely evict oldExplainerDir (or remove symlinks).
+        let freshStoryURL = try cache.writeParallaxStoryBundle(
+            reportId: "wp_fresh",
+            variantId: "s1",
+            htmlData: Data(repeating: 0x23, count: 3 * kb),
+            layers: [(fileName: "bg.png", data: Data(repeating: 0x24, count: 2 * kb))]
+        )
+        #expect(fm.fileExists(atPath: oldExplainerURL.path))
+        #expect(fm.fileExists(atPath: straySlideFile.path))
+
+        // Plant nested file, directory, and dangling symlinks inside the fresh story's layers/ directory.
+        let freshLayersDir = cache.parallaxStoryLayersDirectory(reportId: "wp_fresh", variantId: "s1")
+        let nestedFileLink = freshLayersDir.appendingPathComponent("linked_20kb.png")
+        try fm.createSymbolicLink(at: nestedFileLink, withDestinationURL: externalFile)
+        let nestedDirLink = freshLayersDir.appendingPathComponent("linked_dir")
+        try fm.createSymbolicLink(at: nestedDirLink, withDestinationURL: externalDir)
+        let nestedDanglingLink = freshLayersDir.appendingPathComponent("dangling.png")
+        try fm.createSymbolicLink(atPath: nestedDanglingLink.path, withDestinationPath: "/nonexistent/meeker-parallax-target")
+
+        // 5. Write a 3 KB knowledge map bundle -> real bytes reach 15 KB > 12 KB (target = 9.6 KB).
+        // Eviction must remove straySlideFile (2 KB, tMinus6d -> 13 KB) and oldExplainerDir (5 KB, tMinus5d -> 8 KB <= 9.6 KB),
+        // while ignoring all symlinks and preserving freshStory + newMap + external targets.
+        let newMapURL = try cache.writeKnowledgeMapHTML(
+            reportId: "wp_new",
+            variantId: "k1",
+            data: Data(repeating: 0x25, count: 3 * kb)
+        )
+
+        #expect(!fm.fileExists(atPath: straySlideFile.path))
+        #expect(!fm.fileExists(atPath: oldExplainerDir.path))
+        #expect(fm.fileExists(atPath: freshStoryURL.path))
+        #expect(fm.fileExists(atPath: newMapURL.path))
+
+        // Verify exact real-byte accounting (5 KB freshStory + 3 KB newMap = 8 KB; 0 bytes from symlinks).
+        let auditResult = ByteBoundedLRUPolicy.pruneBundleDirectories(
+            in: cache.allCacheRootDirectories,
+            maxBytes: Int64(12 * kb),
+            targetHeadroomRatio: 0.80
+        )
+        #expect(auditResult.initialTotalBytes == Int64(8 * kb))
+        #expect(auditResult.remainingBytes == Int64(8 * kb))
+        #expect(auditResult.evictedURLs.isEmpty)
+
+        // All symlinks and external targets must remain completely untouched.
+        #expect((try? topFileSymlink.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true)
+        #expect((try? topDirSymlink.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true)
+        #expect((try? nestedFileLink.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true)
+        #expect((try? nestedDirLink.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true)
+        #expect((try? nestedDanglingLink.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true)
+        #expect(fm.fileExists(atPath: externalFile.path))
+        #expect(fm.fileExists(atPath: externalDirPayload.path))
+
+        // 6. Writing an oversized tutorial (14 KB > 12 KB) must protect its variantBundleDir while evicting older studio bundles.
+        let oversizedTutURL = try cache.writeTutorialFile(
+            reportId: "wp_tut",
+            variantId: "t1",
+            ext: "html",
+            data: Data(repeating: 0x26, count: 14 * kb)
+        )
+        #expect(fm.fileExists(atPath: oversizedTutURL.path))
+        #expect(cache.cachedTutorialFileURL(reportId: "wp_tut", variantId: "t1", ext: "html")?.standardizedFileURL == oversizedTutURL.standardizedFileURL)
+        #expect(!fm.fileExists(atPath: freshStoryURL.path))
+        #expect(!fm.fileExists(atPath: newMapURL.path))
     }
 }

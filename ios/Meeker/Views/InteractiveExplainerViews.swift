@@ -200,11 +200,19 @@ struct InteractiveExplainerReaderSheet: View {
 
     private func prepareExplainerBundle() async {
         loadState = .loading
+        let reportId = reportId
+        let variantId = variant.id
         let cache = ParallaxStoryCache.shared
-        let bundleDir = cache.explainerDirectory(reportId: reportId, variantId: variant.id)
-        if reloadNonce == 0, let cachedURL = cache.cachedExplainerHTMLURL(reportId: reportId, variantId: variant.id) {
-            loadState = .ready(indexURL: cachedURL, bundleDir: bundleDir)
-            return
+        let bundleDir = cache.explainerDirectory(reportId: reportId, variantId: variantId)
+        if reloadNonce == 0 {
+            let cachedURL = await Task.detached(priority: .userInitiated) {
+                cache.cachedExplainerHTMLURL(reportId: reportId, variantId: variantId)
+            }.value
+            guard !Task.isCancelled else { return }
+            if let cachedURL {
+                loadState = .ready(indexURL: cachedURL, bundleDir: bundleDir)
+                return
+            }
         }
         guard let appModel else {
             loadState = .failed("App model unavailable.")
@@ -213,14 +221,17 @@ struct InteractiveExplainerReaderSheet: View {
         do {
             let htmlData = try await appModel.downloadInteractiveExplainerHTML(
                 reportId: reportId,
-                variantId: variant.id
+                variantId: variantId
             )
             guard !Task.isCancelled else { return }
-            let localURL = try cache.writeExplainerHTML(
-                reportId: reportId,
-                variantId: variant.id,
-                data: htmlData
-            )
+            let localURL = try await Task.detached(priority: .userInitiated) {
+                try cache.writeExplainerHTML(
+                    reportId: reportId,
+                    variantId: variantId,
+                    data: htmlData
+                )
+            }.value
+            guard !Task.isCancelled else { return }
             loadState = .ready(indexURL: localURL, bundleDir: bundleDir)
         } catch {
             guard !Task.isCancelled else { return }

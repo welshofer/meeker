@@ -392,10 +392,16 @@ struct KnowledgeMapReaderSheet: View {
     private func prepareKnowledgeMapBundle() async {
         selectedNode = nil
         loadState = .loading
+        let reportId = reportId
+        let variantId = variant.id
         let cache = ParallaxStoryCache.shared
-        let bundleDir = cache.knowledgeMapDirectory(reportId: reportId, variantId: variant.id)
+        let bundleDir = cache.knowledgeMapDirectory(reportId: reportId, variantId: variantId)
         guard let appModel else {
-            if let cachedURL = cache.cachedKnowledgeMapHTMLURL(reportId: reportId, variantId: variant.id) {
+            let cachedURL = await Task.detached(priority: .userInitiated) {
+                cache.cachedKnowledgeMapHTMLURL(reportId: reportId, variantId: variantId)
+            }.value
+            guard !Task.isCancelled else { return }
+            if let cachedURL {
                 loadState = .ready(indexURL: cachedURL, bundleDir: bundleDir)
             } else {
                 loadState = .failed("App model unavailable.")
@@ -405,18 +411,25 @@ struct KnowledgeMapReaderSheet: View {
         do {
             let htmlData = try await appModel.downloadKnowledgeMapHTML(
                 reportId: reportId,
-                variantId: variant.id
+                variantId: variantId
             )
             guard !Task.isCancelled else { return }
-            let localURL = try cache.writeKnowledgeMapHTML(
-                reportId: reportId,
-                variantId: variant.id,
-                data: htmlData
-            )
+            let localURL = try await Task.detached(priority: .userInitiated) {
+                try cache.writeKnowledgeMapHTML(
+                    reportId: reportId,
+                    variantId: variantId,
+                    data: htmlData
+                )
+            }.value
+            guard !Task.isCancelled else { return }
             loadState = .ready(indexURL: localURL, bundleDir: bundleDir)
         } catch {
             guard !Task.isCancelled else { return }
-            if let cachedURL = cache.cachedKnowledgeMapHTMLURL(reportId: reportId, variantId: variant.id) {
+            let cachedURL = await Task.detached(priority: .userInitiated) {
+                cache.cachedKnowledgeMapHTMLURL(reportId: reportId, variantId: variantId)
+            }.value
+            guard !Task.isCancelled else { return }
+            if let cachedURL {
                 loadState = .ready(indexURL: cachedURL, bundleDir: bundleDir)
                 return
             }
