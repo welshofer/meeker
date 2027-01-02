@@ -814,6 +814,31 @@ export function normalizeRequestId(raw: unknown, fallback: string): string {
   return cleaned || fallback;
 }
 
+const SHARE_READER_LOG_PATH_RE = /^\/+r\/+[^/]+(\/.*)?$/is;
+const SLIDES_MEDIA_LOG_PATH_RE = /^\/+api\/+slides\/+media\/+[^/]+(\/.*)?$/is;
+
+/**
+ * Redact bearer capability tokens and strip query/fragment suffixes and ASCII control characters
+ * before writing request paths to structured logs.
+ */
+export function redactRequestLogPath(rawPath: string): string {
+  const withoutQueryOrFragment = (typeof rawPath === "string" ? rawPath : "").split(/[?#]/, 1)[0];
+  const sanitized = withoutQueryOrFragment.replace(/[\x00-\x1f\x7f]/g, "");
+  if (!sanitized) return "/";
+
+  const shareMatch = sanitized.match(SHARE_READER_LOG_PATH_RE);
+  if (shareMatch) {
+    return `/r/[REDACTED]${shareMatch[1] ?? ""}`;
+  }
+
+  const slidesMediaMatch = sanitized.match(SLIDES_MEDIA_LOG_PATH_RE);
+  if (slidesMediaMatch) {
+    return `/api/slides/media/[REDACTED]${slidesMediaMatch[1] ?? ""}`;
+  }
+
+  return sanitized;
+}
+
 export function formatStructuredRequestLog(entry: {
   requestId: string;
   method: string;
@@ -823,14 +848,15 @@ export function formatStructuredRequestLog(entry: {
   userId?: string;
 }) {
   const severity = entry.status >= 500 ? "ERROR" : entry.status >= 400 ? "WARNING" : "INFO";
+  const safePath = redactRequestLogPath(entry.path);
   return {
     severity,
-    message: `${entry.method} ${entry.path} ${entry.status} (${entry.latencyMs}ms)`,
+    message: `${entry.method} ${safePath} ${entry.status} (${entry.latencyMs}ms)`,
     service: "meeker-cloud",
     requestId: entry.requestId,
     httpRequest: {
       requestMethod: entry.method,
-      requestUrl: entry.path,
+      requestUrl: safePath,
       status: entry.status,
       latency: `${(Math.max(0, entry.latencyMs) / 1000).toFixed(3)}s`,
     },
@@ -2471,6 +2497,151 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     realRegistry.closeAll();
     assert.equal(cleaned, 1);
     assert.equal(realRegistry.activeCount(), 0);
+  }
+
+  // SEC-1: Redact bearer capability tokens and strip query/fragment/control chars in structured request logs
+  {
+    const shareToken = "a1b2c3d4".repeat(8); // 64-hex 256-bit share-reader token
+    const slidesMediaToken = "f0e1d2c3".repeat(6); // 48-hex 192-bit ephemeral slides media token
+
+    // Acceptance 1: Share-reader routes redact token while preserving trailing subpaths and trailing slash
+    const shareCases: Array<{ method: string; path: string; expected: string }> = [
+      { method: "GET", path: `/r/${shareToken}`, expected: "/r/[REDACTED]" },
+      { method: "GET", path: `/r/${shareToken}/audio`, expected: "/r/[REDACTED]/audio" },
+      { method: "POST", path: `/r/${shareToken}/tutorial/checkin`, expected: "/r/[REDACTED]/tutorial/checkin" },
+      { method: "POST", path: `/r/${shareToken}/deck/review`, expected: "/r/[REDACTED]/deck/review" },
+      { method: "GET", path: `/r/${shareToken}/`, expected: "/r/[REDACTED]/" },
+      { method: "GET", path: `/r/${shareToken}/story/layer/layer-0`, expected: "/r/[REDACTED]/story/layer/layer-0" },
+    ];
+    for (const tc of shareCases) {
+      const log = formatStructuredRequestLog({
+        requestId: "req-sec1-share",
+        method: tc.method,
+        path: tc.path,
+        status: 200,
+        latencyMs: 14,
+      });
+      assert.equal(log.httpRequest.requestUrl, tc.expected);
+      assert.equal(log.message, `${tc.method} ${tc.expected} 200 (14ms)`);
+      assert.equal(log.httpRequest.requestUrl.includes(shareToken), false);
+      assert.equal(log.message.includes(shareToken), false);
+      assert.equal(JSON.stringify(log).includes(shareToken), false);
+    }
+
+    // Acceptance 2: Ephemeral Google Slides media route redacts token in both message and requestUrl
+    const slidesMediaLog = formatStructuredRequestLog({
+      requestId: "req-sec1-slides",
+      method: "GET",
+      path: `/api/slides/media/${slidesMediaToken}`,
+      status: 200,
+      latencyMs: 9,
+    });
+    assert.equal(slidesMediaLog.httpRequest.requestUrl, "/api/slides/media/[REDACTED]");
+    assert.equal(slidesMediaLog.message, "GET /api/slides/media/[REDACTED] 200 (9ms)");
+    assert.equal(slidesMediaLog.httpRequest.requestUrl.includes(slidesMediaToken), false);
+    assert.equal(slidesMediaLog.message.includes(slidesMediaToken), false);
+    assert.equal(redactRequestLogPath(`/api/slides/media/${slidesMediaToken}/thumb`), "/api/slides/media/[REDACTED]/thumb");
+
+    // Acceptance 3: Case-insensitive, duplicate-slash, query/fragment, control-char, and empty path inputs
+    const trickyCases: Array<{ path: string; expected: string; secret?: string }> = [
+      { path: `/R/${shareToken}/video?dl=1#t=5`, expected: "/r/[REDACTED]/video", secret: shareToken },
+      { path: `//r//${shareToken}/audio`, expected: "/r/[REDACTED]/audio", secret: shareToken },
+      { path: `/API/SLIDES/MEDIA/${slidesMediaToken}?x=1`, expected: "/api/slides/media/[REDACTED]", secret: slidesMediaToken },
+      { path: "/api/actions\r\nX-Fake: 1#frag", expected: "/api/actionsX-Fake: 1" },
+      { path: `/r/${shareToken}/audio\r\nX-Injected: 1#frag`, expected: "/r/[REDACTED]/audioX-Injected: 1", secret: shareToken },
+      { path: "", expected: "/" },
+      { path: "?only=query#frag", expected: "/" },
+      { path: "#only-fragment", expected: "/" },
+      { path: "\x00\r\n\x1f\x7f", expected: "/" },
+    ];
+    for (const tc of trickyCases) {
+      const log = formatStructuredRequestLog({
+        requestId: "req-sec1-tricky",
+        method: "GET",
+        path: tc.path,
+        status: 200,
+        latencyMs: 7,
+      });
+      assert.equal(log.httpRequest.requestUrl, tc.expected);
+      assert.equal(log.message, `GET ${tc.expected} 200 (7ms)`);
+      assert.equal(/[\x00-\x1f\x7f]/.test(log.httpRequest.requestUrl), false);
+      assert.equal(/[\x00-\x1f\x7f]/.test(log.message), false);
+      assert.equal(log.httpRequest.requestUrl.includes("?"), false);
+      assert.equal(log.httpRequest.requestUrl.includes("#"), false);
+      if (tc.secret) {
+        assert.equal(log.httpRequest.requestUrl.includes(tc.secret), false);
+        assert.equal(log.message.includes(tc.secret), false);
+      }
+    }
+
+    // Acceptance 4: Non-token paths preserved across 200/400/502 with requestId, latency, and optional userId
+    const okLog = formatStructuredRequestLog({
+      requestId: "req-sec1-200",
+      method: "GET",
+      path: "/api/research/reports/wp_123/share",
+      status: 200,
+      latencyMs: 25,
+      userId: "u_123",
+    });
+    assert.deepEqual(okLog, {
+      severity: "INFO",
+      message: "GET /api/research/reports/wp_123/share 200 (25ms)",
+      service: "meeker-cloud",
+      requestId: "req-sec1-200",
+      httpRequest: {
+        requestMethod: "GET",
+        requestUrl: "/api/research/reports/wp_123/share",
+        status: 200,
+        latency: "0.025s",
+      },
+      userId: "u_123",
+    });
+
+    const warnLog = formatStructuredRequestLog({
+      requestId: "req-sec1-400",
+      method: "POST",
+      path: "/api/live",
+      status: 400,
+      latencyMs: 5,
+    });
+    assert.deepEqual(warnLog, {
+      severity: "WARNING",
+      message: "POST /api/live 400 (5ms)",
+      service: "meeker-cloud",
+      requestId: "req-sec1-400",
+      httpRequest: {
+        requestMethod: "POST",
+        requestUrl: "/api/live",
+        status: 400,
+        latency: "0.005s",
+      },
+    });
+    assert.equal("userId" in warnLog, false);
+
+    const errLog = formatStructuredRequestLog({
+      requestId: "req-sec1-502",
+      method: "GET",
+      path: "/api/health",
+      status: 502,
+      latencyMs: 88,
+    });
+    assert.equal(errLog.severity, "ERROR");
+    assert.equal(errLog.httpRequest.requestUrl, "/api/health");
+    assert.equal(errLog.httpRequest.latency, "0.088s");
+
+    for (const nonTokenPath of [
+      "/api/health",
+      "/api/live",
+      "/api/actions",
+      "/api/research/reports/wp_123/share",
+      "/r",
+      "/r/",
+      "/research/report",
+      "/api/slides/media",
+      "/api/slides/media/",
+    ]) {
+      assert.equal(redactRequestLogPath(nonTokenPath), nonTokenPath);
+    }
   }
 
   console.log("server-utils self-check ✓");
