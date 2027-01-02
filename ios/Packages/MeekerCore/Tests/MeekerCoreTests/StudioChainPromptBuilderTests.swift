@@ -315,6 +315,130 @@ struct StudioChainPromptBuilderTests {
         #expect(liveResults.first?.destination == .command(.openLiveCompanion))
     }
 
+    @Test("QuickSwitcherEngine clamps and steps selection indices safely across empty, negative, and dynamically shrunk results")
+    func quickSwitcherSelectionClampingAndStepping() {
+        // Empty / non-positive counts always clamp and step to 0.
+        #expect(QuickSwitcherEngine.clampedIndex(0, count: 0) == 0)
+        #expect(QuickSwitcherEngine.clampedIndex(7, count: 0) == 0)
+        #expect(QuickSwitcherEngine.clampedIndex(-2, count: 0) == 0)
+        #expect(QuickSwitcherEngine.clampedIndex(1, count: -3) == 0)
+        #expect(QuickSwitcherEngine.steppedIndex(current: 0, delta: 1, count: 0) == 0)
+        #expect(QuickSwitcherEngine.steppedIndex(current: 7, delta: -1, count: 0) == 0)
+        #expect(QuickSwitcherEngine.steppedIndex(current: 2, delta: 1, count: -1) == 0)
+
+        // Single-item list always stays at index 0.
+        #expect(QuickSwitcherEngine.clampedIndex(5, count: 1) == 0)
+        #expect(QuickSwitcherEngine.steppedIndex(current: 0, delta: 1, count: 1) == 0)
+        #expect(QuickSwitcherEngine.steppedIndex(current: 0, delta: -1, count: 1) == 0)
+
+        // Negative current clamps to 0 before stepping.
+        #expect(QuickSwitcherEngine.clampedIndex(-5, count: 3) == 0)
+        #expect(QuickSwitcherEngine.steppedIndex(current: -5, delta: 1, count: 3) == 1)
+        #expect(QuickSwitcherEngine.steppedIndex(current: -5, delta: -1, count: 3) == 2)
+
+        // Live sync shrinks items.count from 10 to 3 while selectedIndex == 7:
+        // clampedIndex -> 2, Down wraps 2 -> 0 (not naive (7+1)%3 == 2),
+        // Up moves 2 -> 1 (not naive (7-1+3)%3 == 0).
+        #expect(QuickSwitcherEngine.clampedIndex(7, count: 3) == 2)
+        #expect(QuickSwitcherEngine.steppedIndex(current: 7, delta: 1, count: 3) == 0)
+        #expect(QuickSwitcherEngine.steppedIndex(current: 7, delta: -1, count: 3) == 1)
+
+        // Normal wrapping in both directions and large negative deltas.
+        #expect(QuickSwitcherEngine.steppedIndex(current: 0, delta: 1, count: 3) == 1)
+        #expect(QuickSwitcherEngine.steppedIndex(current: 1, delta: 1, count: 3) == 2)
+        #expect(QuickSwitcherEngine.steppedIndex(current: 2, delta: 1, count: 3) == 0)
+        #expect(QuickSwitcherEngine.steppedIndex(current: 0, delta: -1, count: 3) == 2)
+        #expect(QuickSwitcherEngine.steppedIndex(current: 2, delta: -1, count: 3) == 1)
+        #expect(QuickSwitcherEngine.steppedIndex(current: 1, delta: -5, count: 3) == 2)
+        #expect(QuickSwitcherEngine.steppedIndex(current: 7, delta: 0, count: 3) == 2)
+    }
+
+    @Test("QuickSwitcherPresentationPlan resolves root, Settings, and Project modal handoffs deterministically")
+    func quickSwitcherPresentationPlanAndHandoffChaining() {
+        // Active presenter resolution.
+        #expect(QuickSwitcherPresenter.active(showingSettings: false, presentedProjectId: nil) == .root)
+        #expect(QuickSwitcherPresenter.active(showingSettings: false, presentedProjectId: "   ") == .root)
+        #expect(QuickSwitcherPresenter.active(showingSettings: true, presentedProjectId: nil) == .settings)
+        #expect(QuickSwitcherPresenter.active(showingSettings: false, presentedProjectId: "act_1") == .project(itemId: "act_1"))
+
+        let settingsDest = QuickSwitcherDestination.command(.openSettings)
+        let project1Brief = QuickSwitcherDestination.project(itemId: "act_1", openArtifactsTab: false)
+        let project1Artifacts = QuickSwitcherDestination.project(itemId: "act_1", openArtifactsTab: true)
+        let project2Brief = QuickSwitcherDestination.project(itemId: "act_2", openArtifactsTab: false)
+        let project2Artifacts = QuickSwitcherDestination.project(itemId: "act_2", openArtifactsTab: true)
+        let focusDest = QuickSwitcherDestination.command(.toggleFocusTimer)
+        let liveDest = QuickSwitcherDestination.command(.openLiveCompanion)
+        let todayDest = QuickSwitcherDestination.command(.openToday)
+        let sessionDest = QuickSwitcherDestination.session(sessionId: "sess_9")
+
+        // 1. Root presenter: always defers destination launch until QuickSwitcher onDismiss fires
+        // (never mutates sibling .sheet / .fullScreenCover synchronously); self-command is dismissOnly.
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: settingsDest, activePresenter: .root) == .deferUntilDismiss(settingsDest))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: project1Brief, activePresenter: .root) == .deferUntilDismiss(project1Brief))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: project1Artifacts, activePresenter: .root) == .deferUntilDismiss(project1Artifacts))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: .syncNow, activePresenter: .root) == .deferUntilDismiss(.syncNow))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: focusDest, activePresenter: .root) == .deferUntilDismiss(focusDest))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: liveDest, activePresenter: .root) == .deferUntilDismiss(liveDest))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: todayDest, activePresenter: .root) == .deferUntilDismiss(todayDest))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: sessionDest, activePresenter: .root) == .deferUntilDismiss(sessionDest))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: .command(.openQuickSwitcher), activePresenter: .root) == .dismissOnly)
+
+        // 2. Settings presenter: Open Settings is a no-op; Sync/Focus stay in Settings;
+        // projects, navigation, capture overlays, and sessions chain via dismissPresenterThenRun.
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: settingsDest, activePresenter: .settings) == .dismissOnly)
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: .command(.openQuickSwitcher), activePresenter: .settings) == .dismissOnly)
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: .syncNow, activePresenter: .settings) == .deferUntilDismiss(.syncNow))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: focusDest, activePresenter: .settings) == .deferUntilDismiss(focusDest))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: project1Brief, activePresenter: .settings) == .dismissPresenterThenRun(project1Brief))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: project1Artifacts, activePresenter: .settings) == .dismissPresenterThenRun(project1Artifacts))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: liveDest, activePresenter: .settings) == .dismissPresenterThenRun(liveDest))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: todayDest, activePresenter: .settings) == .dismissPresenterThenRun(todayDest))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: sessionDest, activePresenter: .settings) == .dismissPresenterThenRun(sessionDest))
+
+        // 3. Project presenter: selecting the same project (default tab) is a no-op; selecting an
+        // artifact tab on the same project or switching to a different project/Settings/tab/session
+        // chains via dismissPresenterThenRun; Sync and Focus preserve the open Project.
+        let activeProject = QuickSwitcherPresenter.project(itemId: "act_1")
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: project1Brief, activePresenter: activeProject) == .dismissOnly)
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: project1Artifacts, activePresenter: activeProject) == .dismissPresenterThenRun(project1Artifacts))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: project2Brief, activePresenter: activeProject) == .dismissPresenterThenRun(project2Brief))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: project2Artifacts, activePresenter: activeProject) == .dismissPresenterThenRun(project2Artifacts))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: settingsDest, activePresenter: activeProject) == .dismissPresenterThenRun(settingsDest))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: .syncNow, activePresenter: activeProject) == .deferUntilDismiss(.syncNow))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: focusDest, activePresenter: activeProject) == .deferUntilDismiss(focusDest))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: liveDest, activePresenter: activeProject) == .dismissPresenterThenRun(liveDest))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: todayDest, activePresenter: activeProject) == .dismissPresenterThenRun(todayDest))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: sessionDest, activePresenter: activeProject) == .dismissPresenterThenRun(sessionDest))
+        #expect(QuickSwitcherPresentationPlan.resolve(destination: .command(.openQuickSwitcher), activePresenter: activeProject) == .dismissOnly)
+
+        // 4. PendingModalTransition chaining: Esc leaves slot nil; cross-modal handoff consumes
+        // exactly once per dismiss boundary; account-boundary cancel drops any queued follow-up.
+        var quickSwitcherSlot = PendingModalTransition<QuickSwitcherPresentationPlan>()
+        var settingsDismissSlot = PendingModalTransition<QuickSwitcherDestination>()
+
+        // Esc cancel -> nothing scheduled.
+        #expect(quickSwitcherSlot.consume() == nil)
+        #expect(settingsDismissSlot.consume() == nil)
+
+        // Settings -> Project handoff chain.
+        let chainPlan = QuickSwitcherPresentationPlan.resolve(destination: project2Artifacts, activePresenter: .settings)
+        quickSwitcherSlot.schedule(chainPlan)
+        if case .dismissPresenterThenRun(let nextDest) = quickSwitcherSlot.consume() {
+            settingsDismissSlot.schedule(nextDest)
+        }
+        #expect(quickSwitcherSlot.consume() == nil)
+        #expect(settingsDismissSlot.consume() == project2Artifacts)
+        #expect(settingsDismissSlot.consume() == nil)
+
+        // Account boundary cancels queued root-modal follow-up before onDismiss fires.
+        quickSwitcherSlot.schedule(.deferUntilDismiss(settingsDest))
+        settingsDismissSlot.schedule(project1Brief)
+        quickSwitcherSlot.cancel()
+        settingsDismissSlot.cancel()
+        #expect(quickSwitcherSlot.consume() == nil)
+        #expect(settingsDismissSlot.consume() == nil)
+    }
+
     @Test("Warm-sync conditional endpoints short-circuit 304 and cancelStudioJob posts cancellation payload")
     func warmSyncETagsAndCancelStudioJob() async throws {
         final class WarmSyncAndCancelStub: URLProtocol, @unchecked Sendable {
