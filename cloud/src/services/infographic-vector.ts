@@ -8,7 +8,14 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import type { InfographicFormat } from "../types";
+import {
+  contrastRatio,
+  ensureAccessibleColorOnBg,
+  isValidHexColor,
+  pickContrastingInkHex,
+} from "./brand-kit";
 import type { InfographicPalette, InfographicPlan, InfographicSection } from "./infographic-studio";
+import { VISUAL_THEMES, type VisualThemeDefinition } from "./visual-themes";
 
 function escapeXml(s: unknown): string {
   return String(s ?? "")
@@ -88,6 +95,130 @@ function parseNumericStatValue(stat?: string): number | null {
   return Number.isFinite(n) ? Math.abs(n) : null;
 }
 
+/**
+ * Alpha-composites an sRGB foreground `#RRGGBB` color over an opaque `#RRGGBB` background
+ * using standard SVG source-over blending (`fg * alpha + bg * (1 - alpha)`).
+ */
+function compositeHexOverBg(fgHex: string, bgHex: string, alpha: number): string {
+  if (!isValidHexColor(fgHex) || !isValidHexColor(bgHex)) {
+    return isValidHexColor(bgHex) ? bgHex.toUpperCase() : bgHex;
+  }
+  const a = Math.max(0, Math.min(1, alpha));
+  const fg = parseInt(fgHex.trim().slice(1), 16);
+  const bg = parseInt(bgHex.trim().slice(1), 16);
+  const blend = (f: number, b: number) =>
+    Math.max(0, Math.min(255, Math.round(f * a + b * (1 - a))))
+      .toString(16)
+      .padStart(2, "0")
+      .toUpperCase();
+  return `#${blend((fg >> 16) & 255, (bg >> 16) & 255)}${blend((fg >> 8) & 255, (bg >> 8) & 255)}${blend(fg & 255, bg & 255)}`;
+}
+
+function pickReadableInkOnBg(preferredHex: string, bgHex: string, minRatio = 4.5): string {
+  if (isValidHexColor(preferredHex) && isValidHexColor(bgHex) && contrastRatio(preferredHex, bgHex) >= minRatio) {
+    return preferredHex;
+  }
+  const picked = pickContrastingInkHex(bgHex);
+  if (contrastRatio(picked, bgHex) >= minRatio) {
+    return picked;
+  }
+  return pickContrastingInkHex(bgHex, "#FFFFFF", "#000000");
+}
+
+interface DerivedInfographicColors {
+  headerAccentHex: string;
+  headerBadgeInkHex: string;
+  coverLeadStatAccentHex: string;
+  coverLeadStatLabelInkHex: string;
+  summarySourcesAccentHex: string;
+  summarySourcesInkHex: string;
+  cardAccentHex: string;
+  cardSecondaryHex: string;
+  cardAccentStatHex: string;
+  cardSecondaryStatHex: string;
+  cardAccentStatLabelInkHex: string;
+  cardSecondaryStatLabelInkHex: string;
+  cardPrimaryBarHex: string;
+  canvasAccentHex: string;
+  canvasSecondaryHex: string;
+  canvasAccentStatHex: string;
+  canvasSecondaryStatHex: string;
+  canvasAccentStatLabelInkHex: string;
+  canvasSecondaryStatLabelInkHex: string;
+}
+
+/**
+ * Computes contrast-safe derived accent & ink colors once per SVG render, preserving
+ * existing theme hues verbatim whenever they already satisfy WCAG 2.1 AA (>= 4.5:1)
+ * on their actual solid or alpha-composited target surfaces.
+ */
+function deriveAccessibleInfographicColors(palette: InfographicPalette): DerivedInfographicColors {
+  // 1. Header / Cover / Summary accents on palette.primaryHex.
+  // When accentHex nearly matches primaryHex (e.g. executive_summary #0F2942 on #0F2942,
+  // carbon_mono #171717 on #171717), seed from secondaryHex to preserve vibrant chromatic accents.
+  const accentContrastOnPrimary = contrastRatio(palette.accentHex, palette.primaryHex);
+  const secondaryContrastOnPrimary = contrastRatio(palette.secondaryHex, palette.primaryHex);
+  const headerAccentSeed =
+    accentContrastOnPrimary < 1.5 && secondaryContrastOnPrimary > accentContrastOnPrimary
+      ? palette.secondaryHex
+      : palette.accentHex;
+  const headerAccentHex = ensureAccessibleColorOnBg(headerAccentSeed, palette.primaryHex, 4.5);
+
+  const headerBadgeBgHex = compositeHexOverBg(headerAccentHex, palette.primaryHex, 0.22);
+  const headerBadgeInkHex = pickReadableInkOnBg(palette.headerInkHex, headerBadgeBgHex, 4.5);
+
+  const coverLeadStatBgHex = compositeHexOverBg(headerAccentHex, palette.primaryHex, 0.18);
+  const coverLeadStatAccentHex = ensureAccessibleColorOnBg(headerAccentHex, coverLeadStatBgHex, 4.5);
+  const coverLeadStatLabelInkHex = pickReadableInkOnBg(palette.headerInkHex, coverLeadStatBgHex, 4.5);
+
+  const summarySourcesBgHex = compositeHexOverBg(palette.headerInkHex, palette.primaryHex, 0.09);
+  const summarySourcesAccentHex = ensureAccessibleColorOnBg(headerAccentHex, summarySourcesBgHex, 4.5);
+  const summarySourcesInkHex = pickReadableInkOnBg(palette.headerInkHex, summarySourcesBgHex, 4.5);
+
+  // 2. Content card & mini comparison chart accents on palette.cardBgHex + 0.11-opacity stat pills.
+  const cardAccentHex = ensureAccessibleColorOnBg(palette.accentHex, palette.cardBgHex, 4.5);
+  const cardSecondaryHex = ensureAccessibleColorOnBg(palette.secondaryHex, palette.cardBgHex, 4.5);
+  const cardAccentPillBgHex = compositeHexOverBg(cardAccentHex, palette.cardBgHex, 0.11);
+  const cardSecondaryPillBgHex = compositeHexOverBg(cardSecondaryHex, palette.cardBgHex, 0.11);
+  const cardAccentStatHex = ensureAccessibleColorOnBg(cardAccentHex, cardAccentPillBgHex, 4.5);
+  const cardSecondaryStatHex = ensureAccessibleColorOnBg(cardSecondaryHex, cardSecondaryPillBgHex, 4.5);
+  const cardAccentStatLabelInkHex = ensureAccessibleColorOnBg(palette.mutedInkHex, cardAccentPillBgHex, 4.5);
+  const cardSecondaryStatLabelInkHex = ensureAccessibleColorOnBg(palette.mutedInkHex, cardSecondaryPillBgHex, 4.5);
+  const cardPrimaryBarHex = ensureAccessibleColorOnBg(palette.primaryHex, palette.cardBgHex, 3.0);
+
+  // 3. Canvas accents for poster footer theme labels and carousel insight cards (on palette.canvasHex).
+  const canvasAccentHex = ensureAccessibleColorOnBg(palette.accentHex, palette.canvasHex, 4.5);
+  const canvasSecondaryHex = ensureAccessibleColorOnBg(palette.secondaryHex, palette.canvasHex, 4.5);
+  const canvasAccentPillBgHex = compositeHexOverBg(canvasAccentHex, palette.canvasHex, 0.11);
+  const canvasSecondaryPillBgHex = compositeHexOverBg(canvasSecondaryHex, palette.canvasHex, 0.11);
+  const canvasAccentStatHex = ensureAccessibleColorOnBg(canvasAccentHex, canvasAccentPillBgHex, 4.5);
+  const canvasSecondaryStatHex = ensureAccessibleColorOnBg(canvasSecondaryHex, canvasSecondaryPillBgHex, 4.5);
+  const canvasAccentStatLabelInkHex = ensureAccessibleColorOnBg(palette.mutedInkHex, canvasAccentPillBgHex, 4.5);
+  const canvasSecondaryStatLabelInkHex = ensureAccessibleColorOnBg(palette.mutedInkHex, canvasSecondaryPillBgHex, 4.5);
+
+  return {
+    headerAccentHex,
+    headerBadgeInkHex,
+    coverLeadStatAccentHex,
+    coverLeadStatLabelInkHex,
+    summarySourcesAccentHex,
+    summarySourcesInkHex,
+    cardAccentHex,
+    cardSecondaryHex,
+    cardAccentStatHex,
+    cardSecondaryStatHex,
+    cardAccentStatLabelInkHex,
+    cardSecondaryStatLabelInkHex,
+    cardPrimaryBarHex,
+    canvasAccentHex,
+    canvasSecondaryHex,
+    canvasAccentStatHex,
+    canvasSecondaryStatHex,
+    canvasAccentStatLabelInkHex,
+    canvasSecondaryStatLabelInkHex,
+  };
+}
+
 function renderMiniComparisonChartSvg(opts: {
   x: number;
   y: number;
@@ -95,8 +226,9 @@ function renderMiniComparisonChartSvg(opts: {
   height: number;
   items: Array<{ label: string; value: number; display: string }>;
   palette: InfographicPalette;
+  colors: DerivedInfographicColors;
 }): string {
-  const { x, y, width, height, items, palette } = opts;
+  const { x, y, width, height, items, palette, colors } = opts;
   if (items.length < 2) return "";
   const maxVal = Math.max(...items.map(i => i.value), 1);
   const padX = 22;
@@ -107,12 +239,12 @@ function renderMiniComparisonChartSvg(opts: {
   const rows = items.map((item, idx) => {
     const ry = y + padTop + idx * rowGap;
     const barW = Math.max(14, Math.round((item.value / maxVal) * barAreaW));
-    const fill = idx === 0 ? palette.accentHex : idx % 2 === 1 ? palette.secondaryHex : palette.primaryHex;
+    const fill = idx === 0 ? colors.cardAccentHex : idx % 2 === 1 ? colors.cardSecondaryHex : colors.cardPrimaryBarHex;
     return `<g>
       <text x="${x + padX}" y="${ry + 14}" font-family="${escapeXml(palette.bodyFont)}, -apple-system, sans-serif" font-size="13" font-weight="600" fill="${palette.inkHex}">${escapeXml(item.label.slice(0, 22))}</text>
       <rect x="${x + padX + 165}" y="${ry + 2}" width="${barAreaW}" height="14" rx="7" fill="${palette.inkHex}" fill-opacity="0.08" />
       <rect x="${x + padX + 165}" y="${ry + 2}" width="${barW}" height="14" rx="7" fill="${fill}" />
-      <text x="${x + width - padX}" y="${ry + 14}" text-anchor="end" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="${palette.accentHex}">${escapeXml(item.display.slice(0, 14))}</text>
+      <text x="${x + width - padX}" y="${ry + 14}" text-anchor="end" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="${colors.cardAccentHex}">${escapeXml(item.display.slice(0, 14))}</text>
     </g>`;
   });
 
@@ -130,6 +262,7 @@ export function composeHybridVectorInfographicSvg(opts: {
   cutoutPngBase64?: string;
 }): string {
   const { plan, palette, cutoutPngBase64 } = opts;
+  const colors = deriveAccessibleInfographicColors(palette);
   const format: InfographicFormat = opts.format || (plan.orientation === "landscape" ? "landscape" : "portrait");
   const isLandscape = format === "landscape";
   const isPrint = format === "print_sheet";
@@ -141,11 +274,25 @@ export function composeHybridVectorInfographicSvg(opts: {
   const displayFont = `${palette.displayFont}, Georgia, -apple-system, serif`;
   const bodyFont = `${palette.bodyFont}, -apple-system, Helvetica Neue, sans-serif`;
 
-  const headerH = isLandscape ? 176 : 240;
   const hasCutout = Boolean(cutoutPngBase64 && cutoutPngBase64.length > 64);
   const titleMaxChars = isLandscape ? (hasCutout ? 44 : 58) : (hasCutout ? 30 : 40);
   const titleLines = wrapTextLines(plan.title || "Research Infographic", titleMaxChars, 2);
   const subtitleLines = wrapTextLines(plan.subtitle || "", isLandscape ? 78 : 56, 2);
+
+  const titleY = isLandscape ? 88 : 112;
+  const titleLineHeight = isLandscape ? 40 : 48;
+  const subtitleLineHeight = 22;
+  const subtitleY = isLandscape
+    ? titleY + Math.max(1, titleLines.length) * titleLineHeight + 10
+    : 196;
+  const headerH = isLandscape
+    ? Math.max(
+        176,
+        subtitleLines.length > 0
+          ? subtitleY + (subtitleLines.length - 1) * subtitleLineHeight + 28
+          : titleY + Math.max(0, titleLines.length - 1) * titleLineHeight + 36,
+      )
+    : 240;
 
   const sections = (plan.sections || []).slice(0, isLandscape ? 4 : 6);
   const numericChartItems = sections
@@ -179,7 +326,10 @@ export function composeHybridVectorInfographicSvg(opts: {
       const cx = pad + col * (cardW + gap);
       const cy = contentTop + row * (cardH + gap);
       const innerPad = 24;
-      const accentColor = idx % 2 === 0 ? palette.accentHex : palette.secondaryHex;
+      const isPrimaryCardAccent = idx % 2 === 0;
+      const accentColor = isPrimaryCardAccent ? colors.cardAccentHex : colors.cardSecondaryHex;
+      const statAccentColor = isPrimaryCardAccent ? colors.cardAccentStatHex : colors.cardSecondaryStatHex;
+      const statLabelInkColor = isPrimaryCardAccent ? colors.cardAccentStatLabelInkHex : colors.cardSecondaryStatLabelInkHex;
 
       const numBadge = String(idx + 1).padStart(2, "0");
       const headingLines = wrapTextLines(sec.heading, isLandscape ? 24 : 32, 2);
@@ -211,11 +361,11 @@ export function composeHybridVectorInfographicSvg(opts: {
           `<rect x="${cx + innerPad}" y="${cursorY - 4}" width="${cardW - innerPad * 2}" height="${sec.statLabel ? 72 : 52}" rx="12" fill="${accentColor}" fill-opacity="0.11" />`,
         );
         parts.push(
-          `<text x="${cx + innerPad + 14}" y="${cursorY + 34}" font-family="${escapeXml(displayFont)}" font-size="${isLandscape ? 30 : 34}" font-weight="800" fill="${accentColor}">${escapeXml(sec.stat.slice(0, 18))}</text>`,
+          `<text x="${cx + innerPad + 14}" y="${cursorY + 34}" font-family="${escapeXml(displayFont)}" font-size="${isLandscape ? 30 : 34}" font-weight="800" fill="${statAccentColor}">${escapeXml(sec.stat.slice(0, 18))}</text>`,
         );
         if (sec.statLabel) {
           parts.push(
-            `<text x="${cx + innerPad + 14}" y="${cursorY + 56}" font-family="${escapeXml(bodyFont)}" font-size="13" font-weight="600" fill="${palette.mutedInkHex}">${escapeXml(sec.statLabel.slice(0, 38))}</text>`,
+            `<text x="${cx + innerPad + 14}" y="${cursorY + 56}" font-family="${escapeXml(bodyFont)}" font-size="13" font-weight="600" fill="${statLabelInkColor}">${escapeXml(sec.statLabel.slice(0, 38))}</text>`,
           );
         }
         cursorY += (sec.statLabel ? 84 : 64);
@@ -253,11 +403,14 @@ export function composeHybridVectorInfographicSvg(opts: {
         height: chartH,
         items: numericChartItems,
         palette,
+        colors,
       })
     : "";
 
+  const landscapeCutoutH = Math.min(184, Math.max(120, headerH - 32));
+  const landscapeCutoutY = Math.round((headerH - 6 - landscapeCutoutH) / 2);
   const cutoutSvg = hasCutout
-    ? `<image href="data:image/png;base64,${cutoutPngBase64}" x="${W - pad - (isLandscape ? 210 : 220)}" y="${isLandscape ? 16 : 22}" width="${isLandscape ? 196 : 210}" height="${isLandscape ? 144 : 196}" preserveAspectRatio="xMidYMid meet" />`
+    ? `<image href="data:image/png;base64,${cutoutPngBase64}" x="${W - pad - (isLandscape ? 210 : 220)}" y="${isLandscape ? landscapeCutoutY : 22}" width="${isLandscape ? 196 : 210}" height="${isLandscape ? landscapeCutoutH : 196}" preserveAspectRatio="xMidYMid meet" />`
     : "";
 
   const badgeText = format === "print_sheet"
@@ -269,14 +422,14 @@ export function composeHybridVectorInfographicSvg(opts: {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">
   <rect width="${W}" height="${H}" fill="${palette.canvasHex}" />
   <rect x="0" y="0" width="${W}" height="${headerH}" fill="${palette.primaryHex}" />
-  <rect x="0" y="${headerH - 6}" width="${W}" height="6" fill="${palette.accentHex}" />
-  <rect x="${pad}" y="${isLandscape ? 24 : 34}" width="256" height="26" rx="13" fill="${palette.accentHex}" fill-opacity="0.22" />
-  <text x="${pad + 14}" y="${isLandscape ? 41 : 51}" font-family="ui-monospace, monospace" font-size="11" font-weight="800" letter-spacing="1.3" fill="${palette.headerInkHex}">${escapeXml(badgeText)}</text>
+  <rect x="0" y="${headerH - 6}" width="${W}" height="6" fill="${colors.headerAccentHex}" />
+  <rect x="${pad}" y="${isLandscape ? 24 : 34}" width="256" height="26" rx="13" fill="${colors.headerAccentHex}" fill-opacity="0.22" />
+  <text x="${pad + 14}" y="${isLandscape ? 41 : 51}" font-family="ui-monospace, monospace" font-size="11" font-weight="800" letter-spacing="1.3" fill="${colors.headerBadgeInkHex}">${escapeXml(badgeText)}</text>
   ${renderWrappedSvgText({
     x: pad,
-    y: isLandscape ? 88 : 112,
+    y: titleY,
     lines: titleLines,
-    lineHeight: isLandscape ? 40 : 48,
+    lineHeight: titleLineHeight,
     fontSize: isLandscape ? 34 : 42,
     fontFamily: displayFont,
     fill: palette.headerInkHex,
@@ -284,9 +437,9 @@ export function composeHybridVectorInfographicSvg(opts: {
   })}
   ${renderWrappedSvgText({
     x: pad,
-    y: isLandscape ? 142 : 196,
+    y: subtitleY,
     lines: subtitleLines,
-    lineHeight: 22,
+    lineHeight: subtitleLineHeight,
     fontSize: isLandscape ? 15 : 17,
     fontFamily: bodyFont,
     fill: palette.headerInkHex,
@@ -296,7 +449,7 @@ export function composeHybridVectorInfographicSvg(opts: {
   ${chartSvg}
   <line x1="${pad}" y1="${H - footerH}" x2="${W - pad}" y2="${H - footerH}" stroke="${palette.inkHex}" stroke-opacity="0.16" stroke-width="1" />
   <text x="${pad}" y="${H - 22}" font-family="${escapeXml(bodyFont)}" font-size="13" font-weight="600" fill="${palette.mutedInkHex}">${escapeXml((plan.footerSourceLine || "Meeker Grounded Research").slice(0, 96))}</text>
-  <text x="${W - pad}" y="${H - 22}" text-anchor="end" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="${palette.accentHex}">${escapeXml(palette.styleName)}</text>
+  <text x="${W - pad}" y="${H - 22}" text-anchor="end" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="${colors.canvasAccentHex}">${escapeXml(palette.styleName)}</text>
 </svg>`;
 }
 
@@ -309,6 +462,7 @@ export function composeCarouselCardSvgs(opts: {
   cutoutPngBase64?: string;
 }): string[] {
   const { plan, palette, cutoutPngBase64 } = opts;
+  const colors = deriveAccessibleInfographicColors(palette);
   const W = 1080;
   const H = 1350;
   const pad = 72;
@@ -339,8 +493,8 @@ export function composeCarouselCardSvgs(opts: {
     : "";
   cards.push(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">
   <rect width="${W}" height="${H}" fill="${palette.primaryHex}" />
-  <rect x="0" y="0" width="16" height="${H}" fill="${palette.accentHex}" />
-  <text x="${pad}" y="112" font-family="ui-monospace, monospace" font-size="18" font-weight="800" letter-spacing="2.4" fill="${palette.accentHex}">01 / ${String(totalCards).padStart(2, "0")} · CAROUSEL BRIEF</text>
+  <rect x="0" y="0" width="16" height="${H}" fill="${colors.headerAccentHex}" />
+  <text x="${pad}" y="112" font-family="ui-monospace, monospace" font-size="18" font-weight="800" letter-spacing="2.4" fill="${colors.headerAccentHex}">01 / ${String(totalCards).padStart(2, "0")} · CAROUSEL BRIEF</text>
   ${renderWrappedSvgText({
     x: pad,
     y: 230,
@@ -360,9 +514,9 @@ export function composeCarouselCardSvgs(opts: {
     fontFamily: bodyFont,
     fill: palette.headerInkHex,
   })}
-  ${leadStat ? `<rect x="${pad}" y="860" width="540" height="190" rx="24" fill="${palette.accentHex}" fill-opacity="0.18" stroke="${palette.accentHex}" stroke-width="2" />
-  <text x="${pad + 34}" y="952" font-family="${escapeXml(displayFont)}" font-size="76" font-weight="800" fill="${palette.accentHex}">${escapeXml(leadStat.stat!.slice(0, 14))}</text>
-  <text x="${pad + 34}" y="1008" font-family="${escapeXml(bodyFont)}" font-size="24" font-weight="600" fill="${palette.headerInkHex}">${escapeXml((leadStat.statLabel || leadStat.heading).slice(0, 34))}</text>` : ""}
+  ${leadStat ? `<rect x="${pad}" y="860" width="540" height="190" rx="24" fill="${colors.headerAccentHex}" fill-opacity="0.18" stroke="${colors.headerAccentHex}" stroke-width="2" />
+  <text x="${pad + 34}" y="952" font-family="${escapeXml(displayFont)}" font-size="76" font-weight="800" fill="${colors.coverLeadStatAccentHex}">${escapeXml(leadStat.stat!.slice(0, 14))}</text>
+  <text x="${pad + 34}" y="1008" font-family="${escapeXml(bodyFont)}" font-size="24" font-weight="600" fill="${colors.coverLeadStatLabelInkHex}">${escapeXml((leadStat.statLabel || leadStat.heading).slice(0, 34))}</text>` : ""}
   ${cutoutBlock}
   <line x1="${pad}" y1="1210" x2="${W - pad}" y2="1210" stroke="${palette.headerInkHex}" stroke-opacity="0.22" stroke-width="1.5" />
   <text x="${pad}" y="1272" font-family="${escapeXml(bodyFont)}" font-size="22" font-weight="700" fill="${palette.headerInkHex}">Swipe to explore ${sections.length} insights →</text>
@@ -371,7 +525,10 @@ export function composeCarouselCardSvgs(opts: {
   // Cards 2..N-1: Individual Section Insight Cards
   sections.forEach((sec, idx) => {
     const cardNum = idx + 2;
-    const accent = idx % 2 === 0 ? palette.accentHex : palette.secondaryHex;
+    const isPrimaryInsightAccent = idx % 2 === 0;
+    const accent = isPrimaryInsightAccent ? colors.canvasAccentHex : colors.canvasSecondaryHex;
+    const statAccent = isPrimaryInsightAccent ? colors.canvasAccentStatHex : colors.canvasSecondaryStatHex;
+    const statLabelInk = isPrimaryInsightAccent ? colors.canvasAccentStatLabelInkHex : colors.canvasSecondaryStatLabelInkHex;
     const headLines = wrapTextLines(sec.heading, 24, 3);
     let yCur = 210;
     const headSvg = renderWrappedSvgText({
@@ -388,8 +545,8 @@ export function composeCarouselCardSvgs(opts: {
 
     const statBox = sec.stat
       ? `<rect x="${pad}" y="${yCur}" width="${W - pad * 2}" height="210" rx="26" fill="${accent}" fill-opacity="0.11" stroke="${accent}" stroke-opacity="0.35" stroke-width="2" />
-         <text x="${pad + 38}" y="${yCur + 112}" font-family="${escapeXml(displayFont)}" font-size="86" font-weight="800" fill="${accent}">${escapeXml(sec.stat.slice(0, 16))}</text>
-         <text x="${pad + 38}" y="${yCur + 166}" font-family="${escapeXml(bodyFont)}" font-size="26" font-weight="700" fill="${palette.mutedInkHex}">${escapeXml((sec.statLabel || "").slice(0, 44))}</text>`
+         <text x="${pad + 38}" y="${yCur + 112}" font-family="${escapeXml(displayFont)}" font-size="86" font-weight="800" fill="${statAccent}">${escapeXml(sec.stat.slice(0, 16))}</text>
+         <text x="${pad + 38}" y="${yCur + 166}" font-family="${escapeXml(bodyFont)}" font-size="26" font-weight="700" fill="${statLabelInk}">${escapeXml((sec.statLabel || "").slice(0, 44))}</text>`
       : "";
     if (sec.stat) yCur += 258;
 
@@ -448,12 +605,12 @@ export function composeCarouselCardSvgs(opts: {
 
   cards.push(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">
   <rect width="${W}" height="${H}" fill="${palette.primaryHex}" />
-  <rect x="0" y="${H - 16}" width="${W}" height="16" fill="${palette.accentHex}" />
-  <text x="${pad}" y="110" font-family="ui-monospace, monospace" font-size="19" font-weight="800" letter-spacing="2" fill="${palette.accentHex}">${String(totalCards).padStart(2, "0")} / ${String(totalCards).padStart(2, "0")} · SUMMARY &amp; SOURCES</text>
+  <rect x="0" y="${H - 16}" width="${W}" height="16" fill="${colors.headerAccentHex}" />
+  <text x="${pad}" y="110" font-family="ui-monospace, monospace" font-size="19" font-weight="800" letter-spacing="2" fill="${colors.headerAccentHex}">${String(totalCards).padStart(2, "0")} / ${String(totalCards).padStart(2, "0")} · SUMMARY &amp; SOURCES</text>
   <text x="${pad}" y="206" font-family="${escapeXml(displayFont)}" font-size="60" font-weight="800" fill="${palette.headerInkHex}">Key Takeaways</text>
   ${summarySvg}
   <rect x="${pad}" y="1020" width="${W - pad * 2}" height="170" rx="22" fill="${palette.headerInkHex}" fill-opacity="0.09" />
-  <text x="${pad + 32}" y="1074" font-family="ui-monospace, monospace" font-size="16" font-weight="800" letter-spacing="1.6" fill="${palette.accentHex}">VERIFIED SOURCES</text>
+  <text x="${pad + 32}" y="1074" font-family="ui-monospace, monospace" font-size="16" font-weight="800" letter-spacing="1.6" fill="${colors.summarySourcesAccentHex}">VERIFIED SOURCES</text>
   ${renderWrappedSvgText({
     x: pad + 32,
     y: 1118,
@@ -461,7 +618,7 @@ export function composeCarouselCardSvgs(opts: {
     lineHeight: 30,
     fontSize: 22,
     fontFamily: bodyFont,
-    fill: palette.headerInkHex,
+    fill: colors.summarySourcesInkHex,
   })}
 </svg>`);
 
@@ -603,5 +760,247 @@ if (import.meta.url && process.argv[1] && fileURLToPath(import.meta.url) === pro
   assert.ok(!pubHtml.includes("<script"), "Public infographic HTML must have zero inline script");
   assert.ok(pubHtml.includes("Card 1 of 6"));
 
-  console.log("infographic-vector self-check ✓ (portrait/landscape/print SVG + 6-card 4:5 carousel + zero-JS viewer verified)");
+  // Verify portrait & print_sheet preserve baseline header geometry (headerH=240, title y=112, subtitle y=196)
+  for (const [label, svg, width] of [
+    ["portrait", portraitSvg, 1200],
+    ["print_sheet", printSvg, 1275],
+  ] as const) {
+    assert.ok(svg.includes(`<rect x="0" y="0" width="${width}" height="240"`), `${label} must preserve headerH=240`);
+    assert.ok(svg.includes(`x="56" y="112"`), `${label} must preserve title y=112`);
+    assert.ok(svg.includes(`x="56" y="196"`), `${label} must preserve subtitle y=196`);
+  }
+
+  // ---- WCAG 2.1 AA Accent Contrast Verification Across All 21 Visual Themes ----
+  const buildThemePalette = (theme: VisualThemeDefinition): InfographicPalette => {
+    const headerInkHex = pickContrastingInkHex(
+      theme.darkBgHex,
+      theme.isDark ? theme.inkHex : "#FFFFFF",
+      "#0F172A",
+    );
+    return {
+      styleName: theme.name,
+      visualThemeId: theme.id,
+      isDark: theme.isDark,
+      primaryHex: theme.darkBgHex,
+      secondaryHex: theme.secondaryHex,
+      accentHex: theme.accentHex,
+      canvasHex: theme.canvasBgHex,
+      cardBgHex: theme.surfaceBgHex,
+      darkBgHex: theme.darkBgHex,
+      inkHex: theme.inkHex,
+      mutedInkHex: theme.mutedInkHex,
+      headerInkHex,
+      displayFont: theme.displayFont,
+      bodyFont: theme.bodyFont,
+      aestheticNotes: theme.infographicDirection,
+    };
+  };
+
+  const assertWcagAA = (fg: string, bg: string, ctx: string) => {
+    const ratio = contrastRatio(fg, bg);
+    assert.ok(
+      ratio >= 4.5,
+      `${ctx}: expected >= 4.5:1 WCAG AA contrast, got ${ratio.toFixed(2)}:1 (${fg} on ${bg})`,
+    );
+  };
+
+  assert.equal(VISUAL_THEMES.length, 21, "expected all 21 VISUAL_THEMES in catalog");
+
+  for (const theme of VISUAL_THEMES) {
+    const themePalette = buildThemePalette(theme);
+    const formats: Array<{ fmt: InfographicFormat; width: number; expectChart: boolean }> = [
+      { fmt: "portrait", width: 1200, expectChart: true },
+      { fmt: "landscape", width: 1600, expectChart: false },
+      { fmt: "print_sheet", width: 1275, expectChart: true },
+    ];
+
+    for (const { fmt, width, expectChart } of formats) {
+      const svg = composeHybridVectorInfographicSvg({ plan: samplePlan, palette: themePalette, format: fmt });
+
+      // Header accent bar on primaryHex
+      const accentBarMatch = svg.match(new RegExp(`<rect x="0" y="\\d+" width="${width}" height="6" fill="(#[0-9A-Fa-f]{6})" />`));
+      assert.ok(accentBarMatch, `${theme.id}/${fmt}: missing header accent bar`);
+      assertWcagAA(accentBarMatch[1], themePalette.primaryHex, `${theme.id}/${fmt} header accent bar`);
+
+      // Header badge text over 0.22-opacity headerAccentHex pill
+      const badgePillMatch = svg.match(/<rect x="\d+" y="\d+" width="256" height="26" rx="13" fill="(#[0-9A-Fa-f]{6})" fill-opacity="0\.22" \/>\s*<text[^>]+fill="(#[0-9A-Fa-f]{6})">[^<]*HYBRID VECTOR<\/text>/);
+      assert.ok(badgePillMatch, `${theme.id}/${fmt}: missing header badge pill/text`);
+      const badgeBgHex = compositeHexOverBg(badgePillMatch[1], themePalette.primaryHex, 0.22);
+      assertWcagAA(badgePillMatch[2], badgeBgHex, `${theme.id}/${fmt} header badge text`);
+
+      // Footer theme label on canvasHex
+      const escapedStyleName = escapeXml(themePalette.styleName).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const footerThemeMatch = svg.match(new RegExp(`<text[^>]+text-anchor="end"[^>]+fill="(#[0-9A-Fa-f]{6})">${escapedStyleName}</text>`));
+      assert.ok(footerThemeMatch, `${theme.id}/${fmt}: missing footer theme label`);
+      assertWcagAA(footerThemeMatch[1], themePalette.canvasHex, `${theme.id}/${fmt} footer theme label`);
+
+      // Content card eyebrows (SECTION 01..04) on cardBgHex
+      const eyebrowMatches = [...svg.matchAll(/<text[^>]+fill="(#[0-9A-Fa-f]{6})">SECTION 0\d<\/text>/g)];
+      assert.equal(eyebrowMatches.length, 4, `${theme.id}/${fmt}: expected 4 section eyebrows`);
+      for (const [i, m] of eyebrowMatches.entries()) {
+        assertWcagAA(m[1], themePalette.cardBgHex, `${theme.id}/${fmt} card ${i + 1} eyebrow`);
+      }
+
+      // Content card stat pills (0.11-opacity over cardBgHex) + stat value + stat label
+      const statPillMatches = [
+        ...svg.matchAll(
+          /<rect[^>]+rx="12" fill="(#[0-9A-Fa-f]{6})" fill-opacity="0\.11" \/>\s*<text[^>]+fill="(#[0-9A-Fa-f]{6})">[^<]+<\/text>\s*<text[^>]+fill="(#[0-9A-Fa-f]{6})">[^<]+<\/text>/g,
+        ),
+      ];
+      assert.equal(statPillMatches.length, 4, `${theme.id}/${fmt}: expected 4 content card stat pills`);
+      for (const [i, m] of statPillMatches.entries()) {
+        const pillBgHex = compositeHexOverBg(m[1], themePalette.cardBgHex, 0.11);
+        assertWcagAA(m[2], pillBgHex, `${theme.id}/${fmt} card ${i + 1} stat value`);
+        assertWcagAA(m[3], pillBgHex, `${theme.id}/${fmt} card ${i + 1} stat label`);
+      }
+
+      // Mini comparison chart value labels on cardBgHex (portrait & print_sheet)
+      if (expectChart) {
+        const chartValMatches = [
+          ...svg.matchAll(
+            /<text[^>]+text-anchor="end" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="(#[0-9A-Fa-f]{6})">[^<]+<\/text>/g,
+          ),
+        ];
+        assert.equal(chartValMatches.length, 4, `${theme.id}/${fmt}: expected 4 mini-chart value labels`);
+        for (const [i, m] of chartValMatches.entries()) {
+          assertWcagAA(m[1], themePalette.cardBgHex, `${theme.id}/${fmt} mini-chart row ${i + 1} value`);
+        }
+      }
+    }
+
+    // Carousel cards: Cover (0), Insight cards (1..4), Summary (5)
+    const themeCarousel = composeCarouselCardSvgs({ plan: samplePlan, palette: themePalette });
+    assert.equal(themeCarousel.length, 6, `${theme.id}: expected 6 carousel cards`);
+
+    // Cover card
+    const coverSvg = themeCarousel[0];
+    const coverEyebrow = coverSvg.match(/<text[^>]+fill="(#[0-9A-Fa-f]{6})">01 \/ 06 · CAROUSEL BRIEF<\/text>/);
+    assert.ok(coverEyebrow, `${theme.id}: missing carousel cover eyebrow`);
+    assertWcagAA(coverEyebrow[1], themePalette.primaryHex, `${theme.id} cover eyebrow`);
+
+    // Verbatim preservation when raw accentHex already meets >= 4.5:1 on primaryHex
+    if (contrastRatio(themePalette.accentHex, themePalette.primaryHex) >= 4.5) {
+      assert.equal(
+        coverEyebrow[1],
+        themePalette.accentHex.toUpperCase(),
+        `${theme.id}: raw accentHex already satisfies WCAG AA on primaryHex and must be preserved verbatim`,
+      );
+    }
+
+    // Flagship consulting/mono themes must use a visible chromatic blue accent (not invisible primaryHex or flat gray)
+    if (theme.id === "executive_summary" || theme.id === "carbon_mono") {
+      assert.notEqual(coverEyebrow[1], themePalette.primaryHex.toUpperCase(), `${theme.id}: cover accent must not match primaryHex`);
+      const rgb = parseInt(coverEyebrow[1].slice(1), 16);
+      const r = (rgb >> 16) & 255;
+      const b = rgb & 255;
+      assert.ok(b > r + 40, `${theme.id}: expected vibrant blue accent seeded from secondaryHex, got ${coverEyebrow[1]}`);
+    }
+
+    const coverLeadStat = coverSvg.match(
+      /<rect[^>]+rx="24" fill="(#[0-9A-Fa-f]{6})" fill-opacity="0\.18" stroke="(#[0-9A-Fa-f]{6})" stroke-width="2" \/>\s*<text[^>]+font-size="76"[^>]+fill="(#[0-9A-Fa-f]{6})">[^<]+<\/text>\s*<text[^>]+font-size="24"[^>]+fill="(#[0-9A-Fa-f]{6})">[^<]+<\/text>/,
+    );
+    assert.ok(coverLeadStat, `${theme.id}: missing carousel cover leadStat box`);
+    const coverLeadBgHex = compositeHexOverBg(coverLeadStat[1], themePalette.primaryHex, 0.18);
+    assertWcagAA(coverLeadStat[3], coverLeadBgHex, `${theme.id} cover 76px hero stat`);
+    assertWcagAA(coverLeadStat[4], coverLeadBgHex, `${theme.id} cover hero stat label`);
+
+    // Insight cards (1..4)
+    for (let i = 1; i <= 4; i++) {
+      const insightSvg = themeCarousel[i];
+      const insightEyebrow = insightSvg.match(/<text[^>]+fill="(#[0-9A-Fa-f]{6})">0\d \/ 06 · INSIGHT \d<\/text>/);
+      assert.ok(insightEyebrow, `${theme.id}: missing insight card ${i} eyebrow`);
+      assertWcagAA(insightEyebrow[1], themePalette.canvasHex, `${theme.id} insight ${i} eyebrow`);
+
+      const insightStat = insightSvg.match(
+        /<rect[^>]+rx="26" fill="(#[0-9A-Fa-f]{6})" fill-opacity="0\.11"[^>]+>\s*<text[^>]+font-size="86"[^>]+fill="(#[0-9A-Fa-f]{6})">[^<]+<\/text>\s*<text[^>]+font-size="26"[^>]+fill="(#[0-9A-Fa-f]{6})">[^<]+<\/text>/,
+      );
+      assert.ok(insightStat, `${theme.id}: missing insight card ${i} stat box`);
+      const insightPillBgHex = compositeHexOverBg(insightStat[1], themePalette.canvasHex, 0.11);
+      assertWcagAA(insightStat[2], insightPillBgHex, `${theme.id} insight ${i} 86px stat`);
+      assertWcagAA(insightStat[3], insightPillBgHex, `${theme.id} insight ${i} stat label`);
+
+      const pageCounter = insightSvg.match(new RegExp(`<text[^>]+text-anchor="end"[^>]+fill="(#[0-9A-Fa-f]{6})">${i + 1}/6</text>`));
+      assert.ok(pageCounter, `${theme.id}: missing insight card ${i} page counter`);
+      assertWcagAA(pageCounter[1], themePalette.canvasHex, `${theme.id} insight ${i} page counter`);
+    }
+
+    // Summary card (5)
+    const summarySvg = themeCarousel[5];
+    const summaryEyebrow = summarySvg.match(/<text[^>]+fill="(#[0-9A-Fa-f]{6})">06 \/ 06 · SUMMARY &amp; SOURCES<\/text>/);
+    assert.ok(summaryEyebrow, `${theme.id}: missing summary card eyebrow`);
+    assertWcagAA(summaryEyebrow[1], themePalette.primaryHex, `${theme.id} summary eyebrow`);
+
+    const summarySources = summarySvg.match(
+      /<rect[^>]+rx="22" fill="(#[0-9A-Fa-f]{6})" fill-opacity="0\.09" \/>\s*<text[^>]+fill="(#[0-9A-Fa-f]{6})">VERIFIED SOURCES<\/text>/,
+    );
+    assert.ok(summarySources, `${theme.id}: missing summary VERIFIED SOURCES box`);
+    const summarySourcesBgHex = compositeHexOverBg(summarySources[1], themePalette.primaryHex, 0.09);
+    assertWcagAA(summarySources[2], summarySourcesBgHex, `${theme.id} summary VERIFIED SOURCES label`);
+  }
+
+  // ---- Dynamic Landscape Header & Cutout Geometry (2-line title + 2-line subtitle) ----
+  const longLandscapePlan: InfographicPlan = {
+    ...samplePlan,
+    orientation: "landscape",
+    title: "Global Utility-Scale Solar, Grid Storage, and Industrial Electrification Inflection",
+    subtitle: "Utility-scale solar plus four-hour LFP storage now undercuts legacy combined-cycle gas peakers across 78% of major global electricity markets.",
+  };
+  const dummyCutoutBase64 = "A".repeat(128);
+  for (const [variantName, cutout] of [
+    ["without cutout", undefined],
+    ["with cutout", dummyCutoutBase64],
+  ] as const) {
+    const svg = composeHybridVectorInfographicSvg({
+      plan: longLandscapePlan,
+      palette: samplePalette,
+      format: "landscape",
+      cutoutPngBase64: cutout,
+    });
+    assert.ok(svg.includes('viewBox="0 0 1600 900"'), `landscape (${variantName}): must keep 1600x900 viewBox`);
+
+    const headerRect = svg.match(/<rect x="0" y="0" width="1600" height="(\d+)" fill="[^"]+" \/>/);
+    const accentBar = svg.match(/<rect x="0" y="(\d+)" width="1600" height="6" fill="[^"]+" \/>/);
+    const titleEl = svg.match(/<text x="48" y="(\d+)"[^>]+font-size="34"[^>]*>(.*?)<\/text>/);
+    const subtitleEl = svg.match(/<text x="48" y="(\d+)"[^>]+font-size="15"[^>]*>(.*?)<\/text>/);
+
+    assert.ok(headerRect && accentBar && titleEl && subtitleEl, `landscape (${variantName}): missing header elements`);
+    const headerH = Number(headerRect[1]);
+    const accentBarY = Number(accentBar[1]);
+    const titleY = Number(titleEl[1]);
+    const subtitleY = Number(subtitleEl[1]);
+    const titleTspanCount = (titleEl[2].match(/<tspan\b/g) || []).length;
+    const subtitleTspanCount = (subtitleEl[2].match(/<tspan\b/g) || []).length;
+
+    assert.equal(titleTspanCount, 2, `landscape (${variantName}): fixture title must wrap to 2 lines`);
+    assert.equal(subtitleTspanCount, 2, `landscape (${variantName}): fixture subtitle must wrap to 2 lines`);
+    assert.equal(accentBarY, headerH - 6, `landscape (${variantName}): accent bar must align to headerH - 6`);
+    assert.ok(subtitleY >= titleY + 40 + 18 && subtitleY >= 178, `landscape (${variantName}): subtitleY=${subtitleY} must clear 2-line title at titleY=${titleY}`);
+    assert.ok(accentBarY > subtitleY + 22 + 12, `landscape (${variantName}): accentBarY=${accentBarY} must clear 2-line subtitle at subtitleY=${subtitleY}`);
+    assert.ok(headerH > 176, `landscape (${variantName}): headerH=${headerH} must expand dynamically past 176`);
+
+    if (cutout) {
+      const imgMatch = svg.match(/<image href="data:image\/png;base64,[^"]+" x="(\d+)" y="(\d+)" width="(\d+)" height="(\d+)"/);
+      assert.ok(imgMatch, "landscape (with cutout): missing cutout <image>");
+      const cutoutY = Number(imgMatch[2]);
+      const cutoutH = Number(imgMatch[4]);
+      assert.ok(cutoutY > 0 && cutoutY + cutoutH < accentBarY, `landscape cutout [${cutoutY}, ${cutoutY + cutoutH}] must stay strictly inside header above accent bar y=${accentBarY}`);
+      assert.ok(
+        Math.abs(cutoutY - (accentBarY - (cutoutY + cutoutH))) <= 1,
+        `landscape cutout must be vertically centered above accent bar (top=${cutoutY}, bottomGap=${accentBarY - (cutoutY + cutoutH)})`,
+      );
+    }
+
+    const cardRects = [...svg.matchAll(/<rect x="(\d+)" y="(\d+)" width="(\d+)" height="(\d+)" rx="18" fill="[^"]+" stroke=/g)];
+    assert.equal(cardRects.length, 4, `landscape (${variantName}): expected 4 content cards`);
+    for (const [i, m] of cardRects.entries()) {
+      const cardY = Number(m[2]);
+      const cardH = Number(m[4]);
+      assert.equal(cardY, headerH + 26, `landscape (${variantName}) card ${i + 1}: must start at contentTop = headerH + 26`);
+      assert.ok(cardY + cardH <= 900 - 54, `landscape (${variantName}) card ${i + 1}: bottom ${cardY + cardH} must not overflow footer/H=900`);
+    }
+  }
+
+  console.log(
+    `infographic-vector self-check ✓ (portrait/landscape/print SVG + 6-card 4:5 carousel + zero-JS viewer + all ${VISUAL_THEMES.length} themes WCAG AA contrast + dynamic 2-line landscape header verified)`,
+  );
 }
