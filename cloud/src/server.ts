@@ -84,6 +84,7 @@ import {
   emitMemoryEvent,
 } from "./services/memory";
 import {
+  MAX_WORKSPACE_TOKEN_LENGTH,
   WORKSPACE_ACTIONS,
   detectCalendarConflicts,
   gcalCreateEvent,
@@ -94,6 +95,7 @@ import {
   gtasksDeleteTask,
   gtasksSetCompleted,
   gtasksUpdateTask,
+  normalizeWorkspaceToken,
 } from "./services/workspace-tools";
 import { transcribeWithCloudStt, DEFAULT_MAX_SPEAKERS } from "./services/cloud-stt";
 import {
@@ -1859,12 +1861,13 @@ async function cleanupExternalWorkspaceItem(
   item: Pick<ActionItemRecord, "kind" | "externalId">,
   googleAccessToken?: string,
 ): Promise<string | undefined> {
-  if (!googleAccessToken || googleAccessToken === "sandbox" || !item.externalId || item.externalId.startsWith("sandbox-")) {
+  const token = normalizeWorkspaceToken(googleAccessToken);
+  if (!token || !item.externalId || item.externalId.startsWith("sandbox-")) {
     return undefined;
   }
   try {
-    if (item.kind === "calendarEvent") await gcalDeleteEvent(googleAccessToken, item.externalId);
-    else if (item.kind === "task") await gtasksDeleteTask(googleAccessToken, item.externalId);
+    if (item.kind === "calendarEvent") await gcalDeleteEvent(token, item.externalId);
+    else if (item.kind === "task") await gtasksDeleteTask(token, item.externalId);
     return undefined;
   } catch (err: any) {
     const msg = err?.message || "Remote Google Workspace item could not be deleted.";
@@ -1877,12 +1880,13 @@ async function updateExternalWorkspaceItem(
   item: ActionItemRecord,
   googleAccessToken?: string,
 ): Promise<string | undefined> {
-  if (!googleAccessToken || googleAccessToken === "sandbox" || !item.externalId || item.externalId.startsWith("sandbox-")) {
+  const token = normalizeWorkspaceToken(googleAccessToken);
+  if (!token || !item.externalId || item.externalId.startsWith("sandbox-")) {
     return undefined;
   }
   try {
     if (item.kind === "calendarEvent" && item.status === "scheduled") {
-      await gcalUpdateEvent(googleAccessToken, item.externalId, {
+      await gcalUpdateEvent(token, item.externalId, {
         title: item.title,
         description: item.notes,
         start: item.start || new Date().toISOString(),
@@ -1891,7 +1895,7 @@ async function updateExternalWorkspaceItem(
         timeZone: item.timeZone,
       });
     } else if (item.kind === "task" && item.status === "created") {
-      await gtasksUpdateTask(googleAccessToken, item.externalId, {
+      await gtasksUpdateTask(token, item.externalId, {
         title: item.title,
         notes: item.notes,
         dueDate: item.dueDate,
@@ -2037,6 +2041,7 @@ api.post("/analyze", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(AnalyzeSchema, req.body, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
+  const workspaceToken = normalizeWorkspaceToken(googleAccessToken);
   const sessionId = safeSeg(data.sessionId, `sess_${Date.now()}`);
 
   try {
@@ -2064,11 +2069,11 @@ api.post("/analyze", aiRateLimit, asyncHandler(async (req, res) => {
     };
 
     // Optional real-time Google Calendar conflict enrichment when user's Workspace token is supplied.
-    if (googleAccessToken && parsed.calendarEvents.length > 0) {
+    if (workspaceToken && parsed.calendarEvents.length > 0) {
       try {
         const now = new Date();
         const horizon = new Date(now.getTime() + 14 * 86_400_000);
-        const remoteEvents = await gcalListEvents(googleAccessToken, now.toISOString(), horizon.toISOString());
+        const remoteEvents = await gcalListEvents(workspaceToken, now.toISOString(), horizon.toISOString());
         for (const evt of parsed.calendarEvents) {
           const hits = detectCalendarConflicts(evt, remoteEvents);
           if (hits.length > 0) {
@@ -2087,8 +2092,8 @@ api.post("/analyze", aiRateLimit, asyncHandler(async (req, res) => {
     });
     if (!data.conversation) {
       await Promise.all([
-        ...syncRes.prunedExternal.map(item => cleanupExternalWorkspaceItem(item, googleAccessToken)),
-        ...syncRes.refinedExternal.map(item => updateExternalWorkspaceItem(item, googleAccessToken)),
+        ...syncRes.prunedExternal.map(item => cleanupExternalWorkspaceItem(item, workspaceToken)),
+        ...syncRes.refinedExternal.map(item => updateExternalWorkspaceItem(item, workspaceToken)),
       ]);
     }
     const actionItems = await annotateSuggestedReminderLists(
@@ -2737,20 +2742,19 @@ const ExportGoogleDocSchema = z.object({
     "whitepaper_export",
   ]).optional(),
   instructions: z.string().max(1200).optional(),
-  accessToken: z.string().min(10).optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
 });
 
 const SyncGoogleDocSchema = z.object({
   variantId: z.string().max(80).optional(),
-  accessToken: z.string().min(10).optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
 });
 
 api.post("/research/reports/:reportId/google-doc", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(ExportGoogleDocSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const rawToken = data.accessToken || googleAccessToken;
-  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
   const reportId = safeSeg(req.params.reportId, "wp");
   const visualTheme = data.visualTheme || data.visualThemeId;
   try {
@@ -2872,8 +2876,8 @@ api.post("/research/reports/:reportId/google-doc/sync", aiRateLimit, asyncHandle
   const data = parseOr400(SyncGoogleDocSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const token = data.accessToken || googleAccessToken;
-  if (!token || token === "sandbox") {
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
+  if (!token) {
     res.status(401).json({
       error: "Connect your Google account in Meeker Settings to sync this document to Google Docs.",
       code: "GOOGLE_AUTH_REQUIRED",
@@ -2944,7 +2948,7 @@ const GoogleSlidesSchema = z.object({
   audience: z.string().max(120).optional(),
   instructions: z.string().max(1200).optional(),
   freshTopicQuery: z.string().max(MAX_QUERY_CHARS).optional(),
-  accessToken: z.string().min(10).optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
   force: z.boolean().optional(),
   fallbackReport: FallbackWhitePaperSchema.optional(),
 });
@@ -2953,8 +2957,7 @@ api.post("/research/reports/:reportId/google-slides", aiRateLimit, asyncHandler(
   const data = parseOr400(GoogleSlidesSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const rawToken = data.accessToken || googleAccessToken;
-  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
   const reportId = safeSeg(req.params.reportId, "wp");
   const publicBaseUrl = resolvePublicBaseUrl(req.headers, { protocol: req.protocol });
 
@@ -2992,15 +2995,14 @@ const RefineSlidesSchema = z.object({
   createNewVariant: z.boolean().optional(),
   deckMode: z.enum(["executive", "strategy", "keynote", "technical"]).optional(),
   targetSlideCount: z.number().int().min(5).max(30).optional(),
-  accessToken: z.string().min(10).optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
 });
 
 api.post("/research/reports/:reportId/google-slides/refine", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(RefineSlidesSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const rawToken = data.accessToken || googleAccessToken;
-  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
   const reportId = safeSeg(req.params.reportId, "wp");
   const publicBaseUrl = resolvePublicBaseUrl(req.headers, { protocol: req.protocol });
   try {
@@ -3134,15 +3136,15 @@ api.get("/research/reports/:reportId/google-slides/storyboard", asyncHandler(asy
 
 const SyncSlidesSchema = z.object({
   variantId: z.string().max(120).optional(),
-  accessToken: z.string().min(10).optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
 });
 
 api.post("/research/reports/:reportId/google-slides/sync", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(SyncSlidesSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const token = data.accessToken || googleAccessToken;
-  if (!token || token === "sandbox") {
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
+  if (!token) {
     res.status(401).json({
       error: "Connect your Google account in Meeker Settings to sync this deck to Google Slides.",
       code: "GOOGLE_AUTH_REQUIRED",
@@ -3205,7 +3207,7 @@ const InfographicJobSchema = z.object({
   createNewVariant: z.boolean().optional(),
   instructions: z.string().max(1500).optional(),
   force: z.boolean().optional(),
-  accessToken: z.string().min(10).optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
   fallbackReport: FallbackWhitePaperSchema.optional(),
 });
 
@@ -3218,7 +3220,7 @@ const StandaloneInfographicSchema = z.object({
   visualTheme: z.string().max(64).optional(),
   actionItemId: z.string().max(120).optional(),
   instructions: z.string().max(1500).optional(),
-  accessToken: z.string().min(10).optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
 });
 
 const RefineInfographicSchema = z.object({
@@ -3230,7 +3232,7 @@ const RefineInfographicSchema = z.object({
   visualTheme: z.string().max(64).optional(),
   sourceVariantId: z.string().max(64).optional(),
   createNewVariant: z.boolean().optional(),
-  accessToken: z.string().min(10).optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
 });
 
 const PatchInfographicTextSchema = z.object({
@@ -3249,8 +3251,7 @@ api.post("/research/reports/:reportId/infographic", aiRateLimit, asyncHandler(as
   const data = parseOr400(InfographicJobSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const rawToken = data.accessToken || googleAccessToken;
-  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
   const reportId = safeSeg(req.params.reportId, "wp");
   try {
     const prefs = await store.getPreferences(userId).catch(() => null);
@@ -3283,8 +3284,7 @@ api.post("/research/infographic", aiRateLimit, asyncHandler(async (req, res) => 
   const data = parseOr400(StandaloneInfographicSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const rawToken = data.accessToken || googleAccessToken;
-  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
   try {
     const prefs = await store.getPreferences(userId).catch(() => null);
     const orientation = normalizeInfographicOrientation(data.orientation ?? prefs?.defaultInfographicOrientation);
@@ -3356,8 +3356,7 @@ api.post("/research/reports/:reportId/infographic/refine", aiRateLimit, asyncHan
   const data = parseOr400(RefineInfographicSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const rawToken = data.accessToken || googleAccessToken;
-  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
   const reportId = safeSeg(req.params.reportId, "wp");
   try {
     const prefs = await store.getPreferences(userId).catch(() => null);
@@ -3527,7 +3526,7 @@ const VideoJobSchema = z.object({
   createNewVariant: z.boolean().optional(),
   instructions: z.string().max(1500).optional(),
   force: z.boolean().optional(),
-  accessToken: z.string().min(10).optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
   fallbackReport: FallbackWhitePaperSchema.optional(),
 });
 
@@ -3541,15 +3540,14 @@ const StandaloneVideoSchema = z.object({
   visualTheme: z.string().max(64).optional(),
   actionItemId: z.string().max(120).optional(),
   instructions: z.string().max(1500).optional(),
-  accessToken: z.string().min(10).optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
 });
 
 api.post("/research/reports/:reportId/video", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(VideoJobSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const rawToken = data.accessToken || googleAccessToken;
-  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
   const reportId = safeSeg(req.params.reportId, "wp");
   try {
     const prefs = await store.getPreferences(userId).catch(() => null);
@@ -3584,8 +3582,7 @@ api.post("/research/video", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(StandaloneVideoSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const rawToken = data.accessToken || googleAccessToken;
-  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
   try {
     const prefs = await store.getPreferences(userId).catch(() => null);
     const rawStandaloneMode = data.mode ?? prefs?.defaultVideoMode;
@@ -3786,15 +3783,14 @@ const RefineVideoSchema = z.object({
   visualTheme: z.string().max(64).optional(),
   sourceVariantId: z.string().max(64).optional(),
   createNewVariant: z.boolean().optional(),
-  accessToken: z.string().min(10).optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
 });
 
 api.post("/research/reports/:reportId/video/refine", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(RefineVideoSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const rawToken = data.accessToken || googleAccessToken;
-  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
   const reportId = safeSeg(req.params.reportId, "wp");
   try {
     const prefs = await store.getPreferences(userId).catch(() => null);
@@ -4044,7 +4040,7 @@ api.post("/research/reports/:reportId/tutorial", aiRateLimit, asyncHandler(async
       coachingMode: data.coachingMode,
       instructions: data.instructions,
       forceRegenerate: data.forceRegenerate ?? data.force,
-      googleAccessToken: googleAccessToken && googleAccessToken !== "sandbox" ? googleAccessToken : undefined,
+      googleAccessToken: normalizeWorkspaceToken(googleAccessToken),
     });
     const httpStatus = result.cached || result.status === "completed" ? 200 : 202;
     res.status(httpStatus).json({
@@ -4238,7 +4234,7 @@ const ExportTutorialDriveSchema = z.object({
   variantId: z.string().max(64).optional(),
   documentKind: z.enum(["tutor", "worksheet"]).optional(),
   annotatedPdfBase64: z.string().max(MAX_INGEST_SOURCE_BASE64_CHARS).optional(),
-  accessToken: z.string().min(10).optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
 });
 
 function isTruthyRefreshQuery(raw: unknown): boolean {
@@ -4372,7 +4368,7 @@ api.post("/research/reports/:reportId/tutorial/practice", aiRateLimit, asyncHand
       difficulty: data.difficulty,
       learnerName: data.learnerName,
       coachingMode: data.coachingMode,
-      googleAccessToken: googleAccessToken && googleAccessToken !== "sandbox" ? googleAccessToken : undefined,
+      googleAccessToken: normalizeWorkspaceToken(googleAccessToken),
     });
     res.status(202).json({
       ok: true,
@@ -4412,7 +4408,7 @@ api.post("/research/reports/:reportId/tutorial/drill-weak-spots", aiRateLimit, a
       difficulty: data.difficulty,
       learnerName: data.learnerName,
       coachingMode: data.coachingMode,
-      googleAccessToken: googleAccessToken && googleAccessToken !== "sandbox" ? googleAccessToken : undefined,
+      googleAccessToken: normalizeWorkspaceToken(googleAccessToken),
     });
     res.status(202).json({
       ok: true,
@@ -4488,7 +4484,7 @@ api.post("/research/reports/:reportId/tutorial/cram-sheet", aiRateLimit, asyncHa
       collectionName: data.collectionName,
       learnerName: data.learnerName,
       visualThemeId: data.visualThemeId,
-      googleAccessToken: googleAccessToken && googleAccessToken !== "sandbox" ? googleAccessToken : undefined,
+      googleAccessToken: normalizeWorkspaceToken(googleAccessToken),
     });
     res.status(202).json({
       ok: true,
@@ -4622,8 +4618,8 @@ api.post("/research/reports/:reportId/tutorial/drive", aiRateLimit, asyncHandler
   const data = parseOr400(ExportTutorialDriveSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const token = data.accessToken || googleAccessToken;
-  if (!token || token === "sandbox") {
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
+  if (!token) {
     res.status(401).json({
       error: "Connect your Google account in Meeker Settings to save Tutorials to Google Drive.",
       code: "GOOGLE_AUTH_REQUIRED",
@@ -5531,6 +5527,7 @@ api.post("/sources/ingest", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(IngestSourceSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
+  const workspaceToken = normalizeWorkspaceToken(googleAccessToken);
   const publicBaseUrl = resolvePublicBaseUrl(req.headers, { protocol: req.protocol });
   try {
     const result = await ingestUserSourceToNewResearch({
@@ -5539,7 +5536,7 @@ api.post("/sources/ingest", aiRateLimit, asyncHandler(async (req, res) => {
       input: data,
       autoLaunchArtifact: data.autoLaunchArtifact,
       visualThemeId: data.visualThemeId,
-      googleAccessToken,
+      googleAccessToken: workspaceToken,
       publicBaseUrl,
     });
     res.status(201).json({ ok: true, ...result });
@@ -5602,15 +5599,14 @@ const RefineSheetSchema = z.object({
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   visualTheme: z.string().max(64).optional(),
   visualThemeId: z.string().max(64).optional(),
-  accessToken: z.string().min(10).optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
 });
 
 api.post("/research/reports/:reportId/google-sheet/refine", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(RefineSheetSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const rawToken = data.accessToken || googleAccessToken;
-  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
   const reportId = safeSeg(req.params.reportId, "sheet");
   try {
     const report = await refineGoogleSheetJob({
@@ -5772,7 +5768,7 @@ const GoogleSheetSchema = z.object({
   visualTheme: z.string().max(64).optional(),
   visualThemeId: z.string().max(64).optional(),
   freshDataQuery: z.string().max(MAX_QUERY_CHARS).optional(),
-  accessToken: z.string().min(10).optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
   force: z.boolean().optional(),
   fallbackReport: OptionalMarkdownFallbackSchema.optional(),
 });
@@ -5783,20 +5779,19 @@ const StandaloneGoogleSheetSchema = z.object({
   visualTheme: z.string().max(64).optional(),
   visualThemeId: z.string().max(64).optional(),
   actionItemId: z.string().max(120).optional(),
-  accessToken: z.string().min(10).optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
 });
 
 const SyncGoogleSheetSchema = z.object({
   variantId: z.string().max(80).optional(),
-  accessToken: z.string().min(10).optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
 });
 
 api.post("/research/reports/:reportId/google-sheet", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(GoogleSheetSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const rawToken = data.accessToken || googleAccessToken;
-  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
   const reportId = safeSeg(req.params.reportId, "sheet");
   const trimmedFreshDataQuery = data.freshDataQuery?.trim() || undefined;
   try {
@@ -5924,8 +5919,8 @@ api.post("/research/reports/:reportId/google-sheet/sync", aiRateLimit, asyncHand
   const data = parseOr400(SyncGoogleSheetSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const token = data.accessToken || googleAccessToken;
-  if (!token || token === "sandbox") {
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
+  if (!token) {
     res.status(401).json({
       error: "Connect your Google account in Meeker Settings to sync this workbook to Google Sheets.",
       code: "GOOGLE_AUTH_REQUIRED",
@@ -5953,8 +5948,7 @@ api.post("/research/google-sheet", aiRateLimit, asyncHandler(async (req, res) =>
   const data = parseOr400(StandaloneGoogleSheetSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const rawToken = data.accessToken || googleAccessToken;
-  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
   try {
     const now = new Date().toISOString();
     const trimmedQuery = data.query.trim();
@@ -6453,7 +6447,8 @@ async function executeActionItemRecordImpl(
   researchDepth: ResearchDepth = "brief",
   publicBaseUrl?: string,
 ): Promise<ActionItemRecord | null> {
-  const isSandbox = !googleAccessToken || googleAccessToken === "sandbox";
+  const workspaceToken = normalizeWorkspaceToken(googleAccessToken);
+  const isSandbox = !workspaceToken;
   const isDeletedOrUndone = async () => {
     const latest = await store.getActionItem(item.userId, item.id);
     if (!latest || latest.status === "dismissed" || latest.status === "undone") {
@@ -6466,7 +6461,7 @@ async function executeActionItemRecordImpl(
     if (item.kind === "calendarEvent") {
       const externalId = isSandbox
         ? `sandbox-evt-${Date.now()}`
-        : await gcalCreateEvent(googleAccessToken!, {
+        : await gcalCreateEvent(workspaceToken, {
             title: item.title,
             description: item.notes,
             start: item.start || new Date().toISOString(),
@@ -6477,7 +6472,7 @@ async function executeActionItemRecordImpl(
       // Guard against concurrent delete/dismiss while Google Calendar API was in flight.
       const check = await isDeletedOrUndone();
       if (check.aborted) {
-        await cleanupExternalWorkspaceItem({ kind: "calendarEvent", externalId }, googleAccessToken);
+        await cleanupExternalWorkspaceItem({ kind: "calendarEvent", externalId }, workspaceToken);
         return check.latest;
       }
       emitTool("workspace_tools", { eventType: "tool_result", userId: item.userId, toolName: "create_calendar_event", status: "success", itemId: item.id });
@@ -6486,14 +6481,14 @@ async function executeActionItemRecordImpl(
     if (item.kind === "task") {
       const externalId = isSandbox
         ? `sandbox-task-${Date.now()}`
-        : await gtasksCreateTask(googleAccessToken!, {
+        : await gtasksCreateTask(workspaceToken, {
             title: item.title,
             notes: item.notes,
             dueDate: item.dueDate,
           });
       const check = await isDeletedOrUndone();
       if (check.aborted) {
-        await cleanupExternalWorkspaceItem({ kind: "task", externalId }, googleAccessToken);
+        await cleanupExternalWorkspaceItem({ kind: "task", externalId }, workspaceToken);
         return check.latest;
       }
       emitTool("workspace_tools", { eventType: "tool_result", userId: item.userId, toolName: "create_task", status: "success", itemId: item.id });
@@ -6518,7 +6513,7 @@ async function executeActionItemRecordImpl(
           store,
           userId: item.userId,
           reportId,
-          googleAccessToken: isSandbox ? undefined : googleAccessToken,
+          googleAccessToken: workspaceToken,
           publicBaseUrl: publicBaseUrl || process.env.PUBLIC_BASE_URL || "http://127.0.0.1:8080",
           style: prefs?.reportStyle,
           targetSlideCount: item.requestedSlideCount,
@@ -6545,7 +6540,7 @@ async function executeActionItemRecordImpl(
           store,
           userId: item.userId,
           reportId: briefSheetReportIdForItem(item.id),
-          googleAccessToken: isSandbox ? undefined : googleAccessToken,
+          googleAccessToken: workspaceToken,
           style: prefs?.reportStyle,
           freshDataQuery: item.title,
           force: isRetry || Boolean(item.googleSheetUrl) || item.googleSheetStatus === "completed",
@@ -6566,7 +6561,7 @@ async function executeActionItemRecordImpl(
         const orientation = normalizeInfographicOrientation(
           item.requestedInfographicOrientation ?? prefs?.defaultInfographicOrientation,
         );
-        const driveToken = !isSandbox ? googleAccessToken : undefined;
+        const driveToken = workspaceToken;
         const hasSubstantiveBody = (item.detailedAnswer || "").trim().length >= 80;
         if (hasSubstantiveBody) {
           await startWhitePaperInfographic({
@@ -6609,7 +6604,7 @@ async function executeActionItemRecordImpl(
         const prefs = await store.getPreferences(item.userId).catch(() => null);
         const mode = normalizeVideoProductionMode(item.videoMode ?? prefs?.defaultVideoMode);
         const aspectRatio = normalizeVideoAspectRatio(prefs?.defaultVideoAspectRatio);
-        const driveToken = !isSandbox ? googleAccessToken : undefined;
+        const driveToken = workspaceToken;
         const hasSubstantiveBody = (item.detailedAnswer || "").trim().length >= 80;
         if (hasSubstantiveBody) {
           await startWhitePaperVideo({
@@ -6768,7 +6763,7 @@ async function executeActionItemRecordImpl(
           coachingMode: prefs?.defaultTutorialCoachingMode,
           instructions: item.deliverableInstructions || item.notes || undefined,
           forceRegenerate: isRetry || item.tutorialStatus === "failed",
-          googleAccessToken: !isSandbox ? googleAccessToken : undefined,
+          googleAccessToken: workspaceToken,
         });
         return await store.getActionItem(item.userId, item.id);
       }
@@ -7352,7 +7347,7 @@ api.patch("/actions/:id", asyncHandler(async (req, res) => {
 }));
 
 const ApproveActionSchema = z.object({
-  accessToken: z.string().max(4096).optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
   depth: z.enum(["brief", "deep", "compare"]).optional(),
 });
 
@@ -7366,7 +7361,7 @@ api.post("/actions/:id/approve", aiRateLimit, asyncHandler(async (req, res) => {
     res.status(409).json({ error: `Cannot approve a ${item.status} action item.` });
     return;
   }
-  const token = data.accessToken || googleAccessToken;
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
   const publicBaseUrl = resolvePublicBaseUrl(req.headers, { protocol: req.protocol });
   const updated = await executeActionItemRecord(item, token, data.depth ?? "brief", publicBaseUrl);
   if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
@@ -7375,7 +7370,7 @@ api.post("/actions/:id/approve", aiRateLimit, asyncHandler(async (req, res) => {
 
 const CompleteActionSchema = z.object({
   completed: z.boolean().optional(),
-  accessToken: z.string().max(4096).optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
 }).strict();
 
 api.post("/actions/:id/complete", asyncHandler(async (req, res) => {
@@ -7389,8 +7384,8 @@ api.post("/actions/:id/complete", asyncHandler(async (req, res) => {
     return;
   }
   const completed = data.completed !== false;
-  const token = data.accessToken || googleAccessToken;
-  if (token && token !== "sandbox" && item.kind === "task" && item.externalId && !item.externalId.startsWith("sandbox-")) {
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
+  if (token && item.kind === "task" && item.externalId && !item.externalId.startsWith("sandbox-")) {
     await gtasksSetCompleted(token, item.externalId, completed).catch(e => console.warn("[complete] Google sync failed:", e?.message));
   }
   const nextStatus = completed ? "completed" : item.externalId ? "created" : "pending";
@@ -7400,7 +7395,13 @@ api.post("/actions/:id/complete", asyncHandler(async (req, res) => {
   res.json({ ok: true, item: updated, snapshot: await store.buildWidgetSnapshot(userId) });
 }));
 
+const UndoActionSchema = z.object({
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
+}).strict();
+
 api.post("/actions/:id/undo", asyncHandler(async (req, res) => {
+  const data = parseOr400(UndoActionSchema, req.body ?? {}, res);
+  if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
   const item = await store.getActionItem(userId, req.params.id);
   if (!item) { res.status(404).json({ error: "Action item not found" }); return; }
@@ -7408,9 +7409,9 @@ api.post("/actions/:id/undo", asyncHandler(async (req, res) => {
     res.status(409).json({ error: "Cannot undo a dismissed action item." });
     return;
   }
-  const token = (req.body?.accessToken as string | undefined) || googleAccessToken;
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
   let workspaceWarning: string | undefined;
-  if (token && token !== "sandbox" && item.externalId && !item.externalId.startsWith("sandbox-")) {
+  if (token && item.externalId && !item.externalId.startsWith("sandbox-")) {
     try {
       if (item.kind === "calendarEvent") await gcalDeleteEvent(token, item.externalId);
       else if (item.kind === "task") await gtasksDeleteTask(token, item.externalId);
@@ -7462,7 +7463,7 @@ api.delete("/actions/:id", asyncHandler(async (req, res) => {
 const ExecuteSchema = z.object({
   kind: z.string(),
   item: z.record(z.string(), z.unknown()).optional(),
-  accessToken: z.string().optional(),
+  accessToken: z.string().max(MAX_WORKSPACE_TOKEN_LENGTH).optional(),
   action: z.enum(["execute", "delete"]).optional(),
   id: z.string().optional(),
 });
@@ -7471,14 +7472,14 @@ api.post("/execute", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(ExecuteSchema, req.body, res);
   if (!data) return;
   const { googleAccessToken } = getAuthContext(req);
-  const token = data.accessToken || googleAccessToken;
-  const isSandbox = !token || token === "sandbox";
+  const token = normalizeWorkspaceToken(data.accessToken || googleAccessToken);
+  const isSandbox = !token;
 
   try {
     if (data.action === "delete") {
       if (!isSandbox && data.id) {
-        if (data.kind === "create_calendar_event") await gcalDeleteEvent(token!, data.id);
-        else if (data.kind === "create_task") await gtasksDeleteTask(token!, data.id);
+        if (data.kind === "create_calendar_event") await gcalDeleteEvent(token, data.id);
+        else if (data.kind === "create_task") await gtasksDeleteTask(token, data.id);
       }
       res.json({ ok: true });
       return;
@@ -7493,7 +7494,7 @@ api.post("/execute", aiRateLimit, asyncHandler(async (req, res) => {
       res.json({ id: `sandbox-${data.kind}-${Date.now()}`, mode: "sandbox" });
       return;
     }
-    const result = await action.run(token!, parsed.data);
+    const result = await action.run(token, parsed.data);
     const id = String(result.eventId ?? result.taskId ?? result.folderId ?? result.fileId ?? `id-${Date.now()}`);
     res.json({ id, mode: "google_api" });
   } catch (error: any) {
@@ -7504,6 +7505,7 @@ api.post("/execute", aiRateLimit, asyncHandler(async (req, res) => {
 // Daily Briefing (synthesizes schedule, tasks, conflicts, and pending approvals)
 api.get("/daily-briefing", aiRateLimit, asyncHandler(async (req, res) => {
   const { userId, googleAccessToken } = getAuthContext(req);
+  const workspaceToken = normalizeWorkspaceToken(googleAccessToken);
   try {
     const [items, prefs] = await Promise.all([
       store.listActionItems(userId),
@@ -7523,9 +7525,9 @@ api.get("/daily-briefing", aiRateLimit, asyncHandler(async (req, res) => {
     ).slice(0, 6);
 
     const conflicts: DailyBriefing["conflicts"] = [];
-    if (googleAccessToken && googleAccessToken !== "sandbox" && upcomingEvents.length > 0) {
+    if (workspaceToken && upcomingEvents.length > 0) {
       try {
-        const remote = await gcalListEvents(googleAccessToken, now.toISOString(), new Date(now.getTime() + 7 * 86_400_000).toISOString());
+        const remote = await gcalListEvents(workspaceToken, now.toISOString(), new Date(now.getTime() + 7 * 86_400_000).toISOString());
         for (const evt of upcomingEvents) {
           if (!evt.start) continue;
           for (const hit of detectCalendarConflicts({ start: evt.start, end: evt.end, allDay: evt.allDay }, remote)) {

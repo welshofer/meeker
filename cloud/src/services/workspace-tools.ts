@@ -1,5 +1,6 @@
 // Google Workspace executors (Calendar, Tasks, Drive, Docs, Sheets) + Read tools for Conflict Detection.
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 
@@ -27,6 +28,45 @@ export interface RemoteCalendarEvent {
 }
 
 const GOOGLE_API_TIMEOUT_MS = Number(process.env.GOOGLE_API_TIMEOUT_MS) || 15_000;
+export const MAX_WORKSPACE_TOKEN_LENGTH = 4096;
+
+/**
+ * Validates and normalizes a raw Google Workspace OAuth2 bearer token.
+ * Rejects non-strings, empty/whitespace values, case-insensitive "sandbox" placeholders,
+ * oversized tokens (> 4096 chars), duplicate scheme prefixes/internal spaces, ASCII control
+ * characters (CR/LF/TAB/NUL/DEL), and non-ASCII bytes that cannot safely appear in an HTTP header.
+ */
+export function normalizeWorkspaceToken(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  if (/[\x00-\x1f\x7f]/.test(raw)) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_WORKSPACE_TOKEN_LENGTH) return undefined;
+  if (trimmed.toLowerCase() === "sandbox") return undefined;
+  if (!/^[\x21-\x7e]+$/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+/**
+ * Builds a validated HTTP `Authorization` header value (`Bearer <token>`) for outbound
+ * Google Workspace requests, failing fast before `fetch()` on invalid or sandbox tokens.
+ */
+export function workspaceAuthorizationHeader(token: unknown): string {
+  const normalized = normalizeWorkspaceToken(token);
+  if (!normalized) {
+    throw new Error("Invalid Google Workspace OAuth access token.");
+  }
+  return `Bearer ${normalized}`;
+}
+
+export function buildWorkspaceAuthHeaders(
+  token: unknown,
+  extraHeaders?: Record<string, string>,
+): Record<string, string> {
+  return {
+    Authorization: workspaceAuthorizationHeader(token),
+    ...extraHeaders,
+  };
+}
 
 export function safeIsoDueDate(raw?: string): string | undefined {
   const trimmed = raw?.trim();
@@ -46,9 +86,13 @@ async function googleFetch(
   body?: unknown,
   timeoutMs = GOOGLE_API_TIMEOUT_MS,
 ): Promise<any> {
+  const headers = buildWorkspaceAuthHeaders(
+    token,
+    body !== undefined ? { "Content-Type": "application/json" } : undefined,
+  );
   const res = await fetch(url, {
     method,
-    headers: { Authorization: `Bearer ${token}`, ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
+    headers,
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -228,15 +272,34 @@ export async function gdriveEnsureFolder(
   };
 }
 
-function buildDriveMultipartBody(
+function sanitizeDriveMediaMimeType(mediaMimeType: string): string {
+  if (typeof mediaMimeType !== "string") {
+    throw new Error("Invalid Drive upload MIME type: expected a string.");
+  }
+  if (/[\x00-\x1f\x7f]/.test(mediaMimeType)) {
+    throw new Error("Invalid Drive upload MIME type: control characters are not allowed.");
+  }
+  const trimmed = mediaMimeType.trim();
+  if (
+    !trimmed
+    || trimmed.length > 255
+    || !/^[A-Za-z0-9!#$%&'*+.^_`|~-]+\/[A-Za-z0-9!#$%&'*+.^_`|~-]+(?:\s*;\s*[\x21-\x7e][\x20-\x7e]*)?$/.test(trimmed)
+  ) {
+    throw new Error("Invalid Drive upload MIME type.");
+  }
+  return trimmed;
+}
+
+export function buildDriveMultipartBody(
   metadata: Record<string, unknown>,
   mediaMimeType: string,
   mediaBuffer: Buffer,
 ): { boundary: string; body: Buffer } {
-  const boundary = `meeker_drive_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  const safeMediaMimeType = sanitizeDriveMediaMimeType(mediaMimeType);
+  const boundary = `meeker_drive_${crypto.randomBytes(16).toString("hex")}`;
   const metaPart = Buffer.from(
     `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n` +
-    `--${boundary}\r\nContent-Type: ${mediaMimeType}\r\n\r\n`,
+    `--${boundary}\r\nContent-Type: ${safeMediaMimeType}\r\n\r\n`,
     "utf8",
   );
   const closingPart = Buffer.from(`\r\n--${boundary}--\r\n`, "utf8");
@@ -251,6 +314,7 @@ export async function gdriveImportHtmlAsGoogleDoc(
   token: string,
   opts: { title: string; html: string; folderId?: string; timeoutMs?: number },
 ): Promise<{ id: string; name: string; webViewLink: string }> {
+  const authorization = workspaceAuthorizationHeader(token);
   const metadata: Record<string, unknown> = {
     name: opts.title.slice(0, 180),
     mimeType: "application/vnd.google-apps.document",
@@ -266,7 +330,7 @@ export async function gdriveImportHtmlAsGoogleDoc(
     {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: authorization,
         "Content-Type": `multipart/related; boundary=${boundary}`,
       },
       body: new Uint8Array(body),
@@ -293,18 +357,20 @@ export async function gdriveUploadBinaryFile(
   token: string,
   opts: { fileName: string; mimeType: string; data: Buffer; folderId?: string; timeoutMs?: number },
 ): Promise<{ id: string; name: string; webViewLink: string }> {
+  const authorization = workspaceAuthorizationHeader(token);
+  const safeMimeType = sanitizeDriveMediaMimeType(opts.mimeType);
   const metadata: Record<string, unknown> = {
     name: opts.fileName.slice(0, 180),
-    mimeType: opts.mimeType,
+    mimeType: safeMimeType,
     ...(opts.folderId ? { parents: [opts.folderId] } : {}),
   };
-  const { boundary, body } = buildDriveMultipartBody(metadata, opts.mimeType, opts.data);
+  const { boundary, body } = buildDriveMultipartBody(metadata, safeMimeType, opts.data);
   const res = await fetch(
     "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink",
     {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: authorization,
         "Content-Type": `multipart/related; boundary=${boundary}`,
       },
       body: new Uint8Array(body),
@@ -325,14 +391,19 @@ export async function gdriveUploadBinaryFile(
 }
 
 export async function gdriveUploadDoc(token: string, fileName: string, content: string, folderId?: string): Promise<string> {
+  const headers = buildWorkspaceAuthHeaders(token, { "Content-Type": "text/markdown" });
   const meta = await googlePost("https://www.googleapis.com/drive/v3/files", token, {
     name: fileName,
     mimeType: "text/markdown",
     ...(folderId ? { parents: [folderId] } : {}),
   });
-  const res = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(meta.id)}?uploadType=media`, {
+  const fileId = typeof meta?.id === "string" ? meta.id.trim() : "";
+  if (!fileId) {
+    throw new Error("Google Drive metadata creation did not return a valid file id.");
+  }
+  const res = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(fileId)}?uploadType=media`, {
     method: "PATCH",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "text/markdown" },
+    headers,
     body: content,
     signal: AbortSignal.timeout(GOOGLE_API_TIMEOUT_MS),
   });
@@ -340,7 +411,7 @@ export async function gdriveUploadDoc(token: string, fileName: string, content: 
     const data: any = await res.json().catch(() => ({}));
     throw new Error(data.error?.message || `Google API error ${res.status}`);
   }
-  return meta.id;
+  return fileId;
 }
 
 export async function gdocsCreateDocument(token: string, title: string, content?: string): Promise<string> {
@@ -515,6 +586,7 @@ export async function gdriveImportHtmlAsGoogleSheet(
   token: string,
   opts: { title: string; html: string; folderId?: string; timeoutMs?: number },
 ): Promise<{ id: string; name: string; webViewLink: string }> {
+  const authorization = workspaceAuthorizationHeader(token);
   const metadata: Record<string, unknown> = {
     name: opts.title.slice(0, 180),
     mimeType: "application/vnd.google-apps.spreadsheet",
@@ -530,7 +602,7 @@ export async function gdriveImportHtmlAsGoogleSheet(
     {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: authorization,
         "Content-Type": `multipart/related; boundary=${boundary}`,
       },
       body: new Uint8Array(body),
@@ -768,28 +840,185 @@ export const WORKSPACE_ACTIONS: Record<string, WorkspaceAction> = {
 };
 
 if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
-  assert.deepEqual(
-    toGcalDates({ title: "Trip", start: "2026-07-10T00:00:00Z", allDay: true }),
-    { start: { date: "2026-07-10" }, end: { date: "2026-07-11" } },
-  );
-  const conflicts = detectCalendarConflicts(
-    { start: "2026-07-10T15:15:00Z", end: "2026-07-10T15:45:00Z" },
-    [
-      { id: "1", title: "Design Sync", start: "2026-07-10T15:00:00Z", end: "2026-07-10T15:30:00Z", allDay: false },
-      { id: "2", title: "Dinner", start: "2026-07-10T18:00:00Z", end: "2026-07-10T19:00:00Z", allDay: false },
-    ],
-  );
-  assert.equal(conflicts.length, 1);
-  assert.equal(conflicts[0].title, "Design Sync");
-  assert.equal(safeIsoDueDate("2026-12-15"), "2026-12-15T00:00:00.000Z");
-  assert.equal(safeIsoDueDate("not-a-valid-date"), undefined);
-  assert.equal(safeIsoDueDate(""), undefined);
-  assert.equal(taskBody({ title: "Maya", dueDate: "" }, "update").due, null);
-  assert.equal(taskBody({ title: "Maya", dueDate: "" }, "create").due, undefined);
-  assert.equal(taskBody({ title: "Maya" }, "update").due, undefined);
-  assert.equal(taskBody({ title: "Maya", dueDate: "invalid" }, "update").due, undefined);
-  assert.equal(toGcalDates({ title: "Fallback", start: "garbage", allDay: true }).start.date.length, 10);
-  assert.equal(escapeDriveQueryLiteral("folder\\'s\\path"), "folder\\\\\\'s\\\\path");
-  assert.equal(escapeDriveQueryLiteral("id' or '1'='1"), "id\\' or \\'1\\'=\\'1");
-  console.log("workspace-tools self-check ✓");
+  (async () => {
+    assert.deepEqual(
+      toGcalDates({ title: "Trip", start: "2026-07-10T00:00:00Z", allDay: true }),
+      { start: { date: "2026-07-10" }, end: { date: "2026-07-11" } },
+    );
+    const conflicts = detectCalendarConflicts(
+      { start: "2026-07-10T15:15:00Z", end: "2026-07-10T15:45:00Z" },
+      [
+        { id: "1", title: "Design Sync", start: "2026-07-10T15:00:00Z", end: "2026-07-10T15:30:00Z", allDay: false },
+        { id: "2", title: "Dinner", start: "2026-07-10T18:00:00Z", end: "2026-07-10T19:00:00Z", allDay: false },
+      ],
+    );
+    assert.equal(conflicts.length, 1);
+    assert.equal(conflicts[0].title, "Design Sync");
+    assert.equal(safeIsoDueDate("2026-12-15"), "2026-12-15T00:00:00.000Z");
+    assert.equal(safeIsoDueDate("not-a-valid-date"), undefined);
+    assert.equal(safeIsoDueDate(""), undefined);
+    assert.equal(taskBody({ title: "Maya", dueDate: "" }, "update").due, null);
+    assert.equal(taskBody({ title: "Maya", dueDate: "" }, "create").due, undefined);
+    assert.equal(taskBody({ title: "Maya" }, "update").due, undefined);
+    assert.equal(taskBody({ title: "Maya", dueDate: "invalid" }, "update").due, undefined);
+    assert.equal(toGcalDates({ title: "Fallback", start: "garbage", allDay: true }).start.date.length, 10);
+    assert.equal(escapeDriveQueryLiteral("folder\\'s\\path"), "folder\\\\\\'s\\\\path");
+    assert.equal(escapeDriveQueryLiteral("id' or '1'='1"), "id\\' or \\'1\\'=\\'1");
+
+    // Token normalization & Authorization header builder checks
+    const invalidTokens: unknown[] = [
+      undefined,
+      null,
+      123,
+      {},
+      [],
+      true,
+      "",
+      "   ",
+      "\t\r\n",
+      "sandbox",
+      "SANDBOX",
+      " SANDBOX ",
+      "SaNdBoX",
+      "a".repeat(MAX_WORKSPACE_TOKEN_LENGTH + 1),
+      "Bearer ya29.abc",
+      "ya29.with space",
+      "ya29.with\ttab",
+      "ya29.bad\r\nX-Test: 1",
+      "ya29.trailing\r\n",
+      "ya29.with\x00nul",
+      "ya29.with\x7fdel",
+      "ya29.nonascii\u00e9",
+    ];
+    for (const bad of invalidTokens) {
+      assert.equal(normalizeWorkspaceToken(bad), undefined, `Expected invalid token to normalize to undefined: ${String(bad)}`);
+      assert.throws(() => workspaceAuthorizationHeader(bad), /Invalid Google Workspace OAuth access token/);
+    }
+    assert.equal(normalizeWorkspaceToken("  ya29.valid_token  "), "ya29.valid_token");
+    assert.equal(workspaceAuthorizationHeader("  ya29.valid_token  "), "Bearer ya29.valid_token");
+    assert.deepEqual(
+      buildWorkspaceAuthHeaders("  ya29.valid_token  ", { "Content-Type": "application/json" }),
+      { Authorization: "Bearer ya29.valid_token", "Content-Type": "application/json" },
+    );
+    assert.equal(normalizeWorkspaceToken("a".repeat(MAX_WORKSPACE_TOKEN_LENGTH)), "a".repeat(MAX_WORKSPACE_TOKEN_LENGTH));
+
+    // Multipart MIME header hardening & CSPRNG boundary checks
+    for (const badMime of [
+      "image/png\r\nX-Injected: 1",
+      "image/png\nX-Injected: 1",
+      "image/png\rX-Injected: 1",
+      "image/png\r\n",
+      "image/png\x00",
+      "image/png\t",
+      "image/png\x7f",
+      "",
+      "   ",
+      "not-a-mime-type",
+    ]) {
+      assert.throws(
+        () => buildDriveMultipartBody({ name: "x" }, badMime, Buffer.from("ok")),
+        /Invalid Drive upload MIME type/,
+        `Expected malformed MIME type to throw: ${JSON.stringify(badMime)}`,
+      );
+    }
+    const mp1 = buildDriveMultipartBody({ name: "doc" }, "text/html; charset=UTF-8", Buffer.from("<p>hi</p>"));
+    const mp2 = buildDriveMultipartBody({ name: "doc" }, "text/html; charset=UTF-8", Buffer.from("<p>hi</p>"));
+    assert.match(mp1.boundary, /^meeker_drive_[0-9a-f]{32}$/);
+    assert.match(mp2.boundary, /^meeker_drive_[0-9a-f]{32}$/);
+    assert.notEqual(mp1.boundary, mp2.boundary);
+    assert.ok(mp1.body.toString("utf8").includes("Content-Type: text/html; charset=UTF-8\r\n\r\n<p>hi</p>"));
+
+    // Stub global fetch to prove zero outbound network calls on invalid tokens, trimmed Authorization header on valid tokens,
+    // and meta.id validation in gdriveUploadDoc before PATCH.
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    const seenRequests: Array<{ url: string; method: string; auth?: string }> = [];
+    let nextResponses: Array<{ ok: boolean; status: number; body: unknown }> = [];
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      fetchCalls++;
+      const headers = (init?.headers || {}) as Record<string, string>;
+      seenRequests.push({
+        url: String(input),
+        method: String(init?.method || "GET"),
+        auth: headers.Authorization || headers.authorization,
+      });
+      const next = nextResponses.shift() ?? { ok: true, status: 200, body: { id: "mock_id_1", items: [] } };
+      return {
+        ok: next.ok,
+        status: next.status,
+        json: async () => next.body,
+      } as any;
+    }) as typeof fetch;
+
+    try {
+      for (const bad of ["SANDBOX", " SANDBOX ", "Bearer ya29.abc", "ya29.bad\r\nX-Test: 1", "a".repeat(4097), ""]) {
+        await assert.rejects(
+          () => gcalListEvents(bad, "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"),
+          (err: any) => !(err instanceof TypeError) && /Invalid Google Workspace OAuth access token/.test(err?.message || ""),
+        );
+        await assert.rejects(
+          () => gdriveImportHtmlAsGoogleDoc(bad, { title: "Doc", html: "<p>hi</p>" }),
+          (err: any) => !(err instanceof TypeError) && /Invalid Google Workspace OAuth access token/.test(err?.message || ""),
+        );
+        await assert.rejects(
+          () => gdriveUploadBinaryFile(bad, { fileName: "img.png", mimeType: "image/png", data: Buffer.from("png") }),
+          (err: any) => !(err instanceof TypeError) && /Invalid Google Workspace OAuth access token/.test(err?.message || ""),
+        );
+        await assert.rejects(
+          () => gdriveUploadDoc(bad, "notes.md", "# hi"),
+          (err: any) => !(err instanceof TypeError) && /Invalid Google Workspace OAuth access token/.test(err?.message || ""),
+        );
+        await assert.rejects(
+          () => gdriveImportHtmlAsGoogleSheet(bad, { title: "Sheet", html: "<table></table>" }),
+          (err: any) => !(err instanceof TypeError) && /Invalid Google Workspace OAuth access token/.test(err?.message || ""),
+        );
+      }
+      // Malformed MIME type on gdriveUploadBinaryFile also fails before fetch()
+      await assert.rejects(
+        () => gdriveUploadBinaryFile("ya29.valid_token", { fileName: "img.png", mimeType: "image/png\r\nX-Injected: 1", data: Buffer.from("png") }),
+        /Invalid Drive upload MIME type/,
+      );
+      assert.equal(fetchCalls, 0, "Invalid tokens and malformed MIME types must never invoke fetch()");
+
+      // Valid trimmed token produces normalized Authorization: Bearer ya29.valid_token across all 5 helpers
+      nextResponses = [
+        { ok: true, status: 200, body: { items: [] } },
+        { ok: true, status: 200, body: { id: "doc_1", name: "Doc" } },
+        { ok: true, status: 200, body: { id: "bin_1", name: "img.png" } },
+        { ok: true, status: 200, body: { id: "sheet_1", name: "Sheet" } },
+        { ok: true, status: 200, body: { id: "md_1" } },
+        { ok: true, status: 200, body: {} },
+      ];
+      await gcalListEvents("  ya29.valid_token  ", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z");
+      await gdriveImportHtmlAsGoogleDoc("  ya29.valid_token  ", { title: "Doc", html: "<p>hi</p>" });
+      await gdriveUploadBinaryFile("  ya29.valid_token  ", { fileName: "img.png", mimeType: "image/png", data: Buffer.from("png") });
+      await gdriveImportHtmlAsGoogleSheet("  ya29.valid_token  ", { title: "Sheet", html: "<table></table>" });
+      const uploadedDocId = await gdriveUploadDoc("  ya29.valid_token  ", "notes.md", "# hi");
+      assert.equal(uploadedDocId, "md_1");
+      assert.equal(seenRequests.length, 6);
+      for (const reqInfo of seenRequests) {
+        assert.equal(reqInfo.auth, "Bearer ya29.valid_token");
+      }
+      assert.equal(seenRequests[5].method, "PATCH");
+      assert.ok(seenRequests[5].url.includes("/files/md_1?uploadType=media"));
+
+      // gdriveUploadDoc rejects missing meta.id without issuing PATCH /files/undefined
+      seenRequests.length = 0;
+      nextResponses = [{ ok: true, status: 200, body: {} }];
+      await assert.rejects(
+        () => gdriveUploadDoc("ya29.valid_token", "notes.md", "# hi"),
+        /missing valid file id|not return a valid file id/i,
+      );
+      assert.equal(seenRequests.length, 1, "gdriveUploadDoc must not issue PATCH when metadata POST omits id");
+      assert.equal(seenRequests[0].method, "POST");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    console.log("workspace-tools self-check ✓");
+  })().catch(err => {
+    console.error(err);
+    process.exit(1);
+  });
 }
