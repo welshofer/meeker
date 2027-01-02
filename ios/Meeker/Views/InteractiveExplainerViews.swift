@@ -113,7 +113,7 @@ struct InteractiveExplainerReaderSheet: View {
                     InteractiveExplainerOfflineWebView(
                         indexURL: indexURL,
                         bundleDir: bundleDir,
-                        onSecurityPolicyFailed: { msg in
+                        onLoadFailed: { msg in
                             loadState = .failed(msg)
                         }
                     )
@@ -235,10 +235,12 @@ struct InteractiveExplainerReaderSheet: View {
 @MainActor
 private final class ExplainerOfflineWebCoordinator: NSObject, WKNavigationDelegate {
     private static var cachedOfflineRuleList: WKContentRuleList?
-    var loadedIndexURL: URL?
+    private var recoveryState = OfflineWebViewRecoveryState()
+    var loadedIndexURL: URL? { recoveryState.loadedIndexURL }
     var allowedReadRoot: URL?
+    private var activeNavigation: WKNavigation?
     private var pendingTask: Task<Void, Never>?
-    private var onSecurityPolicyFailed: ((String) -> Void)?
+    private var onLoadFailed: ((String) -> Void)?
 
     deinit {
         pendingTask?.cancel()
@@ -248,18 +250,24 @@ private final class ExplainerOfflineWebCoordinator: NSObject, WKNavigationDelega
         indexURL: URL,
         bundleDir: URL,
         in webView: WKWebView,
-        onSecurityPolicyFailed: @escaping (String) -> Void
+        onLoadFailed: @escaping (String) -> Void
     ) {
+        guard !recoveryState.isTerminallyFailed(for: indexURL) else { return }
         self.allowedReadRoot = bundleDir
-        self.onSecurityPolicyFailed = onSecurityPolicyFailed
-        guard loadedIndexURL != indexURL else { return }
-        loadedIndexURL = indexURL
+        self.onLoadFailed = onLoadFailed
+        guard recoveryState.beginLoad(for: indexURL) else { return }
+        startLoad(indexURL: indexURL, bundleDir: bundleDir, in: webView)
+    }
+
+    private func startLoad(indexURL: URL, bundleDir: URL, in webView: WKWebView) {
         pendingTask?.cancel()
+        pendingTask = nil
+        activeNavigation = nil
 
         if let cached = Self.cachedOfflineRuleList {
             webView.configuration.userContentController.removeAllContentRuleLists()
             webView.configuration.userContentController.add(cached)
-            webView.loadFileURL(indexURL, allowingReadAccessTo: bundleDir)
+            activeNavigation = webView.loadFileURL(indexURL, allowingReadAccessTo: bundleDir)
             return
         }
 
@@ -268,10 +276,13 @@ private final class ExplainerOfflineWebCoordinator: NSObject, WKNavigationDelega
             guard !Task.isCancelled,
                   let self,
                   let webView,
-                  self.loadedIndexURL == indexURL else { return }
+                  self.recoveryState.loadedIndexURL == indexURL,
+                  !self.recoveryState.isTerminallyFailed(for: indexURL) else { return }
+            self.pendingTask = nil
             guard let ruleList else {
-                self.loadedIndexURL = nil
-                self.onSecurityPolicyFailed?(
+                self.recoveryState.markTerminallyFailed(for: indexURL)
+                self.activeNavigation = nil
+                self.onLoadFailed?(
                     "Could not initialize the offline security sandbox for this explainer."
                 )
                 return
@@ -279,7 +290,7 @@ private final class ExplainerOfflineWebCoordinator: NSObject, WKNavigationDelega
             Self.cachedOfflineRuleList = ruleList
             webView.configuration.userContentController.removeAllContentRuleLists()
             webView.configuration.userContentController.add(ruleList)
-            webView.loadFileURL(indexURL, allowingReadAccessTo: bundleDir)
+            self.activeNavigation = webView.loadFileURL(indexURL, allowingReadAccessTo: bundleDir)
         }
     }
 
@@ -298,19 +309,78 @@ private final class ExplainerOfflineWebCoordinator: NSObject, WKNavigationDelega
     func teardown(webView: WKWebView) {
         pendingTask?.cancel()
         pendingTask = nil
-        onSecurityPolicyFailed = nil
-        loadedIndexURL = nil
-        webView.stopLoading()
+        activeNavigation = nil
+        allowedReadRoot = nil
+        recoveryState.reset()
+        onLoadFailed = nil
         webView.navigationDelegate = nil
+        webView.stopLoading()
         webView.configuration.userContentController.removeAllContentRuleLists()
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        guard let url = loadedIndexURL,
+        guard let url = recoveryState.loadedIndexURL,
               let root = allowedReadRoot,
-              let onFail = onSecurityPolicyFailed else { return }
-        loadedIndexURL = nil
-        loadIfNeeded(indexURL: url, bundleDir: root, in: webView, onSecurityPolicyFailed: onFail)
+              !recoveryState.isTerminallyFailed(for: url) else { return }
+
+        switch recoveryState.recordProcessTermination(for: url) {
+        case .retry:
+            startLoad(indexURL: url, bundleDir: root, in: webView)
+        case .exhausted:
+            pendingTask?.cancel()
+            pendingTask = nil
+            activeNavigation = nil
+            webView.stopLoading()
+            onLoadFailed?(
+                "The interactive explainer viewer crashed repeatedly and could not recover. Tap Retry to reload."
+            )
+        case .ignored:
+            break
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard let navigation, let activeNavigation, navigation === activeNavigation else { return }
+        self.activeNavigation = nil
+        if let url = recoveryState.loadedIndexURL {
+            recoveryState.recordDidFinish(for: url)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+        handleNavigationFailure(navigation, error: error)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: any Error
+    ) {
+        handleNavigationFailure(navigation, error: error)
+    }
+
+    private func handleNavigationFailure(_ navigation: WKNavigation?, error: any Error) {
+        let isActiveNavigation: Bool
+        if let navigation, let activeNavigation, navigation === activeNavigation {
+            isActiveNavigation = true
+            self.activeNavigation = nil
+        } else {
+            isActiveNavigation = false
+        }
+        guard let url = recoveryState.loadedIndexURL else { return }
+        switch recoveryState.recordNavigationFailure(
+            for: url,
+            error: error,
+            isActiveNavigation: isActiveNavigation,
+            fallbackMessage: "Could not load this interactive explainer."
+        ) {
+        case .ignore:
+            return
+        case .surfaceError(let message):
+            pendingTask?.cancel()
+            pendingTask = nil
+            onLoadFailed?(message)
+        }
     }
 
     func webView(
@@ -333,7 +403,7 @@ private final class ExplainerOfflineWebCoordinator: NSObject, WKNavigationDelega
 private struct InteractiveExplainerOfflineWebView: UIViewRepresentable {
     let indexURL: URL
     let bundleDir: URL
-    let onSecurityPolicyFailed: (String) -> Void
+    let onLoadFailed: (String) -> Void
 
     func makeCoordinator() -> ExplainerOfflineWebCoordinator {
         ExplainerOfflineWebCoordinator()
@@ -358,7 +428,7 @@ private struct InteractiveExplainerOfflineWebView: UIViewRepresentable {
             indexURL: indexURL,
             bundleDir: bundleDir,
             in: webView,
-            onSecurityPolicyFailed: onSecurityPolicyFailed
+            onLoadFailed: onLoadFailed
         )
     }
 
