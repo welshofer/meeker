@@ -1662,6 +1662,30 @@ interface XmlElementMatch {
   inner: string;
 }
 
+interface XmlElementSpan {
+  tag: string;
+  start: number;
+  openEnd: number;
+  closeStart: number;
+  closeEnd: number;
+  selfClosing: boolean;
+}
+
+const DRAWINGML_SLIDENUM_FIELD_TAGS: ReadonlySet<string> = new Set(["a:fld"]);
+const DRAWINGML_BLOCK_TAGS: ReadonlySet<string> = new Set(["a:tbl", "a:p"]);
+const DRAWINGML_TR_TAGS: ReadonlySet<string> = new Set(["a:tr"]);
+const DRAWINGML_TC_TAGS: ReadonlySet<string> = new Set(["a:tc"]);
+const DRAWINGML_P_TAGS: ReadonlySet<string> = new Set(["a:p"]);
+const DRAWINGML_INLINE_TAGS: ReadonlySet<string> = new Set(["a:t", "a:br", "a:tab"]);
+
+const WORDML_BODY_TAGS: ReadonlySet<string> = new Set(["w:body"]);
+const WORDML_BLOCK_TAGS: ReadonlySet<string> = new Set(["w:tbl", "w:p"]);
+const WORDML_TR_TAGS: ReadonlySet<string> = new Set(["w:tr"]);
+const WORDML_TC_TAGS: ReadonlySet<string> = new Set(["w:tc"]);
+const WORDML_P_TAGS: ReadonlySet<string> = new Set(["w:p"]);
+const WORDML_PPR_TAGS: ReadonlySet<string> = new Set(["w:ppr"]);
+const WORDML_INLINE_TAGS: ReadonlySet<string> = new Set(["w:t", "w:br", "w:cr", "w:tab"]);
+
 function isXmlNameChar(code: number): boolean {
   return (
     (code >= 48 && code <= 57) // 0-9
@@ -1672,6 +1696,14 @@ function isXmlNameChar(code: number): boolean {
     || code === 45 // -
     || code === 46 // .
   );
+}
+
+function isXmlWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+}
+
+function isXmlTagNameBoundary(code: number): boolean {
+  return code === 62 || code === 47 || isXmlWhitespace(code);
 }
 
 function findXmlTagCloseIndex(xml: string, openPos: number): number {
@@ -1689,11 +1721,64 @@ function findXmlTagCloseIndex(xml: string, openPos: number): number {
   return -1;
 }
 
-function extractTopLevelXmlElements(
+function getXmlTagAttribute(
   xml: string,
-  tagNames: ReadonlySet<string>,
-): XmlElementMatch[] {
-  const results: XmlElementMatch[] = [];
+  tagStart: number,
+  tagEnd: number,
+  attrNameLower: string,
+): string | null {
+  let i = tagStart + 1;
+  while (i < tagEnd && isXmlNameChar(xml.charCodeAt(i))) {
+    i++;
+  }
+
+  let limit = tagEnd - 1; // exclude trailing '>'
+  if (limit > i && xml.charCodeAt(limit - 1) === 47) {
+    limit--; // exclude self-closing '/'
+  }
+
+  while (i < limit) {
+    while (i < limit && isXmlWhitespace(xml.charCodeAt(i))) i++;
+    if (i >= limit) break;
+
+    const nameStart = i;
+    while (i < limit && isXmlNameChar(xml.charCodeAt(i))) i++;
+    if (i === nameStart) {
+      i++;
+      continue;
+    }
+    const attrName = xml.slice(nameStart, i);
+
+    while (i < limit && isXmlWhitespace(xml.charCodeAt(i))) i++;
+    if (i >= limit || xml.charCodeAt(i) !== 61) continue; // '='
+    i++;
+
+    while (i < limit && isXmlWhitespace(xml.charCodeAt(i))) i++;
+    if (i >= limit) break;
+
+    const quoteCode = xml.charCodeAt(i);
+    if (quoteCode === 34 || quoteCode === 39) {
+      i++;
+      const valStart = i;
+      while (i < limit && xml.charCodeAt(i) !== quoteCode) i++;
+      const valEnd = i;
+      if (i < limit) i++;
+      if (attrName.toLowerCase() === attrNameLower) {
+        return xml.slice(valStart, valEnd);
+      }
+    } else {
+      while (i < limit && !isXmlWhitespace(xml.charCodeAt(i))) i++;
+    }
+  }
+
+  return null;
+}
+
+function findFirstXmlTagAttribute(
+  xml: string,
+  targetTagLower: string,
+  attrNameLower: string,
+): string | null {
   const len = xml.length;
   let pos = 0;
 
@@ -1716,87 +1801,146 @@ function extractTopLevelXmlElements(
       pos = end === -1 ? len : end + 2;
       continue;
     }
-    if (xml[lt + 1] === "/" || xml[lt + 1] === "!") {
-      const gt = findXmlTagCloseIndex(xml, lt);
-      pos = gt === -1 ? len : gt + 1;
-      continue;
-    }
+
+    const gt = findXmlTagCloseIndex(xml, lt);
+    if (gt === -1) break;
+    pos = gt + 1;
+
+    const nextCh = xml[lt + 1];
+    if (nextCh === "/" || nextCh === "!") continue;
 
     let nameEnd = lt + 1;
-    while (nameEnd < len && isXmlNameChar(xml.charCodeAt(nameEnd))) {
+    while (nameEnd < gt && isXmlNameChar(xml.charCodeAt(nameEnd))) {
       nameEnd++;
     }
-    const name = xml.slice(lt + 1, nameEnd);
-    const openGt = findXmlTagCloseIndex(xml, lt);
-    if (openGt === -1) break;
+    if (nameEnd === lt + 1) continue;
+    if (nameEnd < gt && !isXmlTagNameBoundary(xml.charCodeAt(nameEnd))) continue;
+    if (xml.slice(lt + 1, nameEnd).toLowerCase() !== targetTagLower) continue;
 
-    if (!tagNames.has(name)) {
-      pos = openGt + 1;
+    const val = getXmlTagAttribute(xml, lt, gt + 1, attrNameLower);
+    if (val !== null) return val;
+  }
+
+  return null;
+}
+
+// Single-pass O(n) XML tag tokenizer & LIFO stack matcher.
+// Every character of `xml` is scanned at most once, so repeated unclosed tags cannot trigger
+// quadratic rescans while preserving exact nested same-name and unmatched-outer semantics.
+function scanMatchedXmlElementSpans(
+  xml: string,
+  tagNames: ReadonlySet<string>,
+  opts?: { caseInsensitive?: boolean },
+): XmlElementSpan[] {
+  const spans: XmlElementSpan[] = [];
+  const openStacks = new Map<string, number[]>();
+  const caseInsensitive = opts?.caseInsensitive === true;
+  const len = xml.length;
+  let pos = 0;
+
+  while (pos < len) {
+    const lt = xml.indexOf("<", pos);
+    if (lt === -1) break;
+
+    if (xml.startsWith("<!--", lt)) {
+      const end = xml.indexOf("-->", lt + 4);
+      pos = end === -1 ? len : end + 3;
+      continue;
+    }
+    if (xml.startsWith("<![CDATA[", lt)) {
+      const end = xml.indexOf("]]>", lt + 9);
+      pos = end === -1 ? len : end + 3;
+      continue;
+    }
+    if (xml.startsWith("<?", lt)) {
+      const end = xml.indexOf("?>", lt + 2);
+      pos = end === -1 ? len : end + 2;
       continue;
     }
 
-    const openTag = xml.slice(lt, openGt + 1);
-    if (openGt > lt && xml[openGt - 1] === "/") {
-      results.push({ tag: name, openTag, inner: "" });
-      pos = openGt + 1;
+    const gt = findXmlTagCloseIndex(xml, lt);
+    if (gt === -1) break;
+    pos = gt + 1;
+
+    const nextCh = xml[lt + 1];
+    if (nextCh === "!") continue;
+
+    const isClosing = nextCh === "/";
+    const nameStart = isClosing ? lt + 2 : lt + 1;
+    let nameEnd = nameStart;
+    while (nameEnd < gt && isXmlNameChar(xml.charCodeAt(nameEnd))) {
+      nameEnd++;
+    }
+    if (nameEnd === nameStart) continue;
+    if (nameEnd < gt && !isXmlTagNameBoundary(xml.charCodeAt(nameEnd))) continue;
+
+    const rawName = xml.slice(nameStart, nameEnd);
+    const key = caseInsensitive ? rawName.toLowerCase() : rawName;
+    if (!tagNames.has(key)) continue;
+
+    if (isClosing) {
+      const stack = openStacks.get(key);
+      if (stack && stack.length > 0) {
+        const openIdx = stack.pop()!;
+        spans[openIdx].closeStart = lt;
+        spans[openIdx].closeEnd = gt + 1;
+      }
       continue;
     }
 
-    let depth = 1;
-    let scan = openGt + 1;
-    let closeStart = -1;
-    let closeEnd = -1;
-
-    while (scan < len && depth > 0) {
-      const nextLt = xml.indexOf("<", scan);
-      if (nextLt === -1) break;
-
-      if (xml.startsWith("<!--", nextLt)) {
-        const end = xml.indexOf("-->", nextLt + 4);
-        scan = end === -1 ? len : end + 3;
-        continue;
-      }
-      if (xml.startsWith("<![CDATA[", nextLt)) {
-        const end = xml.indexOf("]]>", nextLt + 9);
-        scan = end === -1 ? len : end + 3;
-        continue;
-      }
-      if (xml.startsWith("<?", nextLt)) {
-        const end = xml.indexOf("?>", nextLt + 2);
-        scan = end === -1 ? len : end + 2;
-        continue;
-      }
-
-      const isClosing = xml[nextLt + 1] === "/";
-      const nStart = isClosing ? nextLt + 2 : nextLt + 1;
-      let nEnd = nStart;
-      while (nEnd < len && isXmlNameChar(xml.charCodeAt(nEnd))) {
-        nEnd++;
-      }
-      const nextName = xml.slice(nStart, nEnd);
-      const nextGt = findXmlTagCloseIndex(xml, nextLt);
-      if (nextGt === -1) break;
-
-      if (nextName === name) {
-        if (isClosing) {
-          depth--;
-          if (depth === 0) {
-            closeStart = nextLt;
-            closeEnd = nextGt + 1;
-            break;
-          }
-        } else if (xml[nextGt - 1] !== "/") {
-          depth++;
-        }
-      }
-      scan = nextGt + 1;
+    if (gt > lt && xml[gt - 1] === "/") {
+      spans.push({
+        tag: rawName,
+        start: lt,
+        openEnd: gt + 1,
+        closeStart: -1,
+        closeEnd: gt + 1,
+        selfClosing: true,
+      });
+      continue;
     }
 
-    if (closeStart !== -1 && closeEnd !== -1) {
-      results.push({ tag: name, openTag, inner: xml.slice(openGt + 1, closeStart) });
-      pos = closeEnd;
-    } else {
-      pos = openGt + 1;
+    const spanIdx = spans.length;
+    spans.push({
+      tag: rawName,
+      start: lt,
+      openEnd: gt + 1,
+      closeStart: -1,
+      closeEnd: -1,
+      selfClosing: false,
+    });
+    let stack = openStacks.get(key);
+    if (!stack) {
+      stack = [];
+      openStacks.set(key, stack);
+    }
+    stack.push(spanIdx);
+  }
+
+  return spans;
+}
+
+function extractTopLevelXmlElements(
+  xml: string,
+  tagNames: ReadonlySet<string>,
+): XmlElementMatch[] {
+  const spans = scanMatchedXmlElementSpans(xml, tagNames);
+  const results: XmlElementMatch[] = [];
+  let skipUntil = 0;
+
+  for (let i = 0; i < spans.length; i++) {
+    const span = spans[i];
+    if (span.start < skipUntil) continue;
+    if (span.selfClosing) {
+      results.push({ tag: span.tag, openTag: xml.slice(span.start, span.openEnd), inner: "" });
+      skipUntil = span.openEnd;
+    } else if (span.closeStart !== -1) {
+      results.push({
+        tag: span.tag,
+        openTag: xml.slice(span.start, span.openEnd),
+        inner: xml.slice(span.openEnd, span.closeStart),
+      });
+      skipUntil = span.closeEnd;
     }
   }
 
@@ -1835,19 +1979,40 @@ function formatMarkdownPipeTable(rows: string[][]): string {
   return lines.join("\n");
 }
 
-function extractDrawingMlParagraphText(pXml: string): string {
-  const tokenRe = /<a:t(?:\s[^>]*[^/\s]|\s*)?>([\s\S]*?)<\/a:t>|<a:t(?:\s[^>]*)?\/>|<a:(br|tab)(?:\s[^>]*)?\/?>/g;
-  let out = "";
-  let m: RegExpExecArray | null;
-  while ((m = tokenRe.exec(pXml)) !== null) {
-    if (m[1] !== undefined) {
-      out += decodeHtmlEntities(m[1]);
-    } else if (m[2] === "br") {
-      out += "\n";
-    } else if (m[2] === "tab") {
-      out += "\t";
+function extractParagraphInlineText(
+  pXml: string,
+  inlineTags: ReadonlySet<string>,
+  textTag: string,
+  tabTag: string,
+): string {
+  const spans = scanMatchedXmlElementSpans(pXml, inlineTags);
+  const chunks: string[] = [];
+  let skipUntil = 0;
+
+  for (let i = 0; i < spans.length; i++) {
+    const span = spans[i];
+    if (span.start < skipUntil) continue;
+    if (span.tag === textTag) {
+      if (span.selfClosing) {
+        skipUntil = span.openEnd;
+      } else if (span.closeStart !== -1) {
+        chunks.push(decodeHtmlEntities(pXml.slice(span.openEnd, span.closeStart)));
+        skipUntil = span.closeEnd;
+      }
+    } else if (span.tag === tabTag) {
+      chunks.push("\t");
+      skipUntil = span.openEnd;
+    } else {
+      chunks.push("\n");
+      skipUntil = span.openEnd;
     }
   }
+
+  return chunks.join("");
+}
+
+function extractDrawingMlParagraphText(pXml: string): string {
+  const out = extractParagraphInlineText(pXml, DRAWINGML_INLINE_TAGS, "a:t", "a:tab");
   return out
     .replace(/\r\n?/g, "\n")
     .split("\n")
@@ -1856,19 +2021,42 @@ function extractDrawingMlParagraphText(pXml: string): string {
     .trim();
 }
 
-function extractDrawingMlXmlText(xml: string, opts?: { stripSlideNumField?: boolean }): string {
-  const cleanedXml = opts?.stripSlideNumField
-    ? xml.replace(/<a:fld\b[^>]*\btype\s*=\s*(?:"slidenum"|'slidenum')[^>]*>[\s\S]*?<\/a:fld>/gi, "")
-    : xml;
+function stripDrawingMlSlideNumFields(xml: string): string {
+  const spans = scanMatchedXmlElementSpans(xml, DRAWINGML_SLIDENUM_FIELD_TAGS, { caseInsensitive: true });
+  if (spans.length === 0) return xml;
 
-  const blocks = extractTopLevelXmlElements(cleanedXml, new Set(["a:tbl", "a:p"]));
+  const parts: string[] = [];
+  let skipUntil = 0;
+  let lastCopied = 0;
+
+  for (let i = 0; i < spans.length; i++) {
+    const span = spans[i];
+    if (span.start < skipUntil) continue;
+    if (span.selfClosing || span.closeEnd === -1) continue;
+    const fieldType = getXmlTagAttribute(xml, span.start, span.openEnd, "type");
+    if (fieldType !== null && fieldType.toLowerCase() === "slidenum") {
+      parts.push(xml.slice(lastCopied, span.start));
+      lastCopied = span.closeEnd;
+      skipUntil = span.closeEnd;
+    }
+  }
+
+  if (parts.length === 0) return xml;
+  parts.push(xml.slice(lastCopied));
+  return parts.join("");
+}
+
+function extractDrawingMlXmlText(xml: string, opts?: { stripSlideNumField?: boolean }): string {
+  const cleanedXml = opts?.stripSlideNumField ? stripDrawingMlSlideNumFields(xml) : xml;
+
+  const blocks = extractTopLevelXmlElements(cleanedXml, DRAWINGML_BLOCK_TAGS);
   const parts: string[] = [];
 
   for (const block of blocks) {
     if (block.tag === "a:tbl") {
-      const rows = extractTopLevelXmlElements(block.inner, new Set(["a:tr"])).map(tr =>
-        extractTopLevelXmlElements(tr.inner, new Set(["a:tc"])).map(tc =>
-          extractTopLevelXmlElements(tc.inner, new Set(["a:p"]))
+      const rows = extractTopLevelXmlElements(block.inner, DRAWINGML_TR_TAGS).map(tr =>
+        extractTopLevelXmlElements(tr.inner, DRAWINGML_TC_TAGS).map(tc =>
+          extractTopLevelXmlElements(tc.inner, DRAWINGML_P_TAGS)
             .map(p => extractDrawingMlParagraphText(p.inner))
             .filter(Boolean)
             .join(" "),
@@ -1905,21 +2093,52 @@ function resolveOoxmlRelativePath(baseDir: string, target: string): string | nul
 }
 
 function resolveSlideNotesTargetFromRels(relsXml: string): string | null {
-  const relTagRe = /<Relationship\b[^>]*>/gi;
-  const typeRe = /\bType\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
-  const targetRe = /\bTarget\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+  const len = relsXml.length;
+  let pos = 0;
 
-  let m: RegExpExecArray | null;
-  while ((m = relTagRe.exec(relsXml)) !== null) {
-    const tag = m[0];
-    const tm = tag.match(typeRe);
-    const relType = (tm?.[1] ?? tm?.[2] ?? "").toLowerCase();
+  while (pos < len) {
+    const lt = relsXml.indexOf("<", pos);
+    if (lt === -1) break;
+
+    if (relsXml.startsWith("<!--", lt)) {
+      const end = relsXml.indexOf("-->", lt + 4);
+      pos = end === -1 ? len : end + 3;
+      continue;
+    }
+    if (relsXml.startsWith("<![CDATA[", lt)) {
+      const end = relsXml.indexOf("]]>", lt + 9);
+      pos = end === -1 ? len : end + 3;
+      continue;
+    }
+    if (relsXml.startsWith("<?", lt)) {
+      const end = relsXml.indexOf("?>", lt + 2);
+      pos = end === -1 ? len : end + 2;
+      continue;
+    }
+
+    const gt = findXmlTagCloseIndex(relsXml, lt);
+    if (gt === -1) break;
+    pos = gt + 1;
+
+    const nextCh = relsXml[lt + 1];
+    if (nextCh === "/" || nextCh === "!") continue;
+
+    let nameEnd = lt + 1;
+    while (nameEnd < gt && isXmlNameChar(relsXml.charCodeAt(nameEnd))) {
+      nameEnd++;
+    }
+    if (nameEnd === lt + 1) continue;
+    if (nameEnd < gt && !isXmlTagNameBoundary(relsXml.charCodeAt(nameEnd))) continue;
+    if (relsXml.slice(lt + 1, nameEnd).toLowerCase() !== "relationship") continue;
+
+    const relType = (getXmlTagAttribute(relsXml, lt, gt + 1, "type") ?? "").toLowerCase();
     if (!relType.includes("notesslide")) continue;
-    const targetMatch = tag.match(targetRe);
-    const target = targetMatch?.[1] ?? targetMatch?.[2] ?? "";
+
+    const target = getXmlTagAttribute(relsXml, lt, gt + 1, "target") ?? "";
     const resolved = resolveOoxmlRelativePath("ppt/slides", target);
     if (resolved) return resolved;
   }
+
   return null;
 }
 
@@ -2011,35 +2230,35 @@ export function extractPptxArchive(buf: Buffer): {
   };
 }
 
-function extractWordMlParagraphText(pXml: string, opts?: { includeHeadingPrefix?: boolean }): string {
-  let headingPrefix = "";
-  if (opts?.includeHeadingPrefix) {
-    const pPrMatch = pXml.match(/<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/i);
-    if (pPrMatch) {
-      const styleMatch = pPrMatch[1].match(/<w:pStyle\b[^>]*\bw:val\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
-      const styleVal = (styleMatch?.[1] ?? styleMatch?.[2] ?? "").trim().toLowerCase();
-      if (styleVal === "title" || styleVal === "heading1" || styleVal === "heading 1" || styleVal === "1") {
-        headingPrefix = "# ";
-      } else if (styleVal === "subtitle" || styleVal === "heading2" || styleVal === "heading 2" || styleVal === "2") {
-        headingPrefix = "## ";
-      } else if (styleVal === "heading3" || styleVal === "heading 3" || styleVal === "heading4" || styleVal === "3") {
-        headingPrefix = "### ";
-      }
+function extractWordMlHeadingPrefix(pXml: string): string {
+  const pPrSpans = scanMatchedXmlElementSpans(pXml, WORDML_PPR_TAGS, { caseInsensitive: true });
+  let firstClosedPPr: XmlElementSpan | undefined;
+  for (let i = 0; i < pPrSpans.length; i++) {
+    const span = pPrSpans[i];
+    if (!span.selfClosing && span.closeStart !== -1) {
+      firstClosedPPr = span;
+      break;
     }
   }
+  if (!firstClosedPPr) return "";
 
-  const tokenRe = /<w:t(?:\s[^>]*[^/\s]|\s*)?>([\s\S]*?)<\/w:t>|<w:t(?:\s[^>]*)?\/>|<w:(br|cr|tab)(?:\s[^>]*)?\/?>/g;
-  let out = "";
-  let m: RegExpExecArray | null;
-  while ((m = tokenRe.exec(pXml)) !== null) {
-    if (m[1] !== undefined) {
-      out += decodeHtmlEntities(m[1]);
-    } else if (m[2] === "tab") {
-      out += "\t";
-    } else if (m[2] === "br" || m[2] === "cr") {
-      out += "\n";
-    }
+  const pPrInner = pXml.slice(firstClosedPPr.openEnd, firstClosedPPr.closeStart);
+  const styleVal = (findFirstXmlTagAttribute(pPrInner, "w:pstyle", "w:val") ?? "").trim().toLowerCase();
+  if (styleVal === "title" || styleVal === "heading1" || styleVal === "heading 1" || styleVal === "1") {
+    return "# ";
   }
+  if (styleVal === "subtitle" || styleVal === "heading2" || styleVal === "heading 2" || styleVal === "2") {
+    return "## ";
+  }
+  if (styleVal === "heading3" || styleVal === "heading 3" || styleVal === "heading4" || styleVal === "3") {
+    return "### ";
+  }
+  return "";
+}
+
+function extractWordMlParagraphText(pXml: string, opts?: { includeHeadingPrefix?: boolean }): string {
+  const headingPrefix = opts?.includeHeadingPrefix ? extractWordMlHeadingPrefix(pXml) : "";
+  const out = extractParagraphInlineText(pXml, WORDML_INLINE_TAGS, "w:t", "w:tab");
 
   const cleaned = out
     .replace(/\r\n?/g, "\n")
@@ -2093,7 +2312,7 @@ export function extractDocxArchive(buf: Buffer): {
   headerEntries.sort((a, b) => a.num - b.num);
   const seenHeaders = new Set<string>();
   for (const hdr of headerEntries) {
-    const hdrParagraphs = extractTopLevelXmlElements(hdr.data.toString("utf8"), new Set(["w:p"]))
+    const hdrParagraphs = extractTopLevelXmlElements(hdr.data.toString("utf8"), WORDML_P_TAGS)
       .map(p => extractWordMlParagraphText(p.inner))
       .filter(Boolean);
     const hdrText = hdrParagraphs.join(" · ").trim();
@@ -2104,15 +2323,15 @@ export function extractDocxArchive(buf: Buffer): {
   }
 
   const docXml = documentBuf.toString("utf8");
-  const bodyElems = extractTopLevelXmlElements(docXml, new Set(["w:body"]));
+  const bodyElems = extractTopLevelXmlElements(docXml, WORDML_BODY_TAGS);
   const bodyXml = bodyElems.length > 0 ? bodyElems[0].inner : docXml;
 
-  const topElements = extractTopLevelXmlElements(bodyXml, new Set(["w:tbl", "w:p"]));
+  const topElements = extractTopLevelXmlElements(bodyXml, WORDML_BLOCK_TAGS);
   for (const elem of topElements) {
     if (elem.tag === "w:tbl") {
-      const rows = extractTopLevelXmlElements(elem.inner, new Set(["w:tr"])).map(tr =>
-        extractTopLevelXmlElements(tr.inner, new Set(["w:tc"])).map(tc =>
-          extractTopLevelXmlElements(tc.inner, new Set(["w:p"]))
+      const rows = extractTopLevelXmlElements(elem.inner, WORDML_TR_TAGS).map(tr =>
+        extractTopLevelXmlElements(tr.inner, WORDML_TC_TAGS).map(tc =>
+          extractTopLevelXmlElements(tc.inner, WORDML_P_TAGS)
             .map(p => extractWordMlParagraphText(p.inner))
             .filter(Boolean)
             .join(" "),
@@ -5081,6 +5300,215 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         assert.equal(studyDeckLaunchCalls[0].reportId, autoDeck.report.id);
         assert.equal(studyDeckLaunchCalls[0].subject, "chemistry");
         assert.equal(studyDeckLaunchCalls[0].visualThemeId, "academic_clean");
+
+        // 8g. SEC-1: Adversarial unclosed-tag O(n) deadline-bounded checks (.docx + .pptx)
+        {
+          const UNCLOSED_TAG_COUNT = 25_000;
+          const MAX_LINEAR_PARSE_MS = 500;
+
+          // (1a) .docx with 25,000 unclosed <w:p> tags inside <w:body> followed by a valid closed paragraph
+          const unclosedWpDocx = buildZipArchive([
+            { name: "[Content_Types].xml", data: `<?xml version="1.0" encoding="UTF-8"?><Types/>` },
+            {
+              name: "word/document.xml",
+              data: `<w:document><w:body>${"<w:p>".repeat(UNCLOSED_TAG_COUNT)}<w:p><w:r><w:t>OK</w:t></w:r></w:p></w:body></w:document>`,
+            },
+          ]);
+          const tDocxUnclosedStart = performance.now();
+          const unclosedWpParsed = extractDocxArchive(unclosedWpDocx);
+          const docxUnclosedElapsedMs = performance.now() - tDocxUnclosedStart;
+          assert.ok(
+            docxUnclosedElapsedMs < MAX_LINEAR_PARSE_MS,
+            `Expected unclosed <w:p> .docx extraction < ${MAX_LINEAR_PARSE_MS}ms, took ${docxUnclosedElapsedMs.toFixed(1)}ms`,
+          );
+          assert.equal(unclosedWpParsed.fullText, "OK");
+          assert.equal(unclosedWpParsed.paragraphCount, 1);
+
+          // (1b) .pptx with 25,000 unclosed <a:p> + 25,000 unclosed <a:fld type="slidenum"> in slide1,
+          // plus 25,000 unclosed <a:fld type="slidenum"> in notesSlide1 (exercises stripSlideNumField: true)
+          // and 25,000 unclosed <Relationship in slide2.xml.rels
+          const unclosedPptx = buildZipArchive([
+            { name: "[Content_Types].xml", data: `<?xml version="1.0" encoding="UTF-8"?><Types/>` },
+            { name: "ppt/presentation.xml", data: `<p:presentation/>` },
+            {
+              name: "ppt/slides/slide1.xml",
+              data: [
+                `<p:sld>`,
+                "<a:p>".repeat(UNCLOSED_TAG_COUNT),
+                `<a:fld type="slidenum">`.repeat(UNCLOSED_TAG_COUNT),
+                `<a:p><a:r><a:t>Slide OK</a:t></a:r></a:p></p:sld>`,
+              ].join(""),
+            },
+            {
+              name: "ppt/notesSlides/notesSlide1.xml",
+              data: [
+                `<p:notes>`,
+                `<a:fld type="slidenum">`.repeat(UNCLOSED_TAG_COUNT),
+                `<a:p><a:fld type="slidenum"><a:t>99</a:t></a:fld><a:r><a:t>Notes OK</a:t></a:r></a:p></p:notes>`,
+              ].join(""),
+            },
+            {
+              name: "ppt/slides/_rels/slide2.xml.rels",
+              data: `<Relationships>${"<Relationship ".repeat(UNCLOSED_TAG_COUNT)}`,
+            },
+            {
+              name: "ppt/slides/slide2.xml",
+              data: `<p:sld><a:p><a:r><a:t>Slide 2 OK</a:t></a:r></a:p></p:sld>`,
+            },
+          ]);
+          const tPptxUnclosedStart = performance.now();
+          const unclosedPptxParsed = extractPptxArchive(unclosedPptx);
+          const pptxUnclosedElapsedMs = performance.now() - tPptxUnclosedStart;
+          assert.ok(
+            pptxUnclosedElapsedMs < MAX_LINEAR_PARSE_MS,
+            `Expected unclosed <a:p>/<a:fld> .pptx extraction < ${MAX_LINEAR_PARSE_MS}ms, took ${pptxUnclosedElapsedMs.toFixed(1)}ms`,
+          );
+          assert.equal(unclosedPptxParsed.slideCount, 2);
+          assert.equal(unclosedPptxParsed.slides[0].text, "Slide OK");
+          assert.equal(unclosedPptxParsed.slides[0].notes, "Notes OK");
+          assert.equal(unclosedPptxParsed.slides[1].text, "Slide 2 OK");
+
+          // (2a) .docx where closed <w:p> wraps 25,000 unclosed <w:pPr> and 25,000 unclosed <w:t> tags before closed <w:t>Tail</w:t>
+          const wrappedWordDocx = buildZipArchive([
+            { name: "[Content_Types].xml", data: `<?xml version="1.0" encoding="UTF-8"?><Types/>` },
+            {
+              name: "word/document.xml",
+              data: [
+                `<w:document><w:body>`,
+                `<w:p>${"<w:pPr>".repeat(UNCLOSED_TAG_COUNT)}${"<w:t>".repeat(UNCLOSED_TAG_COUNT)}<w:t>Tail</w:t></w:p>`,
+                `<w:p>${"<w:pPr>".repeat(UNCLOSED_TAG_COUNT)}<w:pPr><w:pStyle w:val="Heading2"/></w:pPr>${"<w:t>".repeat(UNCLOSED_TAG_COUNT)}<w:t>Headed Tail</w:t></w:p>`,
+                `</w:body></w:document>`,
+              ].join(""),
+            },
+          ]);
+          const tWrappedDocxStart = performance.now();
+          const wrappedDocxParsed = extractDocxArchive(wrappedWordDocx);
+          const wrappedDocxElapsedMs = performance.now() - tWrappedDocxStart;
+          assert.ok(
+            wrappedDocxElapsedMs < MAX_LINEAR_PARSE_MS,
+            `Expected wrapped unclosed <w:pPr>/<w:t> .docx extraction < ${MAX_LINEAR_PARSE_MS}ms, took ${wrappedDocxElapsedMs.toFixed(1)}ms`,
+          );
+          assert.equal(wrappedDocxParsed.paragraphCount, 2);
+          assert.equal(wrappedDocxParsed.fullText, "Tail\n\n## Headed Tail");
+
+          // (2b) .pptx where closed <a:p> wraps 25,000 unclosed <a:t> tags before closed <a:t>Tail</a:t>
+          const wrappedDrawingPptx = buildZipArchive([
+            { name: "[Content_Types].xml", data: `<?xml version="1.0" encoding="UTF-8"?><Types/>` },
+            { name: "ppt/presentation.xml", data: `<p:presentation/>` },
+            {
+              name: "ppt/slides/slide1.xml",
+              data: `<p:sld><a:p>${"<a:t>".repeat(UNCLOSED_TAG_COUNT)}<a:t>Tail</a:t></a:p></p:sld>`,
+            },
+          ]);
+          const tWrappedPptxStart = performance.now();
+          const wrappedPptxParsed = extractPptxArchive(wrappedDrawingPptx);
+          const wrappedPptxElapsedMs = performance.now() - tWrappedPptxStart;
+          assert.ok(
+            wrappedPptxElapsedMs < MAX_LINEAR_PARSE_MS,
+            `Expected wrapped unclosed <a:t> .pptx extraction < ${MAX_LINEAR_PARSE_MS}ms, took ${wrappedPptxElapsedMs.toFixed(1)}ms`,
+          );
+          assert.equal(wrappedPptxParsed.slides[0].text, "Tail");
+        }
+
+        // 8h. SEC-1: XML edge-case & semantic preservation checks
+        {
+          // Nested matching same-name tags keep the outer match and skip nested inner match
+          const nestedMatched = extractTopLevelXmlElements("<w:p><w:p>inner</w:p></w:p>", WORDML_P_TAGS);
+          assert.deepEqual(nestedMatched, [
+            { tag: "w:p", openTag: "<w:p>", inner: "<w:p>inner</w:p>" },
+          ]);
+
+          // Unclosed outer tag does not mask a closed inner target tag
+          const unclosedOuter = extractTopLevelXmlElements("<w:p><w:p>ok</w:p>", WORDML_P_TAGS);
+          assert.deepEqual(unclosedOuter, [
+            { tag: "w:p", openTag: "<w:p>", inner: "ok" },
+          ]);
+
+          // Self-closing target tags (<w:p/>, <w:t/>, <a:t/>)
+          const selfClosingElems = extractTopLevelXmlElements("<w:p/><w:p>after</w:p>", WORDML_P_TAGS);
+          assert.deepEqual(selfClosingElems, [
+            { tag: "w:p", openTag: "<w:p/>", inner: "" },
+            { tag: "w:p", openTag: "<w:p>", inner: "after" },
+          ]);
+          assert.equal(
+            extractWordMlParagraphText('<w:r><w:t/><w:t xml:space="preserve">Alpha</w:t><w:t xml:space="preserve"/><w:cr/><w:t>Beta</w:t></w:r>'),
+            "Alpha\nBeta",
+          );
+          assert.equal(
+            extractDrawingMlParagraphText('<a:r><a:t/><a:t xml:space="preserve">One</a:t><a:tab/><a:t>Two</a:t><a:br><a:rPr lang="en-US"/></a:br><a:t>Three</a:t></a:r>'),
+            "One\tTwo\nThree",
+          );
+
+          // Attributes containing '>' in single or double quotes
+          const quotedGt = extractTopLevelXmlElements('<w:p attr="a>b" other=\'c>d\'>body</w:p>', WORDML_P_TAGS);
+          assert.deepEqual(quotedGt, [
+            { tag: "w:p", openTag: '<w:p attr="a>b" other=\'c>d\'>', inner: "body" },
+          ]);
+          assert.equal(
+            extractWordMlParagraphText(
+              '<w:pPr><w:pStyle w:note="a>b" w:val="Heading3"/></w:pPr><w:r><w:t w:note="1>0">Quoted &gt; Heading</w:t></w:r>',
+              { includeHeadingPrefix: true },
+            ),
+            "### Quoted > Heading",
+          );
+
+          // Comments, CDATA, and processing instructions containing fake closing/opening tags
+          const commentCdataPi = extractTopLevelXmlElements(
+            "<!-- <w:p>fake</w:p> --><w:p><!-- </w:p> --><![CDATA[</w:p>]]><?pi </w:p> ?>ok</w:p>",
+            WORDML_P_TAGS,
+          );
+          assert.deepEqual(commentCdataPi, [
+            {
+              tag: "w:p",
+              openTag: "<w:p>",
+              inner: "<!-- </w:p> --><![CDATA[</w:p>]]><?pi </w:p> ?>ok",
+            },
+          ]);
+          assert.equal(
+            extractWordMlParagraphText("<!-- <w:t>FAKE</w:t> --><![CDATA[<w:t>NO</w:t>]]><?pi <w:t>NO</w:t> ?><w:r><w:t>Real</w:t></w:r>"),
+            "Real",
+          );
+
+          // Target tags inside a matched outer block do not leak; unclosed outer block still recovers inner target tags
+          const tablePlusPara = extractTopLevelXmlElements(
+            "<w:tbl><w:p>inside</w:p></w:tbl><w:p>outside</w:p>",
+            WORDML_BLOCK_TAGS,
+          );
+          assert.deepEqual(tablePlusPara, [
+            { tag: "w:tbl", openTag: "<w:tbl>", inner: "<w:p>inside</w:p>" },
+            { tag: "w:p", openTag: "<w:p>", inner: "outside" },
+          ]);
+          const unclosedTablePlusPara = extractTopLevelXmlElements(
+            "<w:tbl><w:p>recovered</w:p>",
+            WORDML_BLOCK_TAGS,
+          );
+          assert.deepEqual(unclosedTablePlusPara, [
+            { tag: "w:p", openTag: "<w:p>", inner: "recovered" },
+          ]);
+
+          // DrawingML slidenum stripping (quoted '>', mixed case, single quotes, preserves non-slidenum fields) + DrawingML GFM tables
+          const notesWithEdgeFields = extractDrawingMlXmlText(
+            `<p:notes><a:p><a:fld title="x>y" TYPE='SlideNum'><a:t>42</a:t></a:fld><a:fld type="datetime"><a:t>2026-10-14</a:t></a:fld><a:r><a:t> Note</a:t></a:r></a:p></p:notes>`,
+            { stripSlideNumField: true },
+          );
+          assert.equal(notesWithEdgeFields, "2026-10-14 Note");
+
+          const tablePptx = buildZipArchive([
+            { name: "ppt/presentation.xml", data: `<p:presentation/>` },
+            {
+              name: "ppt/slides/slide1.xml",
+              data: [
+                `<p:sld><a:tbl>`,
+                `<a:tr><a:tc><a:p><a:t>Metric</a:t></a:p></a:tc><a:tc><a:p><a:t>Value</a:t></a:p></a:tc></a:tr>`,
+                `<a:tr><a:tc><a:p><a:t>Latency</a:t></a:p></a:tc><a:tc><a:p><a:t>&lt;10ms</a:t></a:p></a:tc></a:tr>`,
+                `</a:tbl></p:sld>`,
+              ].join(""),
+            },
+          ]);
+          const tablePptxParsed = extractPptxArchive(tablePptx);
+          assert.ok(tablePptxParsed.slides[0].text.includes("| Metric | Value |"));
+          assert.ok(tablePptxParsed.slides[0].text.includes("| Latency | <10ms |"));
+        }
 
         // FUNC-1: Verify MAX_AUDIO_SOURCE_BYTES base64 size aligns with schema & largeJsonParser within Cloud Run 32 MiB ceiling
         const maxAudioB64Chars = base64EncodedLength(MAX_AUDIO_SOURCE_BYTES);
