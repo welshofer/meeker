@@ -9,6 +9,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 import { ThinkingLevel } from "@google/genai";
 import { askAgent, groundedSearcher } from "../agents/agents";
 import type { ActionItemRecord, BrandKit, GroundingSource, ReportStyle, SheetVariant, WhitePaperReport } from "../types";
@@ -685,17 +686,62 @@ function xlsxStyleIndexForKind(kind: SheetColumnKind, isFooter = false): number 
   return 0;
 }
 
+function isXlsxBlankValue(raw: string | number | boolean | null | undefined): boolean {
+  if (raw === null || raw === undefined) return true;
+  if (typeof raw === "boolean" || typeof raw === "number") return false;
+  return escapeXml(sanitizePlainTextCell(String(raw))) === "";
+}
+
+function buildXlsxBlankCell(ref: string, styleIdx = 0): string {
+  return `<c r="${ref}" s="${styleIdx}"/>`;
+}
+
 function buildXlsxInlineStringCell(ref: string, text: string, styleIdx = 0): string {
-  return `<c r="${ref}" t="inlineStr" s="${styleIdx}"><is><t xml:space="preserve">${escapeXml(sanitizePlainTextCell(text))}</t></is></c>`;
+  const escaped = escapeXml(sanitizePlainTextCell(text));
+  if (!escaped) return buildXlsxBlankCell(ref, styleIdx);
+  return `<c r="${ref}" t="inlineStr" s="${styleIdx}"><is><t xml:space="preserve">${escaped}</t></is></c>`;
 }
 
 function buildXlsxNumberCell(ref: string, num: number, styleIdx = 5): string {
   return `<c r="${ref}" t="n" s="${styleIdx}"><v>${Number.isFinite(num) ? num : 0}</v></c>`;
 }
 
-function buildXlsxFormulaCell(ref: string, formula: string, styleIdx = 6): string {
+function buildXlsxFormulaCell(ref: string, formula: string, styleIdx = 6, cachedValue?: number): string {
   const cleanFormula = formula.replace(/^=/, "");
-  return `<c r="${ref}" s="${styleIdx}"><f>${escapeXml(cleanFormula)}</f></c>`;
+  const cachedXml = cachedValue !== undefined && Number.isFinite(cachedValue)
+    ? `<v>${cachedValue === 0 ? 0 : cachedValue}</v>`
+    : "";
+  return `<c r="${ref}" s="${styleIdx}"><f>${escapeXml(cleanFormula)}</f>${cachedXml}</c>`;
+}
+
+function computeXlsxColumnCountA(tab: SheetTabSpec, colIdx: number): number {
+  let count = 0;
+  for (const row of tab.rows) {
+    if (!isXlsxBlankValue(row[colIdx])) {
+      count++;
+    }
+  }
+  return count;
+}
+
+function computeXlsxColumnAggregate(tab: SheetTabSpec, colIdx: number, op: "SUM" | "AVERAGE"): number {
+  const col = tab.columns[colIdx];
+  if (!col) return 0;
+  let sum = 0;
+  let count = 0;
+  for (const row of tab.rows) {
+    const raw = row[colIdx];
+    if (isXlsxBlankValue(raw) || typeof raw === "boolean") continue;
+    const num = parseNumericCell(raw, col.kind);
+    if (num !== null && Number.isFinite(num)) {
+      sum += num;
+      count++;
+    }
+  }
+  if (count === 0) return 0;
+  const result = op === "SUM" ? sum : sum / count;
+  if (!Number.isFinite(result)) return 0;
+  return result === 0 ? 0 : result;
 }
 
 /**
@@ -766,7 +812,12 @@ export function buildWorkbookXlsxBuffer(
     if (primaryTab && primaryTab.rows.length > 0) {
       pushRow([
         buildXlsxInlineStringCell(`A${r}`, `Records in ${primaryTab.title}`, 6),
-        buildXlsxFormulaCell(`B${r}`, `COUNTA(${primarySheetRef}!A2:A${primaryTab.rows.length + 1})`, 9),
+        buildXlsxFormulaCell(
+          `B${r}`,
+          `COUNTA(${primarySheetRef}!A2:A${primaryTab.rows.length + 1})`,
+          9,
+          computeXlsxColumnCountA(primaryTab, 0),
+        ),
         buildXlsxInlineStringCell(`C${r}`, "Live Excel formula linked to primary data tab", 0),
       ]);
       let addedKpis = 0;
@@ -777,7 +828,12 @@ export function buildWorkbookXlsxBuffer(
         const op = col.summaryOp === "sum" ? "SUM" : "AVERAGE";
         pushRow([
           buildXlsxInlineStringCell(`A${r}`, `${op === "SUM" ? "Total" : "Average"} ${col.header}`, 6),
-          buildXlsxFormulaCell(`B${r}`, `IFERROR(${op}(${primarySheetRef}!${colLetter}2:${colLetter}${primaryTab.rows.length + 1}),0)`, xlsxStyleIndexForKind(col.kind, true)),
+          buildXlsxFormulaCell(
+            `B${r}`,
+            `IFERROR(${op}(${primarySheetRef}!${colLetter}2:${colLetter}${primaryTab.rows.length + 1}),0)`,
+            xlsxStyleIndexForKind(col.kind, true),
+            computeXlsxColumnAggregate(primaryTab, c, op),
+          ),
           buildXlsxInlineStringCell(`C${r}`, `Live ${op} formula from ${primaryTab.title}`, 0),
         ]);
         addedKpis++;
@@ -857,8 +913,8 @@ export function buildWorkbookXlsxBuffer(
       const cells = tab.columns.map((col, colIdx) => {
         const ref = `${columnIndexToLetter(colIdx)}${rNum}`;
         const raw = row[colIdx];
-        if (raw === null || raw === undefined || raw === "") {
-          return buildXlsxInlineStringCell(ref, "", 0);
+        if (isXlsxBlankValue(raw)) {
+          return buildXlsxBlankCell(ref, 0);
         }
         if (typeof raw === "boolean") {
           return buildXlsxInlineStringCell(ref, raw ? "Yes" : "No", 0);
@@ -886,9 +942,14 @@ export function buildWorkbookXlsxBuffer(
         }
         if (col.kind === "number" || col.kind === "currency" || col.kind === "percent") {
           const op = col.summaryOp === "sum" ? "SUM" : "AVERAGE";
-          return buildXlsxFormulaCell(ref, `IFERROR(${op}(${colLetter}2:${colLetter}${tab.rows.length + 1}),0)`, xlsxStyleIndexForKind(col.kind, true));
+          return buildXlsxFormulaCell(
+            ref,
+            `IFERROR(${op}(${colLetter}2:${colLetter}${tab.rows.length + 1}),0)`,
+            xlsxStyleIndexForKind(col.kind, true),
+            computeXlsxColumnAggregate(tab, idx, op),
+          );
         }
-        return buildXlsxInlineStringCell(ref, "", 6);
+        return buildXlsxBlankCell(ref, 6);
       });
       rowsXml.push(`<row r="${footerRowNum}">${footerCells.join("")}</row>`);
     }
@@ -950,6 +1011,7 @@ export function buildWorkbookXlsxBuffer(
   <sheets>
     ${sheetDefs.map((s, i) => `<sheet name="${escapeXml(s.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("\n    ")}
   </sheets>
+  <calcPr fullCalcOnLoad="1"/>
 </workbook>`;
 
   const workbookRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -2779,16 +2841,193 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(builtJson.includes("addConditionalFormatRule"), "expected gradient conditional formatting rule");
   assert.ok(builtJson.includes("addChart"), "expected embedded Sheets v4 column chart");
 
-  // Pure-Node OOXML .xlsx verification
+  // Pure-Node OOXML .xlsx verification (including ZIP inflation, calcPr, cached <v> values, and blank cells)
+  const extractZipTextEntries = (zipBuf: Buffer): Map<string, string> => {
+    const entries = new Map<string, string>();
+    let offset = 0;
+    while (offset + 30 <= zipBuf.length && zipBuf.readUInt32LE(offset) === 0x04034b50) {
+      const method = zipBuf.readUInt16LE(offset + 8);
+      const compressedSize = zipBuf.readUInt32LE(offset + 18);
+      const uncompressedSize = zipBuf.readUInt32LE(offset + 22);
+      const nameLen = zipBuf.readUInt16LE(offset + 26);
+      const extraLen = zipBuf.readUInt16LE(offset + 28);
+      const nameStart = offset + 30;
+      const name = zipBuf.subarray(nameStart, nameStart + nameLen).toString("utf8");
+      const dataStart = nameStart + nameLen + extraLen;
+      const compressed = zipBuf.subarray(dataStart, dataStart + compressedSize);
+      const raw = method === 8 ? zlib.inflateRawSync(compressed) : method === 0 ? compressed : null;
+      assert.ok(raw !== null, `Unsupported ZIP compression method ${method} for ${name}`);
+      assert.equal(raw.length, uncompressedSize, `ZIP uncompressed size mismatch for ${name}`);
+      entries.set(name, raw.toString("utf8"));
+      offset = dataStart + compressedSize;
+    }
+    return entries;
+  };
+
+  const extractCachedFormulaCells = (sheetXml: string, sheetLabel: string) => {
+    const rawCells = sheetXml.match(/<c\b[^>]*[^/]>[\s\S]*?<\/c>/g) || [];
+    const formulaCells: Array<{ ref: string; formula: string; cachedRaw: string; cachedValue: number }> = [];
+    for (const cellXml of rawCells) {
+      if (!cellXml.includes("<f")) continue;
+      const match = cellXml.match(/^<c\s+r="([A-Z]+\d+)"[^>]*><f>([^<]+)<\/f><v>([^<]+)<\/v><\/c>$/);
+      assert.ok(
+        match,
+        `${sheetLabel}: formula cell must place <v> immediately after <f> per ECMA-376 CT_Cell: ${cellXml}`,
+      );
+      const cachedRaw = match[3];
+      const cachedValue = Number(cachedRaw);
+      assert.ok(
+        !/NaN|Infinity/i.test(cachedRaw) && Number.isFinite(cachedValue),
+        `${sheetLabel} ${match[1]}: cached <v> must be a finite number, got "${cachedRaw}"`,
+      );
+      formulaCells.push({ ref: match[1], formula: match[2], cachedRaw, cachedValue });
+    }
+    const totalFormulaTags = (sheetXml.match(/<f\b/g) || []).length;
+    assert.equal(
+      formulaCells.length,
+      totalFormulaTags,
+      `${sheetLabel}: every <f> element must belong to a valid cached formula cell`,
+    );
+    assert.ok(!/<v>[^<]*(?:NaN|Infinity)[^<]*<\/v>/i.test(sheetXml), `${sheetLabel} must contain zero NaN/Infinity <v> values`);
+    return formulaCells;
+  };
+
+  const assertApproxEqual = (actual: number, expected: number, label: string, tol = 1e-9) => {
+    assert.ok(
+      Math.abs(actual - expected) <= tol,
+      `${label}: expected ${expected} (±${tol}), got ${actual}`,
+    );
+  };
+
+  assert.equal(
+    buildXlsxFormulaCell("B2", "=SUM(A1:A3)", 7),
+    '<c r="B2" s="7"><f>SUM(A1:A3)</f></c>',
+    "buildXlsxFormulaCell without cachedValue keeps optional <v> omitted",
+  );
+  assert.equal(
+    buildXlsxFormulaCell("B2", "=SUM(A1:A3)", 7, 42.5),
+    '<c r="B2" s="7"><f>SUM(A1:A3)</f><v>42.5</v></c>',
+    "buildXlsxFormulaCell emits <v> immediately after <f>",
+  );
+  assert.equal(
+    buildXlsxFormulaCell("B2", "AVERAGE(A1:A3)", 7, Number.NaN),
+    '<c r="B2" s="7"><f>AVERAGE(A1:A3)</f></c>',
+    "buildXlsxFormulaCell never emits NaN in <v>",
+  );
+  assert.equal(
+    buildXlsxFormulaCell("B2", "AVERAGE(A1:A3)", 7, Number.POSITIVE_INFINITY),
+    '<c r="B2" s="7"><f>AVERAGE(A1:A3)</f></c>',
+    "buildXlsxFormulaCell never emits Infinity in <v>",
+  );
+  assert.equal(
+    buildXlsxFormulaCell("B2", "SUM(A1:A3)", 7, -0),
+    '<c r="B2" s="7"><f>SUM(A1:A3)</f><v>0</v></c>',
+    "buildXlsxFormulaCell normalizes -0 to 0 in <v>",
+  );
+
   const xlsx = buildWorkbookXlsxBuffer(sampleSpec, "consulting");
   assert.equal(xlsx.readUInt32LE(0), 0x04034b50, "XLSX must be a valid ZIP archive");
-  const xlsxLatin1 = xlsx.toString("latin1");
-  assert.ok(xlsxLatin1.includes("[Content_Types].xml"), "XLSX missing [Content_Types].xml");
-  assert.ok(xlsxLatin1.includes("xl/workbook.xml"), "XLSX missing xl/workbook.xml");
-  assert.ok(xlsxLatin1.includes("xl/styles.xml"), "XLSX missing xl/styles.xml");
-  assert.ok(xlsxLatin1.includes("xl/worksheets/sheet1.xml"), "XLSX missing Summary sheet");
-  assert.ok(xlsxLatin1.includes("xl/worksheets/sheet2.xml"), "XLSX missing Data sheet");
-  assert.ok(xlsxLatin1.includes("xl/worksheets/sheet3.xml"), "XLSX missing Sources sheet");
+  const xlsxEntries = extractZipTextEntries(xlsx);
+  assert.ok(xlsxEntries.has("[Content_Types].xml"), "XLSX missing [Content_Types].xml");
+  assert.ok(xlsxEntries.has("xl/workbook.xml"), "XLSX missing xl/workbook.xml");
+  assert.ok(xlsxEntries.has("xl/styles.xml"), "XLSX missing xl/styles.xml");
+  assert.ok(xlsxEntries.has("xl/worksheets/sheet1.xml"), "XLSX missing Summary sheet");
+  assert.ok(xlsxEntries.has("xl/worksheets/sheet2.xml"), "XLSX missing Data sheet");
+  assert.ok(xlsxEntries.has("xl/worksheets/sheet3.xml"), "XLSX missing Sources sheet");
+
+  const sampleWorkbookXml = xlsxEntries.get("xl/workbook.xml")!;
+  const sheetsCloseIdx = sampleWorkbookXml.indexOf("</sheets>");
+  const calcPrIdx = sampleWorkbookXml.indexOf('<calcPr fullCalcOnLoad="1"/>');
+  assert.ok(sheetsCloseIdx > 0, "xl/workbook.xml missing </sheets>");
+  assert.ok(calcPrIdx > sheetsCloseIdx, 'xl/workbook.xml must place <calcPr fullCalcOnLoad="1"/> after </sheets>');
+
+  const sampleSheet1Xml = xlsxEntries.get("xl/worksheets/sheet1.xml")!;
+  const sampleSheet2Xml = xlsxEntries.get("xl/worksheets/sheet2.xml")!;
+  const sampleSheet1Formulas = extractCachedFormulaCells(sampleSheet1Xml, "sample sheet1.xml");
+  assert.equal(sampleSheet1Formulas.length, 4, "sample sheet1.xml should contain COUNTA + 3 KPI formulas");
+  assert.equal(sampleSheet1Formulas[0].formula, "COUNTA(&apos;Comparison Matrix&apos;!A2:A4)");
+  assert.equal(sampleSheet1Formulas[0].cachedValue, 3);
+  assert.equal(sampleSheet1Formulas[1].formula, "IFERROR(AVERAGE(&apos;Comparison Matrix&apos;!B2:B4),0)");
+  assertApproxEqual(sampleSheet1Formulas[1].cachedValue, 70265, "sheet1 average price");
+  assert.equal(sampleSheet1Formulas[2].formula, "IFERROR(AVERAGE(&apos;Comparison Matrix&apos;!C2:C4),0)");
+  assertApproxEqual(sampleSheet1Formulas[2].cachedValue, 314.6666666666667, "sheet1 average range");
+  assert.equal(sampleSheet1Formulas[3].formula, "IFERROR(AVERAGE(&apos;Comparison Matrix&apos;!D2:D4),0)");
+  assertApproxEqual(sampleSheet1Formulas[3].cachedValue, 0.19233333333333333, "sheet1 average growth");
+
+  const sampleSheet2Formulas = extractCachedFormulaCells(sampleSheet2Xml, "sample sheet2.xml");
+  assert.equal(sampleSheet2Formulas.length, 3, "sample sheet2.xml should contain 3 footer formulas");
+  assert.equal(sampleSheet2Formulas[0].formula, "IFERROR(AVERAGE(B2:B4),0)");
+  assertApproxEqual(sampleSheet2Formulas[0].cachedValue, 70265, "sheet2 footer average price");
+  assert.equal(sampleSheet2Formulas[1].formula, "IFERROR(AVERAGE(C2:C4),0)");
+  assertApproxEqual(sampleSheet2Formulas[1].cachedValue, 314.6666666666667, "sheet2 footer average range");
+  assert.equal(sampleSheet2Formulas[2].formula, "IFERROR(AVERAGE(D2:D4),0)");
+  assertApproxEqual(sampleSheet2Formulas[2].cachedValue, 0.19233333333333333, "sheet2 footer average growth");
+  assert.ok(sampleSheet2Xml.includes('state="frozen"'), "sheet2.xml must preserve frozen header pane");
+  assert.ok(sampleSheet2Xml.includes('<autoFilter ref="A1:D4"/>'), "sheet2.xml must preserve autoFilter range");
+
+  // Edge-case fixture: blank column-A cells (null, empty string, whitespace, undefined) + non-numeric-only numeric columns
+  const edgeSpec: WorkbookSpec = {
+    title: "Sparse & Non-Numeric Formula Cache Check",
+    subtitle: "Verifies blank cell encoding, COUNTA accuracy, and IFERROR 0 fallback caching",
+    keyTakeaways: [],
+    tabs: [
+      {
+        title: "Sparse Metrics",
+        columns: [
+          { header: "Item", kind: "text", summaryOp: "none" },
+          { header: "Notes", kind: "text", summaryOp: "none" },
+          { header: "Estimate ($)", kind: "currency", summaryOp: "average" },
+          { header: "Total Spend ($)", kind: "currency", summaryOp: "sum" },
+          { header: "Committed ($)", kind: "currency", summaryOp: "sum" },
+        ],
+        rows: [
+          ["Alpha", "Primary", "TBD", "N/A", "$1,250"],
+          [null, "", "Pending", "Unknown", 750],
+          ["", null, "Call for quote", "", "N/A"],
+          ["   ", "   ", "Unlisted", null, null],
+          [],
+          ["Beta", "Secondary", "Est. later", "Pending", "$500"],
+        ],
+      },
+    ],
+    sources: [],
+  };
+  const edgeXlsx = buildWorkbookXlsxBuffer(edgeSpec, "consulting");
+  const edgeEntries = extractZipTextEntries(edgeXlsx);
+  const edgeWorkbookXml = edgeEntries.get("xl/workbook.xml")!;
+  assert.ok(
+    edgeWorkbookXml.indexOf('<calcPr fullCalcOnLoad="1"/>') > edgeWorkbookXml.indexOf("</sheets>"),
+    "edge xl/workbook.xml must place <calcPr fullCalcOnLoad=\"1\"/> after </sheets>",
+  );
+  const edgeSheet1Xml = edgeEntries.get("xl/worksheets/sheet1.xml")!;
+  const edgeSheet2Xml = edgeEntries.get("xl/worksheets/sheet2.xml")!;
+  assert.ok(edgeSheet2Xml.includes('<c r="A3" s="0"/>'), "null column-A cell must emit blank <c r=\"A3\" s=\"0\"/>");
+  assert.ok(edgeSheet2Xml.includes('<c r="A4" s="0"/>'), "empty-string column-A cell must emit blank <c r=\"A4\" s=\"0\"/>");
+  assert.ok(edgeSheet2Xml.includes('<c r="A5" s="0"/>'), "whitespace-only column-A cell must emit blank <c r=\"A5\" s=\"0\"/>");
+  assert.ok(edgeSheet2Xml.includes('<c r="A6" s="0"/>'), "undefined column-A cell must emit blank <c r=\"A6\" s=\"0\"/>");
+  assert.ok(edgeSheet2Xml.includes('<c r="B8" s="6"/>'), "non-numeric footer cell must emit styled blank <c r=\"B8\" s=\"6\"/>");
+  assert.ok(!/<is><t[^>]*><\/t><\/is>/.test(edgeSheet2Xml), "sheet2.xml must not emit empty <is><t> payloads");
+  assert.ok(!/<is><t[^>]*><\/t><\/is>/.test(edgeSheet1Xml), "sheet1.xml must not emit empty <is><t> payloads");
+
+  const edgeSheet1Formulas = extractCachedFormulaCells(edgeSheet1Xml, "edge sheet1.xml");
+  assert.equal(edgeSheet1Formulas.length, 4, "edge sheet1.xml should have COUNTA + 3 KPI formulas");
+  assert.equal(edgeSheet1Formulas[0].formula, "COUNTA(&apos;Sparse Metrics&apos;!A2:A7)");
+  assert.equal(edgeSheet1Formulas[0].cachedValue, 2, "cached COUNTA must count only non-empty column-A cells");
+  assert.equal(edgeSheet1Formulas[1].formula, "IFERROR(AVERAGE(&apos;Sparse Metrics&apos;!C2:C7),0)");
+  assert.equal(edgeSheet1Formulas[1].cachedValue, 0, "non-numeric-only AVERAGE must cache 0 (IFERROR fallback)");
+  assert.equal(edgeSheet1Formulas[2].formula, "IFERROR(SUM(&apos;Sparse Metrics&apos;!D2:D7),0)");
+  assert.equal(edgeSheet1Formulas[2].cachedValue, 0, "non-numeric-only SUM must cache 0 (IFERROR fallback)");
+  assert.equal(edgeSheet1Formulas[3].formula, "IFERROR(SUM(&apos;Sparse Metrics&apos;!E2:E7),0)");
+  assert.equal(edgeSheet1Formulas[3].cachedValue, 2500, "mixed currency SUM must cache 2500");
+
+  const edgeSheet2Formulas = extractCachedFormulaCells(edgeSheet2Xml, "edge sheet2.xml");
+  assert.equal(edgeSheet2Formulas.length, 3, "edge sheet2.xml should have 3 footer formulas");
+  assert.equal(edgeSheet2Formulas[0].formula, "IFERROR(AVERAGE(C2:C7),0)");
+  assert.equal(edgeSheet2Formulas[0].cachedValue, 0, "footer non-numeric-only AVERAGE must cache 0");
+  assert.equal(edgeSheet2Formulas[1].formula, "IFERROR(SUM(D2:D7),0)");
+  assert.equal(edgeSheet2Formulas[1].cachedValue, 0, "footer non-numeric-only SUM must cache 0");
+  assert.equal(edgeSheet2Formulas[2].formula, "IFERROR(SUM(E2:E7),0)");
+  assert.equal(edgeSheet2Formulas[2].cachedValue, 2500, "footer mixed currency SUM must cache 2500");
 
   // RFC 4180 CSV + formula-injection protection verification
   const csvOut = exportWorkbookCsv({
