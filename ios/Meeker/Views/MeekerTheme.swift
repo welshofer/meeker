@@ -484,12 +484,18 @@ struct MarkdownOutlineView: View {
                 ForEach(blocks, id: \.id) { item in
                     switch item.block {
                     case .heading(let level, let text):
-                        let headingFont: Font = level <= 2 ? .headline : .subheadline.weight(.semibold)
-                        Text((try? AttributedString(markdown: text)) ?? AttributedString(text))
+                        let headingFont: Font = switch level {
+                        case 1: .title3.weight(.bold)
+                        case 2: .headline
+                        case 3: .subheadline.weight(.semibold)
+                        case 4: .footnote.weight(.semibold)
+                        default: .caption.weight(.semibold)
+                        }
+                        Text(Self.inlineAttributed(text))
                             .font(headingFont)
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(level >= 5 ? .secondary : .primary)
                             .fixedSize(horizontal: false, vertical: true)
-                            .padding(.top, item.id == 0 ? 0 : 6)
+                            .padding(.top, item.id == 0 ? 0 : (level <= 2 ? 6 : 4))
 
                     case .displayMath(let latex):
                         MathDisplayBlockView(latex: latex, fontSizePt: 18)
@@ -502,7 +508,7 @@ struct MarkdownOutlineView: View {
                                 .foregroundStyle(indent ? Color.secondary : MeekerTheme.amber)
                                 .frame(minWidth: 16, alignment: .leading)
                                 .padding(.top, 1)
-                            Text((try? AttributedString(markdown: text)) ?? AttributedString(text))
+                            Text(Self.inlineAttributed(text))
                                 .font(.subheadline)
                                 .foregroundStyle(.primary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -510,13 +516,160 @@ struct MarkdownOutlineView: View {
                         .padding(.leading, indent ? 18 : 0)
 
                     case .paragraph(let text):
-                        Text((try? AttributedString(markdown: text)) ?? AttributedString(text))
+                        Text(Self.inlineAttributed(text))
                             .font(.subheadline)
                             .foregroundStyle(.primary)
                             .fixedSize(horizontal: false, vertical: true)
+
+                    case .table(let headers, let alignments, let rows):
+                        tableView(headers: headers, alignments: alignments, rows: rows)
+
+                    case .codeBlock(let language, let code):
+                        VStack(alignment: .leading, spacing: 4) {
+                            if let language, !language.isEmpty {
+                                Text(language.uppercased())
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                Text(code)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.primary)
+                                    .fixedSize(horizontal: true, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(Color.primary.opacity(0.10), lineWidth: 1)
+                        )
+
+                    case .blockquote(let lines):
+                        let paragraphs = Self.blockquoteParagraphs(lines)
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, paragraph in
+                                Text(Self.inlineAttributed(paragraph))
+                                    .font(.subheadline)
+                                    .foregroundStyle(.primary.opacity(0.88))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 8)
+                        .padding(.leading, 14)
+                        .padding(.trailing, 12)
+                        .background(MeekerTheme.amber.opacity(0.08))
+                        .overlay(alignment: .leading) {
+                            Rectangle()
+                                .fill(MeekerTheme.amber)
+                                .frame(width: 3.5)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                    case .horizontalRule:
+                        Divider()
+                            .padding(.vertical, 4)
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func tableView(
+        headers: [String],
+        alignments: [MathMarkdownBlock.TableAlignment],
+        rows: [[String]]
+    ) -> some View {
+        if !headers.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
+                    GridRow {
+                        ForEach(Array(headers.enumerated()), id: \.offset) { colIdx, header in
+                            let colAlign = colIdx < alignments.count ? alignments[colIdx] : .left
+                            Text(Self.inlineAttributed(header))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(Self.textAlignment(colAlign))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: Self.frameAlignment(colAlign))
+                                .padding(.vertical, 7)
+                                .padding(.horizontal, 10)
+                        }
+                    }
+                    .background(MeekerTheme.amber.opacity(0.14))
+
+                    ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                        Divider()
+                            .gridCellUnsizedAxes(.horizontal)
+                        GridRow {
+                            ForEach(0..<headers.count, id: \.self) { colIdx in
+                                let cell = colIdx < row.count ? row[colIdx] : ""
+                                let colAlign = colIdx < alignments.count ? alignments[colIdx] : .left
+                                Text(Self.inlineAttributed(cell))
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                                    .multilineTextAlignment(Self.textAlignment(colAlign))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: Self.frameAlignment(colAlign))
+                                    .padding(.vertical, 6)
+                                    .padding(.horizontal, 10)
+                            }
+                        }
+                        .background(rowIdx.isMultiple(of: 2) ? Color.clear : MeekerTheme.amber.opacity(0.05))
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color.primary.opacity(0.12), lineWidth: 1)
+                )
+            }
+        }
+    }
+
+    private static func inlineAttributed(_ text: String) -> AttributedString {
+        (try? AttributedString(
+            markdown: text,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        )) ?? AttributedString(text)
+    }
+
+    private static func blockquoteParagraphs(_ lines: [String]) -> [String] {
+        var paragraphs: [String] = []
+        var current: [String] = []
+        for line in lines {
+            if line.isEmpty {
+                if !current.isEmpty {
+                    paragraphs.append(current.joined(separator: "\n"))
+                    current = []
+                }
+            } else {
+                current.append(line)
+            }
+        }
+        if !current.isEmpty {
+            paragraphs.append(current.joined(separator: "\n"))
+        }
+        return paragraphs
+    }
+
+    private static func textAlignment(_ alignment: MathMarkdownBlock.TableAlignment) -> TextAlignment {
+        switch alignment {
+        case .left: .leading
+        case .center: .center
+        case .right: .trailing
+        }
+    }
+
+    private static func frameAlignment(_ alignment: MathMarkdownBlock.TableAlignment) -> Alignment {
+        switch alignment {
+        case .left: .leading
+        case .center: .center
+        case .right: .trailing
         }
     }
 }

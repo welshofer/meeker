@@ -210,4 +210,214 @@ struct MathMLRendererTests {
         #expect(CaptureIntent.directAssistantMode("Research top 10 EV SUVs and write a white paper") == nil)
         #expect(CaptureIntent.directAssistantMode("Make 6 slides on battery tech") == nil)
     }
+
+    @Test func markdownTablesParseAlignmentsMathSparklinesAndSafePipes() throws {
+        let md = """
+        Summary with inline math $L_0 = 1.2$ and a structured benchmark table:
+
+        | Metric | Formula | Trend | Value |
+        | :--- | :---: | :---: | ---: |
+        | Initial Loss | $L_0 = 1.2$ | ▁▃▆█ 10 → 35 | $1.20$ |
+        | Absolute Norm | $|x|$ | ▂▄▅▇ | a \\| b |
+        | Vector Norm | $\\|x\\|_2$ | `x | y` | <script>alert(1)</script> |
+        | Budget | $5 | $10 | ``p | q`` |
+
+        The norm $|x|$ appears outside tables.
+        ---
+        """
+
+        let blocks = MathMLRenderer.parseMarkdownBlocks(md)
+        let tableBlocks = blocks.compactMap { block -> (headers: [String], alignments: [MathMarkdownBlock.TableAlignment], rows: [[String]])? in
+            if case let .table(headers, alignments, rows) = block {
+                return (headers, alignments, rows)
+            }
+            return nil
+        }
+        #expect(tableBlocks.count == 1)
+        let table = try #require(tableBlocks.first)
+        #expect(table.headers == ["Metric", "Formula", "Trend", "Value"])
+        #expect(table.alignments == [.left, .center, .center, .right])
+        #expect(table.rows.count == 4)
+        #expect(table.rows[0] == ["Initial Loss", "$L_0 = 1.2$", "▁▃▆█ 10 → 35", "$1.20$"])
+        #expect(table.rows[1] == ["Absolute Norm", "$|x|$", "▂▄▅▇", "a | b"])
+        #expect(table.rows[2] == ["Vector Norm", #"$\|x\|_2$"#, "`x | y`", "<script>alert(1)</script>"])
+        #expect(table.rows[3] == ["Budget", "$5", "$10", "``p | q``"])
+
+        // Trailing prose with $|x|$ followed by --- must stay paragraph + horizontalRule, not a table.
+        #expect(blocks.contains(.paragraph(text: "The norm $|x|$ appears outside tables.")))
+        #expect(blocks.contains(.horizontalRule))
+
+        for isDark in [false, true] {
+            let html = MathMLRenderer.buildMarkdownOutlineHTML(md, isDark: isDark)
+            #expect(html.contains("default-src 'none'; style-src 'unsafe-inline';"))
+            #expect(!html.contains("<script"))
+            #expect(html.contains(#"<div class="md-table-wrap">"#))
+            #expect(html.contains("<table>"))
+            #expect(html.contains("<thead>"))
+            #expect(html.contains("<tbody>"))
+            #expect(html.contains("text-align:left"))
+            #expect(html.contains("text-align:center"))
+            #expect(html.contains("text-align:right"))
+            #expect(html.contains("<math"))
+            #expect(html.contains("▁▃▆█ 10 → 35"))
+            #expect(html.contains("a | b"))
+            #expect(html.contains("<code>x | y</code>"))
+            #expect(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"))
+            #expect(html.contains(isDark ? "color-scheme: dark;" : "color-scheme: light;"))
+            // Currency cells remain literal and are not compiled as math.
+            #expect(html.contains("$5"))
+            #expect(html.contains("$10"))
+        }
+
+        // Also verify tables without outer pipes and CRLF line endings.
+        let crlfNoOuterPipes = "Col A | Col B\r\n:--- | ---:\r\n$x^2$ | 99\r\n"
+        let crlfBlocks = MathMLRenderer.parseMarkdownBlocks(crlfNoOuterPipes)
+        #expect(crlfBlocks == [
+            .table(headers: ["Col A", "Col B"], alignments: [.left, .right], rows: [["$x^2$", "99"]]),
+        ])
+    }
+
+    @Test func markdownFencedCodeBlocksPreserveLiteralContentsAndCloseAtEOF() {
+        let md = """
+        Inline loss $L_0 = 1.2$ before code.
+
+        ```python
+        # Calculate loss
+        $$NOT_MATH$$
+        echo "$HOME"
+        <script>alert(1)</script>
+            indented_line = 42
+        ```
+
+        ````markdown
+        ```swift
+        # Nested fence stays verbatim
+        ```
+        ````
+
+        ~~~bash
+        # Tilde fence comment
+        $$TILDE_NOT_MATH$$
+        ~~~
+
+        ```ruby
+        # Unclosed fence at EOF
+        $$EOF_NOT_MATH$$
+        $HOME
+        """
+
+        let blocks = MathMLRenderer.parseMarkdownBlocks(md)
+        // None of the '#' comments inside fences may become .heading.
+        let headings = blocks.filter {
+            if case .heading = $0 { return true }
+            return false
+        }
+        #expect(headings.isEmpty)
+
+        // None of the '$$...$$' lines inside fences may become .displayMath.
+        let displayMaths = blocks.filter {
+            if case .displayMath = $0 { return true }
+            return false
+        }
+        #expect(displayMaths.isEmpty)
+
+        let codeBlocks = blocks.compactMap { block -> (language: String?, code: String)? in
+            if case let .codeBlock(lang, code) = block {
+                return (lang, code)
+            }
+            return nil
+        }
+        #expect(codeBlocks.count == 4)
+        #expect(codeBlocks[0].language == "python")
+        #expect(codeBlocks[0].code.contains("# Calculate loss"))
+        #expect(codeBlocks[0].code.contains("$$NOT_MATH$$"))
+        #expect(codeBlocks[0].code.contains("    indented_line = 42"))
+        #expect(codeBlocks[1].language == "markdown")
+        #expect(codeBlocks[1].code.contains("```swift"))
+        #expect(codeBlocks[1].code.contains("# Nested fence stays verbatim"))
+        #expect(codeBlocks[2].language == "bash")
+        #expect(codeBlocks[2].code.contains("# Tilde fence comment"))
+        #expect(codeBlocks[3].language == "ruby")
+        #expect(codeBlocks[3].code.contains("# Unclosed fence at EOF"))
+        #expect(codeBlocks[3].code.contains("$$EOF_NOT_MATH$$"))
+
+        let html = MathMLRenderer.buildMarkdownOutlineHTML(md, isDark: true)
+        #expect(html.contains("default-src 'none'; style-src 'unsafe-inline';"))
+        #expect(!html.contains("<script"))
+        #expect(html.contains(#"<pre class="md-code"><code>"#))
+        #expect(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"))
+        #expect(html.contains("# Calculate loss"))
+        #expect(html.contains("$$NOT_MATH$$"))
+        #expect(html.contains("$HOME"))
+        #expect(html.contains("$$EOF_NOT_MATH$$"))
+        #expect(html.contains("<math"))
+
+        // Single-line backtick span with backticks in info string is not a code fence.
+        let inlineTicks = MathMLRenderer.parseMarkdownBlocks("```inline```")
+        #expect(inlineTicks == [.paragraph(text: "```inline```")])
+    }
+
+    @Test func markdownBlockquotesHorizontalRulesAndH4ToH6HeadingsRenderCleanly() {
+        let md = """
+        #### Subheading
+        ##### Detail Level
+        ###### Micro Label
+        ####### Too Many Hashes
+
+        > Energy-mass equivalence holds in every rest frame:
+        > $E = mc^2$ with **relativistic** invariance.
+        >
+        > Second quoted paragraph.
+
+        ---
+
+        > Single-line quote with $\\alpha + \\beta$.
+
+        ***
+        ___
+        - - -
+        """
+
+        let blocks = MathMLRenderer.parseMarkdownBlocks(md)
+        #expect(blocks.contains(.heading(level: 4, text: "Subheading")))
+        #expect(blocks.contains(.heading(level: 5, text: "Detail Level")))
+        #expect(blocks.contains(.heading(level: 6, text: "Micro Label")))
+        #expect(blocks.contains(.paragraph(text: "####### Too Many Hashes")))
+
+        let quotes = blocks.compactMap { block -> [String]? in
+            if case let .blockquote(lines) = block { return lines }
+            return nil
+        }
+        #expect(quotes.count == 2)
+        #expect(quotes[0] == [
+            "Energy-mass equivalence holds in every rest frame:",
+            "$E = mc^2$ with **relativistic** invariance.",
+            "",
+            "Second quoted paragraph.",
+        ])
+        #expect(quotes[1] == [#"Single-line quote with $\alpha + \beta$."#])
+
+        let ruleCount = blocks.filter { $0 == .horizontalRule }.count
+        #expect(ruleCount == 4)
+
+        // Spaced rule "- - -" must not become a list item.
+        let listItems = blocks.filter {
+            if case .listItem = $0 { return true }
+            return false
+        }
+        #expect(listItems.isEmpty)
+
+        let html = MathMLRenderer.buildMarkdownOutlineHTML(md, isDark: false)
+        #expect(html.contains("default-src 'none'; style-src 'unsafe-inline';"))
+        #expect(!html.contains("<script"))
+        #expect(html.contains(#"<h4 class="md-h4 first">Subheading</h4>"#))
+        #expect(html.contains(#"<h5 class="md-h5">Detail Level</h5>"#))
+        #expect(html.contains(#"<h6 class="md-h6">Micro Label</h6>"#))
+        #expect(!html.contains("#### Subheading"))
+        #expect(html.contains("<blockquote"))
+        #expect(html.contains("border-left: 3.5px solid"))
+        #expect(html.contains("<hr"))
+        #expect(html.contains("<math"))
+        #expect(html.contains("<strong>relativistic</strong>"))
+    }
 }
