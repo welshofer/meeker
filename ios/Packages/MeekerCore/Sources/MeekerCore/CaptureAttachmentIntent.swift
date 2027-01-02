@@ -254,7 +254,7 @@ public enum CaptureAttachmentIntent {
         //    and unambiguous input nouns ("the/my/our <pdf/file/attachment/...>").
         let replacements: [(pattern: String, template: String)] = [
             (
-                #"\b(?:this|these|attached|uploaded|dropped)\s+(?:attached\s+|uploaded\s+|dropped\s+)?(?:research\s+|white\s+|lecture\s+|course\s+|slide\s+|pdf\s+)?(?:pdfs?|files?|documents?|docs?|papers?|reports?|slides?\s+decks?|slide\s+decks?|slides?|decks?|presentations?|articles?|books?|chapters?|worksheets?|handouts?|notes?|recordings?|audio|images?|photos?|scans?|attachments?)\b"#,
+                #"\b(?:this|these|attached|uploaded|dropped)\s+(?:attached\s+|uploaded\s+|dropped\s+)?(?:research\s+|white\s+|lecture\s+|course\s+|slide\s+|lab\s+|pdf\s+)?(?:pdfs?|files?|documents?|docs?|papers?|reports?|slides?\s+decks?|slide\s+decks?|slides?|decks?|presentations?|articles?|books?|chapters?|worksheets?|handouts?|notes?|recordings?|audio|images?|photos?|scans?|attachments?)\b"#,
                 " "
             ),
             (
@@ -262,7 +262,7 @@ public enum CaptureAttachmentIntent {
                 " "
             ),
             (
-                #"\b(based\s+on|from|using|out\s+of|about|in|of|summarize|summarise|explain|analyze|analyse|review|read|turn|convert|transform)\s+(?:the|my|our)\s+(?:research\s+|white\s+|lecture\s+|course\s+|slide\s+)?(?:documents?|docs?|papers?|reports?|slides?\s+decks?|slide\s+decks?|slides?|decks?|presentations?|audio)\b"#,
+                #"\b(based\s+on|from|using|out\s+of|about|in|of|for|on|over|with|covering|summarize|summarise|summarizing|summarising|explain|explaining|analyze|analyse|analyzing|analysing|review|reviewing|outlining|highlighting|distilling|recapping|read|turn|convert|transform)\s+(?:the|my|our)\s+(?:research\s+|white\s+|lecture\s+|course\s+|slide\s+|lab\s+)?(?:documents?|docs?|papers?|reports?|slides?\s+decks?|slide\s+decks?|slides?|decks?|presentations?|audio)\b"#,
                 "$1 "
             ),
         ]

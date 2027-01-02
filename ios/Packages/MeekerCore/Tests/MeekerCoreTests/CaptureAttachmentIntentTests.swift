@@ -270,4 +270,72 @@ struct CaptureAttachmentIntentTests {
         #expect(CaptureIntent.directAssistantMode("Build an interactive explainer for supply and demand") == nil)
         #expect(CaptureIntent.directAssistantMode("Make flashcards for polyatomic ions") == nil)
     }
+
+    @Test func sourceReferringPrepositionsParticiplesAndLabReportsDoNotAddSpuriousArtifacts() {
+        #expect(CaptureAttachmentIntent.parse("Create a slide deck for my report").artifacts == [.slides])
+        #expect(CaptureAttachmentIntent.parse("Create a slide deck for the white paper").artifacts == [.slides])
+        #expect(CaptureAttachmentIntent.parse("Create flashcards for my lecture slides").artifacts == [.studyDeck])
+        #expect(CaptureAttachmentIntent.parse("Create a practice exam covering my lecture slides").artifacts == [.practiceExam])
+        #expect(CaptureAttachmentIntent.parse("Make an infographic summarizing my research report").artifacts == [.infographic])
+        #expect(CaptureAttachmentIntent.parse("Build a study guide reviewing our paper").artifacts == [.tutorial])
+        #expect(CaptureAttachmentIntent.parse("Make a video explaining the report").artifacts == [.video])
+        #expect(CaptureAttachmentIntent.parse("Create a podcast on my paper").artifacts == [.audio])
+        #expect(CaptureAttachmentIntent.parse("Create a decision matrix for the report").artifacts == [.decisionMatrix])
+        #expect(CaptureAttachmentIntent.parse("Create a slide deck with my report").artifacts == [.slides])
+        #expect(CaptureAttachmentIntent.parse("Create a knowledge map covering the course slides").artifacts == [.knowledgeMap])
+        #expect(CaptureAttachmentIntent.parse("Create a tutorial for my lab report").artifacts == [.tutorial])
+        #expect(CaptureAttachmentIntent.parse("Create a slide deck from this lab report").artifacts == [.slides])
+        #expect(CaptureAttachmentIntent.parse("Create a slide deck for this lab report").artifacts == [.slides])
+
+        let memo = CaptureAttachmentIntent.parse("Draft an executive memo summarizing our report")
+        #expect(memo.artifacts == [.googleDoc])
+        #expect(memo.documentTemplate == .executiveMemo)
+
+        // Additional prepositions and participles stripped when anchored to the/my/our
+        #expect(CaptureAttachmentIntent.parse("Create flashcards over my lecture slides").artifacts == [.studyDeck])
+        #expect(CaptureAttachmentIntent.parse("Make an infographic summarising my research report").artifacts == [.infographic])
+        #expect(CaptureAttachmentIntent.parse("Create a decision matrix analyzing the report").artifacts == [.decisionMatrix])
+        #expect(CaptureAttachmentIntent.parse("Create a decision matrix analysing our paper").artifacts == [.decisionMatrix])
+        #expect(CaptureAttachmentIntent.parse("Create a slide deck outlining my report").artifacts == [.slides])
+        #expect(CaptureAttachmentIntent.parse("Make a video highlighting the white paper").artifacts == [.video])
+        #expect(CaptureAttachmentIntent.parse("Create a podcast distilling our research report").artifacts == [.audio])
+        #expect(CaptureAttachmentIntent.parse("Build a study guide recapping the course slides").artifacts == [.tutorial])
+    }
+
+    @Test func multiArtifactPromptsStripSourceReferencesWhilePreservingExplicitArtifacts() {
+        #expect(
+            CaptureAttachmentIntent.parse("Create a slide deck and a podcast summarizing my white paper").artifacts
+                == [.slides, .audio]
+        )
+        #expect(
+            CaptureAttachmentIntent.parse("Create a slide deck covering the report and a podcast").artifacts
+                == [.slides, .audio]
+        )
+
+        let labFromPaper = CaptureAttachmentIntent.parse("Create a lab report for my research paper")
+        #expect(labFromPaper.artifacts == [.googleDoc])
+        #expect(labFromPaper.documentTemplate == .labReport)
+
+        #expect(
+            CaptureAttachmentIntent.parse("Create a slide deck and a white paper from this pdf").artifacts
+                == [.slides, .whitePaper]
+        )
+
+        let studyAndLab = CaptureAttachmentIntent.parse("Create a study deck and a lab report from these notes")
+        #expect(studyAndLab.artifacts == [.studyDeck, .googleDoc])
+        #expect(studyAndLab.documentTemplate == .labReport)
+
+        #expect(
+            CaptureAttachmentIntent.parse("Create a slide deck and a practice exam from this lab report").artifacts
+                == [.slides, .practiceExam]
+        )
+        #expect(
+            CaptureAttachmentIntent.parse("Write a white paper and a slide deck").artifacts
+                == [.whitePaper, .slides]
+        )
+        #expect(
+            CaptureAttachmentIntent.parse("Create the slide deck for the leadership review").artifacts
+                == [.slides]
+        )
+    }
 }
