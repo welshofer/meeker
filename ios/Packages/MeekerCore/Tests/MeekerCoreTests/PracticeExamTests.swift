@@ -339,4 +339,226 @@ struct PracticeExamTests {
         #expect(completed)
         #expect(state.isCompleted)
     }
+
+    @Test("PracticeExamCreatorDefaults.resolveDefaultSubject enforces precedence without overriding explicit stem")
+    func creatorDefaultSubjectPrecedence() {
+        // Active exam subject wins over study deck, tutorial, and report tutorialSubject.
+        #expect(
+            PracticeExamCreatorDefaults.resolveDefaultSubject(
+                activeExamSubject: "chemistry",
+                activeStudyDeckSubject: "coding",
+                activeTutorialSubject: "math",
+                reportTutorialSubject: "humanities"
+            ) == .chemistry
+        )
+
+        // Explicit non-auto active exam subject ("stem") is preserved rather than heuristically overridden.
+        #expect(
+            PracticeExamCreatorDefaults.resolveDefaultSubject(
+                activeExamSubject: "stem",
+                activeStudyDeckSubject: "chemistry",
+                activeTutorialSubject: "chemistry",
+                reportTutorialSubject: "chemistry"
+            ) == .stem
+        )
+
+        // Falls through nil/blank/auto/unknown exam subject to active study deck subject.
+        #expect(
+            PracticeExamCreatorDefaults.resolveDefaultSubject(
+                activeExamSubject: "auto",
+                activeStudyDeckSubject: "emergency_care",
+                activeTutorialSubject: "math",
+                reportTutorialSubject: "chemistry"
+            ) == .emergencyCare
+        )
+
+        // Falls through to active tutorial subject when exam and study deck are nil/blank/auto/unknown.
+        #expect(
+            PracticeExamCreatorDefaults.resolveDefaultSubject(
+                activeExamSubject: nil,
+                activeStudyDeckSubject: "   ",
+                activeTutorialSubject: "film_media",
+                reportTutorialSubject: "chemistry"
+            ) == .filmMedia
+        )
+
+        // Falls through to report.tutorialSubject when no variant provides a valid non-auto subject.
+        #expect(
+            PracticeExamCreatorDefaults.resolveDefaultSubject(
+                activeExamSubject: "unknown",
+                activeStudyDeckSubject: "auto",
+                activeTutorialSubject: "",
+                reportTutorialSubject: "chemistry"
+            ) == .chemistry
+        )
+    }
+
+    @Test("PracticeExamCreatorDefaults.resolveDefaultSubject handles case, whitespace, unknown, and all-auto fallbacks")
+    func creatorDefaultSubjectNormalizationAndFallbacks() {
+        // Case & whitespace normalization across explicit TutorialSubject raw values.
+        #expect(
+            PracticeExamCreatorDefaults.resolveDefaultSubject(
+                activeExamSubject: "  Chemistry \n",
+                activeStudyDeckSubject: nil,
+                activeTutorialSubject: nil,
+                reportTutorialSubject: nil
+            ) == .chemistry
+        )
+        #expect(
+            PracticeExamCreatorDefaults.resolveDefaultSubject(
+                activeExamSubject: "  AUTO  ",
+                activeStudyDeckSubject: "\tEMERGENCY_CARE ",
+                activeTutorialSubject: nil,
+                reportTutorialSubject: nil
+            ) == .emergencyCare
+        )
+        #expect(
+            PracticeExamCreatorDefaults.resolveDefaultSubject(
+                activeExamSubject: nil,
+                activeStudyDeckSubject: "not_a_subject",
+                activeTutorialSubject: "  Film_Media\n",
+                reportTutorialSubject: nil
+            ) == .filmMedia
+        )
+        #expect(
+            PracticeExamCreatorDefaults.resolveDefaultSubject(
+                activeExamSubject: nil,
+                activeStudyDeckSubject: nil,
+                activeTutorialSubject: "Auto",
+                reportTutorialSubject: " CODING "
+            ) == .coding
+        )
+        #expect(
+            PracticeExamCreatorDefaults.resolveDefaultSubject(
+                activeExamSubject: nil,
+                activeStudyDeckSubject: nil,
+                activeTutorialSubject: nil,
+                reportTutorialSubject: "  Humanities "
+            ) == .humanities
+        )
+        #expect(
+            PracticeExamCreatorDefaults.resolveDefaultSubject(
+                activeExamSubject: nil,
+                activeStudyDeckSubject: nil,
+                activeTutorialSubject: nil,
+                reportTutorialSubject: " MATH "
+            ) == .math
+        )
+
+        // Defaults to .auto when all candidates are nil, blank, "auto", or unrecognized.
+        #expect(
+            PracticeExamCreatorDefaults.resolveDefaultSubject(
+                activeExamSubject: nil,
+                activeStudyDeckSubject: nil,
+                activeTutorialSubject: nil,
+                reportTutorialSubject: nil
+            ) == .auto
+        )
+        #expect(
+            PracticeExamCreatorDefaults.resolveDefaultSubject(
+                activeExamSubject: "",
+                activeStudyDeckSubject: "   \n\t ",
+                activeTutorialSubject: "AUTO",
+                reportTutorialSubject: "unknown_discipline"
+            ) == .auto
+        )
+    }
+
+    @Test("PracticeExamCreatorDefaults.resolveDefaultSubject seeds accurately from WhitePaperReport project history")
+    func creatorDefaultSubjectFromReportHistory() {
+        let reportWithTutorialSubject = WhitePaperReport(
+            id: "wp_chem_seed",
+            userId: "u1",
+            actionItemId: "act_chem_seed",
+            query: "General Chemistry Stoichiometry",
+            title: "General Chemistry Stoichiometry",
+            abstract: "Stoichiometry notes",
+            markdown: "## Stoichiometry",
+            sources: [],
+            assets: [],
+            style: .academic,
+            status: .completed,
+            stageLabel: "Complete",
+            progressPercent: 100,
+            wordCount: 25,
+            estimatedReadMinutes: 1,
+            tutorialSubject: "chemistry"
+        )
+        #expect(
+            PracticeExamCreatorDefaults.resolveDefaultSubject(
+                activeExamSubject: reportWithTutorialSubject.activePracticeExamVariant?.subject,
+                activeStudyDeckSubject: reportWithTutorialSubject.activeStudyDeckVariant?.subject,
+                activeTutorialSubject: reportWithTutorialSubject.activeTutorialVariant?.subject,
+                reportTutorialSubject: reportWithTutorialSubject.tutorialSubject
+            ) == .chemistry
+        )
+
+        let autoExamVariant = PracticeExamVariant(
+            id: "ex_auto",
+            title: "Auto Exam",
+            subject: "auto"
+        )
+        let explicitStemExamVariant = PracticeExamVariant(
+            id: "ex_stem",
+            title: "Explicit STEM Exam",
+            subject: "stem"
+        )
+        let reportWithAutoExam = WhitePaperReport(
+            id: "wp_chem_auto_exam",
+            userId: "u1",
+            actionItemId: "act_chem_auto_exam",
+            query: "General Chemistry",
+            title: "General Chemistry",
+            abstract: "Chem notes",
+            markdown: "## Acids",
+            sources: [],
+            assets: [],
+            style: .academic,
+            status: .completed,
+            stageLabel: "Complete",
+            progressPercent: 100,
+            wordCount: 25,
+            estimatedReadMinutes: 1,
+            tutorialSubject: "chemistry",
+            practiceExamActiveVariantId: "ex_auto",
+            practiceExamVariants: [autoExamVariant]
+        )
+        #expect(
+            PracticeExamCreatorDefaults.resolveDefaultSubject(
+                activeExamSubject: reportWithAutoExam.activePracticeExamVariant?.subject,
+                activeStudyDeckSubject: reportWithAutoExam.activeStudyDeckVariant?.subject,
+                activeTutorialSubject: reportWithAutoExam.activeTutorialVariant?.subject,
+                reportTutorialSubject: reportWithAutoExam.tutorialSubject
+            ) == .chemistry
+        )
+
+        let reportWithExplicitStemExam = WhitePaperReport(
+            id: "wp_chem_stem_exam",
+            userId: "u1",
+            actionItemId: "act_chem_stem_exam",
+            query: "General Chemistry",
+            title: "General Chemistry",
+            abstract: "Chem notes",
+            markdown: "## Acids",
+            sources: [],
+            assets: [],
+            style: .academic,
+            status: .completed,
+            stageLabel: "Complete",
+            progressPercent: 100,
+            wordCount: 25,
+            estimatedReadMinutes: 1,
+            tutorialSubject: "chemistry",
+            practiceExamActiveVariantId: "ex_stem",
+            practiceExamVariants: [explicitStemExamVariant]
+        )
+        #expect(
+            PracticeExamCreatorDefaults.resolveDefaultSubject(
+                activeExamSubject: reportWithExplicitStemExam.activePracticeExamVariant?.subject,
+                activeStudyDeckSubject: reportWithExplicitStemExam.activeStudyDeckVariant?.subject,
+                activeTutorialSubject: reportWithExplicitStemExam.activeTutorialVariant?.subject,
+                reportTutorialSubject: reportWithExplicitStemExam.tutorialSubject
+            ) == .stem
+        )
+    }
 }

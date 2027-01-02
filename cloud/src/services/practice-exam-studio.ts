@@ -156,6 +156,17 @@ export function normalizePracticeExamMode(raw?: string | null): PracticeExamMode
   return "midterm";
 }
 
+export function resolvePracticeExamSubject(
+  requestedSubject?: string | null,
+  reportTutorialSubject?: string | null,
+): Exclude<TutorialSubject, "auto"> {
+  const requested = normalizeStudySubject(requestedSubject);
+  if (requested !== "auto") return requested;
+  const inherited = normalizeStudySubject(reportTutorialSubject);
+  if (inherited !== "auto") return inherited;
+  return "stem";
+}
+
 export function defaultTimeLimitForMode(mode: PracticeExamMode): number {
   switch (mode) {
     case "quiz": return 15;
@@ -1226,8 +1237,7 @@ export async function startPracticeExamJob(opts: {
   if (!report) throw new Error("Project report not found");
 
   const mode = normalizePracticeExamMode(opts.mode);
-  const rawSub = normalizeStudySubject(opts.subject || report.tutorialSubject);
-  const subject: Exclude<TutorialSubject, "auto"> = rawSub === "auto" ? "stem" : rawSub;
+  const subject = resolvePracticeExamSubject(opts.subject, report.tutorialSubject);
   const questionCount = Math.max(4, Math.min(25, Math.round(opts.questionCount || defaultQuestionCountForMode(mode))));
   const timeLimitMinutes = Math.max(5, Math.min(180, Math.round(opts.timeLimitMinutes || defaultTimeLimitForMode(mode))));
   const style = normalizeReportStyle(opts.style || report.style);
@@ -1615,6 +1625,22 @@ export async function renderStoredPracticeExamHtml(opts: {
 
 if (import.meta.url && process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   (async () => {
+    // Practice Exam subject resolution: "auto"/blank/undefined inherits report.tutorialSubject before defaulting to "stem"
+    assert.equal(resolvePracticeExamSubject("auto", "chemistry"), "chemistry");
+    assert.equal(resolvePracticeExamSubject("  AUTO  ", "chemistry"), "chemistry");
+    assert.equal(resolvePracticeExamSubject("", "chemistry"), "chemistry");
+    assert.equal(resolvePracticeExamSubject("   ", "emergency_care"), "emergency_care");
+    assert.equal(resolvePracticeExamSubject(undefined, "emergency_care"), "emergency_care");
+    assert.equal(resolvePracticeExamSubject(null, "film_media"), "film_media");
+    assert.equal(resolvePracticeExamSubject("unknown_subject", "chemistry"), "chemistry");
+    assert.equal(resolvePracticeExamSubject("auto", "  Organic_Chemistry "), "chemistry");
+    assert.equal(resolvePracticeExamSubject("coding", "chemistry"), "coding");
+    assert.equal(resolvePracticeExamSubject("stem", "chemistry"), "stem");
+    assert.equal(resolvePracticeExamSubject("auto", "auto"), "stem");
+    assert.equal(resolvePracticeExamSubject("", undefined), "stem");
+    assert.equal(resolvePracticeExamSubject(undefined, undefined), "stem");
+    assert.equal(resolvePracticeExamSubject("auto", "unknown_subject"), "stem");
+
     assert.equal(countSignificantFigures("0.0450"), 3);
     assert.equal(countSignificantFigures("6.022e23"), 4);
     assert.equal(parseNumericResponse("3/4")?.value, 0.75);
