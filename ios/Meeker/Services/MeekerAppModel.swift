@@ -473,6 +473,7 @@ final class MeekerAppModel {
     @ObservationIgnored private var userMutationRevision: Int = 0
     @ObservationIgnored private var consecutiveResyncRetries: Int = 0
     @ObservationIgnored private var isSyncingCloud = false
+    @ObservationIgnored private var isFlushingPendingMutations = false
     @ObservationIgnored private var pendingResyncRequested = false
     @ObservationIgnored private var lastCloudSyncAt: Date?
     @ObservationIgnored private var activeReminderRefresh: UUID?
@@ -1113,7 +1114,7 @@ final class MeekerAppModel {
     private func isClientDropError(_ error: Error) -> Bool {
         guard let apiErr = error as? MeekerAPIError else { return false }
         if case .httpError(let code, _) = apiErr {
-            return (400..<500).contains(code) && code != 401 && code != 429
+            return OfflineMutationQueue.shouldDrop(httpStatusCode: code)
         }
         return false
     }
@@ -4850,76 +4851,136 @@ final class MeekerAppModel {
 
     @discardableResult
     func flushPendingCloudMutations() async -> Int {
-        guard hasCloudURL(), !pendingMutations.isEmpty else { return 0 }
-        let snapshot = pendingMutations
+        guard !isFlushingPendingMutations, hasCloudURL(), !pendingMutations.isEmpty else { return 0 }
+        isFlushingPendingMutations = true
+        defer { isFlushingPendingMutations = false }
+
+        let flushRequest = accountSession.request(for: cloudSettings)
+        let snapshot = OfflineMutationQueue.orderedForFlush(pendingMutations)
         var flushed = 0
+        var didMutateQueueOrItems = false
         var blockedItems = Set<String>()
-        for mutation in snapshot {
+
+        flushLoop: for mutation in snapshot {
+            guard accountSession.accepts(flushRequest, in: cloudSettings) else { break flushLoop }
             guard pendingActionWrites[mutation.itemId] == nil,
-                  !inFlightActionIds.contains(mutation.itemId), !blockedItems.contains(mutation.itemId),
+                  !inFlightActionIds.contains(mutation.itemId),
+                  !blockedItems.contains(mutation.itemId),
                   pendingMutations.contains(where: { $0.id == mutation.id }) else { continue }
             do {
+                let serverItem: ActionItem?
                 switch mutation.kind {
                 case .create:
                     if let localItem = actionItems.first(where: { $0.id == mutation.itemId }) {
-                        let serverItem = try await performAuthedCloudCall {
+                        let created = try await performAuthedCloudCall {
                             try await self.api.createAction(localItem)
                         }
-                        var synced = serverItem
-                        if synced.appleEventId == nil { synced.appleEventId = localItem.appleEventId }
-                        if synced.conflictWarning == nil { synced.conflictWarning = localItem.conflictWarning }
-                        replaceItem(synced)
+                        guard accountSession.accepts(flushRequest, in: cloudSettings) else { break flushLoop }
+                        var synced = created
+                        let latestLocal = actionItems.first(where: { $0.id == mutation.itemId }) ?? localItem
+                        if synced.appleEventId == nil {
+                            synced.appleEventId = latestLocal.appleEventId
+                        }
+                        if synced.conflictWarning == nil {
+                            synced.conflictWarning = latestLocal.conflictWarning
+                        }
+                        serverItem = synced
+                    } else {
+                        serverItem = nil
                     }
                 case .approve:
                     let res = try await performAuthedCloudCall {
                         try await self.api.approveAction(id: mutation.itemId)
                     }
-                    if let serverItem = res.item { replaceItem(serverItem) }
+                    guard accountSession.accepts(flushRequest, in: cloudSettings) else { break flushLoop }
+                    serverItem = res.item
                 case .complete:
                     let res = try await performAuthedCloudCall {
                         try await self.api.completeAction(id: mutation.itemId, completed: true)
                     }
-                    if let serverItem = res.item { replaceItem(serverItem) }
+                    guard accountSession.accepts(flushRequest, in: cloudSettings) else { break flushLoop }
+                    serverItem = res.item
                 case .uncomplete:
                     let res = try await performAuthedCloudCall {
                         try await self.api.completeAction(id: mutation.itemId, completed: false)
                     }
-                    if let serverItem = res.item { replaceItem(serverItem) }
+                    guard accountSession.accepts(flushRequest, in: cloudSettings) else { break flushLoop }
+                    serverItem = res.item
                 case .undo:
                     let res = try await performAuthedCloudCall {
                         try await self.api.undoAction(id: mutation.itemId)
                     }
-                    if let serverItem = res.item { replaceItem(serverItem) }
+                    guard accountSession.accepts(flushRequest, in: cloudSettings) else { break flushLoop }
+                    serverItem = res.item
                 case .dismiss:
                     let res = try await performAuthedCloudCall {
                         try await self.api.patchAction(id: mutation.itemId, patch: ActionItemPatch(status: .dismissed))
                     }
-                    if let serverItem = res.item { replaceItem(serverItem) }
+                    guard accountSession.accepts(flushRequest, in: cloudSettings) else { break flushLoop }
+                    serverItem = res.item
                 case .update:
                     if let localItem = actionItems.first(where: { $0.id == mutation.itemId }) {
                         let patch = makeUpdatePatch(for: localItem)
                         let res = try await performAuthedCloudCall {
                             try await self.api.patchAction(id: mutation.itemId, patch: patch)
                         }
-                        if let serverItem = res.item { replaceItem(serverItem) }
+                        guard accountSession.accepts(flushRequest, in: cloudSettings) else { break flushLoop }
+                        serverItem = res.item
+                    } else {
+                        serverItem = nil
                     }
                 }
-                pendingMutations.removeAll { $0.id == mutation.id }
-                flushed += 1
+                let reconciled = ActionSyncMerger.reconcileIntentServerResponse(
+                    serverItem: serverItem,
+                    into: actionItems,
+                    pendingMutations: pendingMutations,
+                    expectedItemId: mutation.itemId,
+                    activeUserId: cloudSettings.userId,
+                    expectedMutationId: mutation.id
+                )
+                if reconciled.didRemoveMutation {
+                    pendingMutations = reconciled.pendingMutations
+                    flushed += 1
+                    didMutateQueueOrItems = true
+                }
+                if reconciled.didUpdateItem {
+                    actionItems = reconciled.actionItems
+                    lastActionsETag = nil
+                    didMutateQueueOrItems = true
+                }
+            } catch is CancellationError {
+                break flushLoop
             } catch {
+                guard accountSession.accepts(flushRequest, in: cloudSettings) else { break flushLoop }
+                guard pendingMutations.contains(where: { $0.id == mutation.id }) else { continue }
                 blockedItems.insert(mutation.itemId)
+                let is404WithPendingCreate: Bool = {
+                    guard mutation.kind != .create,
+                          case let MeekerAPIError.httpError(code, _) = error,
+                          code == 404 else {
+                        return false
+                    }
+                    return pendingMutations.contains { $0.itemId == mutation.itemId && $0.kind == .create }
+                }()
+                if is404WithPendingCreate {
+                    continue
+                }
                 // Drop 404/400 mutations for items absent from Firestore; if it was a dismiss, also drop the phantom locally.
                 if isClientDropError(error) {
                     pendingMutations.removeAll { $0.id == mutation.id }
                     if mutation.kind == .dismiss {
                         actionItems.removeAll { $0.id == mutation.itemId && $0.sessionId != activeSessionId }
                     }
+                    didMutateQueueOrItems = true
                 } else {
                     pendingMutations = OfflineMutationQueue.markFailed(mutation.id, in: pendingMutations)
+                    didMutateQueueOrItems = true
                 }
             }
         }
-        persistAndReloadWidgets(markLocalMutation: flushed > 0, reloadWidgets: false)
+        if didMutateQueueOrItems && accountSession.matches(flushRequest, in: cloudSettings) {
+            persistAndReloadWidgets(markLocalMutation: flushed > 0, reloadWidgets: false)
+        }
         return flushed
     }
 

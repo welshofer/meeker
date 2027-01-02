@@ -40,13 +40,15 @@ public enum OfflineMutationQueue {
 
     public static func enqueue(_ mutation: PendingCloudMutation, into queue: [PendingCloudMutation]) -> [PendingCloudMutation] {
         var next = queue
+        var insertIndex: Int?
         switch mutation.kind {
         case .create:
-            // Deduplicate repeated create requests; never override a queued dismiss for the same item.
-            if next.contains(where: { $0.itemId == mutation.itemId && $0.kind == .dismiss }) {
+            // Deduplicate repeated create requests; never override a queued dismiss/undo tombstone for the same item.
+            if next.contains(where: { $0.itemId == mutation.itemId && ($0.kind == .dismiss || $0.kind == .undo) }) {
                 return next
             }
             next.removeAll { $0.itemId == mutation.itemId && $0.kind == .create }
+            insertIndex = next.firstIndex { $0.itemId == mutation.itemId }
         case .dismiss:
             // Dismiss is a monotonic terminal tombstone and supersedes any prior queued mutations for the same item.
             next.removeAll { $0.itemId == mutation.itemId }
@@ -75,11 +77,47 @@ public enum OfflineMutationQueue {
             }
             next.removeAll { $0.itemId == mutation.itemId && $0.kind == .approve }
         }
-        next.append(mutation)
-        if next.count > maxQueueSize {
-            next = Array(next.suffix(maxQueueSize))
+        if let insertIndex {
+            next.insert(mutation, at: insertIndex)
+            let overflow = next.count - maxQueueSize
+            if overflow > 0 {
+                if overflow <= insertIndex {
+                    next.removeFirst(overflow)
+                } else {
+                    // Evict the oldest pre-existing entries without dropping the newly inserted .create.
+                    let afterInsertCount = overflow - insertIndex
+                    next.removeSubrange((insertIndex + 1)..<(insertIndex + 1 + afterInsertCount))
+                    if insertIndex > 0 {
+                        next.removeFirst(insertIndex)
+                    }
+                }
+            }
+        } else {
+            next.append(mutation)
+            if next.count > maxQueueSize {
+                next = Array(next.suffix(maxQueueSize))
+            }
         }
         return next
+    }
+
+    /// Orders `queue` for cloud flush so any `.create` mutation executes ahead of same-item
+    /// dependent mutations (including legacy persisted queues) while preserving relative order
+    /// across unrelated items.
+    public static func orderedForFlush(_ queue: [PendingCloudMutation]) -> [PendingCloudMutation] {
+        var ordered: [PendingCloudMutation] = []
+        ordered.reserveCapacity(queue.count)
+        for mutation in queue {
+            if mutation.kind == .create,
+               let earliestDependentIndex = ordered.firstIndex(where: {
+                   $0.itemId == mutation.itemId && $0.kind != .create
+               }) {
+                ordered.insert(mutation, at: earliestDependentIndex)
+            } else {
+                ordered.append(mutation)
+            }
+        }
+        return ordered
     }
 
     public static func markFailed(_ id: String, in queue: [PendingCloudMutation]) -> [PendingCloudMutation] {
