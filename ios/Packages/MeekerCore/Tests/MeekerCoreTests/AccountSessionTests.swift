@@ -175,4 +175,186 @@ struct AccountSessionTests {
         #expect(fm.fileExists(atPath: staleUnrelated.path))
         #expect(fm.fileExists(atPath: staleSymlink.path))
     }
+
+    @Test func matchesAllowsSameAccountCancellationWhileAcceptsRejectsIt() async {
+        var session = AccountSession()
+        var settings = CloudSettings(serverURL: "https://example.invalid", userId: "acct-a")
+        let request = session.request(for: settings)
+
+        let sameAccountCancelled = Task { [session, settings] in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return (
+                matches: session.matches(request, in: settings),
+                accepts: session.accepts(request, in: settings)
+            )
+        }
+        let sameAccountResult = await sameAccountCancelled.value
+        #expect(sameAccountResult.matches)
+        #expect(!sameAccountResult.accepts)
+
+        settings.userId = "acct-b"
+        #expect(!session.matches(request, in: settings))
+
+        settings.userId = "acct-a"
+        settings.serverURL = "https://other.invalid"
+        #expect(!session.matches(request, in: settings))
+
+        settings.serverURL = "https://example.invalid"
+        session.invalidate()
+        #expect(!session.matches(request, in: settings))
+    }
+
+    @Test func optimisticStudioRollbackBlockedAcrossAccountBoundaries() {
+        var session = AccountSession()
+        var settings = CloudSettings(serverURL: "https://example.invalid", userId: "acct-a")
+        let request = session.request(for: settings)
+
+        // Baseline: unchanged session with active item allows rollback.
+        #expect(AccountBoundaryCleanup.shouldRollbackOptimisticStudioMutation(
+            session: session,
+            request: request,
+            settings: settings,
+            previousItemID: "item-1",
+            currentItemStatus: .pending
+        ))
+
+        // Changed userId blocks rollback even if generation has not yet invalidated.
+        var switchedUser = settings
+        switchedUser.userId = "acct-b"
+        #expect(!AccountBoundaryCleanup.shouldRollbackOptimisticStudioMutation(
+            session: session,
+            request: request,
+            settings: switchedUser,
+            previousItemID: "item-1",
+            currentItemStatus: .pending
+        ))
+
+        // Changed serverURL blocks rollback.
+        var switchedServer = settings
+        switchedServer.serverURL = "https://other.invalid"
+        #expect(!AccountBoundaryCleanup.shouldRollbackOptimisticStudioMutation(
+            session: session,
+            request: request,
+            settings: switchedServer,
+            previousItemID: "item-1",
+            currentItemStatus: .pending
+        ))
+
+        // Invalidated generation on sign-out blocks rollback.
+        session.invalidate()
+        settings.userId = "sandbox_user"
+        #expect(!AccountBoundaryCleanup.shouldRollbackOptimisticStudioMutation(
+            session: session,
+            request: request,
+            settings: settings,
+            previousItemID: "item-1",
+            currentItemStatus: .pending
+        ))
+
+        // Re-signing in as the same user after invalidate still has a new generation and blocks rollback.
+        settings.userId = "acct-a"
+        #expect(!AccountBoundaryCleanup.shouldRollbackOptimisticStudioMutation(
+            session: session,
+            request: request,
+            settings: settings,
+            previousItemID: "item-1",
+            currentItemStatus: .pending
+        ))
+    }
+
+    @Test func optimisticStudioRollbackBlockedForDismissedUndoneOrPurgedItems() {
+        let session = AccountSession()
+        let settings = CloudSettings(serverURL: "https://example.invalid", userId: "acct-a")
+        let request = session.request(for: settings)
+
+        #expect(!AccountBoundaryCleanup.shouldRollbackOptimisticStudioMutation(
+            session: session,
+            request: request,
+            settings: settings,
+            previousItemID: "item-1",
+            currentItemStatus: .dismissed
+        ))
+        #expect(!AccountBoundaryCleanup.shouldRollbackOptimisticStudioMutation(
+            session: session,
+            request: request,
+            settings: settings,
+            previousItemID: "item-1",
+            currentItemStatus: .undone
+        ))
+        #expect(!AccountBoundaryCleanup.shouldRollbackOptimisticStudioMutation(
+            session: session,
+            request: request,
+            settings: settings,
+            previousItemID: "item-1",
+            currentItemStatus: nil
+        ))
+
+        // Even when previousItemID is nil, an explicit .dismissed/.undone tombstone blocks rollback.
+        #expect(!AccountBoundaryCleanup.shouldRollbackOptimisticStudioMutation(
+            session: session,
+            request: request,
+            settings: settings,
+            previousItemID: nil,
+            currentItemStatus: .dismissed
+        ))
+        #expect(!AccountBoundaryCleanup.shouldRollbackOptimisticStudioMutation(
+            session: session,
+            request: request,
+            settings: settings,
+            previousItemID: nil,
+            currentItemStatus: .undone
+        ))
+    }
+
+    @Test func optimisticStudioRollbackAllowedForSameAccountActiveItemsReportOnlyAndCancelledTask() async {
+        let session = AccountSession()
+        let settings = CloudSettings(serverURL: "https://example.invalid", userId: "acct-a")
+        let request = session.request(for: settings)
+
+        for activeStatus: ActionItemStatus in [.pending, .scheduled, .created, .completed, .failed] {
+            #expect(AccountBoundaryCleanup.shouldRollbackOptimisticStudioMutation(
+                session: session,
+                request: request,
+                settings: settings,
+                previousItemID: "item-1",
+                currentItemStatus: activeStatus
+            ))
+        }
+
+        // Report-only optimistic update (no previously existing ActionItem).
+        #expect(AccountBoundaryCleanup.shouldRollbackOptimisticStudioMutation(
+            session: session,
+            request: request,
+            settings: settings,
+            previousItemID: nil,
+            currentItemStatus: nil
+        ))
+
+        // Cancelled task on the same unchanged AccountSession still allows rollback while accepts() stays false.
+        let cancelledDecision = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            let accepts = session.accepts(request, in: settings)
+            let matches = session.matches(request, in: settings)
+            let activeRollback = AccountBoundaryCleanup.shouldRollbackOptimisticStudioMutation(
+                session: session,
+                request: request,
+                settings: settings,
+                previousItemID: "item-1",
+                currentItemStatus: .pending
+            )
+            let reportOnlyRollback = AccountBoundaryCleanup.shouldRollbackOptimisticStudioMutation(
+                session: session,
+                request: request,
+                settings: settings,
+                previousItemID: nil,
+                currentItemStatus: nil
+            )
+            return (accepts: accepts, matches: matches, activeRollback: activeRollback, reportOnlyRollback: reportOnlyRollback)
+        }.value
+
+        #expect(!cancelledDecision.accepts)
+        #expect(cancelledDecision.matches)
+        #expect(cancelledDecision.activeRollback)
+        #expect(cancelledDecision.reportOnlyRollback)
+    }
 }

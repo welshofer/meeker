@@ -1048,6 +1048,56 @@ final class MeekerAppModel {
         return result
     }
 
+    /// Guards optimistic studio rollbacks and failure cleanup against account switches, sign-outs,
+    /// local `.dismissed`/`.undone` tombstones, and already-purged `ActionItem` entries.
+    @inline(never)
+    private func rollbackOptimisticStudioMutation(
+        request: AccountSession.Request,
+        previousItemID: String? = nil,
+        targetItemID: String? = nil,
+        reportID: String? = nil,
+        previousReport: WhitePaperReport? = nil,
+        previousItem: ActionItem? = nil,
+        emitWarningHaptic: Bool = false,
+        toastMessage: String? = nil,
+        customRollback: (() -> Void)? = nil
+    ) {
+        let resolvedPreviousItemID = previousItemID ?? previousItem?.id
+        let inspectedItemID = resolvedPreviousItemID ?? targetItemID
+        let currentItemStatus = inspectedItemID.flatMap { id in
+            actionItems.first(where: { $0.id == id })?.status
+        }
+        guard AccountBoundaryCleanup.shouldRollbackOptimisticStudioMutation(
+            session: accountSession,
+            request: request,
+            settings: cloudSettings,
+            previousItemID: resolvedPreviousItemID,
+            currentItemStatus: currentItemStatus
+        ) else {
+            return
+        }
+        if let customRollback {
+            customRollback()
+        } else {
+            if let reportID {
+                if let previousReport {
+                    whitePaperReports[reportID] = previousReport
+                } else {
+                    whitePaperReports.removeValue(forKey: reportID)
+                }
+            }
+            if let previousItem {
+                replaceItem(previousItem)
+            }
+        }
+        if emitWarningHaptic {
+            MeekerHaptics.warning()
+        }
+        if let toastMessage {
+            showToast(toastMessage)
+        }
+    }
+
     private func fetchSyncSlice<T: Sendable>(_ op: () async throws -> T) async -> (value: T?, unauthorized: Bool) {
         do {
             return (try await op(), false)
@@ -6035,6 +6085,7 @@ final class MeekerAppModel {
         }()
         let safeId = item.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
         let optimisticReportId = item.whitePaperId ?? String("wp_\(safeId)".prefix(64))
+        let rollbackRequest = accountSession.request(for: cloudSettings)
         let previousItem = actionItems.first(where: { $0.id == item.id })
         let previousReport = whitePaperReports[optimisticReportId]
 
@@ -6071,6 +6122,18 @@ final class MeekerAppModel {
         whitePaperReports[optimisticReportId] = optimisticReport
 
         await ensureFirebaseAuthSession()
+        guard accountSession.accepts(rollbackRequest, in: cloudSettings),
+              !isDismissedOrUndoneLocally(id: item.id),
+              previousItem == nil || actionItems.contains(where: { $0.id == item.id }) else {
+            rollbackOptimisticStudioMutation(
+                request: rollbackRequest,
+                targetItemID: item.id,
+                reportID: optimisticReportId,
+                previousReport: previousReport,
+                previousItem: previousItem
+            )
+            return
+        }
 
         do {
             let response = try await performAuthedCloudCall {
@@ -6116,14 +6179,15 @@ final class MeekerAppModel {
             showToast("Deep Research started — this can take several minutes; we'll notify you when ready.")
             startPollingWhitePaper(reportId: report.id, itemId: item.id)
         } catch {
-            if let previousItem { replaceItem(previousItem) }
-            if let previousReport {
-                whitePaperReports[optimisticReportId] = previousReport
-            } else {
-                whitePaperReports.removeValue(forKey: optimisticReportId)
-            }
-            MeekerHaptics.warning()
-            showToast("Could not start white paper: \(error.localizedDescription)")
+            rollbackOptimisticStudioMutation(
+                request: rollbackRequest,
+                targetItemID: item.id,
+                reportID: optimisticReportId,
+                previousReport: previousReport,
+                previousItem: previousItem,
+                emitWarningHaptic: true,
+                toastMessage: "Could not start white paper: \(error.localizedDescription)"
+            )
         }
     }
 
@@ -6764,6 +6828,7 @@ final class MeekerAppModel {
         }()
 
         // Immediate optimistic in-progress state on BOTH whitePaperReports and actionItems
+        let rollbackRequest = accountSession.request(for: cloudSettings)
         let previousReport = whitePaperReports[targetReportId]
         let previousItem = actionItems.first(where: { $0.id == item.id })
         var optimisticReport = previousReport ?? fallbackSeed ?? WhitePaperReport(
@@ -6881,13 +6946,14 @@ final class MeekerAppModel {
                 showToast("\(chosenOrientation.shortName) infographic ready!")
             }
         } catch {
-            if let previousReport {
-                whitePaperReports[targetReportId] = previousReport
-            } else {
-                whitePaperReports.removeValue(forKey: targetReportId)
-            }
-            if let previousItem { replaceItem(previousItem) }
-            MeekerHaptics.warning()
+            rollbackOptimisticStudioMutation(
+                request: rollbackRequest,
+                targetItemID: item.id,
+                reportID: targetReportId,
+                previousReport: previousReport,
+                previousItem: previousItem,
+                emitWarningHaptic: true
+            )
             throw error
         }
     }
@@ -6957,6 +7023,7 @@ final class MeekerAppModel {
             infographicThemeId: chosenTheme
         )
 
+        let rollbackRequest = accountSession.request(for: cloudSettings)
         replaceItem(optimisticItem)
         whitePaperReports[targetReportId] = optimisticReport
         persistAndReloadWidgets()
@@ -6998,11 +7065,16 @@ final class MeekerAppModel {
             }
             return actionItems.first(where: { $0.id == itemId }) ?? optimisticItem
         } catch {
-            actionItems.removeAll { $0.id == itemId }
-            lastActionsETag = nil
-            whitePaperReports.removeValue(forKey: targetReportId)
-            persistAndReloadWidgets()
-            MeekerHaptics.warning()
+            rollbackOptimisticStudioMutation(
+                request: rollbackRequest,
+                previousItemID: itemId,
+                emitWarningHaptic: true
+            ) {
+                self.actionItems.removeAll { $0.id == itemId }
+                self.lastActionsETag = nil
+                self.whitePaperReports.removeValue(forKey: targetReportId)
+                self.persistAndReloadWidgets()
+            }
             throw error
         }
     }
@@ -7034,6 +7106,7 @@ final class MeekerAppModel {
             || report.id.hasPrefix("slides_")
             || report.id.hasPrefix("sheet_")
 
+        let rollbackRequest = accountSession.request(for: cloudSettings)
         let previousReport = whitePaperReports[report.id]
         let previousItem = actionItems.first(where: { $0.id == item.id })
         var optimistic = report
@@ -7090,9 +7163,14 @@ final class MeekerAppModel {
             showToast(createNewVariant == true ? "Creating new infographic variant..." : "Refining infographic...")
             startPollingInfographic(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
         } catch {
-            if let previousReport { whitePaperReports[report.id] = previousReport }
-            if let previousItem { replaceItem(previousItem) }
-            MeekerHaptics.warning()
+            rollbackOptimisticStudioMutation(
+                request: rollbackRequest,
+                targetItemID: item.id,
+                reportID: report.id,
+                previousReport: previousReport,
+                previousItem: previousItem,
+                emitWarningHaptic: true
+            )
             throw error
         }
     }
@@ -7108,6 +7186,8 @@ final class MeekerAppModel {
         sourceVariantId: String? = nil,
         createNewVariant: Bool? = nil
     ) async {
+        let rollbackRequest = accountSession.request(for: cloudSettings)
+        let previousItemID = actionItems.first(where: { $0.id == item.id })?.id
         let resolvedReport = whitePaperReports[reportId]
             ?? wpCache.loadReport(reportId: reportId)
             ?? infographicReport(for: item)
@@ -7132,8 +7212,13 @@ final class MeekerAppModel {
                 createNewVariant: createNewVariant
             )
         } catch {
-            MeekerHaptics.warning()
-            showToast("Infographic refinement failed: \(error.localizedDescription)")
+            rollbackOptimisticStudioMutation(
+                request: rollbackRequest,
+                previousItemID: previousItemID,
+                targetItemID: item.id,
+                emitWarningHaptic: true,
+                toastMessage: "Infographic refinement failed: \(error.localizedDescription)"
+            )
         }
     }
 
@@ -8104,6 +8189,7 @@ final class MeekerAppModel {
         }()
 
         // Immediate optimistic in-progress state on BOTH whitePaperReports and actionItems
+        let rollbackRequest = accountSession.request(for: cloudSettings)
         let previousReport = whitePaperReports[targetReportId]
         let previousItem = actionItems.first(where: { $0.id == item.id })
         var optimisticReport = previousReport ?? fallbackSeed ?? WhitePaperReport(
@@ -8239,13 +8325,14 @@ final class MeekerAppModel {
             }
             return updated
         } catch {
-            if let previousReport {
-                whitePaperReports[targetReportId] = previousReport
-            } else {
-                whitePaperReports.removeValue(forKey: targetReportId)
-            }
-            if let previousItem { replaceItem(previousItem) }
-            MeekerHaptics.warning()
+            rollbackOptimisticStudioMutation(
+                request: rollbackRequest,
+                targetItemID: item.id,
+                reportID: targetReportId,
+                previousReport: previousReport,
+                previousItem: previousItem,
+                emitWarningHaptic: true
+            )
             throw error
         }
     }
@@ -8285,19 +8372,29 @@ final class MeekerAppModel {
         let trimmedActionId = actionItemId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanActionItemId = (trimmedActionId?.isEmpty == false) ? trimmedActionId : nil
 
+        // Flush any queued offline `.create` mutation first so backend reuses this ActionItem in place.
+        if let cleanActionItemId,
+           let pendingItem = actionItems.first(where: { $0.id == cleanActionItemId }),
+           let pendingCreate = pendingMutations.first(where: { $0.itemId == pendingItem.id && $0.kind == .create }) {
+            let flushRequest = accountSession.request(for: cloudSettings)
+            if (try? await performAuthedCloudCall({ try await self.api.createAction(pendingItem) })) != nil,
+               accountSession.accepts(flushRequest, in: cloudSettings) {
+                pendingMutations.removeAll { $0.id == pendingCreate.id }
+            }
+            guard accountSession.accepts(flushRequest, in: cloudSettings) else {
+                throw CancellationError()
+            }
+        }
+
+        let rollbackRequest = accountSession.request(for: cloudSettings)
         let existingItem = cleanActionItemId.flatMap { targetId in
             actionItems.first(where: { $0.id == targetId })
         }
         let optimisticReportId = cleanActionItemId.map { Self.briefVideoReportId(for: $0) }
         let previousReport = optimisticReportId.flatMap { whitePaperReports[$0] }
+        let appliedOptimisticReportId = (existingItem != nil) ? optimisticReportId : nil
 
         if let existingItem, let optimisticReportId {
-            // Flush any queued offline `.create` mutation first so backend reuses this ActionItem in place.
-            if let pendingCreate = pendingMutations.first(where: { $0.itemId == existingItem.id && $0.kind == .create }) {
-                if (try? await performAuthedCloudCall({ try await self.api.createAction(existingItem) })) != nil {
-                    pendingMutations.removeAll { $0.id == pendingCreate.id }
-                }
-            }
             var optItem = existingItem
             optItem.videoStatus = .scripting
             optItem.videoProgress = 10
@@ -8372,15 +8469,14 @@ final class MeekerAppModel {
             }
             return (item: updatedItem, report: res.report)
         } catch {
-            if let existingItem { replaceItem(existingItem) }
-            if let optimisticReportId {
-                if let previousReport {
-                    whitePaperReports[optimisticReportId] = previousReport
-                } else {
-                    whitePaperReports.removeValue(forKey: optimisticReportId)
-                }
-            }
-            MeekerHaptics.warning()
+            rollbackOptimisticStudioMutation(
+                request: rollbackRequest,
+                targetItemID: cleanActionItemId,
+                reportID: appliedOptimisticReportId,
+                previousReport: previousReport,
+                previousItem: existingItem,
+                emitWarningHaptic: true
+            )
             throw error
         }
     }
@@ -8414,6 +8510,7 @@ final class MeekerAppModel {
         let cleanTheme: String? = (trimmedTheme?.isEmpty == false) ? trimmedTheme : nil
         let isStandaloneBrief = Self.isStandaloneArtifactReportId(reportId, itemId: item.id)
 
+        let rollbackRequest = accountSession.request(for: cloudSettings)
         let previousReport = whitePaperReports[reportId]
         let previousItem = actionItems.first(where: { $0.id == item.id })
         let targetIds = applyOptimisticVideoRefining(
@@ -8499,13 +8596,14 @@ final class MeekerAppModel {
             }
             return updated
         } catch {
-            if let previousReport {
-                whitePaperReports[reportId] = previousReport
-            } else {
-                whitePaperReports.removeValue(forKey: reportId)
-            }
-            if let previousItem { replaceItem(previousItem) }
-            MeekerHaptics.warning()
+            rollbackOptimisticStudioMutation(
+                request: rollbackRequest,
+                targetItemID: item.id,
+                reportID: reportId,
+                previousReport: previousReport,
+                previousItem: previousItem,
+                emitWarningHaptic: true
+            )
             throw error
         }
     }
@@ -9195,11 +9293,14 @@ final class MeekerAppModel {
         }
         await ensureFirebaseAuthSession()
 
+        let rollbackRequest = accountSession.request(for: cloudSettings)
         let optimisticSetup = applyOptimisticParallaxStoryState(reportId: reportId, visualThemeId: visualThemeId)
         let matchedItemId = optimisticSetup.matchedItemId
         let isStandaloneBrief = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+        let previousItemID: String?
         let previousItemStatus: String?
         if let matchedItemId, let idx = actionItems.firstIndex(where: { $0.id == matchedItemId }) {
+            previousItemID = matchedItemId
             previousItemStatus = actionItems[idx].parallaxStoryStatus
             if optimisticSetup.backup != nil {
                 var optItem = actionItems[idx]
@@ -9207,6 +9308,7 @@ final class MeekerAppModel {
                 replaceItem(optItem)
             }
         } else {
+            previousItemID = nil
             previousItemStatus = nil
         }
 
@@ -9225,15 +9327,21 @@ final class MeekerAppModel {
                 isStandaloneBrief: isStandaloneBrief
             )
         } catch {
-            if let backup = optimisticSetup.backup {
-                restoreOptimisticParallaxStoryState(reportId: reportId, backup: backup)
-                if let matchedItemId, var reverted = actionItems.first(where: { $0.id == matchedItemId }) {
-                    reverted.parallaxStoryStatus = previousItemStatus
-                    replaceItem(reverted)
+            rollbackOptimisticStudioMutation(
+                request: rollbackRequest,
+                previousItemID: previousItemID,
+                targetItemID: matchedItemId,
+                emitWarningHaptic: true,
+                toastMessage: "Could not start 2.5D Story: \(error.localizedDescription)"
+            ) {
+                if let backup = optimisticSetup.backup {
+                    self.restoreOptimisticParallaxStoryState(reportId: reportId, backup: backup)
+                    if let matchedItemId, var reverted = self.actionItems.first(where: { $0.id == matchedItemId }) {
+                        reverted.parallaxStoryStatus = previousItemStatus
+                        self.replaceItem(reverted)
+                    }
                 }
             }
-            MeekerHaptics.warning()
-            showToast("Could not start 2.5D Story: \(error.localizedDescription)")
         }
     }
 
@@ -12920,6 +13028,7 @@ final class MeekerAppModel {
         }()
 
         // Immediate optimistic in-progress update so BOTH ResearchReportSheet and ActionItemCard flip instantaneously
+        let rollbackRequest = accountSession.request(for: cloudSettings)
         let previousReport = whitePaperReports[targetReportId]
         let previousItem = actionItems.first(where: { $0.id == item.id })
         let initialSheetStatus: WhitePaperSheetStatus = effectiveFreshQuery != nil ? .researching : .queued
@@ -12967,13 +13076,14 @@ final class MeekerAppModel {
                 showToast("Google Sheet saved to Meeker Sheets!")
             }
         } catch {
-            if let previousReport {
-                whitePaperReports[targetReportId] = previousReport
-            } else {
-                whitePaperReports.removeValue(forKey: targetReportId)
-            }
-            if let previousItem { replaceItem(previousItem) }
-            MeekerHaptics.warning()
+            rollbackOptimisticStudioMutation(
+                request: rollbackRequest,
+                targetItemID: item.id,
+                reportID: targetReportId,
+                previousReport: previousReport,
+                previousItem: previousItem,
+                emitWarningHaptic: true
+            )
             throw error
         }
     }
@@ -13144,6 +13254,7 @@ final class MeekerAppModel {
         }()
 
         // Immediate optimistic in-progress update so BOTH ResearchReportSheet and ActionItemCard flip instantaneously
+        let rollbackRequest = accountSession.request(for: cloudSettings)
         let previousReport = whitePaperReports[targetReportId]
         let previousItem = actionItems.first(where: { $0.id == item.id })
         let countPrefix = effectiveSlideCount.map { "\($0)-slide " } ?? ""
@@ -13215,13 +13326,14 @@ final class MeekerAppModel {
                 showToast("Slide deck ready!")
             }
         } catch {
-            if let previousReport {
-                whitePaperReports[targetReportId] = previousReport
-            } else {
-                whitePaperReports.removeValue(forKey: targetReportId)
-            }
-            if let previousItem { replaceItem(previousItem) }
-            MeekerHaptics.warning()
+            rollbackOptimisticStudioMutation(
+                request: rollbackRequest,
+                targetItemID: item.id,
+                reportID: targetReportId,
+                previousReport: previousReport,
+                previousItem: previousItem,
+                emitWarningHaptic: true
+            )
             throw error
         }
     }
@@ -13294,6 +13406,7 @@ final class MeekerAppModel {
         let trimmedTheme = visualTheme?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanTheme: String? = (trimmedTheme?.isEmpty == false) ? trimmedTheme : nil
         let isStandaloneBrief = report.id == Self.briefSlidesReportId(for: item.id)
+        let rollbackRequest = accountSession.request(for: cloudSettings)
         let previousReport = whitePaperReports[report.id]
         let previousItem = actionItems.first(where: { $0.id == item.id })
         var optimistic = report
@@ -13335,8 +13448,13 @@ final class MeekerAppModel {
             )
             startPollingGoogleSlides(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
         } catch {
-            if let previousReport { whitePaperReports[report.id] = previousReport }
-            if let previousItem { replaceItem(previousItem) }
+            rollbackOptimisticStudioMutation(
+                request: rollbackRequest,
+                targetItemID: item.id,
+                reportID: report.id,
+                previousReport: previousReport,
+                previousItem: previousItem
+            )
             throw error
         }
     }
@@ -13352,6 +13470,8 @@ final class MeekerAppModel {
         deckMode: SlideDeckMode? = nil,
         targetSlideCount: Int? = nil
     ) async {
+        let rollbackRequest = accountSession.request(for: cloudSettings)
+        let previousItemID = actionItems.first(where: { $0.id == item.id })?.id
         let resolvedReport = whitePaperReports[reportId]
             ?? wpCache.loadReport(reportId: reportId)
             ?? googleSlidesReport(for: item)
@@ -13376,8 +13496,13 @@ final class MeekerAppModel {
                 targetSlideCount: targetSlideCount
             )
         } catch {
-            MeekerHaptics.warning()
-            showToast("Slide deck refinement failed: \(error.localizedDescription)")
+            rollbackOptimisticStudioMutation(
+                request: rollbackRequest,
+                previousItemID: previousItemID,
+                targetItemID: item.id,
+                emitWarningHaptic: true,
+                toastMessage: "Slide deck refinement failed: \(error.localizedDescription)"
+            )
         }
     }
 
@@ -13471,6 +13596,7 @@ final class MeekerAppModel {
         }
         await ensureFirebaseAuthSession(forceRefresh: cloudSettings.needsGoogleTokenRefresh())
         let isStandaloneBrief = report.id == Self.briefSheetReportId(for: item.id)
+        let rollbackRequest = accountSession.request(for: cloudSettings)
         let previousReport = whitePaperReports[report.id]
         let previousItem = actionItems.first(where: { $0.id == item.id })
         var optimistic = report
@@ -13501,8 +13627,13 @@ final class MeekerAppModel {
             showToast("Updating Google Sheet in place...")
             startPollingGoogleSheet(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
         } catch {
-            if let previousReport { whitePaperReports[report.id] = previousReport }
-            if let previousItem { replaceItem(previousItem) }
+            rollbackOptimisticStudioMutation(
+                request: rollbackRequest,
+                targetItemID: item.id,
+                reportID: report.id,
+                previousReport: previousReport,
+                previousItem: previousItem
+            )
             throw error
         }
     }
@@ -13579,6 +13710,7 @@ final class MeekerAppModel {
             await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
         }
         await ensureFirebaseAuthSession()
+        let rollbackRequest = accountSession.request(for: cloudSettings)
         let previousReport = whitePaperReports[report.id]
         let previousItem = actionItems.first(where: { $0.id == item.id })
         var optimistic = report
@@ -13607,8 +13739,13 @@ final class MeekerAppModel {
             showToast("Refining white paper...")
             startPollingWhitePaper(reportId: updated.id, itemId: item.id)
         } catch {
-            if let previousReport { whitePaperReports[report.id] = previousReport }
-            if let previousItem { replaceItem(previousItem) }
+            rollbackOptimisticStudioMutation(
+                request: rollbackRequest,
+                targetItemID: item.id,
+                reportID: report.id,
+                previousReport: previousReport,
+                previousItem: previousItem
+            )
             throw error
         }
     }
@@ -13652,6 +13789,7 @@ final class MeekerAppModel {
         let resolvedCohost: String? = isPodcast ? ((trimmedCohost?.isEmpty == false) ? trimmedCohost : nil) : nil
         let stage = isPodcast ? "Scripting \(format.displayName)…" : "Preparing full-paper narration (\(host))…"
 
+        let rollbackRequest = accountSession.request(for: cloudSettings)
         let previousReport = whitePaperReports[report.id]
         let previousItem = actionItems.first(where: { $0.id == report.actionItemId })
         var optimistic = report
@@ -13694,9 +13832,14 @@ final class MeekerAppModel {
                 MeekerHaptics.actionApproved()
             }
         } catch {
-            whitePaperReports[report.id] = previousReport
-            if let previousItem { replaceItem(previousItem) }
-            MeekerHaptics.warning()
+            rollbackOptimisticStudioMutation(
+                request: rollbackRequest,
+                targetItemID: report.actionItemId,
+                reportID: report.id,
+                previousReport: previousReport,
+                previousItem: previousItem,
+                emitWarningHaptic: true
+            )
             throw error
         }
     }

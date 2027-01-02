@@ -18,8 +18,12 @@ public struct AccountSession: Sendable {
         Request(generation: generation, userID: settings.userId, server: settings.serverURL)
     }
 
+    public func matches(_ request: Request, in settings: CloudSettings) -> Bool {
+        request == self.request(for: settings)
+    }
+
     public func accepts(_ request: Request, in settings: CloudSettings) -> Bool {
-        !Task.isCancelled && request == self.request(for: settings)
+        !Task.isCancelled && matches(request, in: settings)
     }
 }
 
@@ -47,6 +51,23 @@ public enum AccountBoundaryCleanup {
     /// persisted state mutation actually committed (not when storage is a read-only snapshot).
     public static func shouldPurgeAccountSurfaces(isReadOnlySnapshot: Bool) -> Bool {
         !isReadOnlySnapshot
+    }
+
+    /// Returns `true` only when a failed optimistic studio launch or refinement still belongs to
+    /// the same account session and will not overwrite a local `.dismissed`/`.undone` tombstone
+    /// or resurrect a previously existing `ActionItem` that has already been purged.
+    public static func shouldRollbackOptimisticStudioMutation(
+        session: AccountSession,
+        request: AccountSession.Request,
+        settings: CloudSettings,
+        previousItemID: String?,
+        currentItemStatus: ActionItemStatus?
+    ) -> Bool {
+        guard session.matches(request, in: settings) else { return false }
+        if let currentItemStatus {
+            return currentItemStatus != .dismissed && currentItemStatus != .undone
+        }
+        return previousItemID == nil
     }
 
     /// Removes orphaned capture and meeting audio WAV files created by Meeker inside `directory`
