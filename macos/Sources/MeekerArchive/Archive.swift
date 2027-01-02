@@ -40,9 +40,66 @@ struct Archive: Sendable {
                 var fields: [String] = [title]
                 if !notes.isEmpty { fields.append(notes) }
                 if let scheduleLabel, !scheduleLabel.isEmpty { fields.append(scheduleLabel) }
-                if !tags.isEmpty { fields.append(tags.map { "#\($0)" }.joined(separator: " ")) }
+                if !tags.isEmpty { fields.append(Self.formattedTags(tags)) }
                 if let answer, !answer.isEmpty { fields.append(answer) }
                 return fields
+            }
+
+            static func formattedTags(_ tags: [String]) -> String {
+                var result = ""
+                result.reserveCapacity(tags.reduce(0) { $0 + $1.utf8.count + 2 })
+                for (index, tag) in tags.enumerated() {
+                    if index > 0 { result.append(" ") }
+                    result.append("#")
+                    result.append(tag)
+                }
+                return result
+            }
+
+            func containsTerm(
+                _ term: String,
+                onFormatTag: (() -> Void)? = nil
+            ) -> Bool {
+                if !title.isEmpty && title.localizedStandardContains(term) { return true }
+                if !notes.isEmpty && notes.localizedStandardContains(term) { return true }
+                if let scheduleLabel, !scheduleLabel.isEmpty,
+                   scheduleLabel.localizedStandardContains(term) {
+                    return true
+                }
+                if !tags.isEmpty {
+                    let hasHash = term.unicodeScalars.contains("#")
+                    if !hasHash {
+                        for tag in tags where tag.localizedStandardContains(term) {
+                            return true
+                        }
+                    } else if term.first == "#" {
+                        let suffix = term.dropFirst()
+                        for tag in tags {
+                            if !suffix.isEmpty && !tag.localizedStandardContains(suffix) {
+                                continue
+                            }
+                            onFormatTag?()
+                            if "#\(tag)".localizedStandardContains(term) {
+                                return true
+                            }
+                        }
+                    } else if term.unicodeScalars.first != "#" {
+                        for tag in tags where tag.localizedStandardContains(term) {
+                            return true
+                        }
+                    } else {
+                        for tag in tags {
+                            onFormatTag?()
+                            if "#\(tag)".localizedStandardContains(term) {
+                                return true
+                            }
+                        }
+                    }
+                }
+                if let answer, !answer.isEmpty, answer.localizedStandardContains(term) {
+                    return true
+                }
+                return false
             }
 
             enum StatusTone: Equatable, Sendable {
@@ -181,10 +238,10 @@ struct Archive: Sendable {
             )
         }
 
-        func matches(_ query: String) -> Bool {
+        func matches(_ query: String, onFormatTag: (() -> Void)? = nil) -> Bool {
             let terms = Archive.searchTerms(in: query)
             guard !terms.isEmpty else { return true }
-            return terms.allSatisfy(containsTerm)
+            return terms.allSatisfy { containsTerm($0, onFormatTag: onFormatTag) }
         }
 
         /// Trimmed summary when non-empty and distinct from the trimmed transcript.
@@ -257,14 +314,14 @@ struct Archive: Sendable {
             return lines.joined(separator: "\n")
         }
 
-        private func containsTerm(_ term: String) -> Bool {
+        func containsTerm(_ term: String, onFormatTag: (() -> Void)? = nil) -> Bool {
             if title.localizedStandardContains(term)
                 || summary.localizedStandardContains(term)
                 || transcript.localizedStandardContains(term) {
                 return true
             }
             return actions.contains { action in
-                action.searchableFields.contains { $0.localizedStandardContains(term) }
+                action.containsTerm(term, onFormatTag: onFormatTag)
             }
         }
     }
@@ -452,9 +509,9 @@ struct Archive: Sendable {
         entries = rows
     }
 
-    func matching(_ search: String) -> [Entry] {
+    func matching(_ search: String, onFormatTag: (() -> Void)? = nil) -> [Entry] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return query.isEmpty ? entries : entries.filter { $0.matches(query) }
+        return query.isEmpty ? entries : entries.filter { $0.matches(query, onFormatTag: onFormatTag) }
     }
 }
 
@@ -506,10 +563,27 @@ struct ArchiveMatch: Sendable {
 
 /// Serialize searches separately from decoding so an old query can't keep a
 /// new file from opening. Check cancellation even within large action lists.
-private actor ArchiveSearch {
+actor ArchiveSearch {
     struct Page: Sendable {
         var entries: [Archive.Entry] = []
         var matches: [Int: ArchiveMatch] = [:]
+    }
+
+    enum MatchOutcome: Sendable {
+        case match(ArchiveMatch)
+        case noMatch
+        case cancelled
+    }
+
+    enum ScanField: Equatable, Hashable, Sendable {
+        case title
+        case summary
+        case transcript
+        case actionTitle(Int)
+        case actionNotes(Int)
+        case actionScheduleLabel(Int)
+        case actionTags(Int)
+        case actionAnswer(Int)
     }
 
     func find(_ query: String, in archive: Archive) -> Page? {
@@ -519,39 +593,66 @@ private actor ArchiveSearch {
         var page = Page()
         for entry in archive.entries {
             if Task.isCancelled { return nil }
-            guard let match = matchEntry(entry, query: trimmed, terms: terms) else {
-                if Task.isCancelled { return nil }
+            switch matchEntry(entry, query: trimmed, terms: terms) {
+            case .match(let match):
+                page.entries.append(entry)
+                page.matches[entry.id] = match
+            case .noMatch:
                 continue
+            case .cancelled:
+                return nil
             }
-            page.entries.append(entry)
-            page.matches[entry.id] = match
         }
         return page
     }
 
-    private func matchEntry(_ entry: Archive.Entry, query: String, terms: [String]) -> ArchiveMatch? {
+    nonisolated func matchEntry(
+        _ entry: Archive.Entry,
+        query: String,
+        terms: [String],
+        isCancelled: () -> Bool = { Task.isCancelled },
+        onScan: ((ScanField, String, Bool) -> Void)? = nil,
+        onFormatTags: (() -> Void)? = nil
+    ) -> MatchOutcome {
+        guard !terms.isEmpty else {
+            return isCancelled() ? .cancelled : .noMatch
+        }
         var matchedTerms = Array(repeating: false, count: terms.count)
         var unmatched = terms.count
         var best: (score: Int, priority: Int, match: ArchiveMatch)?
         let targetExactScore = terms.count == 1 ? 1 : terms.count + 1
+        let queryHasHash = terms.contains { $0.unicodeScalars.contains("#") }
 
-        func consider(_ text: String, source: ArchiveMatch.Source, priority: Int) -> Bool {
-            guard !text.isEmpty else { return false }
-            if terms.count > 1, let exactRange = text.localizedStandardRange(of: query) {
-                unmatched = 0
-                for idx in matchedTerms.indices { matchedTerms[idx] = true }
-                let candidate = ArchiveMatch(text: text, range: exactRange, source: source)
-                if best == nil || targetExactScore > best!.score
-                    || (targetExactScore == best!.score && priority < best!.priority) {
-                    best = (targetExactScore, priority, candidate)
-                }
-                return best!.score == targetExactScore
-            }
+        enum FieldResult {
+            case continueSearch
+            case foundExactMatch
+            case cancelled
+        }
+
+        func scanRange(
+            of needle: String,
+            in text: String,
+            field: ScanField,
+            isExactPhrase: Bool
+        ) -> Range<String.Index>? {
+            onScan?(field, needle, isExactPhrase)
+            return text.localizedStandardRange(of: needle)
+        }
+
+        func consider(
+            _ text: String,
+            field: ScanField,
+            source: ArchiveMatch.Source,
+            priority: Int
+        ) -> FieldResult {
+            if isCancelled() { return .cancelled }
+            guard !text.isEmpty else { return .continueSearch }
 
             var fieldHits = 0
             var earliest: Range<String.Index>?
             for (index, term) in terms.enumerated() {
-                if let range = text.localizedStandardRange(of: term) {
+                if index > 0 && isCancelled() { return .cancelled }
+                if let range = scanRange(of: term, in: text, field: field, isExactPhrase: false) {
                     fieldHits += 1
                     if !matchedTerms[index] {
                         matchedTerms[index] = true
@@ -562,6 +663,19 @@ private actor ArchiveSearch {
                     }
                 }
             }
+
+            if terms.count > 1 && fieldHits == terms.count {
+                if isCancelled() { return .cancelled }
+                if let exactRange = scanRange(of: query, in: text, field: field, isExactPhrase: true) {
+                    let candidate = ArchiveMatch(text: text, range: exactRange, source: source)
+                    if best == nil || targetExactScore > best!.score
+                        || (targetExactScore == best!.score && priority < best!.priority) {
+                        best = (targetExactScore, priority, candidate)
+                    }
+                    return best!.score == targetExactScore ? .foundExactMatch : .continueSearch
+                }
+            }
+
             if fieldHits > 0, let earliest {
                 let candidate = ArchiveMatch(text: text, range: earliest, source: source)
                 if best == nil || fieldHits > best!.score
@@ -569,19 +683,209 @@ private actor ArchiveSearch {
                     best = (fieldHits, priority, candidate)
                 }
             }
-            return unmatched == 0 && (best?.score ?? 0) >= targetExactScore
+            return (unmatched == 0 && (best?.score ?? 0) >= targetExactScore)
+                ? .foundExactMatch
+                : .continueSearch
         }
 
-        if consider(entry.title, source: .title, priority: 0) { return best?.match }
-        if consider(entry.summary, source: .summary, priority: 1) { return best?.match }
-        if consider(entry.transcript, source: .note, priority: 2) { return best?.match }
-        for action in entry.actions {
-            if Task.isCancelled { return nil }
-            for field in action.searchableFields {
-                if consider(field, source: .action, priority: 3) { return best?.match }
+        func considerTags(_ tags: [String], actionIndex: Int) -> FieldResult {
+            if isCancelled() { return .cancelled }
+            guard !tags.isEmpty else { return .continueSearch }
+            let field = ScanField.actionTags(actionIndex)
+
+            var hitTermIndex: Int?
+            var hitTagIndex = 0
+            var hitLowerDelta = 0
+            var hitUpperDelta = 0
+            var hitIncludesHash = false
+            var hitSingleHashTag: String?
+            var checkedAny = false
+
+            outer: for (termIndex, term) in terms.enumerated() {
+                let termHasHash = queryHasHash && term.unicodeScalars.contains("#")
+                for (tagIndex, tag) in tags.enumerated() {
+                    if checkedAny && isCancelled() { return .cancelled }
+                    checkedAny = true
+
+                    if !termHasHash {
+                        if let range = scanRange(of: term, in: tag, field: field, isExactPhrase: false) {
+                            hitTermIndex = termIndex
+                            hitTagIndex = tagIndex
+                            hitLowerDelta = tag.utf8.distance(from: tag.startIndex, to: range.lowerBound)
+                            hitUpperDelta = tag.utf8.distance(from: tag.startIndex, to: range.upperBound)
+                            hitIncludesHash = false
+                            break outer
+                        }
+                    } else if term.first == "#" {
+                        onScan?(field, term, false)
+                        let suffix = term.dropFirst()
+                        if !suffix.isEmpty && !tag.localizedStandardContains(suffix) {
+                            continue
+                        }
+                        let hashTag = "#\(tag)"
+                        if let range = hashTag.localizedStandardRange(of: term) {
+                            hitTermIndex = termIndex
+                            hitTagIndex = tagIndex
+                            hitLowerDelta = hashTag.utf8.distance(from: hashTag.startIndex, to: range.lowerBound)
+                            hitUpperDelta = hashTag.utf8.distance(from: hashTag.startIndex, to: range.upperBound)
+                            hitIncludesHash = true
+                            hitSingleHashTag = hashTag
+                            break outer
+                        }
+                    } else if term.unicodeScalars.first != "#" {
+                        if let range = scanRange(of: term, in: tag, field: field, isExactPhrase: false) {
+                            hitTermIndex = termIndex
+                            hitTagIndex = tagIndex
+                            hitLowerDelta = tag.utf8.distance(from: tag.startIndex, to: range.lowerBound)
+                            hitUpperDelta = tag.utf8.distance(from: tag.startIndex, to: range.upperBound)
+                            hitIncludesHash = false
+                            break outer
+                        }
+                    } else {
+                        let hashTag = "#\(tag)"
+                        if let range = scanRange(of: term, in: hashTag, field: field, isExactPhrase: false) {
+                            hitTermIndex = termIndex
+                            hitTagIndex = tagIndex
+                            hitLowerDelta = hashTag.utf8.distance(from: hashTag.startIndex, to: range.lowerBound)
+                            hitUpperDelta = hashTag.utf8.distance(from: hashTag.startIndex, to: range.upperBound)
+                            hitIncludesHash = true
+                            hitSingleHashTag = hashTag
+                            break outer
+                        }
+                    }
+                }
+            }
+
+            guard let startTermIndex = hitTermIndex else {
+                return .continueSearch
+            }
+
+            if isCancelled() { return .cancelled }
+            onFormatTags?()
+            let formatted: String
+            let hitBaseUTF8Offset: Int
+            if tags.count == 1, hitIncludesHash, let single = hitSingleHashTag {
+                formatted = single
+                hitBaseUTF8Offset = 0
+            } else {
+                var built = ""
+                built.reserveCapacity(tags.reduce(0) { $0 + $1.utf8.count + 2 })
+                var offset = 0
+                for (tagIndex, tag) in tags.enumerated() {
+                    if tagIndex > 0 { built.append(" ") }
+                    let hashStartOffset = built.utf8.count
+                    built.append("#")
+                    let tagStartOffset = built.utf8.count
+                    if tagIndex == hitTagIndex {
+                        offset = hitIncludesHash ? hashStartOffset : tagStartOffset
+                    }
+                    built.append(tag)
+                }
+                formatted = built
+                hitBaseUTF8Offset = offset
+            }
+
+            let mappedLower = formatted.utf8.index(formatted.startIndex, offsetBy: hitBaseUTF8Offset + hitLowerDelta)
+            let mappedUpper = formatted.utf8.index(formatted.startIndex, offsetBy: hitBaseUTF8Offset + hitUpperDelta)
+            var earliest: Range<String.Index>? = mappedLower..<mappedUpper
+
+            var fieldHits = 1
+            if !matchedTerms[startTermIndex] {
+                matchedTerms[startTermIndex] = true
+                unmatched -= 1
+            }
+
+            if startTermIndex + 1 < terms.count {
+                for index in (startTermIndex + 1)..<terms.count {
+                    if isCancelled() { return .cancelled }
+                    if let range = scanRange(of: terms[index], in: formatted, field: field, isExactPhrase: false) {
+                        fieldHits += 1
+                        if !matchedTerms[index] {
+                            matchedTerms[index] = true
+                            unmatched -= 1
+                        }
+                        if earliest == nil || range.lowerBound < earliest!.lowerBound {
+                            earliest = range
+                        }
+                    }
+                }
+            }
+
+            if terms.count > 1 && fieldHits == terms.count {
+                if isCancelled() { return .cancelled }
+                if let exactRange = scanRange(of: query, in: formatted, field: field, isExactPhrase: true) {
+                    let candidate = ArchiveMatch(text: formatted, range: exactRange, source: .action)
+                    if best == nil || targetExactScore > best!.score
+                        || (targetExactScore == best!.score && 3 < best!.priority) {
+                        best = (targetExactScore, 3, candidate)
+                    }
+                    return best!.score == targetExactScore ? .foundExactMatch : .continueSearch
+                }
+            }
+
+            if let earliest {
+                let candidate = ArchiveMatch(text: formatted, range: earliest, source: .action)
+                if best == nil || fieldHits > best!.score
+                    || (fieldHits == best!.score && 3 < best!.priority) {
+                    best = (fieldHits, 3, candidate)
+                }
+            }
+            return (unmatched == 0 && (best?.score ?? 0) >= targetExactScore)
+                ? .foundExactMatch
+                : .continueSearch
+        }
+
+        switch consider(entry.title, field: .title, source: .title, priority: 0) {
+        case .foundExactMatch: return best.map { .match($0.match) } ?? .noMatch
+        case .cancelled: return .cancelled
+        case .continueSearch: break
+        }
+        switch consider(entry.summary, field: .summary, source: .summary, priority: 1) {
+        case .foundExactMatch: return best.map { .match($0.match) } ?? .noMatch
+        case .cancelled: return .cancelled
+        case .continueSearch: break
+        }
+        switch consider(entry.transcript, field: .transcript, source: .note, priority: 2) {
+        case .foundExactMatch: return best.map { .match($0.match) } ?? .noMatch
+        case .cancelled: return .cancelled
+        case .continueSearch: break
+        }
+        for (actionIndex, action) in entry.actions.enumerated() {
+            switch consider(action.title, field: .actionTitle(actionIndex), source: .action, priority: 3) {
+            case .foundExactMatch: return best.map { .match($0.match) } ?? .noMatch
+            case .cancelled: return .cancelled
+            case .continueSearch: break
+            }
+            if !action.notes.isEmpty {
+                switch consider(action.notes, field: .actionNotes(actionIndex), source: .action, priority: 3) {
+                case .foundExactMatch: return best.map { .match($0.match) } ?? .noMatch
+                case .cancelled: return .cancelled
+                case .continueSearch: break
+                }
+            }
+            if let scheduleLabel = action.scheduleLabel, !scheduleLabel.isEmpty {
+                switch consider(scheduleLabel, field: .actionScheduleLabel(actionIndex), source: .action, priority: 3) {
+                case .foundExactMatch: return best.map { .match($0.match) } ?? .noMatch
+                case .cancelled: return .cancelled
+                case .continueSearch: break
+                }
+            }
+            if !action.tags.isEmpty {
+                switch considerTags(action.tags, actionIndex: actionIndex) {
+                case .foundExactMatch: return best.map { .match($0.match) } ?? .noMatch
+                case .cancelled: return .cancelled
+                case .continueSearch: break
+                }
+            }
+            if let answer = action.answer, !answer.isEmpty {
+                switch consider(answer, field: .actionAnswer(actionIndex), source: .action, priority: 3) {
+                case .foundExactMatch: return best.map { .match($0.match) } ?? .noMatch
+                case .cancelled: return .cancelled
+                case .continueSearch: break
+                }
             }
         }
-        return unmatched == 0 ? best?.match : nil
+        return unmatched == 0 ? (best.map { .match($0.match) } ?? .noMatch) : .noMatch
     }
 }
 
