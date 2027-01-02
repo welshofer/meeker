@@ -4732,6 +4732,219 @@ function formatVideoStageLabels(
   };
 }
 
+export interface CinematicKeyframeAsset {
+  data: Buffer;
+  mimeType: string;
+  filePath: string;
+}
+
+export type CinematicMotionRenderTier = "veo" | "ken_burns" | "emergency_plate";
+
+/**
+ * Generates Nano Banana 3 starting keyframes for Cinematic veo_motion segments in parallel,
+ * catching per-segment failures cleanly (matching Explainer/Parallax semantics) so surviving
+ * segments proceed and failed segments fall back to the themed data plate without aborting.
+ */
+export async function generateCinematicKeyframes(opts: {
+  ai: GoogleGenAI;
+  veoSegments: VideoCinematicSegment[];
+  aspectRatio: VideoAspectRatio;
+  palette: VideoPalette;
+  tmpDir: string;
+  videoQaEntries: VisualQaSummary[];
+  generateImage?: (args: {
+    ai: GoogleGenAI;
+    prompt: string;
+    title: string;
+    aspectRatio: "4:3" | "16:9" | "9:16" | "3:4";
+    palette?: VideoPalette;
+    isKeyframe?: boolean;
+  }) => Promise<{ data: Buffer; mimeType: string; model?: string; qa: VisualQaSummary }>;
+  warn?: (message: string) => void;
+}): Promise<Map<string, CinematicKeyframeAsset>> {
+  const {
+    ai,
+    veoSegments,
+    aspectRatio,
+    palette,
+    tmpDir,
+    videoQaEntries,
+    generateImage = generateCriticizedVideoArtworkImage,
+    warn = (msg: string) => console.warn(msg),
+  } = opts;
+  const keyframeAspect: "16:9" | "9:16" = aspectRatio === "portrait" ? "9:16" : "16:9";
+  const keyframeBySegId = new Map<string, CinematicKeyframeAsset>();
+
+  await Promise.all(
+    veoSegments.map(async seg => {
+      let filePath: string | undefined;
+      try {
+        const img = await generateImage({
+          ai,
+          prompt: seg.keyframePrompt || seg.headline,
+          title: seg.headline || seg.id,
+          aspectRatio: keyframeAspect,
+          palette,
+          isKeyframe: true,
+        });
+        const ext = img.mimeType.includes("jpeg") || img.mimeType.includes("jpg") ? "jpg" : "png";
+        filePath = path.join(tmpDir, `${seg.id}_keyframe.${ext}`);
+        await fs.writeFile(filePath, img.data);
+        videoQaEntries.push(img.qa);
+        keyframeBySegId.set(seg.id, { data: img.data, mimeType: img.mimeType, filePath });
+      } catch (kfErr: any) {
+        if (filePath) {
+          await fs.unlink(filePath).catch(() => {});
+        }
+        warn(
+          `[video-studio] Cinematic keyframe generation failed on ${seg.id}, falling back to emergency_plate: ${String(kfErr?.message || kfErr).slice(0, 150)}`,
+        );
+      }
+    }),
+  );
+
+  return keyframeBySegId;
+}
+
+/**
+ * Materializes a single Cinematic veo_motion segment with cascading fault recovery:
+ *   1. renderCinematicVeoClip (healthy Veo/Omni MP4 + translucent lower-third)
+ *   2. renderCinematicKenBurnsFallbackClip (Nano Banana keyframe + lower-third)
+ *   3. renderLockedPlateClip (emergency themed data plate)
+ * Unlinks rawVeoPath, lower-third PNG, keyframe image, and emergency plate PNG in finally
+ * blocks so RAM-backed tmpfs files are reclaimed immediately even on failed tiers.
+ */
+export async function materializeCinematicVeoMotionSegment(opts: {
+  segment: VideoCinematicSegment;
+  segmentIndex: number;
+  totalSegments: number;
+  aspectRatio: VideoAspectRatio;
+  palette: VideoPalette;
+  style: ReportStyle;
+  footerSourceLine?: string;
+  tmpDir: string;
+  outPath: string;
+  targetDurationSec: number;
+  rawVeoPath?: string;
+  keyframePath?: string;
+  lowerThirdPngPath?: string;
+  rasterizeSvg?: (svgContent: string, width: number, height: number, outPath: string) => Promise<void>;
+  warn?: (message: string) => void;
+}): Promise<{ tier: CinematicMotionRenderTier }> {
+  const {
+    segment,
+    segmentIndex,
+    totalSegments,
+    aspectRatio,
+    palette,
+    style,
+    footerSourceLine,
+    tmpDir,
+    outPath,
+    targetDurationSec,
+    rawVeoPath,
+    keyframePath,
+    rasterizeSvg = rasterizeExactSvgToPng,
+    warn = (msg: string) => console.warn(msg),
+  } = opts;
+  const { width, height } = getVideoCanvasSize(aspectRatio);
+  let ltPngPath = opts.lowerThirdPngPath;
+  let emergencyPlatePath: string | undefined;
+
+  try {
+    let hasLowerThird = Boolean(ltPngPath);
+    if ((rawVeoPath || keyframePath) && !ltPngPath) {
+      const ltSvg = renderCinematicLowerThirdSvg({
+        kicker: segment.kicker,
+        headline: segment.headline,
+        badge: segment.lowerThirdBadge,
+        aspectRatio,
+        palette,
+      });
+      ltPngPath = path.join(tmpDir, `${segment.id}_lt.png`);
+      try {
+        await rasterizeSvg(ltSvg, width, height, ltPngPath);
+        hasLowerThird = true;
+      } catch (ltErr: any) {
+        warn(
+          `[video-studio] Cinematic lower-third rasterization failed on ${segment.id}, falling back to emergency_plate: ${String(ltErr?.message || ltErr).slice(0, 180)}`,
+        );
+      }
+    }
+
+    if (rawVeoPath && hasLowerThird) {
+      try {
+        await renderCinematicVeoClip({
+          rawVeoPath,
+          lowerThirdPngPath: ltPngPath!,
+          outPath,
+          targetDurationSec,
+          aspectRatio,
+        });
+        return { tier: "veo" };
+      } catch (veoErr: any) {
+        await fs.unlink(outPath).catch(() => {});
+        const nextTier = keyframePath ? "ken_burns" : "emergency_plate";
+        warn(
+          `[video-studio] Cinematic Veo render failed on ${segment.id}, falling back to ${nextTier}: ${String(veoErr?.message || veoErr).slice(0, 180)}`,
+        );
+      } finally {
+        await fs.unlink(rawVeoPath).catch(() => {});
+      }
+    }
+
+    if (keyframePath && hasLowerThird) {
+      try {
+        await renderCinematicKenBurnsFallbackClip({
+          keyframePath,
+          lowerThirdPngPath: ltPngPath!,
+          outPath,
+          targetDurationSec,
+          aspectRatio,
+          segmentIndex,
+        });
+        return { tier: "ken_burns" };
+      } catch (kbErr: any) {
+        await fs.unlink(outPath).catch(() => {});
+        warn(
+          `[video-studio] Cinematic Ken Burns fallback failed on ${segment.id}, falling back to emergency_plate: ${String(kbErr?.message || kbErr).slice(0, 180)}`,
+        );
+      } finally {
+        await fs.unlink(keyframePath).catch(() => {});
+      }
+    }
+
+    // Extreme safety net: render a themed plate if even keyframe was missing or prior tiers failed
+    if (!rawVeoPath && !keyframePath) {
+      warn(
+        `[video-studio] Cinematic segment ${segment.id} has no Veo clip or keyframe, falling back to emergency_plate.`,
+      );
+    }
+    const emergencySvg = renderCinematicDataPlateSvg({
+      segment: { ...segment, kpis: [{ value: segment.kicker, label: segment.headline }] },
+      totalSegments,
+      aspectRatio,
+      palette,
+      style,
+      footerSourceLine,
+    });
+    emergencyPlatePath = path.join(tmpDir, `${segment.id}_fallback.png`);
+    await rasterizeSvg(emergencySvg, width, height, emergencyPlatePath);
+    await renderLockedPlateClip({
+      platePngPath: emergencyPlatePath,
+      outPath,
+      durationSec: targetDurationSec,
+    });
+    return { tier: "emergency_plate" };
+  } finally {
+    await Promise.all(
+      [rawVeoPath, ltPngPath, keyframePath, emergencyPlatePath]
+        .filter((p): p is string => Boolean(p))
+        .map(p => fs.unlink(p).catch(() => {})),
+    );
+  }
+}
+
 async function runVideoPipeline(opts: {
   store: DataStore;
   userId: string;
@@ -5296,25 +5509,14 @@ async function runVideoPipeline(opts: {
         }
 
         // 1. Generate 3 Nano Banana 3 starting keyframes (16:9 or 9:16) with PaperViz Vision Critic before Veo animation
-        const keyframeAspect: "16:9" | "9:16" = aspectRatio === "portrait" ? "9:16" : "16:9";
-        const keyframeBySegId = new Map<string, { data: Buffer; mimeType: string; filePath: string }>();
-        await Promise.all(
-          veoSegments.map(async seg => {
-            const img = await generateCriticizedVideoArtworkImage({
-              ai,
-              prompt: seg.keyframePrompt || seg.headline,
-              title: seg.headline || seg.id,
-              aspectRatio: keyframeAspect,
-              palette,
-              isKeyframe: true,
-            });
-            videoQaEntries.push(img.qa);
-            const ext = img.mimeType.includes("jpeg") || img.mimeType.includes("jpg") ? "jpg" : "png";
-            const filePath = path.join(tmpDir, `${seg.id}_keyframe.${ext}`);
-            await fs.writeFile(filePath, img.data);
-            keyframeBySegId.set(seg.id, { data: img.data, mimeType: img.mimeType, filePath });
-          }),
-        );
+        const keyframeBySegId = await generateCinematicKeyframes({
+          ai,
+          veoSegments,
+          aspectRatio,
+          palette,
+          tmpDir,
+          videoQaEntries,
+        });
         if (isSuperseded()) return null;
 
         // 2. Launch 3 Vertex AI Veo 3.1 Fast living-motion generations in parallel (+ TTS in parallel!)
@@ -5412,56 +5614,20 @@ async function runVideoPipeline(opts: {
           const clipOut = path.join(tmpDir, `scene_${i}.mp4`);
 
           if (seg.kind === "veo_motion") {
-            const ltSvg = renderCinematicLowerThirdSvg({
-              kicker: seg.kicker,
-              headline: seg.headline,
-              badge: seg.lowerThirdBadge,
+            await materializeCinematicVeoMotionSegment({
+              segment: seg,
+              segmentIndex: i,
+              totalSegments: storyboard.segments.length,
               aspectRatio,
               palette,
+              style,
+              footerSourceLine: storyboard.footerSourceLine,
+              tmpDir,
+              outPath: clipOut,
+              targetDurationSec: targetDur,
+              rawVeoPath: veoFilesBySegId.get(seg.id),
+              keyframePath: keyframeBySegId.get(seg.id)?.filePath,
             });
-            const ltPngPath = path.join(tmpDir, `${seg.id}_lt.png`);
-            await rasterizeExactSvgToPng(ltSvg, width, height, ltPngPath);
-
-            const rawVeoPath = veoFilesBySegId.get(seg.id);
-            const kf = keyframeBySegId.get(seg.id);
-            if (rawVeoPath) {
-              await renderCinematicVeoClip({
-                rawVeoPath,
-                lowerThirdPngPath: ltPngPath,
-                outPath: clipOut,
-                targetDurationSec: targetDur,
-                aspectRatio,
-              });
-              await fs.unlink(rawVeoPath).catch(() => {});
-            } else if (kf) {
-              await renderCinematicKenBurnsFallbackClip({
-                keyframePath: kf.filePath,
-                lowerThirdPngPath: ltPngPath,
-                outPath: clipOut,
-                targetDurationSec: targetDur,
-                aspectRatio,
-                segmentIndex: i,
-              });
-            } else {
-              // Extreme safety net: render a themed plate if even keyframe was missing
-              const emergencySvg = renderCinematicDataPlateSvg({
-                segment: { ...seg, kpis: [{ value: seg.kicker, label: seg.headline }] },
-                totalSegments: storyboard.segments.length,
-                aspectRatio,
-                palette,
-                style,
-                footerSourceLine: storyboard.footerSourceLine,
-              });
-              const pPath = path.join(tmpDir, `${seg.id}_fallback.png`);
-              await rasterizeExactSvgToPng(emergencySvg, width, height, pPath);
-              await renderLockedPlateClip({ platePngPath: pPath, outPath: clipOut, durationSec: targetDur });
-              await fs.unlink(pPath).catch(() => {});
-            }
-            await Promise.all(
-              [ltPngPath, kf?.filePath]
-                .filter((p): p is string => Boolean(p))
-                .map(p => fs.unlink(p).catch(() => {})),
-            );
           } else {
             const plateSvg = renderCinematicDataPlateSvg({
               segment: seg,
@@ -7373,8 +7539,402 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       await fs.rm(loopTmp, { recursive: true, force: true }).catch(() => {});
     }
 
+    // 10. REL-1: Cinematic partial keyframe failure, corrupt Veo -> Ken Burns -> themed plate recovery & healthy Veo regression
+    const relTmp = await fs.mkdtemp(path.join(os.tmpdir(), "meeker-vid-cinematic-rel-"));
+    const relArgv: Array<{ label: string; args: string[] }> = [];
+    ffmpegArgvObserver = (label, args) => {
+      relArgv.push({ label, args: [...args] });
+    };
+    try {
+      const makeVeoSeg = (id: string, index: number, kicker: string, headline: string): VideoCinematicSegment => ({
+        id,
+        index,
+        kind: "veo_motion",
+        kicker,
+        headline,
+        subtitle: `Subtitle for ${headline}`,
+        keyframePrompt: `Cinema frame depicting ${headline}`,
+        motionPrompt: "Slow continuous dolly shot with soft atmospheric light.",
+        lowerThirdBadge: "EXECUTIVE FILM",
+        turns: [{ speaker: "Host", text: `Narration for ${headline}.` }],
+        narration: `Narration for ${headline}.`,
+      });
+      const assertUnlinked = async (filePath: string, desc: string) => {
+        await assert.rejects(
+          () => fs.access(filePath),
+          (err: any) => err?.code === "ENOENT",
+          `${desc} must be unlinked (${filePath})`,
+        );
+      };
+      const assertClipMetadata = async (clipPath: string, expectedDur: number, label: string) => {
+        const { stdout } = await execFileAsync("ffprobe", [
+          "-v", "error", "-select_streams", "v:0",
+          "-show_entries", "stream=codec_name,width,height,pix_fmt,r_frame_rate,avg_frame_rate,time_base,color_space,color_range",
+          "-show_entries", "format=duration", "-of", "json", clipPath,
+        ], { timeout: 15_000 });
+        const parsed = JSON.parse(String(stdout));
+        const st = parsed.streams?.[0] ?? {};
+        const dur = Number.parseFloat(parsed.format?.duration ?? "0");
+        const [fNum, fDen] = String(st.avg_frame_rate || "0/1").split("/").map(Number);
+        assert.equal(st.codec_name, "h264", `${label}: codec_name`);
+        assert.equal(st.width, 1920, `${label}: width`);
+        assert.equal(st.height, 1080, `${label}: height`);
+        assert.equal(st.pix_fmt, "yuv420p", `${label}: pix_fmt`);
+        assert.equal(st.r_frame_rate, `${VIDEO_FPS}/1`, `${label}: r_frame_rate`);
+        assert.ok(Math.abs((fDen ? fNum / fDen : fNum) - VIDEO_FPS) <= 0.5, `${label}: avg_frame_rate=${st.avg_frame_rate}`);
+        assert.equal(st.time_base, `1/${VIDEO_TIMESCALE}`, `${label}: time_base`);
+        assert.equal(st.color_space, "bt709", `${label}: color_space`);
+        assert.equal(st.color_range, "tv", `${label}: color_range`);
+        assert.ok(Math.abs(dur - expectedDur) <= 0.1, `${label}: duration=${dur}s outside +/-0.1s of ${expectedDur}s`);
+      };
+
+      // 10a. Partial Cinematic keyframe failure: 3 veo_motion segments, segment 2 rejects, 1 & 3 survive
+      {
+        const segs = [
+          makeVeoSeg("c1", 1, "SIGNAL 01", "Grid Storage Inflection"),
+          makeVeoSeg("c2", 2, "SIGNAL 02", "Filtered Visual Scene"),
+          makeVeoSeg("c3", 3, "SIGNAL 03", "Industrial Scaleout"),
+        ];
+        const qaEntries: VisualQaSummary[] = [];
+        const kfWarnings: string[] = [];
+        const seenAspects: string[] = [];
+        const seenKeyframeFlags: boolean[] = [];
+
+        const surviving = await generateCinematicKeyframes({
+          ai: {} as GoogleGenAI,
+          veoSegments: segs,
+          aspectRatio: "landscape",
+          palette: darkPal,
+          tmpDir: relTmp,
+          videoQaEntries: qaEntries,
+          generateImage: async ({ title, aspectRatio: ar, isKeyframe }) => {
+            seenAspects.push(ar);
+            seenKeyframeFlags.push(Boolean(isKeyframe));
+            if (title === "Filtered Visual Scene") {
+              throw new Error("Safety filter blocked keyframe generation");
+            }
+            const isThird = title === "Industrial Scaleout";
+            return {
+              data: Buffer.from(`fake-image-${title}`),
+              mimeType: isThird ? "image/jpeg" : "image/png",
+              model: "test-image-model",
+              qa: {
+                score: isThird ? 92 : 88,
+                passed: true,
+                rounds: 1,
+                engine: "paperviz",
+              },
+            };
+          },
+          warn: msg => kfWarnings.push(msg),
+        });
+
+        assert.equal(surviving.size, 2, "Exactly 2 surviving keyframes must be returned when segment 2 rejects");
+        assert.ok(surviving.has("c1") && !surviving.has("c2") && surviving.has("c3"), "Keyframes must contain c1 and c3 and omit c2");
+        assert.equal(qaEntries.length, 2, "Failed keyframe must not push to videoQaEntries");
+        assert.ok(qaEntries.every(q => q.score === 88 || q.score === 92), "QA entries must belong only to surviving keyframes");
+        const aggQa = aggregateVisualQaSummaries(qaEntries, "paperviz");
+        assert.equal(aggQa?.auditedCount, 2, "Aggregated PaperViz QA must count only surviving keyframes");
+        assert.equal(aggQa?.score, 90, "Aggregated PaperViz QA score must reflect surviving keyframes only");
+        assert.equal(kfWarnings.length, 1, "Exactly one warning must be emitted for failed segment 2");
+        assert.ok(kfWarnings[0].includes("c2"), `Keyframe failure warning must name segment c2 (got: ${kfWarnings[0]})`);
+        assert.ok(seenAspects.every(a => a === "16:9"), "Landscape cinematic keyframes must request 16:9 aspect");
+        assert.ok(seenKeyframeFlags.every(Boolean), "Cinematic keyframes must pass isKeyframe=true");
+        assert.ok(surviving.get("c1")!.filePath.endsWith("c1_keyframe.png"));
+        assert.ok(surviving.get("c3")!.filePath.endsWith("c3_keyframe.jpg"));
+        assert.equal((await fs.readFile(surviving.get("c1")!.filePath)).toString("utf8"), "fake-image-Grid Storage Inflection");
+        assert.equal((await fs.readFile(surviving.get("c3")!.filePath)).toString("utf8"), "fake-image-Industrial Scaleout");
+        await assertUnlinked(path.join(relTmp, "c2_keyframe.png"), "failed segment c2 keyframe png");
+        await assertUnlinked(path.join(relTmp, "c2_keyframe.jpg"), "failed segment c2 keyframe jpg");
+
+        // Portrait keyframe aspect mapping check
+        const portraitAspects: string[] = [];
+        const portraitMap = await generateCinematicKeyframes({
+          ai: {} as GoogleGenAI,
+          veoSegments: [makeVeoSeg("cp1", 1, "PORTRAIT", "Vertical Scene")],
+          aspectRatio: "portrait",
+          palette: darkPal,
+          tmpDir: relTmp,
+          videoQaEntries: [],
+          generateImage: async ({ aspectRatio: ar }) => {
+            portraitAspects.push(ar);
+            return {
+              data: Buffer.from("portrait-kf"),
+              mimeType: "image/png",
+              qa: { score: 91, passed: true, rounds: 1, engine: "paperviz" },
+            };
+          },
+        });
+        assert.deepEqual(portraitAspects, ["9:16"], "Portrait cinematic keyframes must request 9:16 aspect");
+        assert.ok(portraitMap.has("cp1"));
+      }
+
+      // Generate shared real-FFmpeg fixture templates (valid keyframe PNG, lower-third PNG, plate PNG, valid Veo MP4)
+      const relP = (name: string) => path.join(relTmp, name);
+      const [tplKfPng, tplLtPng, tplPlatePng, tplHealthyVeo] = [
+        "tpl_kf.png", "tpl_lt.png", "tpl_plate.png", "tpl_veo.mp4",
+      ].map(relP);
+      await Promise.all([
+        runFfmpeg("rel-tpl-kf", [
+          "-y", "-f", "lavfi", "-i", "color=c=0x102848:s=1920x1080:d=0.1,drawgrid=w=120:h=120:t=8:c=0x22AACC",
+          "-frames:v", "1", tplKfPng,
+        ], 30_000),
+        runFfmpeg("rel-tpl-lt", [
+          "-y", "-f", "lavfi", "-i", "color=c=black@0.0:s=1920x1080:d=0.1,format=rgba",
+          "-f", "lavfi", "-i", "color=c=0xFF3333:s=420x140:d=0.1,format=rgba",
+          "-filter_complex", "[0:v][1:v]overlay=x=100:y=100:format=rgb", "-frames:v", "1", tplLtPng,
+        ], 30_000),
+        runFfmpeg("rel-tpl-plate", [
+          "-y", "-f", "lavfi", "-i", "color=c=0x14243B:s=1920x1080:d=0.1",
+          "-frames:v", "1", tplPlatePng,
+        ], 30_000),
+        runFfmpeg("rel-tpl-veo", [
+          "-y", "-f", "lavfi", "-i", "color=c=0x14335A:s=640x360:r=24:d=2.5",
+          "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-an", tplHealthyVeo,
+        ], 30_000),
+      ]);
+      relArgv.length = 0; // Reset observer after template generation
+
+      const targetDur = 2.0;
+
+      // 10b. Corrupt >10 KB non-MP4 Veo file + valid 1920x1080 keyframe PNG -> Ken Burns fallback + cleanup
+      {
+        const seg = makeVeoSeg("c_corrupt_veo", 1, "FALLBACK TEST", "Corrupt Veo Recovery");
+        const rawVeoPath = relP("c_corrupt_veo_raw.mp4");
+        const keyframePath = relP("c_corrupt_veo_kf.png");
+        const ltPngPath = relP("c_corrupt_veo_lt.png");
+        const clipOut = relP("c_corrupt_veo_out.mp4");
+        await Promise.all([
+          fs.writeFile(rawVeoPath, Buffer.alloc(16 * 1024, 0x58)), // >10 KB corrupt non-MP4 payload
+          fs.copyFile(tplKfPng, keyframePath),
+          fs.copyFile(tplLtPng, ltPngPath),
+        ]);
+
+        const warnings: string[] = [];
+        const beforeCount = relArgv.length;
+        const res = await materializeCinematicVeoMotionSegment({
+          segment: seg,
+          segmentIndex: 1,
+          totalSegments: 5,
+          aspectRatio: "landscape",
+          palette: darkPal,
+          style: "technical",
+          footerSourceLine: "Sources: iea.org",
+          tmpDir: relTmp,
+          outPath: clipOut,
+          targetDurationSec: targetDur,
+          rawVeoPath,
+          keyframePath,
+          lowerThirdPngPath: ltPngPath,
+          warn: msg => warnings.push(msg),
+        });
+
+        assert.equal(res.tier, "ken_burns", "Corrupt Veo with healthy keyframe must fall back to ken_burns");
+        assert.ok(
+          warnings.some(w => w.includes("c_corrupt_veo") && w.includes("ken_burns")),
+          `Expected warning identifying c_corrupt_veo and ken_burns fallback (got: ${warnings.join(" | ")})`,
+        );
+        const invoked = relArgv.slice(beforeCount).map(c => c.label);
+        assert.ok(invoked.includes("cinematic-fallback"), `Expected cinematic-fallback FFmpeg invocation (got: ${invoked.join(", ")})`);
+        await assertUnlinked(rawVeoPath, "corrupt rawVeoPath");
+        await assertUnlinked(ltPngPath, "lower-third PNG");
+        await assertUnlinked(keyframePath, "keyframe PNG");
+        await assertClipMetadata(clipOut, targetDur, "corrupt-veo-ken-burns");
+      }
+
+      // 10c. Double-corrupt (corrupt >10 KB Veo + corrupt/unreadable keyframe) -> cascade to emergency themed plate + cleanup
+      {
+        const seg = makeVeoSeg("c_double_corrupt", 2, "SAFETY NET", "Emergency Themed Plate Cascade");
+        const rawVeoPath = relP("c_double_corrupt_raw.mp4");
+        const keyframePath = relP("c_double_corrupt_kf.png");
+        const ltPngPath = relP("c_double_corrupt_lt.png");
+        const expectedFallbackPng = relP("c_double_corrupt_fallback.png");
+        const clipOut = relP("c_double_corrupt_out.mp4");
+        await Promise.all([
+          fs.writeFile(rawVeoPath, Buffer.alloc(16 * 1024, 0x59)), // >10 KB corrupt non-MP4
+          fs.writeFile(keyframePath, Buffer.from("corrupt-unreadable-keyframe-bytes", "utf8")),
+          fs.copyFile(tplLtPng, ltPngPath),
+        ]);
+
+        const warnings: string[] = [];
+        const rasterizedSvgs: string[] = [];
+        const beforeCount = relArgv.length;
+        const res = await materializeCinematicVeoMotionSegment({
+          segment: seg,
+          segmentIndex: 2,
+          totalSegments: 5,
+          aspectRatio: "landscape",
+          palette: darkPal,
+          style: "technical",
+          footerSourceLine: "Sources: iea.org",
+          tmpDir: relTmp,
+          outPath: clipOut,
+          targetDurationSec: targetDur,
+          rawVeoPath,
+          keyframePath,
+          lowerThirdPngPath: ltPngPath,
+          rasterizeSvg: async (svg, w, h, out) => {
+            assert.equal(w, 1920);
+            assert.equal(h, 1080);
+            rasterizedSvgs.push(svg);
+            await fs.copyFile(tplPlatePng, out);
+          },
+          warn: msg => warnings.push(msg),
+        });
+
+        assert.equal(res.tier, "emergency_plate", "Double-corrupt segment must cascade to emergency_plate");
+        assert.ok(
+          warnings.some(w => w.includes("c_double_corrupt") && w.includes("ken_burns")),
+          `Expected Veo->ken_burns warning (got: ${warnings.join(" | ")})`,
+        );
+        assert.ok(
+          warnings.some(w => w.includes("c_double_corrupt") && w.includes("emergency_plate")),
+          `Expected KenBurns->emergency_plate warning (got: ${warnings.join(" | ")})`,
+        );
+        assert.equal(rasterizedSvgs.length, 1, "Emergency plate SVG must be rasterized once");
+        assert.ok(
+          rasterizedSvgs[0].startsWith("<svg ")
+            && rasterizedSvgs[0].includes("SAFETY NET")
+            && rasterizedSvgs[0].includes("Emergency Themed Plate Cascade")
+            && rasterizedSvgs[0].endsWith("</svg>"),
+          "Emergency plate SVG must contain segment kicker and headline",
+        );
+        const invoked = relArgv.slice(beforeCount).map(c => c.label);
+        assert.ok(invoked.includes("locked-plate"), `Expected locked-plate FFmpeg invocation (got: ${invoked.join(", ")})`);
+        await assertUnlinked(rawVeoPath, "double-corrupt rawVeoPath");
+        await assertUnlinked(ltPngPath, "double-corrupt ltPngPath");
+        await assertUnlinked(keyframePath, "double-corrupt keyframePath");
+        await assertUnlinked(expectedFallbackPng, "double-corrupt emergency plate PNG");
+        await assertClipMetadata(clipOut, targetDur, "double-corrupt-emergency-plate");
+      }
+
+      // 10d. Missing keyframe (omitted from Stage 1) -> direct emergency plate without lower-third rasterization
+      {
+        const seg = makeVeoSeg("c2", 2, "OMITTED KEYFRAME", "Filtered Visual Scene");
+        const expectedFallbackPng = relP("c2_fallback.png");
+        const clipOut = relP("c2_missing_kf_out.mp4");
+        const warnings: string[] = [];
+        let rasterCalls = 0;
+        const res = await materializeCinematicVeoMotionSegment({
+          segment: seg,
+          segmentIndex: 1,
+          totalSegments: 3,
+          aspectRatio: "landscape",
+          palette: darkPal,
+          style: "technical",
+          footerSourceLine: "Sources: iea.org",
+          tmpDir: relTmp,
+          outPath: clipOut,
+          targetDurationSec: targetDur,
+          rasterizeSvg: async (_svg, _w, _h, out) => {
+            rasterCalls++;
+            await fs.copyFile(tplPlatePng, out);
+          },
+          warn: msg => warnings.push(msg),
+        });
+        assert.equal(res.tier, "emergency_plate", "Missing keyframe segment must render emergency_plate");
+        assert.equal(rasterCalls, 1, "Missing keyframe segment should skip lower-third rasterization and only rasterize emergency plate");
+        assert.ok(warnings.some(w => w.includes("c2") && w.includes("emergency_plate")));
+        await assertUnlinked(expectedFallbackPng, "missing-keyframe emergency plate PNG");
+        await assertUnlinked(relP("c2_lt.png"), "unused lower-third PNG");
+        await assertClipMetadata(clipOut, targetDur, "missing-keyframe-emergency-plate");
+      }
+
+      // 10e. Healthy Veo regression: renders via renderCinematicVeoClip (observed via ffmpegArgvObserver), zero warnings, full cleanup
+      {
+        const seg = makeVeoSeg("c_healthy_veo", 0, "OPENING SIGNAL", "Healthy Living Motion");
+        const rawVeoPath = relP("c_healthy_veo_raw.mp4");
+        const keyframePath = relP("c_healthy_veo_kf.png");
+        const expectedLtPath = relP("c_healthy_veo_lt.png");
+        const clipOut = relP("c_healthy_veo_out.mp4");
+        await Promise.all([
+          fs.copyFile(tplHealthyVeo, rawVeoPath),
+          fs.copyFile(tplKfPng, keyframePath),
+        ]);
+
+        const warnings: string[] = [];
+        const rasterizedLtSvgs: string[] = [];
+        const beforeCount = relArgv.length;
+        const res = await materializeCinematicVeoMotionSegment({
+          segment: seg,
+          segmentIndex: 0,
+          totalSegments: 5,
+          aspectRatio: "landscape",
+          palette: darkPal,
+          style: "technical",
+          footerSourceLine: "Sources: iea.org",
+          tmpDir: relTmp,
+          outPath: clipOut,
+          targetDurationSec: targetDur,
+          rawVeoPath,
+          keyframePath,
+          rasterizeSvg: async (svg, _w, _h, out) => {
+            rasterizedLtSvgs.push(svg);
+            await fs.copyFile(tplLtPng, out);
+          },
+          warn: msg => warnings.push(msg),
+        });
+
+        assert.equal(res.tier, "veo", "Healthy Veo fixture must render via primary veo tier");
+        assert.equal(warnings.length, 0, `Healthy Veo fixture must emit zero warnings (got: ${warnings.join(" | ")})`);
+        assert.equal(rasterizedLtSvgs.length, 1, "Healthy Veo fixture must rasterize lower-third SVG once");
+        assert.ok(rasterizedLtSvgs[0].includes("EXECUTIVE FILM") && rasterizedLtSvgs[0].includes("Healthy Living Motion"));
+        const invoked = relArgv.slice(beforeCount).map(c => c.label);
+        assert.deepEqual(invoked, ["cinematic-veo"], `Healthy Veo fixture must invoke only cinematic-veo (got: ${invoked.join(", ")})`);
+        await assertUnlinked(rawVeoPath, "healthy rawVeoPath");
+        await assertUnlinked(expectedLtPath, "healthy generated ltPngPath");
+        await assertUnlinked(keyframePath, "healthy keyframePath");
+        await assertClipMetadata(clipOut, targetDur, "healthy-veo-regression");
+      }
+
+      // 10f. Finally cleanup guarantee even when emergency plate rasterization itself throws
+      {
+        const seg = makeVeoSeg("c_total_fail", 3, "TOTAL FAIL", "Cleanup Under Throw");
+        const rawVeoPath = relP("c_total_fail_raw.mp4");
+        const keyframePath = relP("c_total_fail_kf.png");
+        const ltPngPath = relP("c_total_fail_lt.png");
+        const expectedFallbackPng = relP("c_total_fail_fallback.png");
+        const clipOut = relP("c_total_fail_out.mp4");
+        await Promise.all([
+          fs.writeFile(rawVeoPath, Buffer.alloc(16 * 1024, 0x5A)),
+          fs.writeFile(keyframePath, Buffer.from("bad-kf", "utf8")),
+          fs.copyFile(tplLtPng, ltPngPath),
+        ]);
+        await assert.rejects(
+          () =>
+            materializeCinematicVeoMotionSegment({
+              segment: seg,
+              segmentIndex: 3,
+              totalSegments: 5,
+              aspectRatio: "landscape",
+              palette: darkPal,
+              style: "technical",
+              tmpDir: relTmp,
+              outPath: clipOut,
+              targetDurationSec: targetDur,
+              rawVeoPath,
+              keyframePath,
+              lowerThirdPngPath: ltPngPath,
+              rasterizeSvg: async (_svg, _w, _h, out) => {
+                await fs.writeFile(out, Buffer.from("partial-png", "utf8"));
+                throw new Error("Simulated rsvg-convert failure");
+              },
+              warn: () => {},
+            }),
+          /Simulated rsvg-convert failure/,
+        );
+        await assertUnlinked(rawVeoPath, "total-fail rawVeoPath");
+        await assertUnlinked(ltPngPath, "total-fail ltPngPath");
+        await assertUnlinked(keyframePath, "total-fail keyframePath");
+        await assertUnlinked(expectedFallbackPng, "total-fail partial emergency plate PNG");
+      }
+    } finally {
+      ffmpegArgvObserver = null;
+      await fs.rm(relTmp, { recursive: true, force: true }).catch(() => {});
+    }
+
     console.log(
-      `video-studio self-check ✓ (normalization + parallax aliases, clause-aware captions, SRT & WebVTT, 6-clip chunked mixed-SAR xfade stitch, light/dark 16:9 & 9:16 scene/chart/plate/parallax-cover SVGs, static loop filter & zero demuxer -loop across all 6 clip renderers + real FFmpeg fade/drift/probe E2E, 6-variant rolling cap + VTT blob eviction, deleteVideoVariant, refineWhitePaperVideo & SSRF/bounded-stream media fetch guards verified)`,
+      `video-studio self-check ✓ (normalization + parallax aliases, clause-aware captions, SRT & WebVTT, 6-clip chunked mixed-SAR xfade stitch, light/dark 16:9 & 9:16 scene/chart/plate/parallax-cover SVGs, static loop filter & zero demuxer -loop across all 6 clip renderers + real FFmpeg fade/drift/probe E2E, Cinematic partial keyframe & Veo/KenBurns/emergency-plate fault recovery + tmpfs cleanup E2E, 6-variant rolling cap + VTT blob eviction, deleteVideoVariant, refineWhitePaperVideo & SSRF/bounded-stream media fetch guards verified)`,
     );
   })().catch(err => {
     console.error("[video-studio] self-check FAILED:", err);
