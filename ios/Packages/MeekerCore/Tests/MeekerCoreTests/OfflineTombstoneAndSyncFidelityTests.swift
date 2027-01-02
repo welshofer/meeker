@@ -983,4 +983,690 @@ struct OfflineTombstoneAndSyncFidelityTests {
             #expect(rec.mutationsToPush.isEmpty)
         }
     }
+
+    // MARK: - Iter 83 / REL-1: Interactive AppIntent Server Response Fencing
+
+    @Test("Iter 83 REL-1: Superseded or already-drained completion mutation ignores stale server response and does not bump lastLocalMutationAtISO")
+    func interactiveIntentFencesSupersededOrDrainedMutations() {
+        let userId = "user_rel83"
+        let itemId = "act_toggle_1"
+        let mutComplete = PendingCloudMutation(id: "mut_complete_1", itemId: itemId, kind: .complete)
+
+        // Stale HTTP response from the in-flight completeAction(completed: true) call
+        let staleCompletedServerItem = ActionItem(
+            id: itemId,
+            userId: userId,
+            sessionId: "sess_rel83",
+            kind: .task,
+            title: "Submit expense report",
+            status: .completed,
+            externalId: "gtask_1",
+            updatedAt: "2027-01-01T10:05:00Z"
+        )
+
+        // 1. User reopened the task (.complete replaced by .uncomplete via OfflineMutationQueue)
+        let reopenedItem = ActionItem(
+            id: itemId,
+            userId: userId,
+            sessionId: "sess_rel83",
+            kind: .task,
+            title: "Submit expense report",
+            status: .created,
+            externalId: "gtask_1",
+            appleEventId: "ek_rem_1",
+            updatedAt: "2027-01-01T10:02:00Z"
+        )
+        let mutReopen = PendingCloudMutation(id: "mut_uncomplete_2", itemId: itemId, kind: .uncomplete)
+        let queueAfterReopen = OfflineMutationQueue.enqueue(mutReopen, into: [mutComplete])
+        #expect(queueAfterReopen.map(\.id) == [mutReopen.id])
+        // Negative control precondition: stale server response has newer updatedAt & .completed status,
+        // so an unguarded overwrite would revert reopenedItem back to .completed.
+        #expect(staleCompletedServerItem.status == .completed)
+        #expect(reopenedItem.status == .created)
+
+        let afterReopen = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: staleCompletedServerItem,
+            into: [reopenedItem],
+            pendingMutations: queueAfterReopen,
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: mutComplete.id
+        )
+        #expect(!afterReopen.didRemoveMutation)
+        #expect(!afterReopen.didUpdateItem)
+        #expect(!afterReopen.shouldBumpLastLocalMutation)
+        #expect(!afterReopen.didChangeState)
+        #expect(afterReopen.actionItems == [reopenedItem])
+        #expect(afterReopen.pendingMutations == queueAfterReopen)
+
+        // 2. User dismissed the task (.complete replaced by .dismiss)
+        var dismissedItem = reopenedItem
+        dismissedItem.status = .dismissed
+        dismissedItem.externalId = nil
+        let mutDismiss = PendingCloudMutation(id: "mut_dismiss_3", itemId: itemId, kind: .dismiss)
+        let queueAfterDismiss = OfflineMutationQueue.enqueue(mutDismiss, into: [mutComplete])
+        #expect(queueAfterDismiss.map(\.id) == [mutDismiss.id])
+
+        let afterDismiss = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: staleCompletedServerItem,
+            into: [dismissedItem],
+            pendingMutations: queueAfterDismiss,
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: mutComplete.id
+        )
+        #expect(!afterDismiss.didRemoveMutation)
+        #expect(!afterDismiss.didUpdateItem)
+        #expect(!afterDismiss.shouldBumpLastLocalMutation)
+        #expect(!afterDismiss.didChangeState)
+        #expect(afterDismiss.actionItems == [dismissedItem])
+        #expect(afterDismiss.pendingMutations == queueAfterDismiss)
+
+        // 3. User undid the task (.complete replaced by .undo)
+        var undoneItem = reopenedItem
+        undoneItem.status = .undone
+        undoneItem.externalId = nil
+        let mutUndo = PendingCloudMutation(id: "mut_undo_4", itemId: itemId, kind: .undo)
+        let queueAfterUndo = OfflineMutationQueue.enqueue(mutUndo, into: [mutComplete])
+        #expect(queueAfterUndo.map(\.id) == [mutUndo.id])
+
+        let afterUndo = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: staleCompletedServerItem,
+            into: [undoneItem],
+            pendingMutations: queueAfterUndo,
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: mutComplete.id
+        )
+        #expect(!afterUndo.didRemoveMutation)
+        #expect(!afterUndo.didUpdateItem)
+        #expect(!afterUndo.shouldBumpLastLocalMutation)
+        #expect(!afterUndo.didChangeState)
+        #expect(afterUndo.actionItems == [undoneItem])
+        #expect(afterUndo.pendingMutations == queueAfterUndo)
+
+        // 4. Another sync already drained mutComplete (pendingMutations empty) after a subsequent reopen
+        let afterDrained = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: staleCompletedServerItem,
+            into: [reopenedItem],
+            pendingMutations: [],
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: mutComplete.id
+        )
+        #expect(!afterDrained.didRemoveMutation)
+        #expect(!afterDrained.didUpdateItem)
+        #expect(!afterDrained.shouldBumpLastLocalMutation)
+        #expect(!afterDrained.didChangeState)
+        #expect(afterDrained.actionItems == [reopenedItem])
+        #expect(afterDrained.pendingMutations.isEmpty)
+
+        // 5. Reverse direction: in-flight .uncomplete superseded by a newer .complete
+        var completedAgain = reopenedItem
+        completedAgain.status = .completed
+        let mutCompleteAgain = PendingCloudMutation(id: "mut_complete_5", itemId: itemId, kind: .complete)
+        let queueAfterCompleteAgain = OfflineMutationQueue.enqueue(mutCompleteAgain, into: [mutReopen])
+        let staleReopenedServerItem = ActionItem(
+            id: itemId,
+            userId: userId,
+            sessionId: "sess_rel83",
+            kind: .task,
+            title: "Submit expense report",
+            status: .created,
+            externalId: "gtask_1",
+            updatedAt: "2027-01-01T10:06:00Z"
+        )
+        let afterReComplete = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: staleReopenedServerItem,
+            into: [completedAgain],
+            pendingMutations: queueAfterCompleteAgain,
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: mutReopen.id
+        )
+        #expect(!afterReComplete.didChangeState)
+        #expect(!afterReComplete.shouldBumpLastLocalMutation)
+        #expect(afterReComplete.actionItems.first?.status == .completed)
+        #expect(afterReComplete.pendingMutations == queueAfterCompleteAgain)
+
+        // 6. SharedStore end-to-end fencing: stale response leaves actionItems, lastLocalMutationAtISO,
+        //    and stateVersion untouched.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = SharedStore(directoryURL: dir, tokenStore: InMemoryTokenBackend())
+        let originalMutISO = "2027-01-01T10:02:00Z"
+        let seeded = store.mutate { state in
+            state.cloudSettings.userId = userId
+            state.actionItems = [reopenedItem]
+            state.pendingMutations = queueAfterReopen
+            state.lastLocalMutationAtISO = originalMutISO
+        }
+        let accountKey = AccountSession.key(for: seeded.cloudSettings)
+        let didWrite = store.updateIfAccountMatches(expectedAccountKey: accountKey) { state in
+            let reconciled = ActionSyncMerger.reconcileIntentServerResponse(
+                serverItem: staleCompletedServerItem,
+                into: state.actionItems,
+                pendingMutations: state.pendingMutations,
+                expectedItemId: itemId,
+                activeUserId: state.cloudSettings.userId,
+                expectedMutationId: mutComplete.id
+            )
+            guard reconciled.didChangeState else { return false }
+            state.pendingMutations = reconciled.pendingMutations
+            state.actionItems = reconciled.actionItems
+            if reconciled.shouldBumpLastLocalMutation {
+                state.lastLocalMutationAtISO = "2027-01-01T10:09:00Z"
+            }
+            return true
+        }
+        #expect(!didWrite)
+        let afterStore = store.load()
+        #expect(afterStore.stateVersion == seeded.stateVersion)
+        #expect(afterStore.lastLocalMutationAtISO == originalMutISO)
+        #expect(afterStore.actionItems == [reopenedItem])
+        #expect(afterStore.pendingMutations == queueAfterReopen)
+    }
+
+    @Test("Iter 83 REL-1: Queued completion preserves concurrent .update edits, newer local updatedAt, appleEventId, and rejects mismatched id/userId")
+    func interactiveIntentPreservesConcurrentUpdatesAndRejectsMismatches() {
+        let userId = "user_rel83"
+        let itemId = "act_edit_race_1"
+        let otherItem = ActionItem(
+            id: "act_unrelated_2",
+            userId: userId,
+            sessionId: "sess_rel83",
+            kind: .task,
+            title: "Unrelated task",
+            status: .created,
+            updatedAt: "2027-01-01T09:00:00Z"
+        )
+        let localEditedCompleted = ActionItem(
+            id: itemId,
+            userId: userId,
+            sessionId: "sess_rel83",
+            kind: .task,
+            title: "Book flights to Tokyo (nonstop)",
+            notes: "Window seat preferred",
+            status: .completed,
+            dueDate: "2027-01-12",
+            appleEventId: "ek_rem_tokyo",
+            pinned: true,
+            priority: .urgent,
+            tags: ["travel", "q1"],
+            updatedAt: "2027-01-01T10:05:00Z"
+        )
+        let mutComplete = PendingCloudMutation(id: "mut_c1", itemId: itemId, kind: .complete)
+        let mutUpdate = PendingCloudMutation(id: "mut_u1", itemId: itemId, kind: .update)
+        let mutOther = PendingCloudMutation(id: "mut_other", itemId: otherItem.id, kind: .update)
+        let initialQueue = [mutComplete, mutUpdate, mutOther]
+
+        // 1. Pre-edit server response (older updatedAt) carrying newly-generated externalId & artifact URL
+        let olderPreEditServer = ActionItem(
+            id: itemId,
+            userId: userId,
+            sessionId: "sess_rel83",
+            kind: .task,
+            title: "Book flights",
+            notes: "",
+            status: .completed,
+            dueDate: "2027-01-02",
+            externalId: "gtask_tokyo_1",
+            appleEventId: nil,
+            googleDocUrl: "https://docs.google.com/document/d/itinerary",
+            pinned: false,
+            priority: .normal,
+            tags: ["old"],
+            updatedAt: "2027-01-01T10:03:00Z"
+        )
+        // Negative control preconditions: naive mergeServerActionPreservingAppleId would overwrite all edited fields.
+        #expect(olderPreEditServer.title != localEditedCompleted.title)
+        #expect(olderPreEditServer.dueDate != localEditedCompleted.dueDate)
+        #expect(olderPreEditServer.pinned != localEditedCompleted.pinned)
+        #expect(olderPreEditServer.priority != localEditedCompleted.priority)
+        #expect(olderPreEditServer.tags != localEditedCompleted.tags)
+        #expect(olderPreEditServer.appleEventId == nil)
+
+        let mergedOlder = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: olderPreEditServer,
+            into: [otherItem, localEditedCompleted],
+            pendingMutations: initialQueue,
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: mutComplete.id
+        )
+        #expect(mergedOlder.didRemoveMutation)
+        #expect(mergedOlder.didUpdateItem)
+        #expect(mergedOlder.shouldBumpLastLocalMutation)
+        #expect(mergedOlder.pendingMutations == [mutUpdate, mutOther])
+        #expect(mergedOlder.actionItems.count == 2)
+        #expect(mergedOlder.actionItems[0] == otherItem)
+        let reconciledOlder = mergedOlder.actionItems[1]
+        #expect(reconciledOlder.status == .completed)
+        #expect(reconciledOlder.title == "Book flights to Tokyo (nonstop)")
+        #expect(reconciledOlder.notes == "Window seat preferred")
+        #expect(reconciledOlder.dueDate == "2027-01-12")
+        #expect(reconciledOlder.pinned == true)
+        #expect(reconciledOlder.priority == .urgent)
+        #expect(reconciledOlder.tags == ["travel", "q1"])
+        #expect(reconciledOlder.appleEventId == "ek_rem_tokyo")
+        #expect(reconciledOlder.updatedAt == "2027-01-01T10:05:00Z")
+        #expect(reconciledOlder.externalId == "gtask_tokyo_1")
+        #expect(reconciledOlder.googleDocUrl == "https://docs.google.com/document/d/itinerary")
+
+        // 2. Server clock ahead (serverItem.updatedAt > local.updatedAt) while .update is still queued
+        var newerClockPreEditServer = olderPreEditServer
+        newerClockPreEditServer.updatedAt = "2027-01-01T10:09:00Z"
+        let mergedNewerClock = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: newerClockPreEditServer,
+            into: [localEditedCompleted],
+            pendingMutations: [mutComplete, mutUpdate],
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: mutComplete.id
+        )
+        #expect(mergedNewerClock.didRemoveMutation)
+        #expect(mergedNewerClock.didUpdateItem)
+        #expect(mergedNewerClock.shouldBumpLastLocalMutation)
+        #expect(mergedNewerClock.pendingMutations == [mutUpdate])
+        let reconciledNewerClock = mergedNewerClock.actionItems[0]
+        #expect(reconciledNewerClock.title == "Book flights to Tokyo (nonstop)")
+        #expect(reconciledNewerClock.notes == "Window seat preferred")
+        #expect(reconciledNewerClock.dueDate == "2027-01-12")
+        #expect(reconciledNewerClock.pinned == true)
+        #expect(reconciledNewerClock.priority == .urgent)
+        #expect(reconciledNewerClock.tags == ["travel", "q1"])
+        #expect(reconciledNewerClock.appleEventId == "ek_rem_tokyo")
+        #expect(reconciledNewerClock.externalId == "gtask_tokyo_1")
+
+        // 3. Newer local updatedAt without a queued .update (e.g., foreground edit already drained)
+        let mergedNoQueuedUpdate = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: olderPreEditServer,
+            into: [localEditedCompleted],
+            pendingMutations: [mutComplete],
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: mutComplete.id
+        )
+        #expect(mergedNoQueuedUpdate.didRemoveMutation)
+        #expect(mergedNoQueuedUpdate.didUpdateItem)
+        #expect(mergedNoQueuedUpdate.shouldBumpLastLocalMutation)
+        #expect(mergedNoQueuedUpdate.pendingMutations.isEmpty)
+        let reconciledNoQueuedUpdate = mergedNoQueuedUpdate.actionItems[0]
+        #expect(reconciledNoQueuedUpdate.title == "Book flights to Tokyo (nonstop)")
+        #expect(reconciledNoQueuedUpdate.dueDate == "2027-01-12")
+        #expect(reconciledNoQueuedUpdate.pinned == true)
+        #expect(reconciledNoQueuedUpdate.appleEventId == "ek_rem_tokyo")
+        #expect(reconciledNoQueuedUpdate.updatedAt == "2027-01-01T10:05:00Z")
+        #expect(reconciledNoQueuedUpdate.externalId == "gtask_tokyo_1")
+
+        // 4. Matching response with nil serverItem still clears mutComplete and bumps lastLocalMutationAtISO
+        let mergedNilItem = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: nil,
+            into: [localEditedCompleted],
+            pendingMutations: [mutComplete, mutUpdate],
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: mutComplete.id
+        )
+        #expect(mergedNilItem.didRemoveMutation)
+        #expect(!mergedNilItem.didUpdateItem)
+        #expect(mergedNilItem.shouldBumpLastLocalMutation)
+        #expect(mergedNilItem.actionItems == [localEditedCompleted])
+        #expect(mergedNilItem.pendingMutations == [mutUpdate])
+
+        // 5. Fault case: mismatched serverItem.id clears mutComplete but leaves actionItems unchanged
+        var wrongIdServer = olderPreEditServer
+        wrongIdServer.id = "act_different_999"
+        let mismatchedId = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: wrongIdServer,
+            into: [localEditedCompleted],
+            pendingMutations: [mutComplete, mutUpdate],
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: mutComplete.id
+        )
+        #expect(mismatchedId.didRemoveMutation)
+        #expect(!mismatchedId.didUpdateItem)
+        #expect(!mismatchedId.shouldBumpLastLocalMutation)
+        #expect(mismatchedId.didChangeState)
+        #expect(mismatchedId.actionItems == [localEditedCompleted])
+        #expect(mismatchedId.pendingMutations == [mutUpdate])
+
+        // 6. Fault case: mismatched serverItem.userId clears mutComplete but leaves actionItems unchanged
+        var wrongUserServer = olderPreEditServer
+        wrongUserServer.userId = "user_other_account"
+        let mismatchedUser = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: wrongUserServer,
+            into: [localEditedCompleted],
+            pendingMutations: [mutComplete, mutUpdate],
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: mutComplete.id
+        )
+        #expect(mismatchedUser.didRemoveMutation)
+        #expect(!mismatchedUser.didUpdateItem)
+        #expect(!mismatchedUser.shouldBumpLastLocalMutation)
+        #expect(mismatchedUser.didChangeState)
+        #expect(mismatchedUser.actionItems == [localEditedCompleted])
+        #expect(mismatchedUser.pendingMutations == [mutUpdate])
+
+        // 7. Defensive guard: even if mutComplete remained queued alongside a local .dismissed/.undone status,
+        //    never resurrect the terminal item while still clearing mutComplete.
+        for terminalStatus: ActionItemStatus in [.dismissed, .undone] {
+            var terminalLocal = localEditedCompleted
+            terminalLocal.status = terminalStatus
+            let recTerminal = ActionSyncMerger.reconcileIntentServerResponse(
+                serverItem: newerClockPreEditServer,
+                into: [terminalLocal],
+                pendingMutations: [mutComplete],
+                expectedItemId: itemId,
+                activeUserId: userId,
+                expectedMutationId: mutComplete.id
+            )
+            #expect(recTerminal.didRemoveMutation)
+            #expect(!recTerminal.didUpdateItem)
+            #expect(!recTerminal.shouldBumpLastLocalMutation)
+            #expect(recTerminal.pendingMutations.isEmpty)
+            #expect(recTerminal.actionItems == [terminalLocal])
+        }
+    }
+
+    @Test("Iter 83 REL-1: ApproveActionIntent reconciliation fences tombstones, completions, concurrent edits, newer updatedAt, and mismatched id/userId")
+    func approveIntentReconciliationFencesAllRacesAndGatesReloads() {
+        let userId = "user_approve_83"
+        let itemId = "act_approve_1"
+
+        let pendingTask = ActionItem(
+            id: itemId,
+            userId: userId,
+            sessionId: "sess_app_83",
+            kind: .task,
+            title: "Review Q1 budget",
+            notes: "Draft",
+            status: .pending,
+            dueDate: "2027-01-05",
+            appleEventId: "ek_budget_1",
+            pinned: false,
+            priority: .normal,
+            tags: ["finance"],
+            updatedAt: "2027-01-01T10:00:00Z"
+        )
+        let approvedServerTask = ActionItem(
+            id: itemId,
+            userId: userId,
+            sessionId: "sess_app_83",
+            kind: .task,
+            title: "Review Q1 budget",
+            notes: "Draft",
+            status: .created,
+            dueDate: "2027-01-05",
+            externalId: "gtask_budget_1",
+            appleEventId: nil,
+            pinned: false,
+            priority: .normal,
+            tags: ["finance"],
+            updatedAt: "2027-01-01T10:01:00Z"
+        )
+
+        // 1. Happy path: pending task transitions to .created, preserves appleEventId, and signals update/reload
+        let happy = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: approvedServerTask,
+            into: [pendingTask],
+            pendingMutations: [],
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: nil
+        )
+        #expect(!happy.didRemoveMutation)
+        #expect(happy.didUpdateItem)
+        #expect(happy.shouldBumpLastLocalMutation)
+        #expect(happy.actionItems[0].status == .created)
+        #expect(happy.actionItems[0].externalId == "gtask_budget_1")
+        #expect(happy.actionItems[0].appleEventId == "ek_budget_1")
+
+        // 2. Dismissed or undone while approval was in flight: never resurrected, no update/reload
+        for terminalStatus: ActionItemStatus in [.dismissed, .undone] {
+            var terminal = pendingTask
+            terminal.status = terminalStatus
+            terminal.updatedAt = "2027-01-01T10:00:10Z" // older than serverItem.updatedAt
+            let rec = ActionSyncMerger.reconcileIntentServerResponse(
+                serverItem: approvedServerTask,
+                into: [terminal],
+                pendingMutations: [],
+                expectedItemId: itemId,
+                activeUserId: userId,
+                expectedMutationId: nil
+            )
+            #expect(!rec.didUpdateItem)
+            #expect(!rec.shouldBumpLastLocalMutation)
+            #expect(!rec.didChangeState)
+            #expect(rec.actionItems == [terminal])
+        }
+
+        // 3. Hard-deleted locally while approval was in flight: never reinserted
+        let recDeleted = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: approvedServerTask,
+            into: [],
+            pendingMutations: [],
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: nil
+        )
+        #expect(!recDeleted.didUpdateItem)
+        #expect(!recDeleted.shouldBumpLastLocalMutation)
+        #expect(recDeleted.actionItems.isEmpty)
+
+        // 4. Completed while approval was in flight (even if .complete already drained and serverItem.updatedAt is newer!):
+        //    must NEVER revert .completed back to .created or .scheduled.
+        var completedLocally = pendingTask
+        completedLocally.status = .completed
+        completedLocally.externalId = "gtask_budget_1"
+        completedLocally.updatedAt = "2027-01-01T10:00:30Z" // older than approvedServerTask (10:01:00Z)
+        // Negative control precondition: status is neither .dismissed nor .undone and serverItem is newer.
+        #expect(completedLocally.status == .completed)
+        #expect(approvedServerTask.status == .created)
+
+        let recCompletedNoNewFields = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: approvedServerTask,
+            into: [completedLocally],
+            pendingMutations: [],
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: nil
+        )
+        #expect(!recCompletedNoNewFields.didUpdateItem)
+        #expect(!recCompletedNoNewFields.shouldBumpLastLocalMutation)
+        #expect(recCompletedNoNewFields.actionItems[0].status == .completed)
+
+        // Also test calendar event completed locally vs server .scheduled (with queued .complete AND drained)
+        let completedEvent = ActionItem(
+            id: "act_evt_app",
+            userId: userId,
+            sessionId: "sess_app_83",
+            kind: .calendarEvent,
+            title: "Dentist",
+            status: .completed,
+            externalId: "gcal_1",
+            updatedAt: "2027-01-01T10:00:30Z"
+        )
+        let serverScheduledEvent = ActionItem(
+            id: "act_evt_app",
+            userId: userId,
+            sessionId: "sess_app_83",
+            kind: .calendarEvent,
+            title: "Dentist",
+            status: .scheduled,
+            externalId: "gcal_1",
+            updatedAt: "2027-01-01T10:02:00Z"
+        )
+        let recEventCompleted = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: serverScheduledEvent,
+            into: [completedEvent],
+            pendingMutations: [],
+            expectedItemId: completedEvent.id,
+            activeUserId: userId,
+            expectedMutationId: nil
+        )
+        #expect(!recEventCompleted.didUpdateItem)
+        #expect(!recEventCompleted.shouldBumpLastLocalMutation)
+        #expect(recEventCompleted.actionItems[0].status == .completed)
+
+        // When completedLocally is missing externalId, server's newly created externalId merges safely WITHOUT reverting .completed
+        var completedWithoutExternal = pendingTask
+        completedWithoutExternal.status = .completed
+        completedWithoutExternal.title = "Review Q1 budget (finalized)"
+        completedWithoutExternal.updatedAt = "2027-01-01T10:00:30Z"
+        let recCompletedMergeExternal = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: approvedServerTask,
+            into: [completedWithoutExternal],
+            pendingMutations: [],
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: nil
+        )
+        #expect(recCompletedMergeExternal.didUpdateItem)
+        #expect(recCompletedMergeExternal.shouldBumpLastLocalMutation)
+        #expect(recCompletedMergeExternal.actionItems[0].status == .completed)
+        #expect(recCompletedMergeExternal.actionItems[0].title == "Review Q1 budget (finalized)")
+        #expect(recCompletedMergeExternal.actionItems[0].externalId == "gtask_budget_1")
+        #expect(recCompletedMergeExternal.actionItems[0].appleEventId == "ek_budget_1")
+
+        // 5. Concurrent queued .update while approval was in flight: preserve all editable fields & appleEventId
+        var editedPending = pendingTask
+        editedPending.title = "Review Q1 & Q2 budget"
+        editedPending.dueDate = "2027-01-15"
+        editedPending.pinned = true
+        editedPending.priority = .high
+        editedPending.tags = ["finance", "board"]
+        editedPending.updatedAt = "2027-01-01T10:00:45Z"
+        let mutUpdate = PendingCloudMutation(id: "mut_app_u1", itemId: itemId, kind: .update)
+
+        let recQueuedUpdate = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: approvedServerTask,
+            into: [editedPending],
+            pendingMutations: [mutUpdate],
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: nil
+        )
+        #expect(recQueuedUpdate.didUpdateItem)
+        #expect(recQueuedUpdate.shouldBumpLastLocalMutation)
+        #expect(recQueuedUpdate.pendingMutations == [mutUpdate])
+        let mergedEdited = recQueuedUpdate.actionItems[0]
+        #expect(mergedEdited.status == .created)
+        #expect(mergedEdited.externalId == "gtask_budget_1")
+        #expect(mergedEdited.title == "Review Q1 & Q2 budget")
+        #expect(mergedEdited.dueDate == "2027-01-15")
+        #expect(mergedEdited.pinned == true)
+        #expect(mergedEdited.priority == .high)
+        #expect(mergedEdited.tags == ["finance", "board"])
+        #expect(mergedEdited.appleEventId == "ek_budget_1")
+
+        // 6. Newer local updatedAt without a queued .update preserves local fields & updatedAt
+        var newerLocalEdited = editedPending
+        newerLocalEdited.externalId = "gtask_budget_1"
+        newerLocalEdited.updatedAt = "2027-01-01T10:05:00Z" // newer than approvedServerTask (10:01:00Z)
+        let recNewerLocal = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: approvedServerTask,
+            into: [newerLocalEdited],
+            pendingMutations: [],
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: nil
+        )
+        #expect(!recNewerLocal.didUpdateItem)
+        #expect(!recNewerLocal.shouldBumpLastLocalMutation)
+        #expect(recNewerLocal.actionItems[0].title == "Review Q1 & Q2 budget")
+        #expect(recNewerLocal.actionItems[0].updatedAt == "2027-01-01T10:05:00Z")
+        #expect(recNewerLocal.actionItems[0].appleEventId == "ek_budget_1")
+
+        // 7. Mismatched serverItem.id or serverItem.userId is completely ignored (no write, no reload)
+        var wrongIdServer = approvedServerTask
+        wrongIdServer.id = "act_wrong_id"
+        let recWrongId = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: wrongIdServer,
+            into: [pendingTask],
+            pendingMutations: [],
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: nil
+        )
+        #expect(!recWrongId.didUpdateItem)
+        #expect(!recWrongId.shouldBumpLastLocalMutation)
+        #expect(recWrongId.actionItems == [pendingTask])
+
+        var wrongUserServer = approvedServerTask
+        wrongUserServer.userId = "user_attacker"
+        let recWrongUser = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: wrongUserServer,
+            into: [pendingTask],
+            pendingMutations: [],
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: nil
+        )
+        #expect(!recWrongUser.didUpdateItem)
+        #expect(!recWrongUser.shouldBumpLastLocalMutation)
+        #expect(recWrongUser.actionItems == [pendingTask])
+
+        // 8. SharedStore gating verification: ApproveActionIntent only bumps lastLocalMutationAtISO / triggers reload
+        //    when reconciliation actually mutates the item.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = SharedStore(directoryURL: dir, tokenStore: InMemoryTokenBackend())
+        let originalMutISO = "2027-01-01T10:00:30Z"
+        let seededCompleted = store.mutate { state in
+            state.cloudSettings.userId = userId
+            state.actionItems = [completedLocally]
+            state.lastLocalMutationAtISO = originalMutISO
+        }
+        let accountKey = AccountSession.key(for: seededCompleted.cloudSettings)
+        let appliedNoOp = store.updateIfAccountMatches(expectedAccountKey: accountKey) { persisted in
+            let reconciled = ActionSyncMerger.reconcileIntentServerResponse(
+                serverItem: approvedServerTask,
+                into: persisted.actionItems,
+                pendingMutations: persisted.pendingMutations,
+                expectedItemId: itemId,
+                activeUserId: persisted.cloudSettings.userId,
+                expectedMutationId: nil
+            )
+            guard reconciled.didUpdateItem else { return false }
+            persisted.actionItems = reconciled.actionItems
+            if reconciled.shouldBumpLastLocalMutation {
+                persisted.lastLocalMutationAtISO = "2027-01-01T10:09:00Z"
+            }
+            return true
+        }
+        #expect(!appliedNoOp)
+        #expect(store.load().stateVersion == seededCompleted.stateVersion)
+        #expect(store.load().lastLocalMutationAtISO == originalMutISO)
+
+        // Positive control in SharedStore: approving a pending item applies, updates actionItems, and bumps lastLocalMutationAtISO
+        let seededPending = store.mutate { state in
+            state.actionItems = [pendingTask]
+            state.lastLocalMutationAtISO = originalMutISO
+        }
+        let appliedPending = store.updateIfAccountMatches(expectedAccountKey: accountKey) { persisted in
+            let reconciled = ActionSyncMerger.reconcileIntentServerResponse(
+                serverItem: approvedServerTask,
+                into: persisted.actionItems,
+                pendingMutations: persisted.pendingMutations,
+                expectedItemId: itemId,
+                activeUserId: persisted.cloudSettings.userId,
+                expectedMutationId: nil
+            )
+            guard reconciled.didUpdateItem else { return false }
+            persisted.actionItems = reconciled.actionItems
+            if reconciled.shouldBumpLastLocalMutation {
+                persisted.lastLocalMutationAtISO = "2027-01-01T10:10:00Z"
+            }
+            return true
+        }
+        #expect(appliedPending)
+        let afterApplied = store.load()
+        #expect(afterApplied.stateVersion == seededPending.stateVersion + 1)
+        #expect(afterApplied.lastLocalMutationAtISO == "2027-01-01T10:10:00Z")
+        #expect(afterApplied.actionItems[0].status == .created)
+        #expect(afterApplied.actionItems[0].appleEventId == "ek_budget_1")
+    }
 }

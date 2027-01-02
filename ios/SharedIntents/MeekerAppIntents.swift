@@ -124,14 +124,6 @@ private func fullEditablePatch(for item: ActionItem) -> ActionItemPatch {
     )
 }
 
-private func mergeServerActionPreservingAppleId(_ serverItem: ActionItem, over existing: ActionItem) -> ActionItem {
-    var merged = serverItem
-    if merged.appleEventId == nil {
-        merged.appleEventId = existing.appleEventId
-    }
-    return merged
-}
-
 struct ToggleTaskCompletionIntent: AppIntent {
     static let title: LocalizedStringResource = "Toggle Task Completion"
     static let description = IntentDescription("Check off or reopen a Meeker task right from your Home Screen widget.")
@@ -208,12 +200,22 @@ struct ToggleTaskCompletionIntent: AppIntent {
             ) { api in
                 try await api.completeAction(id: updated.id, completed: completed)
             }
-            SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
-                state.pendingMutations.removeAll { $0.id == mut.id }
-                if let serverItem = res.item, let idx = state.actionItems.firstIndex(where: { $0.id == serverItem.id }) {
-                    state.actionItems[idx] = mergeServerActionPreservingAppleId(serverItem, over: state.actionItems[idx])
+            SharedStore.shared.updateIfAccountMatches(expectedAccountKey: accountKey) { state in
+                let reconciled = ActionSyncMerger.reconcileIntentServerResponse(
+                    serverItem: res.item,
+                    into: state.actionItems,
+                    pendingMutations: state.pendingMutations,
+                    expectedItemId: updated.id,
+                    activeUserId: state.cloudSettings.userId,
+                    expectedMutationId: mut.id
+                )
+                guard reconciled.didChangeState else { return false }
+                state.pendingMutations = reconciled.pendingMutations
+                state.actionItems = reconciled.actionItems
+                if reconciled.shouldBumpLastLocalMutation {
+                    state.lastLocalMutationAtISO = DateFormatting.isoString()
                 }
-                state.lastLocalMutationAtISO = DateFormatting.isoString()
+                return true
             }
         } catch let apiErr as MeekerAPIError {
             if case .httpError(let code, _) = apiErr, OfflineMutationQueue.shouldDrop(httpStatusCode: code) {
@@ -264,18 +266,25 @@ struct ApproveActionIntent: AppIntent {
                     try await api.approveAction(id: itemId)
                 }
                 if let serverItem = res.item {
-                    SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { persisted in
-                        if let idx = persisted.actionItems.firstIndex(where: { $0.id == serverItem.id }),
-                           persisted.actionItems[idx].status != .dismissed,
-                           persisted.actionItems[idx].status != .undone {
-                            persisted.actionItems[idx] = mergeServerActionPreservingAppleId(
-                                serverItem,
-                                over: persisted.actionItems[idx]
-                            )
+                    let applied = SharedStore.shared.updateIfAccountMatches(expectedAccountKey: accountKey) { persisted in
+                        let reconciled = ActionSyncMerger.reconcileIntentServerResponse(
+                            serverItem: serverItem,
+                            into: persisted.actionItems,
+                            pendingMutations: persisted.pendingMutations,
+                            expectedItemId: itemId,
+                            activeUserId: persisted.cloudSettings.userId,
+                            expectedMutationId: nil
+                        )
+                        guard reconciled.didUpdateItem else { return false }
+                        persisted.actionItems = reconciled.actionItems
+                        if reconciled.shouldBumpLastLocalMutation {
+                            persisted.lastLocalMutationAtISO = DateFormatting.isoString()
                         }
-                        persisted.lastLocalMutationAtISO = DateFormatting.isoString()
+                        return true
                     }
-                    notifyWidgetsAndApp(target: .actionsAndQuickCapture)
+                    if applied {
+                        notifyWidgetsAndApp(target: .actionsAndQuickCapture)
+                    }
                     return .result()
                 }
             } catch is CancellationError {
@@ -581,12 +590,22 @@ struct ToggleAppleReminderCompletionIntent: AppIntent {
                     ) { api in
                         try await api.completeAction(id: linked.id, completed: true)
                     }
-                    SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
-                        state.pendingMutations.removeAll { $0.id == mut.id }
-                        if let serverItem = res.item, let idx = state.actionItems.firstIndex(where: { $0.id == serverItem.id }) {
-                            state.actionItems[idx] = mergeServerActionPreservingAppleId(serverItem, over: state.actionItems[idx])
+                    SharedStore.shared.updateIfAccountMatches(expectedAccountKey: accountKey) { state in
+                        let reconciled = ActionSyncMerger.reconcileIntentServerResponse(
+                            serverItem: res.item,
+                            into: state.actionItems,
+                            pendingMutations: state.pendingMutations,
+                            expectedItemId: linked.id,
+                            activeUserId: state.cloudSettings.userId,
+                            expectedMutationId: mut.id
+                        )
+                        guard reconciled.didChangeState else { return false }
+                        state.pendingMutations = reconciled.pendingMutations
+                        state.actionItems = reconciled.actionItems
+                        if reconciled.shouldBumpLastLocalMutation {
+                            state.lastLocalMutationAtISO = DateFormatting.isoString()
                         }
-                        state.lastLocalMutationAtISO = DateFormatting.isoString()
+                        return true
                     }
                 } catch let apiErr as MeekerAPIError {
                     if case .httpError(let code, _) = apiErr, OfflineMutationQueue.shouldDrop(httpStatusCode: code) {

@@ -56,6 +56,32 @@ public struct DivergentActionPush: Sendable, Equatable {
     }
 }
 
+public struct InteractiveIntentReconciliation: Sendable, Equatable {
+    public let actionItems: [ActionItem]
+    public let pendingMutations: [PendingCloudMutation]
+    public let didRemoveMutation: Bool
+    public let didUpdateItem: Bool
+    public let shouldBumpLastLocalMutation: Bool
+
+    public var didChangeState: Bool {
+        didRemoveMutation || didUpdateItem
+    }
+
+    public init(
+        actionItems: [ActionItem],
+        pendingMutations: [PendingCloudMutation],
+        didRemoveMutation: Bool,
+        didUpdateItem: Bool,
+        shouldBumpLastLocalMutation: Bool
+    ) {
+        self.actionItems = actionItems
+        self.pendingMutations = pendingMutations
+        self.didRemoveMutation = didRemoveMutation
+        self.didUpdateItem = didUpdateItem
+        self.shouldBumpLastLocalMutation = shouldBumpLastLocalMutation
+    }
+}
+
 /// Deterministic bidirectional reconciliation between local App Group state and Cloud Run / Firestore.
 public enum ActionSyncMerger {
     /// Merges remote Firestore action items with local items while preserving local-only EventKit links,
@@ -280,6 +306,125 @@ public enum ActionSyncMerger {
                 return lhs.item.id < rhs.item.id
             }
             .map(\.item)
+    }
+
+    /// Reconciles an in-flight interactive AppIntent server response against current local `actionItems`
+    /// and `pendingMutations`, fencing out superseded mutations, terminal tombstones, mismatched
+    /// item/user responses, and concurrent local edits/completions.
+    ///
+    /// - When `expectedMutationId` is provided (e.g., `ToggleTaskCompletionIntent` or
+    ///   `ToggleAppleReminderCompletionIntent`), the response is skipped if that mutation ID is no longer
+    ///   queued (superseded by a reopen, dismiss, undo, or already drained).
+    /// - When `expectedMutationId` is `nil` (e.g., `ApproveActionIntent`), the response is reconciled
+    ///   without removing a queued mutation, never reverts a locally `.completed` item back to
+    ///   `.created`/`.scheduled`/`.pending`, and only signals an update when the local item changes.
+    public static func reconcileIntentServerResponse(
+        serverItem: ActionItem?,
+        into actionItems: [ActionItem],
+        pendingMutations: [PendingCloudMutation],
+        expectedItemId: String,
+        activeUserId: String,
+        expectedMutationId: String? = nil
+    ) -> InteractiveIntentReconciliation {
+        var nextPendingMutations = pendingMutations
+        var didRemoveMutation = false
+
+        if let expectedMutationId {
+            guard !expectedMutationId.isEmpty,
+                  nextPendingMutations.contains(where: {
+                      $0.id == expectedMutationId && $0.itemId == expectedItemId
+                  }) else {
+                return InteractiveIntentReconciliation(
+                    actionItems: actionItems,
+                    pendingMutations: pendingMutations,
+                    didRemoveMutation: false,
+                    didUpdateItem: false,
+                    shouldBumpLastLocalMutation: false
+                )
+            }
+            nextPendingMutations.removeAll { $0.id == expectedMutationId }
+            didRemoveMutation = true
+        }
+
+        guard let serverItem else {
+            return InteractiveIntentReconciliation(
+                actionItems: actionItems,
+                pendingMutations: nextPendingMutations,
+                didRemoveMutation: didRemoveMutation,
+                didUpdateItem: false,
+                shouldBumpLastLocalMutation: didRemoveMutation
+            )
+        }
+
+        guard !expectedItemId.isEmpty,
+              !activeUserId.isEmpty,
+              serverItem.id == expectedItemId,
+              serverItem.userId == activeUserId else {
+            return InteractiveIntentReconciliation(
+                actionItems: actionItems,
+                pendingMutations: nextPendingMutations,
+                didRemoveMutation: didRemoveMutation,
+                didUpdateItem: false,
+                shouldBumpLastLocalMutation: false
+            )
+        }
+
+        guard let idx = actionItems.firstIndex(where: { $0.id == expectedItemId }) else {
+            return InteractiveIntentReconciliation(
+                actionItems: actionItems,
+                pendingMutations: nextPendingMutations,
+                didRemoveMutation: didRemoveMutation,
+                didUpdateItem: false,
+                shouldBumpLastLocalMutation: false
+            )
+        }
+
+        let existing = actionItems[idx]
+        let hasTerminalLocalState =
+            existing.status == .dismissed
+            || existing.status == .undone
+            || nextPendingMutations.contains(where: {
+                $0.itemId == expectedItemId && ($0.kind == .dismiss || $0.kind == .undo)
+            })
+        if hasTerminalLocalState {
+            return InteractiveIntentReconciliation(
+                actionItems: actionItems,
+                pendingMutations: nextPendingMutations,
+                didRemoveMutation: didRemoveMutation,
+                didUpdateItem: false,
+                shouldBumpLastLocalMutation: false
+            )
+        }
+
+        var effectivePendingMutations = nextPendingMutations
+        if expectedMutationId == nil,
+           existing.status == .completed,
+           serverItem.status != .completed,
+           serverItem.status != .dismissed,
+           serverItem.status != .undone,
+           !effectivePendingMutations.contains(where: { $0.itemId == expectedItemId && $0.kind == .complete }) {
+            effectivePendingMutations.append(PendingCloudMutation(itemId: expectedItemId, kind: .complete))
+        }
+
+        let merged = mergeActions(
+            local: [existing],
+            remote: [serverItem],
+            pendingMutations: effectivePendingMutations
+        ).first ?? existing
+
+        let didUpdateItem = merged != existing
+        var nextActionItems = actionItems
+        if didUpdateItem {
+            nextActionItems[idx] = merged
+        }
+
+        return InteractiveIntentReconciliation(
+            actionItems: nextActionItems,
+            pendingMutations: nextPendingMutations,
+            didRemoveMutation: didRemoveMutation,
+            didUpdateItem: didUpdateItem,
+            shouldBumpLastLocalMutation: didRemoveMutation || didUpdateItem
+        )
     }
 
     /// Identifies items whose reconciled local state holds a newer terminal transition (`.dismissed`,
