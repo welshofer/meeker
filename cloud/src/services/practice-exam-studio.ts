@@ -9,6 +9,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import { ThinkingLevel } from "@google/genai";
 import type {
   ActionItemRecord,
@@ -206,19 +207,78 @@ export function injectPracticeExamNonce(html: string, nonce: string): string {
 
 // ---- 1. Deterministic Numeric & Significant-Figure Utilities ---------------
 
+const SUPERSCRIPT_EXP_MAP: Record<string, string> = {
+  "\u2070": "0",
+  "\u00b9": "1",
+  "\u00b2": "2",
+  "\u00b3": "3",
+  "\u2074": "4",
+  "\u2075": "5",
+  "\u2076": "6",
+  "\u2077": "7",
+  "\u2078": "8",
+  "\u2079": "9",
+  "\u207a": "+",
+  "\u207b": "-",
+};
+
+const SUPERSCRIPT_TEN_RE = /(?<![\d.eE]|[eE][+-])10(?:\^([+-]?))?([\u207a\u207b]?[\u2070\u00b9\u00b2\u00b3\u2074-\u2079]+)/g;
+const FRAC_NUMERIC_RE = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*\/\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))/;
+const BASE10_SCI_RE = /(?<![\d.eE]|[eE][+-])([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:[\u00d7xX*\u00b7\u22c5]|\\times|\\cdot)\s*10\s*\^\s*(?:\{\s*([+-]?\d+)\s*\}|\(\s*([+-]?\d+)\s*\)|([+-]?\d+))/;
+const BARE_TEN_RE = /(?<![\d.eE]|[eE][+-])([+-]?)10\s*\^\s*(?:\{\s*([+-]?\d+)\s*\}|\(\s*([+-]?\d+)\s*\)|([+-]?\d+))/;
+const SCI_NUMERIC_RE = /([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)/;
+
+export function defaultNumericTolerance(expectedNumeric: number): number {
+  const abs = Math.abs(expectedNumeric);
+  return abs === 0 ? 0.01 : abs * 0.02;
+}
+
 export function parseNumericResponse(raw: string): { value: number; numericToken: string } | null {
-  const clean = String(raw || "").trim().replace(/,/g, "");
+  const clean = String(raw || "")
+    .trim()
+    .replace(/,/g, "")
+    .replace(/\u2212/g, "-")
+    .replace(SUPERSCRIPT_TEN_RE, (_match, asciiSign: string | undefined, sup: string) => {
+      let exp = asciiSign || "";
+      for (const ch of sup) exp += SUPERSCRIPT_EXP_MAP[ch] ?? ch;
+      return `10^${exp}`;
+    });
   if (!clean) return null;
-  // Support simple fraction e.g. "3/4" or "-5 / 8"
-  const fracMatch = clean.match(/^([+-]?\d+(?:\.\d+)?)\s*\/\s*([+-]?\d+(?:\.\d+)?)/);
+
+  // Support simple fraction e.g. "3/4", "-5 / 8", "−3/4"; reject zero/non-finite denominators immediately
+  const fracMatch = clean.match(FRAC_NUMERIC_RE);
   if (fracMatch) {
     const num = Number(fracMatch[1]);
     const den = Number(fracMatch[2]);
-    if (Number.isFinite(num) && Number.isFinite(den) && den !== 0) {
-      return { value: num / den, numericToken: fracMatch[1] };
-    }
+    if (!Number.isFinite(num) || !Number.isFinite(den) || den === 0) return null;
+    const val = num / den;
+    if (!Number.isFinite(val)) return null;
+    return { value: val, numericToken: fracMatch[1] };
   }
-  const sciMatch = clean.match(/([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)/);
+
+  // Textbook / LaTeX base-10 scientific notation e.g. "6.022 × 10^23", "2.50 * 10^{-4}", "1.8 · 10⁻⁵"
+  const base10Match = clean.match(BASE10_SCI_RE);
+  if (base10Match) {
+    const mantissa = base10Match[1];
+    const exp = base10Match[2] ?? base10Match[3] ?? base10Match[4];
+    const token = `${mantissa}e${exp}`;
+    const val = Number(token);
+    if (!Number.isFinite(val)) return null;
+    return { value: val, numericToken: token };
+  }
+
+  // Bare power of 10 e.g. "10^-3", "-10^2", "10^{-4}" unless preceded by an earlier numeric literal (e.g. "1.50e-2 x 10^3")
+  const bareTenMatch = clean.match(BARE_TEN_RE);
+  const sciMatch = clean.match(SCI_NUMERIC_RE);
+  if (bareTenMatch && (!sciMatch || (bareTenMatch.index ?? 0) <= (sciMatch.index ?? 0))) {
+    const sign = bareTenMatch[1] || "";
+    const exp = bareTenMatch[2] ?? bareTenMatch[3] ?? bareTenMatch[4];
+    const token = `${sign}1e${exp}`;
+    const val = Number(token);
+    if (!Number.isFinite(val)) return null;
+    return { value: val, numericToken: token };
+  }
+
   if (!sciMatch) return null;
   const val = Number(sciMatch[1]);
   if (!Number.isFinite(val)) return null;
@@ -378,7 +438,7 @@ export function normalizePracticeExamSpec(raw: unknown, fallback: PracticeExamSp
     const tolerance = typeof q.tolerance === "number" && Number.isFinite(q.tolerance) && q.tolerance >= 0
       ? q.tolerance
       : expectedNumeric !== undefined
-        ? Math.max(Math.abs(expectedNumeric) * 0.02, 0.01)
+        ? defaultNumericTolerance(expectedNumeric)
         : undefined;
     const requiredSigFigs = typeof q.requiredSigFigs === "number" && Number.isInteger(q.requiredSigFigs) && q.requiredSigFigs >= 1 && q.requiredSigFigs <= 8
       ? q.requiredSigFigs
@@ -543,7 +603,9 @@ export async function gradePracticeExamAttempt(opts: {
         errorCategory = "calculation";
         feedback = `Expected a numeric value near ${q.expectedNumeric}${q.unit ? ` ${q.unit}` : ""}.`;
       } else {
-        const tol = q.tolerance ?? Math.max(Math.abs(q.expectedNumeric) * 0.02, 0.01);
+        const tol = typeof q.tolerance === "number" && Number.isFinite(q.tolerance) && q.tolerance >= 0
+          ? q.tolerance
+          : defaultNumericTolerance(q.expectedNumeric);
         const withinTolerance = Math.abs(parsed.value - q.expectedNumeric) <= tol;
         if (withinTolerance) {
           if (q.requiredSigFigs && countSignificantFigures(parsed.numericToken) !== q.requiredSigFigs) {
@@ -879,8 +941,8 @@ body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sa
           var isArrow = sym === '→' || sym === '⇌';
           var before = eqInp.value.slice(0, start);
           var after = eqInp.value.slice(end);
-          var padL = isArrow && before.length > 0 && !/\s$/.test(before) ? ' ' : '';
-          var padR = isArrow && (after.length === 0 || !/^\s/.test(after)) ? ' ' : '';
+          var padL = isArrow && before.length > 0 && !/\\s$/.test(before) ? ' ' : '';
+          var padR = isArrow && (after.length === 0 || !/^\\s/.test(after)) ? ' ' : '';
           var ins = padL + sym + padR;
           eqInp.value = before + ins + after;
           answers[q.id] = { text: eqInp.value };
@@ -920,7 +982,7 @@ body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sa
       if (ch === '+' && bDepth === 0 && pDepth === 0) {
         var prev = i > 0 ? s.charAt(i - 1) : '';
         var rest = s.slice(i + 1);
-        var sep = prev !== '^' && (i === 0 || /\s/.test(prev) || (rest.length > 0 && !/^\s*\((?:aq|g|l|s)\)/i.test(rest) && !/^\s*\+/.test(rest)));
+        var sep = prev !== '^' && (i === 0 || /\\s/.test(prev) || (rest.length > 0 && !/^\\s*\\((?:aq|g|l|s)\\)/i.test(rest) && !/^\\s*\\+/.test(rest)));
         if (sep) {
           parts.push(s.slice(start, i));
           start = i + 1;
@@ -930,25 +992,76 @@ body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sa
     parts.push(s.slice(start));
     return parts.map(function (p) {
       return p.trim()
-        .replace(/\s*\((?:aq|s|l|g)\)\s*$/i, '')
-        .replace(/\s+/g, '')
-        .replace(/\^\{([^{}]+)\}/g, '^$1');
+        .replace(/\\s*\\((?:aq|s|l|g)\\)\\s*$/i, '')
+        .replace(/\\s+/g, '')
+        .replace(/\\^\\{([^{}]+)\\}/g, '^$1');
     }).filter(Boolean).sort();
   }
 
   function eqSidesMatch(studentRaw, expectedRaw) {
     var clean = function (str) {
       return String(str || '').trim()
-        .replace(/^\$\$|\$\$$/g, '').replace(/^\$|\$$/g, '').replace(/^\\ce\{|\}$/g, '')
+        .replace(/^\\$\\$|\\$\\$$/g, '').replace(/^\\$|\\$$/g, '').replace(/^\\\\ce\\{|\\}$/g, '')
         .replace(/<=>>|<<=>|<=>|<->|⇌|⇄/g, ' <=> ')
         .replace(/-->|->|→|=/g, ' -> ');
     };
-    var sParts = clean(studentRaw).split(/\s+(?:<=>|->)\s+/);
-    var eParts = clean(expectedRaw).split(/\s+(?:<=>|->)\s+/);
+    var sParts = clean(studentRaw).split(/\\s+(?:<=>|->)\\s+/);
+    var eParts = clean(expectedRaw).split(/\\s+(?:<=>|->)\\s+/);
     if (sParts.length !== 2 || eParts.length !== 2) return false;
     var sl = normChemSide(sParts[0]), sr = normChemSide(sParts[1]);
     var el = normChemSide(eParts[0]), er = normChemSide(eParts[1]);
     return sl.join('|') === el.join('|') && sr.join('|') === er.join('|');
+  }
+
+  var SUP_EXP_MAP = ${JSON.stringify(SUPERSCRIPT_EXP_MAP)};
+  var SUP_TEN_RE = ${SUPERSCRIPT_TEN_RE.toString()};
+  var FRAC_NUM_RE = ${FRAC_NUMERIC_RE.toString()};
+  var BASE10_NUM_RE = ${BASE10_SCI_RE.toString()};
+  var BARE_TEN_NUM_RE = ${BARE_TEN_RE.toString()};
+  var SCI_NUM_RE = ${SCI_NUMERIC_RE.toString()};
+
+  function defaultNumericTol(expectedNumeric) {
+    var abs = Math.abs(expectedNumeric);
+    return abs === 0 ? 0.01 : abs * 0.02;
+  }
+
+  function parseNumericValue(raw) {
+    var clean = String(raw || '').trim()
+      .replace(/,/g, '')
+      .replace(/\\u2212/g, '-')
+      .replace(SUP_TEN_RE, function (_m, asciiSign, sup) {
+        var exp = asciiSign || '';
+        for (var i = 0; i < sup.length; i++) {
+          var ch = sup.charAt(i);
+          exp += SUP_EXP_MAP[ch] || ch;
+        }
+        return '10^' + exp;
+      });
+    if (!clean) return NaN;
+    var fracMatch = clean.match(FRAC_NUM_RE);
+    if (fracMatch) {
+      var num = Number(fracMatch[1]);
+      var den = Number(fracMatch[2]);
+      if (!isFinite(num) || !isFinite(den) || den === 0) return NaN;
+      var qv = num / den;
+      return isFinite(qv) ? qv : NaN;
+    }
+    var base10Match = clean.match(BASE10_NUM_RE);
+    if (base10Match) {
+      var exp = base10Match[2] != null ? base10Match[2] : (base10Match[3] != null ? base10Match[3] : base10Match[4]);
+      var bv = Number(base10Match[1] + 'e' + exp);
+      return isFinite(bv) ? bv : NaN;
+    }
+    var bareTenMatch = clean.match(BARE_TEN_NUM_RE);
+    var sciMatch = clean.match(SCI_NUM_RE);
+    if (bareTenMatch && (!sciMatch || bareTenMatch.index <= sciMatch.index)) {
+      var bexp = bareTenMatch[2] != null ? bareTenMatch[2] : (bareTenMatch[3] != null ? bareTenMatch[3] : bareTenMatch[4]);
+      var tv = Number((bareTenMatch[1] || '') + '1e' + bexp);
+      return isFinite(tv) ? tv : NaN;
+    }
+    if (!sciMatch) return NaN;
+    var sv = Number(sciMatch[1]);
+    return isFinite(sv) ? sv : NaN;
   }
 
   function gradeNow() {
@@ -965,8 +1078,10 @@ body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sa
         ok = eqSidesMatch(a.text || '', q.expectedEquation);
         if (ok) earned += q.points;
       } else if (typeof q.expectedNumeric === 'number') {
-        var v = parseFloat(String(a.text || '').replace(/,/g, ''));
-        var tol = q.tolerance || Math.max(Math.abs(q.expectedNumeric) * 0.02, 0.01);
+        var v = parseNumericValue(a.text || '');
+        var tol = (typeof q.tolerance === 'number' && isFinite(q.tolerance) && q.tolerance >= 0)
+          ? q.tolerance
+          : defaultNumericTol(q.expectedNumeric);
         ok = isFinite(v) && Math.abs(v - q.expectedNumeric) <= tol;
         if (ok) earned += q.points;
       } else if (a.text && a.text.trim().length >= 12) {
@@ -1504,6 +1619,62 @@ if (import.meta.url && process.argv[1] && fileURLToPath(import.meta.url) === pro
     assert.equal(countSignificantFigures("6.022e23"), 4);
     assert.equal(parseNumericResponse("3/4")?.value, 0.75);
 
+    // Textbook, LaTeX-braced, Unicode-superscript, and bare-power-of-10 scientific notation + sig-fig preservation
+    const sciCases: Array<{ input: string; expectedValue: number; expectedToken: string; expectedSigFigs: number }> = [
+      { input: "6.022 \u00d7 10^23", expectedValue: 6.022e23, expectedToken: "6.022e23", expectedSigFigs: 4 },
+      { input: "1.50 x 10^-3 M", expectedValue: 0.0015, expectedToken: "1.50e-3", expectedSigFigs: 3 },
+      { input: "1.50 X 10^-3", expectedValue: 0.0015, expectedToken: "1.50e-3", expectedSigFigs: 3 },
+      { input: "2.50 * 10^{-4}", expectedValue: 2.5e-4, expectedToken: "2.50e-4", expectedSigFigs: 3 },
+      { input: "2.50 \\times 10^{-4}", expectedValue: 2.5e-4, expectedToken: "2.50e-4", expectedSigFigs: 3 },
+      { input: "6.022 \u00d7 10\u00b2\u00b3", expectedValue: 6.022e23, expectedToken: "6.022e23", expectedSigFigs: 4 },
+      { input: "1.8 \u00b7 10\u207b\u2075", expectedValue: 1.8e-5, expectedToken: "1.8e-5", expectedSigFigs: 2 },
+      { input: "1.8 \u22c5 10\u207b\u2075", expectedValue: 1.8e-5, expectedToken: "1.8e-5", expectedSigFigs: 2 },
+      { input: "10^-3", expectedValue: 0.001, expectedToken: "1e-3", expectedSigFigs: 1 },
+      { input: "-10^2", expectedValue: -100, expectedToken: "-1e2", expectedSigFigs: 1 },
+      { input: "\u221210\u00b2", expectedValue: -100, expectedToken: "-1e2", expectedSigFigs: 1 },
+      { input: "10\u207b\u00b3", expectedValue: 0.001, expectedToken: "1e-3", expectedSigFigs: 1 },
+    ];
+    for (const tc of sciCases) {
+      const parsed = parseNumericResponse(tc.input);
+      assert.ok(parsed, `Expected parseNumericResponse(${JSON.stringify(tc.input)}) to succeed`);
+      assert.equal(parsed.value, tc.expectedValue, `Value mismatch for ${tc.input}`);
+      assert.equal(parsed.numericToken, tc.expectedToken, `Token mismatch for ${tc.input}`);
+      assert.equal(countSignificantFigures(parsed.numericToken), tc.expectedSigFigs, `Sig figs mismatch for ${tc.input}`);
+    }
+
+    // Unicode minus, zero-denominator fractions, and non-finite overflow rejection
+    const uMinus = parseNumericResponse("\u22120.500");
+    assert.deepEqual(uMinus, { value: -0.5, numericToken: "-0.500" });
+    assert.equal(countSignificantFigures(uMinus!.numericToken), 3);
+    assert.equal(parseNumericResponse("\u22123/4")?.value, -0.75);
+    for (const zeroDen of ["2/0", "1/-0", "1/\u22120", "1/0.0", "1/.0", "1/0."]) {
+      assert.equal(parseNumericResponse(zeroDen), null, `Expected null for zero-denominator fraction ${zeroDen}`);
+    }
+    for (const overflow of ["1e999", "-1e999", "1 \u00d7 10^999", "10^999"]) {
+      assert.equal(parseNumericResponse(overflow), null, `Expected null for overflowing value ${overflow}`);
+    }
+
+    // Hybrid e-notation lookbehind guard + linear-time non-backtracking sanity on 8,000-char inputs
+    assert.deepEqual(parseNumericResponse("1.50e2 x 10^3"), { value: 150, numericToken: "1.50e2" });
+    assert.deepEqual(parseNumericResponse("1.50e-2 x 10^3"), { value: 0.015, numericToken: "1.50e-2" });
+    assert.deepEqual(parseNumericResponse("1.50e+2 x 10^3"), { value: 150, numericToken: "1.50e+2" });
+    assert.deepEqual(parseNumericResponse("1.50E-2 \u00d7 10\u00b2"), { value: 0.015, numericToken: "1.50E-2" });
+
+    const longDigitRun = "1".repeat(7999) + "a";
+    const longDecRun = "1".repeat(4000) + "." + "1".repeat(3998) + "a";
+    const longFracRun = "1".repeat(7999) + "/";
+    const t0 = performance.now();
+    assert.equal(parseNumericResponse(longDigitRun), null);
+    assert.equal(parseNumericResponse(longDecRun), null);
+    assert.equal(parseNumericResponse(longFracRun), null);
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 50, `Expected linear-time parsing (< 50 ms) on 8,000-char inputs, took ${elapsedMs.toFixed(2)} ms`);
+
+    // Default numeric tolerance helper: no 0.01 floor for small nonzero answers, keep 0.01 for exact zero
+    assert.ok(Math.abs(defaultNumericTolerance(1.8e-5) - 3.6e-7) < 1e-18);
+    assert.equal(defaultNumericTolerance(0), 0.01);
+    assert.equal(defaultNumericTolerance(-0), 0.01);
+
     const spec: PracticeExamSpec = {
       title: "CHEM 110 Midterm Practice",
       subtitle: "Stoichiometry, Gas Laws & Acid-Base Equilibria",
@@ -1656,7 +1827,236 @@ if (import.meta.url && process.argv[1] && fileURLToPath(import.meta.url) === pro
 
     const store = new InMemoryStore();
     assert.ok(store);
-    console.log("practice-exam-studio self-check ✓ (MCQ, numeric tolerance, sig-fig error detection, balanced_equation grading, rubric grading, printable packet/key, nonce-CSP web runner & SVG thumb verified)");
+
+    // Server tolerance & Unicode-minus grading parity (small nonzero Ka, exact tolerance: 0, U+2212)
+    const numericParityRawSpec: PracticeExamSpec = {
+      title: "Numeric Tolerance & Notation Parity Check",
+      subtitle: "Equilibrium constants, Unicode minus & exact-match checks",
+      mode: "quiz",
+      subject: "chemistry",
+      timeLimitMinutes: 15,
+      totalPoints: 40,
+      passingPercent: 75,
+      instructions: "Enter exact numeric values.",
+      questions: [
+        {
+          id: "q_ka",
+          number: 1,
+          kind: "numeric_symbolic",
+          topic: "Acid Equilibria",
+          points: 10,
+          prompt: "State Ka for acetic acid.",
+          expectedNumeric: 1.8e-5,
+          modelAnswer: "1.8 × 10^-5",
+          explanation: "Ka for acetic acid at 25 C is 1.8e-5.",
+        },
+        {
+          id: "q_uminus",
+          number: 2,
+          kind: "numeric_symbolic",
+          topic: "Electrochemistry",
+          points: 10,
+          prompt: "Calculate E° (3 sig figs).",
+          expectedNumeric: -0.5,
+          requiredSigFigs: 3,
+          unit: "V",
+          modelAnswer: "-0.500 V",
+          explanation: "Negative potential requires minus sign and 3 sig figs.",
+        },
+        {
+          id: "q_exact0",
+          number: 3,
+          kind: "numeric_symbolic",
+          topic: "Stoichiometry",
+          points: 10,
+          prompt: "Enter exact integer stoichiometric coefficient.",
+          expectedNumeric: 5,
+          tolerance: 0,
+          modelAnswer: "5",
+          explanation: "Exact integer match required (tolerance: 0).",
+        },
+        {
+          id: "q_zero",
+          number: 4,
+          kind: "numeric_symbolic",
+          topic: "Equilibrium",
+          points: 10,
+          prompt: "Net change at equilibrium.",
+          expectedNumeric: 0,
+          modelAnswer: "0",
+          explanation: "Default tolerance for expectedNumeric === 0 stays 0.01.",
+        },
+      ],
+    };
+
+    const normalizedNumericSpec = normalizePracticeExamSpec(numericParityRawSpec, numericParityRawSpec);
+    assert.ok(Math.abs((normalizedNumericSpec.questions[0].tolerance ?? -1) - 3.6e-7) < 1e-18);
+    assert.equal(normalizedNumericSpec.questions[2].tolerance, 0);
+    assert.equal(normalizedNumericSpec.questions[3].tolerance, 0.01);
+
+    // Grade raw spec (omitted tolerance on q_ka) AND normalized spec: '0' must fail for 1.8e-5; '1.80e-5' and '−0.500' must pass
+    const kaFailGrade = await gradePracticeExamAttempt({
+      spec: numericParityRawSpec,
+      variantId: "ex_num_1",
+      elapsedSeconds: 120,
+      allowAiRubric: false,
+      answers: [
+        { questionId: "q_ka", textAnswer: "0" },
+        { questionId: "q_uminus", textAnswer: "\u22120.500" },
+        { questionId: "q_exact0", textAnswer: "5.005" },
+        { questionId: "q_zero", textAnswer: "0.005" },
+      ],
+    });
+    assert.equal(kaFailGrade.questionGrades[0].correct, false, "Expected '0' to fail against 1.8e-5 without 0.01 floor");
+    assert.equal(kaFailGrade.questionGrades[0].pointsEarned, 0);
+    assert.equal(kaFailGrade.questionGrades[1].correct, true, "Expected Unicode minus '−0.500' to earn full credit");
+    assert.equal(kaFailGrade.questionGrades[1].pointsEarned, 10);
+    assert.equal(kaFailGrade.questionGrades[1].errorCategory, undefined);
+    assert.equal(kaFailGrade.questionGrades[2].correct, false, "Expected off-by-0.005 to fail when tolerance is 0");
+    assert.equal(kaFailGrade.questionGrades[3].correct, true, "Expected 0.005 to pass within default 0.01 tolerance for 0");
+
+    const kaPassGrade = await gradePracticeExamAttempt({
+      spec: normalizedNumericSpec,
+      variantId: "ex_num_2",
+      elapsedSeconds: 120,
+      allowAiRubric: false,
+      answers: [
+        { questionId: "q_ka", textAnswer: "1.80e-5" },
+        { questionId: "q_uminus", textAnswer: "\u22120.500" },
+        { questionId: "q_exact0", textAnswer: "5" },
+        { questionId: "q_zero", textAnswer: "0" },
+      ],
+    });
+    assert.equal(kaPassGrade.questionGrades[0].correct, true);
+    assert.equal(kaPassGrade.questionGrades[1].correct, true);
+    assert.equal(kaPassGrade.questionGrades[2].correct, true);
+    assert.equal(kaPassGrade.questionGrades[3].correct, true);
+
+    // Execute extracted inline script from renderPracticeExamInteractiveHtml in node:vm to verify web-runner numeric parity
+    const webSpec: PracticeExamSpec = {
+      title: "Interactive Runner Numeric Parity",
+      subtitle: "Client-side numeric parsing and tolerance verification",
+      mode: "quiz",
+      subject: "chemistry",
+      timeLimitMinutes: 15,
+      totalPoints: 120,
+      passingPercent: 75,
+      instructions: "Complete all items.",
+      questions: [
+        { id: "w_frac", number: 1, kind: "numeric_symbolic", topic: "Fractions", points: 10, prompt: "3/4", expectedNumeric: 0.75, modelAnswer: "0.75", explanation: "3/4 = 0.75" },
+        { id: "w_uminus", number: 2, kind: "numeric_symbolic", topic: "Signs", points: 10, prompt: "-0.500", expectedNumeric: -0.5, modelAnswer: "-0.500", explanation: "Unicode minus" },
+        { id: "w_sci", number: 3, kind: "numeric_symbolic", topic: "Avogadro", points: 10, prompt: "NA", expectedNumeric: 6.022e23, modelAnswer: "6.022e23", explanation: "Textbook sci notation" },
+        { id: "w_ka_pass", number: 4, kind: "numeric_symbolic", topic: "Ka pass", points: 10, prompt: "Ka", expectedNumeric: 1.8e-5, modelAnswer: "1.8e-5", explanation: "Small nonzero pass" },
+        { id: "w_ka_fail", number: 5, kind: "numeric_symbolic", topic: "Ka fail", points: 10, prompt: "Ka", expectedNumeric: 1.8e-5, modelAnswer: "1.8e-5", explanation: "Small nonzero rejects 0" },
+        { id: "w_bare10", number: 6, kind: "numeric_symbolic", topic: "Power10", points: 10, prompt: "10^-3", expectedNumeric: 0.001, modelAnswer: "0.001", explanation: "Bare power of 10" },
+        { id: "w_bare10_neg", number: 7, kind: "numeric_symbolic", topic: "NegPower10", points: 10, prompt: "-10^2", expectedNumeric: -100, modelAnswer: "-100", explanation: "Negative bare power of 10" },
+        { id: "w_exact_fail", number: 8, kind: "numeric_symbolic", topic: "Exact fail", points: 10, prompt: "Exact 5", expectedNumeric: 5, tolerance: 0, modelAnswer: "5", explanation: "tolerance: 0 rejects 5.005" },
+        { id: "w_exact_pass", number: 9, kind: "numeric_symbolic", topic: "Exact pass", points: 10, prompt: "Exact 5", expectedNumeric: 5, tolerance: 0, modelAnswer: "5", explanation: "tolerance: 0 accepts 5" },
+        { id: "w_zero_den", number: 10, kind: "numeric_symbolic", topic: "Zero den", points: 10, prompt: "2", expectedNumeric: 2, modelAnswer: "2", explanation: "2/0 must not parse as 2" },
+        { id: "w_hybrid", number: 11, kind: "numeric_symbolic", topic: "Hybrid", points: 10, prompt: "0.015", expectedNumeric: 0.015, modelAnswer: "0.015", explanation: "Hybrid e-notation keeps 1.50e-2" },
+        { id: "w_overflow", number: 12, kind: "numeric_symbolic", topic: "Overflow", points: 10, prompt: "1", expectedNumeric: 1, modelAnswer: "1", explanation: "1 x 10^999 overflows and must fail" },
+      ],
+    };
+
+    const webHtml = injectPracticeExamNonce(renderPracticeExamInteractiveHtml(webSpec, theme), "exam_web_n1");
+    assert.ok(webHtml.includes('nonce="exam_web_n1"') && !webHtml.includes("eval("));
+    const scriptMatch = webHtml.match(/<script nonce="exam_web_n1">([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch && scriptMatch[1], "Expected inline script in renderPracticeExamInteractiveHtml output");
+
+    type MockEl = {
+      tag: string;
+      id: string;
+      className: string;
+      textContent: string;
+      value: string;
+      style: Record<string, string>;
+      children: MockEl[];
+      listeners: Record<string, Array<() => void>>;
+      appendChild: (c: MockEl) => MockEl;
+      setAttribute: (k: string, v: string) => void;
+      addEventListener: (ev: string, fn: () => void) => void;
+      focus: () => void;
+    };
+    const byId = new Map<string, MockEl>();
+    const textareas: MockEl[] = [];
+    const makeEl = (tag: string, id = ""): MockEl => {
+      const el: MockEl = {
+        tag,
+        id,
+        className: "",
+        textContent: "",
+        value: "",
+        style: {},
+        children: [],
+        listeners: {},
+        appendChild(c: MockEl) {
+          this.children.push(c);
+          if (c.id) byId.set(c.id, c);
+          return c;
+        },
+        setAttribute() {},
+        addEventListener(ev: string, fn: () => void) {
+          (this.listeners[ev] ||= []).push(fn);
+        },
+        focus() {},
+      };
+      if (id) byId.set(id, el);
+      if (tag === "textarea") textareas.push(el);
+      return el;
+    };
+    makeEl("div", "exHost");
+    const resBox = makeEl("div", "exResult");
+    makeEl("span", "exTimer");
+    const btnSubmit = makeEl("button", "btnSubmit");
+
+    const sandbox = {
+      document: {
+        getElementById: (id: string) => byId.get(id) || null,
+        createElement: (tag: string) => makeEl(tag),
+        createTextNode: (text: string) => ({ text }),
+      },
+      window: { scrollTo: () => {} },
+      setInterval: () => 1,
+      clearInterval: () => {},
+    };
+    vm.runInNewContext(scriptMatch[1], sandbox);
+
+    const webInputs = [
+      "3/4",
+      "\u22120.500",
+      "6.022 \u00d7 10^23",
+      "1.8 \u00b7 10\u207b\u2075",
+      "0",
+      "10^-3",
+      "-10^2",
+      "5.005",
+      "5",
+      "2/0",
+      "1.50e-2 x 10^3",
+      "1 \u00d7 10^999",
+    ];
+    assert.equal(textareas.length, webInputs.length);
+    webInputs.forEach((val, idx) => {
+      textareas[idx].value = val;
+      for (const fn of textareas[idx].listeners.input || []) fn();
+    });
+    for (const fn of btnSubmit.listeners.click || []) fn();
+
+    assert.ok(byId.get("fb_w_frac")?.textContent.startsWith("✓ "), "Web runner should accept '3/4' for 0.75");
+    assert.ok(byId.get("fb_w_uminus")?.textContent.startsWith("✓ "), "Web runner should accept '−0.500' for -0.5");
+    assert.ok(byId.get("fb_w_sci")?.textContent.startsWith("✓ "), "Web runner should accept '6.022 × 10^23' for 6.022e23");
+    assert.ok(byId.get("fb_w_ka_pass")?.textContent.startsWith("✓ "), "Web runner should accept '1.8 · 10⁻⁵' for 1.8e-5");
+    assert.ok(byId.get("fb_w_ka_fail")?.textContent.startsWith("✗ "), "Web runner should reject '0' for 1.8e-5 (no 0.01 floor)");
+    assert.ok(byId.get("fb_w_bare10")?.textContent.startsWith("✓ "), "Web runner should accept '10^-3' for 0.001");
+    assert.ok(byId.get("fb_w_bare10_neg")?.textContent.startsWith("✓ "), "Web runner should accept '-10^2' for -100");
+    assert.ok(byId.get("fb_w_exact_fail")?.textContent.startsWith("✗ "), "Web runner should reject off-by-0.005 when tolerance is 0");
+    assert.ok(byId.get("fb_w_exact_pass")?.textContent.startsWith("✓ "), "Web runner should accept exact '5' when tolerance is 0");
+    assert.ok(byId.get("fb_w_zero_den")?.textContent.startsWith("✗ "), "Web runner should reject '2/0' instead of parsing numerator 2");
+    assert.ok(byId.get("fb_w_hybrid")?.textContent.startsWith("✓ "), "Web runner should keep 1.50e-2 on '1.50e-2 x 10^3'");
+    assert.ok(byId.get("fb_w_overflow")?.textContent.startsWith("✗ "), "Web runner should reject overflowing '1 × 10^999'");
+    assert.ok(resBox.textContent.includes("(80 / 120 pts)"), `Unexpected web runner score summary: ${resBox.textContent}`);
+
+    console.log("practice-exam-studio self-check ✓ (MCQ, numeric parsing/tolerance/sig-fig parity, ReDoS guard, balanced_equation grading, rubric grading, printable packet/key, nonce-CSP web runner & SVG thumb verified)");
   })().catch(err => {
     console.error(err);
     process.exit(1);
