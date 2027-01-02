@@ -229,12 +229,64 @@ async function sendApnsPush(
   });
 }
 
-async function sendFcmPush(fcmToken: string, payload: PushNotificationPayload): Promise<PushDeliveryResult> {
-  if (!admin.apps.length) {
+const FCM_ERROR_STATUS_CODES = new Map<string, number>([
+  // Permanent token / request / credential rejections (4xx, excluding 429)
+  ["messaging/registration-token-not-registered", 410],
+  ["messaging/invalid-registration-token", 400],
+  ["messaging/invalid-argument", 400],
+  ["messaging/invalid-recipient", 400],
+  ["messaging/invalid-payload", 400],
+  ["messaging/invalid-data-payload-key", 400],
+  ["messaging/payload-size-limit-exceeded", 400],
+  ["messaging/invalid-options", 400],
+  ["messaging/invalid-package-name", 400],
+  ["messaging/too-many-topics", 400],
+  ["messaging/mismatched-credential", 403],
+  ["messaging/authentication-error", 403],
+  ["messaging/third-party-auth-error", 403],
+  // Transient rate-limit / server failures (retryable)
+  ["messaging/device-message-rate-exceeded", 429],
+  ["messaging/topics-message-rate-exceeded", 429],
+  ["messaging/message-rate-exceeded", 429],
+  ["messaging/server-unavailable", 503],
+  ["messaging/internal-error", 500],
+]);
+
+function extractFcmErrorCode(err: unknown): string {
+  if (!err || typeof err !== "object") return "";
+  const candidate = err as { code?: unknown; errorInfo?: { code?: unknown } };
+  if (typeof candidate.code === "string" && candidate.code.trim()) {
+    return candidate.code.trim();
+  }
+  if (typeof candidate.errorInfo?.code === "string" && candidate.errorInfo.code.trim()) {
+    return candidate.errorInfo.code.trim();
+  }
+  return "";
+}
+
+/**
+ * Map `firebase-admin` v13.10.0 `messaging/*` error codes to HTTP-equivalent status codes:
+ * - Permanent token / request / credential rejections -> 410 / 400 / 403 (short-circuits retries)
+ * - Rate-limit / server failures -> 429 / 503 / 500 (retryable)
+ * - Unknown / uncoded / network errors -> undefined (retryable)
+ */
+export function mapFcmErrorStatusCode(err: unknown): number | undefined {
+  const code = extractFcmErrorCode(err).toLowerCase();
+  if (!code) return undefined;
+  return FCM_ERROR_STATUS_CODES.get(code);
+}
+
+async function sendFcmPush(
+  fcmToken: string,
+  payload: PushNotificationPayload,
+  sendMessage?: (message: admin.messaging.TokenMessage) => Promise<string>,
+): Promise<PushDeliveryResult> {
+  if (!sendMessage && !admin.apps.length) {
     return { delivered: false, provider: "none", error: "Firebase Admin SDK not initialized" };
   }
+  const sender = sendMessage ?? ((msg: admin.messaging.TokenMessage) => admin.messaging().send(msg));
   try {
-    await admin.messaging().send({
+    await sender({
       token: fcmToken,
       notification: {
         title: payload.title.slice(0, 120),
@@ -256,7 +308,18 @@ async function sendFcmPush(fcmToken: string, payload: PushNotificationPayload): 
     });
     return { delivered: true, provider: "fcm", statusCode: 200 };
   } catch (err: any) {
-    return { delivered: false, provider: "fcm", error: String(err?.message || err).slice(0, 200) };
+    const statusCode = mapFcmErrorStatusCode(err);
+    const code = extractFcmErrorCode(err);
+    const rawMessage = typeof err?.message === "string" && err.message.trim()
+      ? err.message.trim()
+      : code || String(err);
+    const error = (code && !rawMessage.includes(code) ? `${code}: ${rawMessage}` : rawMessage).slice(0, 200);
+    return {
+      delivered: false,
+      provider: "fcm",
+      ...(statusCode !== undefined ? { statusCode } : {}),
+      error,
+    };
   }
 }
 
@@ -265,30 +328,61 @@ export function shouldRetryOppositeApnsEnv(res: PushDeliveryResult): boolean {
   return /BadDeviceToken|DeviceTokenNotForTopic/i.test(res.error || "");
 }
 
+export interface PushDeliverySenders {
+  sendFcm?: (fcmToken: string, payload: PushNotificationPayload) => Promise<PushDeliveryResult>;
+  sendApns?: (
+    apnsToken: string,
+    environment: "sandbox" | "production",
+    payload: PushNotificationPayload,
+  ) => Promise<PushDeliveryResult>;
+}
+
 export async function sendPushToDevice(
   device: DevicePushRegistration,
   payload: PushNotificationPayload,
+  senders?: PushDeliverySenders,
 ): Promise<PushDeliveryResult & { resolvedEnvironment?: "sandbox" | "production" }> {
+  const sendFcm = senders?.sendFcm ?? sendFcmPush;
+  const sendApns = senders?.sendApns ?? sendApnsPush;
+
+  let fcmRes: PushDeliveryResult | null = null;
   if (device.fcmToken) {
-    const fcmRes = await sendFcmPush(device.fcmToken, payload);
+    fcmRes = await sendFcm(device.fcmToken, payload);
     if (fcmRes.delivered) return fcmRes;
   }
+
   if (device.apnsToken) {
     const primaryEnv: "sandbox" | "production" = device.environment === "sandbox" ? "sandbox" : "production";
-    const first = await sendApnsPush(device.apnsToken, primaryEnv, payload);
+    const first = await sendApns(device.apnsToken, primaryEnv, payload);
+    let apnsRes: PushDeliveryResult & { resolvedEnvironment?: "sandbox" | "production" };
     if (first.delivered || !shouldRetryOppositeApnsEnv(first)) {
-      return first;
+      apnsRes = first;
+    } else {
+      const altEnv: "sandbox" | "production" = primaryEnv === "sandbox" ? "production" : "sandbox";
+      const retry = await sendApns(device.apnsToken, altEnv, payload);
+      if (retry.delivered) {
+        apnsRes = { ...retry, resolvedEnvironment: altEnv };
+      } else if (!shouldMarkBriefingDispatched(retry)) {
+        apnsRes = retry;
+      } else {
+        apnsRes = first;
+      }
     }
-    const altEnv: "sandbox" | "production" = primaryEnv === "sandbox" ? "production" : "sandbox";
-    const retry = await sendApnsPush(device.apnsToken, altEnv, payload);
-    if (retry.delivered) {
-      return { ...retry, resolvedEnvironment: altEnv };
+
+    if (apnsRes.delivered) return apnsRes;
+    if (fcmRes && fcmRes.provider === "fcm") {
+      if (apnsRes.provider === "none") return fcmRes;
+      if (!shouldMarkBriefingDispatched(fcmRes) && shouldMarkBriefingDispatched(apnsRes)) {
+        return fcmRes;
+      }
     }
-    if (!shouldMarkBriefingDispatched(retry)) {
-      return retry;
-    }
-    return first;
+    return apnsRes;
   }
+
+  if (fcmRes) {
+    return fcmRes;
+  }
+
   return { delivered: false, provider: "none", error: "No APNs or FCM device token registered" };
 }
 
@@ -1072,6 +1166,308 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       capturedPayloads.length === 5 && capturedPayloads[0].body.includes("14 CHEM 110 flashcards due (5-min drill)"),
       `Expected dispatched morning briefing (via collectDueStudyDecksSummary) to include due study deck nudge, got: ${capturedPayloads[0]?.body}`,
     );
+
+    // 8. Verify FCM error-code classification (firebase-admin v13.10.0 MessagingClientErrorCode -> HTTP statusCode)
+    const fcmCodeExpectations: Array<[string, number | undefined, boolean]> = [
+      ["messaging/registration-token-not-registered", 410, true],
+      ["messaging/invalid-registration-token", 400, true],
+      ["messaging/invalid-argument", 400, true],
+      ["messaging/invalid-recipient", 400, true],
+      ["messaging/invalid-payload", 400, true],
+      ["messaging/invalid-data-payload-key", 400, true],
+      ["messaging/payload-size-limit-exceeded", 400, true],
+      ["messaging/invalid-options", 400, true],
+      ["messaging/invalid-package-name", 400, true],
+      ["messaging/too-many-topics", 400, true],
+      ["messaging/mismatched-credential", 403, true],
+      ["messaging/authentication-error", 403, true],
+      ["messaging/third-party-auth-error", 403, true],
+      ["messaging/device-message-rate-exceeded", 429, false],
+      ["messaging/topics-message-rate-exceeded", 429, false],
+      ["messaging/message-rate-exceeded", 429, false],
+      ["messaging/server-unavailable", 503, false],
+      ["messaging/internal-error", 500, false],
+      ["messaging/unknown-error", undefined, false],
+    ];
+    for (const [code, expectedStatus, expectedDispatched] of fcmCodeExpectations) {
+      assert.equal(mapFcmErrorStatusCode({ code }), expectedStatus, `Expected ${code} -> ${expectedStatus}`);
+      assert.equal(mapFcmErrorStatusCode({ errorInfo: { code } }), expectedStatus, `Expected errorInfo ${code} -> ${expectedStatus}`);
+      const fcmRes = await sendFcmPush("fcm_tok_test", payload, async () => {
+        const err = new Error(`Simulated ${code}`) as Error & { code: string };
+        err.code = code;
+        throw err;
+      });
+      assert.equal(fcmRes.delivered, false);
+      assert.equal(fcmRes.provider, "fcm");
+      assert.equal(fcmRes.statusCode, expectedStatus);
+      assert.ok(fcmRes.error?.includes(code), `Expected FCM error to include ${code}, got: ${fcmRes.error}`);
+      assert.equal(
+        shouldMarkBriefingDispatched(fcmRes),
+        expectedDispatched,
+        `Expected shouldMarkBriefingDispatched(${code}) === ${expectedDispatched}`,
+      );
+    }
+    // Uncoded / non-FCM / nullish / prototype-key errors map to undefined (retryable)
+    assert.equal(mapFcmErrorStatusCode(new Error("socket hang up")), undefined);
+    assert.equal(mapFcmErrorStatusCode({ code: "app/network-timeout" }), undefined);
+    assert.equal(mapFcmErrorStatusCode({ code: "constructor" }), undefined);
+    assert.equal(mapFcmErrorStatusCode(null), undefined);
+    assert.equal(mapFcmErrorStatusCode(undefined), undefined);
+
+    const fcmNetworkErrRes = await sendFcmPush("fcm_tok_net", payload, async () => {
+      throw new Error("socket hang up");
+    });
+    assert.deepEqual(fcmNetworkErrRes, { delivered: false, provider: "fcm", error: "socket hang up" });
+    assert.equal(shouldMarkBriefingDispatched(fcmNetworkErrRes), false);
+
+    const fcmSuccessRes = await sendFcmPush("fcm_tok_ok", payload, async () => "projects/meeker/messages/123");
+    assert.deepEqual(fcmSuccessRes, { delivered: true, provider: "fcm", statusCode: 200 });
+
+    if (!admin.apps.length) {
+      const fcmUninitRes = await sendFcmPush("fcm_tok_uninit", payload);
+      assert.equal(fcmUninitRes.delivered, false);
+      assert.equal(fcmUninitRes.provider, "none");
+    }
+
+    // 9. Verify sendPushToDevice preserves FCM failures on FCM-only devices and retries transiently in dispatchProactiveMorningBriefings
+    const fcmOnlyDevice: DevicePushRegistration = { ...dev, deviceId: "d_fcm_only", fcmToken: "fcm_token_only" };
+    const fcmTransient503 = await sendPushToDevice(fcmOnlyDevice, payload, {
+      sendFcm: (token, p) => sendFcmPush(token, p, async () => {
+        throw Object.assign(new Error("FCM unavailable"), { code: "messaging/server-unavailable" });
+      }),
+    });
+    assert.equal(fcmTransient503.delivered, false);
+    assert.equal(fcmTransient503.provider, "fcm");
+    assert.equal(fcmTransient503.statusCode, 503);
+    assert.equal(shouldMarkBriefingDispatched(fcmTransient503), false);
+
+    const fcmTransient429 = await sendPushToDevice(fcmOnlyDevice, payload, {
+      sendFcm: (token, p) => sendFcmPush(token, p, async () => {
+        throw Object.assign(new Error("Rate limit"), { code: "messaging/device-message-rate-exceeded" });
+      }),
+    });
+    assert.equal(fcmTransient429.provider, "fcm");
+    assert.equal(fcmTransient429.statusCode, 429);
+    assert.equal(shouldMarkBriefingDispatched(fcmTransient429), false);
+
+    const fcmTransient500 = await sendPushToDevice(fcmOnlyDevice, payload, {
+      sendFcm: (token, p) => sendFcmPush(token, p, async () => {
+        throw Object.assign(new Error("Internal error"), { code: "messaging/internal-error" });
+      }),
+    });
+    assert.equal(fcmTransient500.provider, "fcm");
+    assert.equal(fcmTransient500.statusCode, 500);
+    assert.equal(shouldMarkBriefingDispatched(fcmTransient500), false);
+
+    const fcmUncodedNet = await sendPushToDevice(fcmOnlyDevice, payload, {
+      sendFcm: (token, p) => sendFcmPush(token, p, async () => {
+        throw new Error("ECONNRESET");
+      }),
+    });
+    assert.deepEqual(fcmUncodedNet, { delivered: false, provider: "fcm", error: "ECONNRESET" });
+    assert.equal(shouldMarkBriefingDispatched(fcmUncodedNet), false);
+
+    const fcmPerm410 = await sendPushToDevice(fcmOnlyDevice, payload, {
+      sendFcm: (token, p) => sendFcmPush(token, p, async () => {
+        throw Object.assign(new Error("Requested entity was not found."), { code: "messaging/registration-token-not-registered" });
+      }),
+    });
+    assert.equal(fcmPerm410.provider, "fcm");
+    assert.equal(fcmPerm410.statusCode, 410);
+    assert.equal(shouldMarkBriefingDispatched(fcmPerm410), true);
+
+    // Tokenless device and both-providers-unconfigured fallback still return provider: "none"
+    const tokenlessRes = await sendPushToDevice({ ...dev, deviceId: "d_tokenless" }, payload);
+    assert.deepEqual(tokenlessRes, {
+      delivered: false,
+      provider: "none",
+      error: "No APNs or FCM device token registered",
+    });
+    assert.equal(shouldMarkBriefingDispatched(tokenlessRes), true);
+
+    const dualDevice: DevicePushRegistration = {
+      ...dev,
+      deviceId: "d_dual",
+      fcmToken: "fcm_dual_tok",
+      apnsToken: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      environment: "production",
+    };
+
+    const bothUnconfiguredRes = await sendPushToDevice(dualDevice, payload, {
+      sendFcm: async () => ({ delivered: false, provider: "none", error: "Firebase Admin SDK not initialized" }),
+      sendApns: async () => ({ delivered: false, provider: "none", error: "APNs provider credentials not configured on Cloud Run" }),
+    });
+    assert.equal(bothUnconfiguredRes.delivered, false);
+    assert.equal(bothUnconfiguredRes.provider, "none");
+    assert.equal(shouldMarkBriefingDispatched(bothUnconfiguredRes), true);
+
+    // 10. Verify dual-token fallback behavior:
+    // (a) FCM fails with provider: "fcm" while APNs is unconfigured (provider: "none") -> preserve FCM failure
+    const dualFcmTransientApnsNone = await sendPushToDevice(dualDevice, payload, {
+      sendFcm: async () => ({ delivered: false, provider: "fcm", statusCode: 503, error: "messaging/server-unavailable" }),
+      sendApns: async () => ({ delivered: false, provider: "none", error: "APNs provider credentials not configured on Cloud Run" }),
+    });
+    assert.deepEqual(dualFcmTransientApnsNone, {
+      delivered: false,
+      provider: "fcm",
+      statusCode: 503,
+      error: "messaging/server-unavailable",
+    });
+    assert.equal(shouldMarkBriefingDispatched(dualFcmTransientApnsNone), false);
+
+    const dualFcmPermApnsNone = await sendPushToDevice(dualDevice, payload, {
+      sendFcm: async () => ({ delivered: false, provider: "fcm", statusCode: 410, error: "messaging/registration-token-not-registered" }),
+      sendApns: async () => ({ delivered: false, provider: "none", error: "APNs provider credentials not configured on Cloud Run" }),
+    });
+    assert.deepEqual(dualFcmPermApnsNone, {
+      delivered: false,
+      provider: "fcm",
+      statusCode: 410,
+      error: "messaging/registration-token-not-registered",
+    });
+    assert.equal(shouldMarkBriefingDispatched(dualFcmPermApnsNone), true);
+
+    // (b) FCM fails transiently while APNs returns permanent 410 Unregistered -> return retryable FCM failure
+    const dualFcmTransientApns410 = await sendPushToDevice(dualDevice, payload, {
+      sendFcm: async () => ({ delivered: false, provider: "fcm", statusCode: 503, error: "messaging/server-unavailable" }),
+      sendApns: async () => ({ delivered: false, provider: "apns", statusCode: 410, error: "{\"reason\":\"Unregistered\"}" }),
+    });
+    assert.deepEqual(dualFcmTransientApns410, {
+      delivered: false,
+      provider: "fcm",
+      statusCode: 503,
+      error: "messaging/server-unavailable",
+    });
+    assert.equal(shouldMarkBriefingDispatched(dualFcmTransientApns410), false);
+
+    // (b2) Converse: FCM fails permanently (410) while APNs fails transiently (503) -> return retryable APNs failure
+    const dualFcm410ApnsTransient = await sendPushToDevice(dualDevice, payload, {
+      sendFcm: async () => ({ delivered: false, provider: "fcm", statusCode: 410, error: "messaging/registration-token-not-registered" }),
+      sendApns: async () => ({ delivered: false, provider: "apns", statusCode: 503, error: "ServiceUnavailable" }),
+    });
+    assert.deepEqual(dualFcm410ApnsTransient, {
+      delivered: false,
+      provider: "apns",
+      statusCode: 503,
+      error: "ServiceUnavailable",
+    });
+    assert.equal(shouldMarkBriefingDispatched(dualFcm410ApnsTransient), false);
+
+    // (c) FCM fails while APNs delivers after opposite-environment retry -> return delivered APNs result with resolvedEnvironment
+    const dualFcmFailApnsEnvFlip = await sendPushToDevice(dualDevice, payload, {
+      sendFcm: async () => ({ delivered: false, provider: "fcm", statusCode: 503, error: "messaging/server-unavailable" }),
+      sendApns: async (_token, env) => (
+        env === "production"
+          ? { delivered: false, provider: "apns", statusCode: 400, error: "{\"reason\":\"BadDeviceToken\"}" }
+          : { delivered: true, provider: "apns", statusCode: 200 }
+      ),
+    });
+    assert.deepEqual(dualFcmFailApnsEnvFlip, {
+      delivered: true,
+      provider: "apns",
+      statusCode: 200,
+      resolvedEnvironment: "sandbox",
+    });
+
+    // (d) APNs-only device preserves BadDeviceToken opposite-environment retry & resolvedEnvironment
+    const apnsOnlyDevice: DevicePushRegistration = {
+      ...dev,
+      deviceId: "d_apns_only",
+      apnsToken: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+      environment: "production",
+    };
+    const apnsOnlyFlip = await sendPushToDevice(apnsOnlyDevice, payload, {
+      sendApns: async (_token, env) => (
+        env === "production"
+          ? { delivered: false, provider: "apns", statusCode: 400, error: "{\"reason\":\"DeviceTokenNotForTopic\"}" }
+          : { delivered: true, provider: "apns", statusCode: 200 }
+      ),
+    });
+    assert.deepEqual(apnsOnlyFlip, {
+      delivered: true,
+      provider: "apns",
+      statusCode: 200,
+      resolvedEnvironment: "sandbox",
+    });
+
+    // 11. End-to-end dispatchProactiveMorningBriefings wired directly through sendPushToDevice
+    const fcmDispatchMarked: string[] = [];
+    const fcmDispatchEnvUpdates: Array<{ deviceId: string; environment: string }> = [];
+    const fcmDispatchDevices: DevicePushRegistration[] = [
+      { ...dev, deviceId: "d_fcm_503", fcmToken: "tok_503" },
+      { ...dev, deviceId: "d_fcm_429", fcmToken: "tok_429" },
+      { ...dev, deviceId: "d_fcm_500", fcmToken: "tok_500" },
+      { ...dev, deviceId: "d_fcm_net", fcmToken: "tok_net" },
+      { ...dev, deviceId: "d_fcm_410", fcmToken: "tok_410" },
+      { ...dev, deviceId: "d_dual_apns_none", fcmToken: "tok_503", apnsToken: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" },
+      { ...dev, deviceId: "d_dual_apns_410", fcmToken: "tok_503", apnsToken: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210" },
+      { ...dev, deviceId: "d_dual_apns_flip", fcmToken: "tok_503", apnsToken: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", environment: "production" },
+      { ...dev, deviceId: "d_no_tokens" },
+    ];
+    const fcmDispatchStore = {
+      listEnabledBriefingDevices: async () => fcmDispatchDevices,
+      listActionItems: async () => [],
+      markDeviceBriefingSent: async (_uid: string, deviceId: string, ymd: string) => {
+        fcmDispatchMarked.push(`${deviceId}:${ymd}`);
+      },
+      upsertDevicePushRegistration: async (reg: DevicePushRegistration) => {
+        fcmDispatchEnvUpdates.push({ deviceId: reg.deviceId, environment: reg.environment });
+        return reg;
+      },
+    } as unknown as DataStore;
+    const fcmDispatchSummary = await dispatchProactiveMorningBriefings(fcmDispatchStore, refDate, (device, pushPayload) => (
+      sendPushToDevice(device, pushPayload, {
+        sendFcm: (token, p) => sendFcmPush(token, p, async () => {
+          if (token === "tok_503") throw Object.assign(new Error("Unavailable"), { code: "messaging/server-unavailable" });
+          if (token === "tok_429") throw Object.assign(new Error("Rate exceeded"), { code: "messaging/device-message-rate-exceeded" });
+          if (token === "tok_500") throw Object.assign(new Error("Internal"), { code: "messaging/internal-error" });
+          if (token === "tok_410") throw Object.assign(new Error("Unregistered"), { code: "messaging/registration-token-not-registered" });
+          throw new Error("socket hang up");
+        }),
+        sendApns: async (apnsTok, env) => {
+          if (apnsTok.startsWith("0123")) {
+            return { delivered: false, provider: "none", error: "APNs provider credentials not configured on Cloud Run" };
+          }
+          if (apnsTok.startsWith("fedc")) {
+            return { delivered: false, provider: "apns", statusCode: 410, error: "{\"reason\":\"Unregistered\"}" };
+          }
+          return env === "production"
+            ? { delivered: false, provider: "apns", statusCode: 400, error: "{\"reason\":\"BadDeviceToken\"}" }
+            : { delivered: true, provider: "apns", statusCode: 200 };
+        },
+      })
+    ));
+    assert.equal(fcmDispatchSummary.checked, 9);
+    assert.equal(fcmDispatchSummary.due, 9);
+    assert.equal(fcmDispatchSummary.delivered, 1);
+    assert.equal(fcmDispatchSummary.skippedNoToken, 1);
+    assert.deepEqual(fcmDispatchMarked, [
+      "d_fcm_410:2026-12-14",
+      "d_dual_apns_flip:2026-12-14",
+      "d_no_tokens:2026-12-14",
+    ]);
+    assert.deepEqual(fcmDispatchEnvUpdates, [{ deviceId: "d_dual_apns_flip", environment: "sandbox" }]);
+
+    // Verify FCM-only transient batch leaves skippedNoToken === 0 and marks nothing sent
+    const fcmOnlyTransientMarked: string[] = [];
+    const fcmOnlyTransientStore = {
+      listEnabledBriefingDevices: async () => [{ ...dev, deviceId: "d_fcm_only_503", fcmToken: "tok_503" }],
+      listActionItems: async () => [],
+      markDeviceBriefingSent: async (_uid: string, deviceId: string, ymd: string) => {
+        fcmOnlyTransientMarked.push(`${deviceId}:${ymd}`);
+      },
+      upsertDevicePushRegistration: async (reg: DevicePushRegistration) => reg,
+    } as unknown as DataStore;
+    const fcmOnlyTransientSummary = await dispatchProactiveMorningBriefings(fcmOnlyTransientStore, refDate, (device, pushPayload) => (
+      sendPushToDevice(device, pushPayload, {
+        sendFcm: (token, p) => sendFcmPush(token, p, async () => {
+          throw Object.assign(new Error("Unavailable"), { code: "messaging/server-unavailable" });
+        }),
+      })
+    ));
+    assert.deepEqual(fcmOnlyTransientSummary, { checked: 1, due: 1, delivered: 0, skippedNoToken: 0 });
+    assert.deepEqual(fcmOnlyTransientMarked, []);
+
     console.log("push-notifications self-check ✓");
   })().catch(err => {
     console.error(err);
