@@ -802,6 +802,71 @@ struct AppleDeviceIntelligenceTests {
         #expect(MeetingAudioPausePolicy.shouldResumeOnRouteRebuildRetry(isRecording: true, isAudioInterrupted: false, userRequestedPause: false))
     }
 
+    @Test func meetingStartGuardFencesGenerationAccountBoundaryAndTaskCancellation() {
+        let initialToken = UUID()
+        let switchedToken = UUID()
+        let startGuard = MeetingStartGuard(
+            sessionGeneration: 7,
+            accountBoundaryToken: initialToken
+        )
+
+        // (a) Active start: matching generation, matching account boundary token, and not cancelled.
+        #expect(
+            startGuard.canProceed(
+                currentGeneration: 7,
+                currentAccountBoundaryToken: initialToken,
+                isTaskCancelled: false
+            )
+        )
+
+        // (b) Negative control: cancelAndCleanup() advanced uploadSessionGeneration.
+        #expect(
+            !startGuard.canProceed(
+                currentGeneration: 8,
+                currentAccountBoundaryToken: initialToken,
+                isTaskCancelled: false
+            )
+        )
+
+        // (c) Negative control: account switch or sign-out changed accountBoundaryToken.
+        #expect(
+            !startGuard.canProceed(
+                currentGeneration: 7,
+                currentAccountBoundaryToken: switchedToken,
+                isTaskCancelled: false
+            )
+        )
+
+        // (d) Negative control: startup task was cancelled while suspended.
+        #expect(
+            !startGuard.canProceed(
+                currentGeneration: 7,
+                currentAccountBoundaryToken: initialToken,
+                isTaskCancelled: true
+            )
+        )
+
+        // Combined invalidations and wrapping generation advance also fail closed.
+        #expect(
+            !startGuard.canProceed(
+                currentGeneration: 8,
+                currentAccountBoundaryToken: switchedToken,
+                isTaskCancelled: true
+            )
+        )
+        let wrapGuard = MeetingStartGuard(
+            sessionGeneration: .max,
+            accountBoundaryToken: initialToken
+        )
+        #expect(
+            !wrapGuard.canProceed(
+                currentGeneration: UInt64.max &+ 1,
+                currentAccountBoundaryToken: initialToken,
+                isTaskCancelled: false
+            )
+        )
+    }
+
     @Test func audioPCMLevelMeterComputesBoundedRMSForBothFloat32AndInt16() {
         // Positive Float32 & Int16 mid-level signals produce matching bounded levels above noiseFloor.
         let floats: [Float] = [0.05, -0.05, 0.05, -0.05]

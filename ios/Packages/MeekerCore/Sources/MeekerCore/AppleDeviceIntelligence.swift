@@ -1313,6 +1313,28 @@ public enum MeetingAudioPausePolicy {
     }
 }
 
+/// Pure startup guard fencing `MeetingCaptureEngine.startMeeting` across async suspension points
+/// against cancellation, `cancelAndCleanup()` session-generation advances, and account switches.
+public struct MeetingStartGuard: Equatable, Sendable {
+    public let sessionGeneration: UInt64
+    public let accountBoundaryToken: UUID
+
+    public init(sessionGeneration: UInt64, accountBoundaryToken: UUID) {
+        self.sessionGeneration = sessionGeneration
+        self.accountBoundaryToken = accountBoundaryToken
+    }
+
+    public func canProceed(
+        currentGeneration: UInt64,
+        currentAccountBoundaryToken: UUID,
+        isTaskCancelled: Bool
+    ) -> Bool {
+        !isTaskCancelled
+            && currentGeneration == sessionGeneration
+            && currentAccountBoundaryToken == accountBoundaryToken
+    }
+}
+
 /// Pure, bounded RMS audio meter supporting both Float32 and Int16 CoreAudio PCM hardware routes.
 public enum AudioPCMLevelMeter {
     public static let noiseFloor: Double = 0.06

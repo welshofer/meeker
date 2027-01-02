@@ -21,6 +21,7 @@ struct MeetingModeSheet: View {
     @State private var showSummary = false
     @State private var pdfURL: URL?
     @State private var isExportingPDF = false
+    @State private var startTask: Task<Void, Never>?
     @FocusState private var editingTitle: Bool
 
     private var completed: Bool { engine.finalizedReport != nil }
@@ -61,6 +62,8 @@ struct MeetingModeSheet: View {
             .confirmationDialog("End meeting?", isPresented: $showDiscardConfirmation, titleVisibility: .visible) {
                 Button("End & save minutes", action: finishMeeting)
                 Button("Discard recording", role: .destructive) {
+                    startTask?.cancel()
+                    startTask = nil
                     engine.cancelAndCleanup()
                     dismiss()
                 }
@@ -90,9 +93,13 @@ struct MeetingModeSheet: View {
         .presentationDragIndicator(.visible)
         .interactiveDismissDisabled(locked || needsDecision)
         .onDisappear {
-            if engine.isRecording { engine.cancelAndCleanup() }
+            startTask?.cancel()
+            startTask = nil
+            if engine.isRecording || engine.isStarting { engine.cancelAndCleanup() }
         }
         .onChange(of: model.accountBoundaryToken) { _, _ in
+            startTask?.cancel()
+            startTask = nil
             engine.cancelAndCleanup()
             dismiss()
         }
@@ -134,9 +141,14 @@ struct MeetingModeSheet: View {
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom) {
             Button {
+                guard !engine.isStarting, startTask == nil else { return }
                 editingTitle = false
-                Task {
-                    await engine.startMeeting(title: meetingTitle, model: model)
+                let titleSnapshot = meetingTitle
+                let expectedBoundaryToken = model.accountBoundaryToken
+                startTask = Task {
+                    await engine.startMeeting(title: titleSnapshot, model: model)
+                    guard !Task.isCancelled, model.accountBoundaryToken == expectedBoundaryToken else { return }
+                    startTask = nil
                     hasStarted = engine.isRecording
                 }
             } label: {
@@ -148,7 +160,7 @@ struct MeetingModeSheet: View {
                 .frame(maxWidth: .infinity, minHeight: 36)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(engine.isStarting)
+            .disabled(engine.isStarting || startTask != nil)
             .padding()
             .background(MeekerTheme.canvas)
         }
