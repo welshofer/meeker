@@ -205,12 +205,23 @@ public struct SessionSavedVisual: Codable, Identifiable, Hashable, Sendable {
 }
 
 /// Structured block parsed from Markdown notes / takeaways, keeping multi-line `$$...$$` / `\[...\]`
-/// display equations intact alongside headings, bullets, numbered items, and paragraphs.
+/// display equations intact alongside headings, bullets, numbered items, GFM tables, fenced code blocks,
+/// blockquotes, horizontal rules, and paragraphs.
 public enum MathMarkdownBlock: Hashable, Sendable {
+    public enum TableAlignment: String, Hashable, Sendable {
+        case left
+        case center
+        case right
+    }
+
     case heading(level: Int, text: String)
     case listItem(indent: Bool, marker: String, text: String)
     case displayMath(latex: String)
     case paragraph(text: String)
+    case table(headers: [String], alignments: [TableAlignment], rows: [[String]])
+    case codeBlock(language: String?, code: String)
+    case blockquote(lines: [String])
+    case horizontalRule
 }
 
 /// Chronological entry parsed from a saved Memory conversation transcript.
@@ -620,8 +631,10 @@ public enum MathMLRenderer {
     private static let inlineCurrencyProseRegex = try? NSRegularExpression(pattern: #"^\d[\d,.]*\s+[a-z]{2,}"#)
     private static let inlineBareNumberRegex = try? NSRegularExpression(pattern: #"^\d[\d,.]*$"#)
     private static let inlineShortSymbolRegex = try? NSRegularExpression(pattern: #"^[A-Za-z]{1,2}$"#)
-    private static let mdHeadingRegex = try? NSRegularExpression(pattern: #"^(#{1,3})\s+"#)
+    private static let mdHeadingRegex = try? NSRegularExpression(pattern: #"^(#{1,6})\s+"#)
     private static let mdNumberedListRegex = try? NSRegularExpression(pattern: #"^\d+\.\s+"#)
+    private static let mdHorizontalRuleRegex = try? NSRegularExpression(pattern: #"^(?:(?:-[ \t]*){2,}-|(?:\*[ \t]*){2,}\*|(?:_[ \t]*){2,}_)$"#)
+    private static let mdTableSeparatorCellRegex = try? NSRegularExpression(pattern: #"^:?-{1,}:?$"#)
     private static let unicodeTextWrapperRegex = try? NSRegularExpression(pattern: #"\\(?:text|mathrm|mathbf|operatorname|mathit)\{([^{}]*)\}"#)
     private static let unicodeFracRegex = try? NSRegularExpression(pattern: #"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}"#)
     private static let unicodeSqrtSingleRegex = try? NSRegularExpression(pattern: #"\\sqrt\{([A-Za-z0-9])\}"#)
@@ -747,8 +760,9 @@ public enum MathMLRenderer {
         let hasOperator = trimmed.contains("+") || trimmed.contains("-") || trimmed.contains("*")
             || trimmed.contains("/") || trimmed.contains("±") || trimmed.contains("×") || trimmed.contains("÷")
         let hasParen = trimmed.contains("(") || trimmed.contains(")")
+        let hasAbsBars = trimmed.hasPrefix("|") && trimmed.hasSuffix("|") && trimmed.count >= 3
         let hasAlphaNum = trimmed.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
-        if (hasOperator || hasParen) && hasAlphaNum {
+        if (hasOperator || hasParen || hasAbsBars) && hasAlphaNum {
             return true
         }
         // Single variable or short symbol like $x$, $y$, $C$, $dx$
@@ -1023,9 +1037,13 @@ public enum MathMLRenderer {
     }
 
     /// Parses Markdown notes / takeaways into structured blocks while preserving multi-line
-    /// `$$...$$` and `\[...\]` display math blocks intact.
+    /// `$$...$$` and `\[...\]` display math blocks, GFM tables, fenced code blocks, blockquotes,
+    /// horizontal rules, and H1–H6 headings intact.
     public static func parseMarkdownBlocks(_ markdown: String) -> [MathMarkdownBlock] {
-        let rawLines = markdown.components(separatedBy: .newlines)
+        let normalized = markdown
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let rawLines = normalized.components(separatedBy: "\n")
         var blocks: [MathMarkdownBlock] = []
         var i = 0
 
@@ -1034,6 +1052,25 @@ public enum MathMLRenderer {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty {
                 i += 1
+                continue
+            }
+
+            // Fenced code blocks (3+ backticks or 3+ tildes, safely closed at EOF).
+            // Parsed before display math, headings, tables, blockquotes, and rules so code stays verbatim.
+            if let fence = parseOpeningCodeFence(trimmed) {
+                var codeLines: [String] = []
+                var j = i + 1
+                while j < rawLines.count {
+                    let innerTrimmed = rawLines[j].trimmingCharacters(in: .whitespaces)
+                    if isClosingCodeFence(innerTrimmed, char: fence.char, minLength: fence.length) {
+                        j += 1
+                        break
+                    }
+                    codeLines.append(rawLines[j])
+                    j += 1
+                }
+                blocks.append(.codeBlock(language: fence.language, code: codeLines.joined(separator: "\n")))
+                i = j
                 continue
             }
 
@@ -1086,7 +1123,7 @@ public enum MathMLRenderer {
                 }
             }
 
-            // Headings (#, ##, ###)
+            // Headings (# through ######)
             if trimmed.hasPrefix("#"),
                let rx = mdHeadingRegex,
                let match = rx.firstMatch(in: trimmed, range: NSRange(location: 0, length: (trimmed as NSString).length)),
@@ -1098,6 +1135,74 @@ public enum MathMLRenderer {
                     i += 1
                     continue
                 }
+            }
+
+            // GFM Pipe Table (header row + alignment delimiter row + body rows)
+            if !trimmed.hasPrefix(">"),
+               i + 1 < rawLines.count {
+                let headerSplit = splitTableRow(trimmed)
+                if headerSplit.pipeCount > 0, !headerSplit.cells.isEmpty {
+                    let sepTrimmed = rawLines[i + 1].trimmingCharacters(in: .whitespaces)
+                    let sepSplit = splitTableRow(sepTrimmed)
+                    if sepSplit.pipeCount > 0,
+                       sepSplit.cells.count == headerSplit.cells.count,
+                       sepSplit.cells.allSatisfy({ matchesRegex(mdTableSeparatorCellRegex, in: $0) }) {
+                        let alignments = parseTableAlignments(sepSplit.cells)
+                        let colCount = headerSplit.cells.count
+                        var bodyRows: [[String]] = []
+                        var j = i + 2
+                        while j < rawLines.count {
+                            let rowTrimmed = rawLines[j].trimmingCharacters(in: .whitespaces)
+                            if rowTrimmed.isEmpty
+                                || parseOpeningCodeFence(rowTrimmed) != nil
+                                || rowTrimmed.hasPrefix(">")
+                                || rowTrimmed.hasPrefix("$$")
+                                || rowTrimmed.hasPrefix("\\[")
+                                || matchesRegex(mdHeadingRegex, in: rowTrimmed)
+                                || matchesRegex(mdHorizontalRuleRegex, in: rowTrimmed) {
+                                break
+                            }
+                            let rowSplit = splitTableRow(rowTrimmed)
+                            guard rowSplit.pipeCount > 0 else { break }
+                            var cells = Array(rowSplit.cells.prefix(colCount))
+                            if cells.count < colCount {
+                                cells.append(contentsOf: repeatElement("", count: colCount - cells.count))
+                            }
+                            bodyRows.append(cells)
+                            j += 1
+                        }
+                        blocks.append(.table(headers: headerSplit.cells, alignments: alignments, rows: bodyRows))
+                        i = j
+                        continue
+                    }
+                }
+            }
+
+            // Horizontal rules (---, ***, ___, including spaced variants like "- - -")
+            if matchesRegex(mdHorizontalRuleRegex, in: trimmed) {
+                blocks.append(.horizontalRule)
+                i += 1
+                continue
+            }
+
+            // Blockquotes (single- and multi-line > ...)
+            if trimmed.hasPrefix(">") {
+                var quoteLines: [String] = []
+                var j = i
+                while j < rawLines.count {
+                    let qTrim = rawLines[j].trimmingCharacters(in: .whitespaces)
+                    guard qTrim.hasPrefix(">") else { break }
+                    let content = String(qTrim.dropFirst()).trimmingCharacters(in: .whitespaces)
+                    quoteLines.append(content)
+                    j += 1
+                }
+                while quoteLines.first?.isEmpty == true { quoteLines.removeFirst() }
+                while quoteLines.last?.isEmpty == true { quoteLines.removeLast() }
+                if !quoteLines.isEmpty {
+                    blocks.append(.blockquote(lines: quoteLines))
+                }
+                i = j
+                continue
             }
 
             // Bullets & numbered items
@@ -1122,6 +1227,200 @@ public enum MathMLRenderer {
         }
 
         return blocks
+    }
+
+    private static func parseOpeningCodeFence(_ trimmed: String) -> (char: Character, length: Int, language: String?)? {
+        guard trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~"),
+              let ch = trimmed.first else {
+            return nil
+        }
+        let count = trimmed.prefix { $0 == ch }.count
+        guard count >= 3 else { return nil }
+        let info = String(trimmed.dropFirst(count)).trimmingCharacters(in: .whitespaces)
+        // Per CommonMark, backtick fence info strings cannot contain backticks (avoids mistaking ```code``` for a fence).
+        if ch == "`" && info.contains("`") {
+            return nil
+        }
+        let language = info.split(whereSeparator: { $0.isWhitespace }).first.map(String.init)
+        return (ch, count, language)
+    }
+
+    private static func isClosingCodeFence(_ trimmed: String, char: Character, minLength: Int) -> Bool {
+        guard trimmed.count >= minLength else { return false }
+        return trimmed.allSatisfy { $0 == char }
+    }
+
+    /// Splits a GFM table row on top-level unescaped `|` characters while ignoring escaped `\|`,
+    /// backtick code spans (`` `...` ``), and inline math spans (`$...$`, `$$...$$`, `\(...\)`).
+    private static func splitTableRow(_ line: String) -> (cells: [String], pipeCount: Int) {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return ([], 0) }
+        let chars = Array(trimmed)
+        let n = chars.count
+
+        var rawCells: [String] = []
+        var current = ""
+        var pipeCount = 0
+        var startsWithPipe = false
+        var endsWithPipe = false
+        var i = 0
+
+        func findClosingBackticks(from start: Int, count: Int) -> Int? {
+            var j = start
+            while j < n {
+                if chars[j] == "`" {
+                    var run = 0
+                    while j + run < n && chars[j + run] == "`" {
+                        run += 1
+                    }
+                    if run == count {
+                        return j
+                    }
+                    j += run
+                    continue
+                }
+                j += 1
+            }
+            return nil
+        }
+
+        func findClosingSequence(_ seq: [Character], from start: Int) -> Int? {
+            let sLen = seq.count
+            var j = start
+            while j + sLen <= n {
+                if seq == ["$"] && chars[j] == "\\" && j + 1 < n && chars[j + 1] == "$" {
+                    j += 2
+                    continue
+                }
+                var matches = true
+                for k in 0..<sLen {
+                    if chars[j + k] != seq[k] {
+                        matches = false
+                        break
+                    }
+                }
+                if matches {
+                    return j
+                }
+                j += 1
+            }
+            return nil
+        }
+
+        while i < n {
+            let ch = chars[i]
+
+            // 1. Backtick code span (`...`, ``...``, etc.)
+            if ch == "`" {
+                var tickCount = 0
+                while i + tickCount < n && chars[i + tickCount] == "`" {
+                    tickCount += 1
+                }
+                if let closeIdx = findClosingBackticks(from: i + tickCount, count: tickCount) {
+                    current += String(chars[i..<(closeIdx + tickCount)])
+                    i = closeIdx + tickCount
+                    continue
+                }
+                current += String(chars[i..<(i + tickCount)])
+                i += tickCount
+                continue
+            }
+
+            // 2. Backslash escapes outside code/math
+            if ch == "\\" && i + 1 < n {
+                let next = chars[i + 1]
+                if next == "|" {
+                    current.append("|")
+                    i += 2
+                    continue
+                }
+                if next == "\\" {
+                    current.append("\\")
+                    current.append("\\")
+                    i += 2
+                    continue
+                }
+                if next == "$" {
+                    current.append("\\")
+                    current.append("$")
+                    i += 2
+                    continue
+                }
+                if next == "(" {
+                    if let closeIdx = findClosingSequence(["\\", ")"], from: i + 2) {
+                        let inner = String(chars[(i + 2)..<closeIdx]).trimmingCharacters(in: .whitespaces)
+                        if !inner.isEmpty {
+                            current += String(chars[i..<(closeIdx + 2)])
+                            i = closeIdx + 2
+                            continue
+                        }
+                    }
+                }
+            }
+
+            // 3. Inline/block math spans (`$$...$$` or `$...$`)
+            if ch == "$" {
+                if i + 1 < n && chars[i + 1] == "$" {
+                    if let closeIdx = findClosingSequence(["$", "$"], from: i + 2) {
+                        let inner = String(chars[(i + 2)..<closeIdx]).trimmingCharacters(in: .whitespaces)
+                        if !inner.isEmpty {
+                            current += String(chars[i..<(closeIdx + 2)])
+                            i = closeIdx + 2
+                            continue
+                        }
+                    }
+                } else if i + 1 < n {
+                    if let closeIdx = findClosingSequence(["$"], from: i + 1) {
+                        let rawInner = String(chars[(i + 1)..<closeIdx])
+                        if looksLikeInlineMath(rawInner) {
+                            current += String(chars[i..<(closeIdx + 1)])
+                            i = closeIdx + 1
+                            continue
+                        }
+                    }
+                }
+            }
+
+            // 4. Unescaped top-level pipe separator
+            if ch == "|" {
+                if i == 0 {
+                    startsWithPipe = true
+                }
+                if i == n - 1 {
+                    endsWithPipe = true
+                }
+                rawCells.append(current)
+                current = ""
+                pipeCount += 1
+                i += 1
+                continue
+            }
+
+            current.append(ch)
+            i += 1
+        }
+
+        rawCells.append(current)
+
+        if startsWithPipe && !rawCells.isEmpty {
+            rawCells.removeFirst()
+        }
+        if endsWithPipe && !rawCells.isEmpty {
+            rawCells.removeLast()
+        }
+
+        let cleaned = rawCells.map { $0.trimmingCharacters(in: .whitespaces) }
+        return (cleaned, pipeCount)
+    }
+
+    private static func parseTableAlignments(_ separatorCells: [String]) -> [MathMarkdownBlock.TableAlignment] {
+        separatorCells.map { cell in
+            let left = cell.hasPrefix(":")
+            let right = cell.hasSuffix(":")
+            if left && right { return .center }
+            if right { return .right }
+            return .left
+        }
     }
 
     /// Parses a Memory conversation transcript into chronological speaker/math entries so long
@@ -1318,9 +1617,10 @@ public enum MathMLRenderer {
         for (idx, block) in blocks.enumerated() {
             switch block {
             case .heading(let level, let text):
-                let cls = level <= 2 ? "md-h2" : "md-h3"
+                let clampedLevel = max(1, min(6, level))
+                let cls = "md-h\(clampedLevel)"
                 let topCls = idx == 0 ? " first" : ""
-                parts.append(#"<div class="\#(cls)\#(topCls)">\#(renderMixedInlineHTML(text))</div>"#)
+                parts.append(#"<h\#(clampedLevel) class="\#(cls)\#(topCls)">\#(renderMixedInlineHTML(text))</h\#(clampedLevel)>"#)
             case .displayMath(let latex):
                 parts.append(#"<div class="math-card">\#(latexToMathML(latex, displayMode: true))</div>"#)
             case .listItem(let indent, let marker, let text):
@@ -1328,6 +1628,44 @@ public enum MathMLRenderer {
                 parts.append(#"<div class="md-item\#(indentCls)"><span class="md-marker">\#(escapeXML(marker))</span><div class="md-text">\#(renderMixedInlineHTML(text))</div></div>"#)
             case .paragraph(let text):
                 parts.append(#"<div class="md-p">\#(renderMixedInlineHTML(text))</div>"#)
+            case .table(let headers, let alignments, let rows):
+                let headerCells = headers.enumerated().map { colIdx, cell -> String in
+                    let align = colIdx < alignments.count ? alignments[colIdx] : .left
+                    return #"<th style="text-align:\#(align.rawValue)">\#(renderMixedInlineHTML(cell))</th>"#
+                }.joined()
+                let bodyHTML = rows.map { row -> String in
+                    let rowCells = (0..<headers.count).map { colIdx -> String in
+                        let cell = colIdx < row.count ? row[colIdx] : ""
+                        let align = colIdx < alignments.count ? alignments[colIdx] : .left
+                        return #"<td style="text-align:\#(align.rawValue)">\#(renderMixedInlineHTML(cell))</td>"#
+                    }.joined()
+                    return "<tr>\(rowCells)</tr>"
+                }.joined(separator: "\n")
+                parts.append(#"<div class="md-table-wrap"><table><thead><tr>\#(headerCells)</tr></thead><tbody>\#(bodyHTML)</tbody></table></div>"#)
+            case .codeBlock(_, let code):
+                parts.append(#"<pre class="md-code"><code>\#(escapeXML(code))</code></pre>"#)
+            case .blockquote(let lines):
+                var paragraphs: [[String]] = []
+                var current: [String] = []
+                for line in lines {
+                    if line.isEmpty {
+                        if !current.isEmpty {
+                            paragraphs.append(current)
+                            current = []
+                        }
+                    } else {
+                        current.append(line)
+                    }
+                }
+                if !current.isEmpty {
+                    paragraphs.append(current)
+                }
+                let inner = paragraphs
+                    .map { "<p>\(renderMixedInlineHTML($0.joined(separator: "\n")))</p>" }
+                    .joined()
+                parts.append(#"<blockquote class="md-quote">\#(inner)</blockquote>"#)
+            case .horizontalRule:
+                parts.append(#"<hr class="md-hr" />"#)
             }
         }
         return parts.joined(separator: "\n")
@@ -1340,10 +1678,17 @@ public enum MathMLRenderer {
         pagePaddingPx: Int
     ) -> String {
         let ink = isDark ? "#F5F2EE" : "#181512"
+        let secondaryInk = isDark ? "rgba(245,242,238,0.78)" : "rgba(24,21,18,0.74)"
         let muted = isDark ? "rgba(245,242,238,0.62)" : "rgba(24,21,18,0.58)"
         let amber = isDark ? "#F09B4B" : "#C96A1B"
         let cardBg = isDark ? "rgba(255,255,255,0.08)" : "rgba(24,21,18,0.06)"
         let codeBg = isDark ? "rgba(255,255,255,0.10)" : "rgba(24,21,18,0.08)"
+        let codeBlockBg = isDark ? "rgba(255,255,255,0.07)" : "rgba(24,21,18,0.05)"
+        let border = isDark ? "rgba(245,242,238,0.16)" : "rgba(24,21,18,0.14)"
+        let tableHeaderBg = isDark ? "rgba(240,155,75,0.16)" : "rgba(201,106,27,0.12)"
+        let tableHeaderBorder = isDark ? "rgba(240,155,75,0.34)" : "rgba(201,106,27,0.32)"
+        let tableStripeBg = isDark ? "rgba(255,255,255,0.04)" : "rgba(201,106,27,0.04)"
+        let quoteBg = isDark ? "rgba(240,155,75,0.10)" : "rgba(201,106,27,0.07)"
         let clampedFont = max(13, min(22, fontSizePt))
         let pad = max(0, min(32, pagePaddingPx))
 
@@ -1400,6 +1745,15 @@ public enum MathMLRenderer {
             .prose-body {
               line-height: 1.48;
             }
+            .md-h1, .md-h2, .md-h3, .md-h4, .md-h5, .md-h6 {
+              margin: 0;
+              line-height: 1.3;
+            }
+            .md-h1 {
+              font-size: 1.24em;
+              font-weight: 700;
+              margin-top: 10px;
+            }
             .md-h2 {
               font-size: 1.12em;
               font-weight: 700;
@@ -1410,7 +1764,27 @@ public enum MathMLRenderer {
               font-weight: 650;
               margin-top: 6px;
             }
-            .md-h2.first, .md-h3.first { margin-top: 0; }
+            .md-h4 {
+              font-size: 0.96em;
+              font-weight: 650;
+              margin-top: 5px;
+            }
+            .md-h5 {
+              font-size: 0.90em;
+              font-weight: 650;
+              letter-spacing: 0.01em;
+              color: \(secondaryInk);
+              margin-top: 4px;
+            }
+            .md-h6 {
+              font-size: 0.85em;
+              font-weight: 650;
+              letter-spacing: 0.03em;
+              text-transform: uppercase;
+              color: \(secondaryInk);
+              margin-top: 4px;
+            }
+            .md-h1.first, .md-h2.first, .md-h3.first, .md-h4.first, .md-h5.first, .md-h6.first { margin-top: 0; }
             .md-item {
               display: flex;
               align-items: baseline;
@@ -1429,6 +1803,82 @@ public enum MathMLRenderer {
             .md-item.indent .md-marker { color: \(muted); }
             .md-text { flex: 1; min-width: 0; }
             .md-p { margin: 0; }
+            .md-table-wrap {
+              width: 100%;
+              max-width: 100%;
+              overflow-x: auto;
+              -webkit-overflow-scrolling: touch;
+              margin: 4px 0;
+              border-radius: 10px;
+              border: 1px solid \(border);
+            }
+            .md-table-wrap table {
+              width: 100%;
+              border-collapse: collapse;
+              font-size: 0.9em;
+              line-height: 1.38;
+              font-variant-numeric: tabular-nums;
+            }
+            .md-table-wrap th,
+            .md-table-wrap td {
+              padding: 7px 10px;
+              vertical-align: top;
+              border-bottom: 1px solid \(border);
+              overflow-wrap: break-word;
+            }
+            .md-table-wrap th {
+              font-weight: 650;
+              color: \(ink);
+              background: \(tableHeaderBg);
+              border-bottom: 1.5px solid \(tableHeaderBorder);
+            }
+            .md-table-wrap tbody tr:nth-child(even) {
+              background: \(tableStripeBg);
+            }
+            .md-table-wrap tbody tr:last-child td {
+              border-bottom: none;
+            }
+            pre.md-code {
+              max-width: 100%;
+              margin: 4px 0;
+              padding: 10px 12px;
+              border-radius: 10px;
+              background: \(codeBlockBg);
+              border: 1px solid \(border);
+              overflow-x: auto;
+              -webkit-overflow-scrolling: touch;
+              line-height: 1.42;
+            }
+            pre.md-code code {
+              display: block;
+              padding: 0;
+              background: transparent;
+              border-radius: 0;
+              font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+              font-size: 0.86em;
+              white-space: pre;
+              overflow-wrap: normal;
+            }
+            blockquote.md-quote {
+              margin: 4px 0;
+              padding: 8px 12px;
+              border-left: 3.5px solid \(amber);
+              border-radius: 0 10px 10px 0;
+              background: \(quoteBg);
+              color: \(ink);
+            }
+            blockquote.md-quote p {
+              margin: 0 0 6px 0;
+            }
+            blockquote.md-quote p:last-child {
+              margin-bottom: 0;
+            }
+            hr.md-hr {
+              width: 100%;
+              border: none;
+              border-top: 1px solid \(border);
+              margin: 6px 0;
+            }
             strong { font-weight: 650; }
             em { font-style: italic; }
             code {
