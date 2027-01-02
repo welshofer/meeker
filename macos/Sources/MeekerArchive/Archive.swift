@@ -807,14 +807,68 @@ final class ArchiveReader {
     private(set) var loading = false
     let narration: ReadAloud
     private let recentStore: RecentBackupsStore
+    private let renderPrintCopy: ReadingCopy.PrintRenderer
+    private let presentPrintCopy: ReadingCopy.PrintPresenter
+    private let presentPrintError: ReadingCopy.PrintErrorPresenter
+    private var printTicket = UUID()
+    private(set) var printTask: Task<Void, Never>?
     var selection: Int? {
-        didSet { if oldValue != selection { narration.stop() } }
+        didSet {
+            if oldValue != selection {
+                narration.stop()
+                cancelPendingPrint()
+            }
+        }
     }
 
-    init(narration: ReadAloud = ReadAloud(), defaults: UserDefaults = .standard) {
+    init(
+        narration: ReadAloud = ReadAloud(),
+        defaults: UserDefaults = .standard,
+        renderPrintCopy: @escaping ReadingCopy.PrintRenderer = { try await ReadingCopy.make(for: $0) },
+        presentPrintCopy: @escaping ReadingCopy.PrintPresenter = { copy, title in
+            try ReadingCopy.presentPrintOperation(for: copy, title: title)
+        },
+        presentPrintError: @escaping ReadingCopy.PrintErrorPresenter = { error in
+            ReadingCopy.presentPrintError(error)
+        }
+    ) {
         self.narration = narration
         self.recentStore = RecentBackupsStore(defaults: defaults)
         self.recentBackups = recentStore.load()
+        self.renderPrintCopy = renderPrintCopy
+        self.presentPrintCopy = presentPrintCopy
+        self.presentPrintError = presentPrintError
+    }
+
+    func cancelPendingPrint() {
+        printTicket = UUID()
+        printTask?.cancel()
+        printTask = nil
+    }
+
+    @discardableResult
+    func printEntry(_ entry: Archive.Entry) -> Task<Void, Never> {
+        narration.stop()
+        printTask?.cancel()
+        let ticket = UUID()
+        let archiveID = archive?.id
+        printTicket = ticket
+        let task = ReadingCopy.printEntry(
+            entry,
+            isCurrent: { [weak self] in
+                guard let self else { return false }
+                return self.printTicket == ticket && self.archive?.id == archiveID
+            },
+            render: renderPrintCopy,
+            present: presentPrintCopy,
+            presentError: presentPrintError,
+            onComplete: { [weak self] in
+                guard let self, self.printTicket == ticket else { return }
+                self.printTask = nil
+            }
+        )
+        printTask = task
+        return task
     }
 
     func clearRecentBackups() {
@@ -917,6 +971,7 @@ final class ArchiveReader {
             guard !Task.isCancelled else { return }
             switch result {
             case .success(let document):
+                self.cancelPendingPrint()
                 self.narration.stop()
                 Archive.Entry.StatisticsCache.shared.removeAll()
                 self.archive = document
@@ -933,6 +988,7 @@ final class ArchiveReader {
     }
 
     func close() {
+        cancelPendingPrint()
         narration.stop()
         Archive.Entry.StatisticsCache.shared.removeAll()
         request = UUID()

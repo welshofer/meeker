@@ -244,4 +244,493 @@ struct ReadingCopyTests {
         }
         #expect(ReadingCopy.printFailureMessage(for: EmptyError()).contains("couldn’t be printed"))
     }
+
+    private final class CancellationCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var countsByEntry: [Int: Int] = [:]
+        private var totalCount = 0
+
+        func record(entryID: Int) {
+            lock.withLock {
+                countsByEntry[entryID, default: 0] += 1
+                totalCount += 1
+            }
+        }
+
+        var total: Int {
+            lock.withLock { totalCount }
+        }
+
+        func count(for entryID: Int) -> Int {
+            lock.withLock { countsByEntry[entryID, default: 0] }
+        }
+    }
+
+    @MainActor
+    private final class StubReadingEngine: ReadingEngine {
+        var plays: [String] = []
+        var stops = 0
+
+        func begin(_ text: String, pace: ReadingPace, receive: @escaping (ReadingEvent) -> Void) -> Bool {
+            plays.append(text)
+            return true
+        }
+
+        func pause() -> Bool { true }
+        func resume() -> Bool { true }
+        func stop() { stops += 1 }
+    }
+
+    @MainActor
+    private final class PrintTestHarness {
+        struct PendingRender {
+            let entry: Archive.Entry
+            private let continuation: CheckedContinuation<ReadingCopy, Error>
+
+            init(entry: Archive.Entry, continuation: CheckedContinuation<ReadingCopy, Error>) {
+                self.entry = entry
+                self.continuation = continuation
+            }
+
+            func succeed(with copy: ReadingCopy = ReadingCopy(data: Data("%PDF-1.4\n".utf8), pageCount: 1)) {
+                continuation.resume(returning: copy)
+            }
+
+            func fail(with error: Error) {
+                continuation.resume(throwing: error)
+            }
+        }
+
+        let cancellations = CancellationCounter()
+        var isCurrent = true
+        private(set) var startedEntries: [Archive.Entry] = []
+        private(set) var presented: [(copy: ReadingCopy, title: String)] = []
+        private(set) var presentedErrors: [Error] = []
+        private var pending: [PendingRender] = []
+        private var waiters: [CheckedContinuation<PendingRender, Never>] = []
+
+        func render(_ entry: Archive.Entry) async throws -> ReadingCopy {
+            startedEntries.append(entry)
+            let entryID = entry.id
+            let cancellations = self.cancellations
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    let item = PendingRender(entry: entry, continuation: continuation)
+                    if !waiters.isEmpty {
+                        let waiter = waiters.removeFirst()
+                        waiter.resume(returning: item)
+                    } else {
+                        pending.append(item)
+                    }
+                }
+            } onCancel: {
+                cancellations.record(entryID: entryID)
+            }
+        }
+
+        func nextPendingRender() async -> PendingRender {
+            if !pending.isEmpty {
+                return pending.removeFirst()
+            }
+            return await withCheckedContinuation { continuation in
+                waiters.append(continuation)
+            }
+        }
+
+        func present(_ copy: ReadingCopy, title: String) throws {
+            presented.append((copy, title))
+        }
+
+        func presentError(_ error: Error) {
+            presentedErrors.append(error)
+        }
+    }
+
+    private func writeBackupFixture(sessions: [MeekerSession]) throws -> URL {
+        let data = try MeekerBackupCodec.encode(sessions: sessions, actionItems: [], preferences: .init())
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
+        try data.write(to: url)
+        return url
+    }
+
+    @MainActor
+    private func withIsolatedDefaults(_ verify: @MainActor (UserDefaults) async throws -> Void) async throws {
+        let suiteName = "reading-copy-print-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        try await verify(defaults)
+    }
+
+    @MainActor @Test func printCancellationInvalidatesPendingRenderOnCloseSelectionReplacementAndPreview() async throws {
+        let primaryURL = try writeBackupFixture(sessions: [
+            MeekerSession(id: "a", title: "Note A", rawText: "First note", updatedAt: "2026-06-02T12:00:00Z"),
+            MeekerSession(id: "b", title: "Note B", rawText: "Second note", updatedAt: "2026-06-01T12:00:00Z")
+        ])
+        let replacementURL = try writeBackupFixture(sessions: [
+            MeekerSession(id: "c", title: "Replacement Note", rawText: "Other backup", updatedAt: "2026-06-03T12:00:00Z")
+        ])
+        defer {
+            try? FileManager.default.removeItem(at: primaryURL)
+            try? FileManager.default.removeItem(at: replacementURL)
+        }
+
+        enum InterruptTrigger: CaseIterable {
+            case close
+            case selectionChange
+            case replacementOpen
+            case previewCancel
+        }
+
+        enum StaleOutcome {
+            case succeed
+            case fail(ReadingCopy.Issue)
+        }
+
+        let scenarios: [(InterruptTrigger, StaleOutcome)] = [
+            (.close, .succeed),
+            (.close, .fail(.tooLarge)),
+            (.selectionChange, .succeed),
+            (.selectionChange, .fail(.layout)),
+            (.replacementOpen, .succeed),
+            (.replacementOpen, .fail(.tooLarge)),
+            (.previewCancel, .succeed),
+            (.previewCancel, .fail(.layout))
+        ]
+
+        try await withIsolatedDefaults { defaults in
+            for (trigger, outcome) in scenarios {
+                let harness = PrintTestHarness()
+                let reader = ArchiveReader(
+                    defaults: defaults,
+                    renderPrintCopy: { try await harness.render($0) },
+                    presentPrintCopy: { try harness.present($0, title: $1) },
+                    presentPrintError: { harness.presentError($0) }
+                )
+                await reader.open(primaryURL).value
+                let noteA = try #require(reader.results.first { $0.title == "Note A" })
+                let noteB = try #require(reader.results.first { $0.title == "Note B" })
+                #expect(reader.selection == noteA.id)
+
+                let task = reader.printEntry(noteA)
+                let pending = await harness.nextPendingRender()
+                #expect(pending.entry.id == noteA.id)
+                #expect(harness.cancellations.total == 0)
+
+                switch trigger {
+                case .close:
+                    reader.close()
+                case .selectionChange:
+                    reader.selection = noteB.id
+                case .replacementOpen:
+                    // Replacement backup also selects entry id 0, verifying open(.success)
+                    // cancels pending print even when the selected row id does not change.
+                    await reader.open(replacementURL).value
+                    #expect(reader.selection == noteA.id)
+                    #expect(reader.selectedEntry?.title == "Replacement Note")
+                case .previewCancel:
+                    reader.cancelPendingPrint()
+                }
+
+                #expect(harness.cancellations.count(for: noteA.id) == 1)
+                #expect(reader.printTask == nil)
+
+                switch outcome {
+                case .succeed:
+                    pending.succeed()
+                case .fail(let issue):
+                    pending.fail(with: issue)
+                }
+                await task.value
+
+                #expect(harness.presented.isEmpty)
+                #expect(harness.presentedErrors.isEmpty)
+                reader.close()
+            }
+
+            // Re-assigning the identical selection id must not spuriously cancel an active print.
+            let harness = PrintTestHarness()
+            let reader = ArchiveReader(
+                defaults: defaults,
+                renderPrintCopy: { try await harness.render($0) },
+                presentPrintCopy: { try harness.present($0, title: $1) },
+                presentPrintError: { harness.presentError($0) }
+            )
+            await reader.open(primaryURL).value
+            let noteA = try #require(reader.results.first { $0.title == "Note A" })
+            let task = reader.printEntry(noteA)
+            let pending = await harness.nextPendingRender()
+            reader.selection = noteA.id
+            #expect(harness.cancellations.total == 0)
+            pending.succeed()
+            await task.value
+            #expect(harness.presented.map(\.title) == ["Note A"])
+            #expect(harness.presentedErrors.isEmpty)
+            reader.close()
+        }
+    }
+
+    @MainActor @Test func singleFlightPrintCancelsSupersededRequestAndPresentsOnlyLatest() async throws {
+        let backupURL = try writeBackupFixture(sessions: [
+            MeekerSession(id: "a", title: "Note A", rawText: "Alpha body", updatedAt: "2026-06-02T12:00:00Z"),
+            MeekerSession(id: "b", title: "Note B", rawText: "Beta body", updatedAt: "2026-06-01T12:00:00Z")
+        ])
+        defer { try? FileManager.default.removeItem(at: backupURL) }
+
+        try await withIsolatedDefaults { defaults in
+            // 1. Superseded first request later succeeds -> suppressed; second request presents once.
+            let harness = PrintTestHarness()
+            let reader = ArchiveReader(
+                defaults: defaults,
+                renderPrintCopy: { try await harness.render($0) },
+                presentPrintCopy: { try harness.present($0, title: $1) },
+                presentPrintError: { harness.presentError($0) }
+            )
+            await reader.open(backupURL).value
+            let noteA = try #require(reader.results.first { $0.title == "Note A" })
+            let noteB = try #require(reader.results.first { $0.title == "Note B" })
+
+            let first = reader.printEntry(noteA)
+            let pendingA = await harness.nextPendingRender()
+            #expect(pendingA.entry.title == "Note A")
+
+            let second = reader.printEntry(noteB)
+            #expect(harness.cancellations.count(for: noteA.id) == 1)
+            #expect(harness.cancellations.count(for: noteB.id) == 0)
+
+            let pendingB = await harness.nextPendingRender()
+            #expect(pendingB.entry.title == "Note B")
+
+            let staleCopy = ReadingCopy(data: Data("stale-a".utf8), pageCount: 1)
+            let freshCopy = ReadingCopy(data: Data("fresh-b".utf8), pageCount: 2)
+            pendingA.succeed(with: staleCopy)
+            await first.value
+            #expect(harness.presented.isEmpty)
+            #expect(harness.presentedErrors.isEmpty)
+
+            pendingB.succeed(with: freshCopy)
+            await second.value
+            #expect(harness.presented.count == 1)
+            #expect(harness.presented.first?.title == "Note B")
+            #expect(harness.presented.first?.copy.data == freshCopy.data)
+            #expect(harness.presented.first?.copy.pageCount == 2)
+            #expect(harness.presentedErrors.isEmpty)
+            #expect(reader.printTask == nil)
+
+            // 2. Superseded first request fails with non-cancellation error -> suppressed; second presents once.
+            let third = reader.printEntry(noteA)
+            let pendingA2 = await harness.nextPendingRender()
+            let fourth = reader.printEntry(noteB)
+            #expect(harness.cancellations.count(for: noteA.id) == 2)
+            let pendingB2 = await harness.nextPendingRender()
+
+            pendingA2.fail(with: ReadingCopy.Issue.tooLarge)
+            await third.value
+            #expect(harness.presentedErrors.isEmpty)
+
+            pendingB2.succeed(with: freshCopy)
+            await fourth.value
+            #expect(harness.presented.count == 2)
+            #expect(harness.presented.last?.title == "Note B")
+            #expect(harness.presentedErrors.isEmpty)
+            #expect(reader.printTask == nil)
+
+            // 3. Synchronous back-to-back calls cancel the first before it even begins rendering.
+            let rapidHarness = PrintTestHarness()
+            let rapidReader = ArchiveReader(
+                defaults: defaults,
+                renderPrintCopy: { try await rapidHarness.render($0) },
+                presentPrintCopy: { try rapidHarness.present($0, title: $1) },
+                presentPrintError: { rapidHarness.presentError($0) }
+            )
+            await rapidReader.open(backupURL).value
+            let dropped = rapidReader.printEntry(noteA)
+            let kept = rapidReader.printEntry(noteB)
+            let pendingKept = await rapidHarness.nextPendingRender()
+            await dropped.value
+            #expect(rapidHarness.startedEntries.map(\.title) == ["Note B"])
+            pendingKept.succeed(with: freshCopy)
+            await kept.value
+            #expect(rapidHarness.presented.map(\.title) == ["Note B"])
+            #expect(rapidHarness.presentedErrors.isEmpty)
+
+            reader.close()
+            rapidReader.close()
+        }
+    }
+
+    @MainActor @Test func printEntryStopsNarrationSupportsUnselectedContextPrintSurfacesTooLargeAndSurvivesFailedOpen() async throws {
+        let backupURL = try writeBackupFixture(sessions: [
+            MeekerSession(id: "a", title: "Note A", rawText: "Selected transcript", updatedAt: "2026-06-02T12:00:00Z"),
+            MeekerSession(id: "b", title: "Note B", rawText: "Unselected context-menu note", updatedAt: "2026-06-01T12:00:00Z")
+        ])
+        let invalidURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
+        try Data("not valid json".utf8).write(to: invalidURL)
+        defer {
+            try? FileManager.default.removeItem(at: backupURL)
+            try? FileManager.default.removeItem(at: invalidURL)
+        }
+
+        try await withIsolatedDefaults { defaults in
+            // 1. End-to-end real ReadingCopy.make render: narration stops, context-menu Print prints unselected row without changing selection, and oversized note presents Issue.tooLarge.
+            let engine = StubReadingEngine()
+            let narration = ReadAloud(defaults: defaults) { engine }
+            let recorder = PrintTestHarness()
+            let reader = ArchiveReader(
+                narration: narration,
+                defaults: defaults,
+                presentPrintCopy: { try recorder.present($0, title: $1) },
+                presentPrintError: { recorder.presentError($0) }
+            )
+            await reader.open(backupURL).value
+            let archive = try #require(reader.archive)
+            let noteA = try #require(reader.results.first { $0.title == "Note A" })
+            let noteB = try #require(reader.results.first { $0.title == "Note B" })
+            #expect(reader.selection == noteA.id)
+
+            reader.toggleNarration(archiveID: archive.id, entryID: noteA.id)
+            #expect(narration.phase == .reading)
+            #expect(engine.stops == 0)
+
+            let unselectedPrint = reader.printEntry(noteB)
+            #expect(narration.phase == .idle)
+            #expect(engine.stops == 1)
+            #expect(reader.selection == noteA.id)
+            await unselectedPrint.value
+
+            #expect(reader.selection == noteA.id)
+            #expect(recorder.presented.count == 1)
+            #expect(recorder.presented.first?.title == "Note B")
+            #expect(recorder.presented.first?.copy.pageCount == 1)
+            #expect(recorder.presentedErrors.isEmpty)
+            #expect(reader.printTask == nil)
+
+            let oversized = Archive.Entry(
+                id: 99,
+                title: "Oversized Note",
+                date: nil,
+                transcript: String(repeating: "z", count: 131_073),
+                actions: []
+            )
+            await reader.printEntry(oversized).value
+            #expect(recorder.presented.count == 1)
+            #expect(recorder.presentedErrors.count == 1)
+            #expect((recorder.presentedErrors.first as? ReadingCopy.Issue) == .tooLarge)
+            #expect(reader.printTask == nil)
+            reader.close()
+
+            // 2. Failed replacement open preserves archive, selection, search, AND active print.
+            let harness = PrintTestHarness()
+            let resilientReader = ArchiveReader(
+                defaults: defaults,
+                renderPrintCopy: { try await harness.render($0) },
+                presentPrintCopy: { try harness.present($0, title: $1) },
+                presentPrintError: { harness.presentError($0) }
+            )
+            await resilientReader.open(backupURL).value
+            let originalArchiveID = try #require(resilientReader.archive?.id)
+            let activeNote = try #require(resilientReader.results.first { $0.title == "Note A" })
+            resilientReader.search = "Selected"
+            await resilientReader.searchTask?.value
+            #expect(resilientReader.selection == activeNote.id)
+
+            let activePrint = resilientReader.printEntry(activeNote)
+            let pending = await harness.nextPendingRender()
+            await resilientReader.open(invalidURL).value
+
+            #expect(resilientReader.error != nil)
+            #expect(resilientReader.archive?.id == originalArchiveID)
+            #expect(resilientReader.selection == activeNote.id)
+            #expect(resilientReader.search == "Selected")
+            #expect(harness.cancellations.total == 0)
+            #expect(resilientReader.printTask != nil)
+
+            pending.succeed()
+            await activePrint.value
+            #expect(harness.presented.map(\.title) == ["Note A"])
+            #expect(harness.presentedErrors.isEmpty)
+            #expect(resilientReader.printTask == nil)
+            resilientReader.close()
+        }
+    }
+
+    @MainActor @Test func readingCopyPrintEntryHonorsDirectCancellationTicketAndPresentFailureGuards() async {
+        let entry = Archive.Entry(id: 50, title: "Direct Guard", date: nil, transcript: "Body", actions: [])
+
+        // 1. Stale generation ticket suppresses both success and error even without Task cancellation.
+        let ticketHarness = PrintTestHarness()
+        ticketHarness.isCurrent = true
+        let staleSuccessTask = ReadingCopy.printEntry(
+            entry,
+            isCurrent: { ticketHarness.isCurrent },
+            render: { try await ticketHarness.render($0) },
+            present: { try ticketHarness.present($0, title: $1) },
+            presentError: { ticketHarness.presentError($0) }
+        )
+        let pendingSuccess = await ticketHarness.nextPendingRender()
+        ticketHarness.isCurrent = false
+        pendingSuccess.succeed()
+        await staleSuccessTask.value
+        #expect(ticketHarness.presented.isEmpty)
+        #expect(ticketHarness.presentedErrors.isEmpty)
+
+        ticketHarness.isCurrent = true
+        let staleErrorTask = ReadingCopy.printEntry(
+            entry,
+            isCurrent: { ticketHarness.isCurrent },
+            render: { try await ticketHarness.render($0) },
+            present: { try ticketHarness.present($0, title: $1) },
+            presentError: { ticketHarness.presentError($0) }
+        )
+        let pendingError = await ticketHarness.nextPendingRender()
+        ticketHarness.isCurrent = false
+        pendingError.fail(with: ReadingCopy.Issue.tooLarge)
+        await staleErrorTask.value
+        #expect(ticketHarness.presented.isEmpty)
+        #expect(ticketHarness.presentedErrors.isEmpty)
+
+        // 2. Direct Task cancellation suppresses both success and error even when ticket stays current.
+        let cancelHarness = PrintTestHarness()
+        let cancelledSuccessTask = ReadingCopy.printEntry(
+            entry,
+            isCurrent: { true },
+            render: { try await cancelHarness.render($0) },
+            present: { try cancelHarness.present($0, title: $1) },
+            presentError: { cancelHarness.presentError($0) }
+        )
+        let pendingCancelledSuccess = await cancelHarness.nextPendingRender()
+        cancelledSuccessTask.cancel()
+        #expect(cancelHarness.cancellations.count(for: entry.id) == 1)
+        pendingCancelledSuccess.succeed()
+        await cancelledSuccessTask.value
+        #expect(cancelHarness.presented.isEmpty)
+        #expect(cancelHarness.presentedErrors.isEmpty)
+
+        let cancelledErrorTask = ReadingCopy.printEntry(
+            entry,
+            isCurrent: { true },
+            render: { try await cancelHarness.render($0) },
+            present: { try cancelHarness.present($0, title: $1) },
+            presentError: { cancelHarness.presentError($0) }
+        )
+        let pendingCancelledError = await cancelHarness.nextPendingRender()
+        cancelledErrorTask.cancel()
+        #expect(cancelHarness.cancellations.count(for: entry.id) == 2)
+        pendingCancelledError.fail(with: ReadingCopy.Issue.layout)
+        await cancelledErrorTask.value
+        #expect(cancelHarness.presented.isEmpty)
+        #expect(cancelHarness.presentedErrors.isEmpty)
+
+        // 3. When presentation throws while active and uncancelled, presentError receives the error once.
+        let presentFailHarness = PrintTestHarness()
+        let presentFailTask = ReadingCopy.printEntry(
+            entry,
+            isCurrent: { true },
+            render: { _ in ReadingCopy(data: Data("%PDF-1.4\n".utf8), pageCount: 1) },
+            present: { _, _ in throw ReadingCopy.Issue.layout },
+            presentError: { presentFailHarness.presentError($0) }
+        )
+        await presentFailTask.value
+        #expect(presentFailHarness.presentedErrors.count == 1)
+        #expect((presentFailHarness.presentedErrors.first as? ReadingCopy.Issue) == .layout)
+    }
 }

@@ -81,13 +81,11 @@ struct MeekerArchiveApp: App {
             }
             CommandGroup(replacing: .printItem) {
                 Button("Print…") {
-                    guard let selected = reader.selection,
-                          let entry = reader.results.first(where: { $0.id == selected }) else { return }
-                    reader.narration.stop()
-                    ReadingCopy.printEntry(entry)
+                    guard let entry = reader.selectedEntry else { return }
+                    reader.printEntry(entry)
                 }
                 .keyboardShortcut("p", modifiers: .command)
-                .disabled(reader.selection == nil || !reader.results.contains { $0.id == reader.selection })
+                .disabled(reader.selectedEntry == nil)
             }
         }
 
@@ -229,8 +227,7 @@ struct ArchiveWindow: View {
                         Divider()
                     }
                     Button("Print…", systemImage: "printer") {
-                        reader.narration.stop()
-                        ReadingCopy.printEntry(entry)
+                        reader.printEntry(entry)
                     }
                 }
             }
@@ -270,10 +267,17 @@ struct ArchiveWindow: View {
                     entry: entry,
                     reading: reading,
                     narration: reader.narration,
-                    searchQuery: reader.search
-                ) {
-                    reader.toggleNarration(archiveID: archiveID, entryID: entry.id)
-                }
+                    searchQuery: reader.search,
+                    toggleReading: {
+                        reader.toggleNarration(archiveID: archiveID, entryID: entry.id)
+                    },
+                    printEntry: {
+                        reader.printEntry(entry)
+                    },
+                    cancelPendingPrint: {
+                        reader.cancelPendingPrint()
+                    }
+                )
                 .id(entry.id)
                 .id(archiveID)
             } else if reader.searchTask != nil {
@@ -550,6 +554,8 @@ private struct TranscriptView: View {
     let narration: ReadAloud
     let searchQuery: String
     let toggleReading: () -> Void
+    let printEntry: () -> Void
+    let cancelPendingPrint: () -> Void
     @Environment(\.colorScheme) private var colorScheme
     @State private var previewingPDF = false
     @State private var copiedTarget: CopyFeedbackTarget?
@@ -761,11 +767,11 @@ private struct TranscriptView: View {
         }
         .toolbar {
             Button("Print", systemImage: "printer") {
-                narration.stop()
-                ReadingCopy.printEntry(entry)
+                printEntry()
             }
             .help("Print this note (⌘P)")
             Button("Preview PDF", systemImage: "doc.richtext") {
+                cancelPendingPrint()
                 narration.stop()
                 previewingPDF = true
             }
