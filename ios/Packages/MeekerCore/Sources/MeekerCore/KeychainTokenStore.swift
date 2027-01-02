@@ -402,3 +402,233 @@ public final class InMemoryCloudIdentitySync: CloudIdentitySyncBackend, @uncheck
         current = nil
     }
 }
+
+/// Pure, fail-closed staging and commit-eligibility helpers for cross-device iCloud Keychain
+/// identity restore. Keeps live `CloudSettings` untouched until all async token refreshes
+/// complete and post-await session/suppression/refresh-token guards still hold.
+public struct StagedCloudIdentityRestore: Equatable, Sendable {
+    public struct RefreshedGoogleToken: Equatable, Sendable {
+        public var accessToken: String
+        public var expiresIn: Int
+
+        public init(accessToken: String, expiresIn: Int) {
+            self.accessToken = accessToken
+            self.expiresIn = expiresIn
+        }
+    }
+
+    private static let loopbackHosts: Set<String> = [
+        "localhost",
+        "localhost.",
+        "127.0.0.1",
+        "::1",
+        "[::1]",
+    ]
+
+    private static let forbiddenServerURLCharacters = CharacterSet.whitespacesAndNewlines
+        .union(.controlCharacters)
+
+    public let stagedSettings: CloudSettings
+    public let initialRequest: AccountSession.Request
+    public let initialGoogleRefreshToken: String?
+
+    public init(
+        stagedSettings: CloudSettings,
+        initialRequest: AccountSession.Request,
+        initialGoogleRefreshToken: String?
+    ) {
+        self.stagedSettings = stagedSettings
+        self.initialRequest = initialRequest
+        self.initialGoogleRefreshToken = initialGoogleRefreshToken
+    }
+
+    /// Validates a synced cross-device `serverURL` candidate. Accepts only `https://` URLs with
+    /// a non-empty, non-loopback host, no whitespace or control characters, and no embedded
+    /// userinfo, query, or fragment components.
+    public static func validatedSyncedServerURL(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        guard raw.unicodeScalars.allSatisfy({ !forbiddenServerURLCharacters.contains($0) }) else {
+            return nil
+        }
+        guard let components = URLComponents(string: raw),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "https",
+              let host = components.host?.lowercased(),
+              !host.isEmpty,
+              !isLoopbackHost(host),
+              components.user == nil,
+              components.password == nil,
+              components.query == nil,
+              components.fragment == nil,
+              components.url != nil else {
+            return nil
+        }
+        return raw
+    }
+
+    /// Resolves `serverURL` during restore: replaces only empty or loopback current URLs with a
+    /// validated `https://` synced URL, preserving non-loopback current URLs and ignoring invalid
+    /// or non-HTTPS synced URLs.
+    public static func resolvedServerURL(current: String, synced: String?) -> String {
+        guard isReplaceableCurrentServerURL(current),
+              let validSynced = validatedSyncedServerURL(synced) else {
+            return current
+        }
+        return validSynced
+    }
+
+    /// Returns `true` when `currentSettings` is still eligible to commit this staged restore.
+    public func canCommit(
+        in currentSettings: CloudSettings,
+        session: AccountSession
+    ) -> Bool {
+        Self.canCommit(
+            session: session,
+            request: initialRequest,
+            in: currentSettings,
+            initialGoogleRefreshToken: initialGoogleRefreshToken
+        )
+    }
+
+    /// Pure commit-eligibility check verifying the session still accepts the pre-restore request
+    /// (including Task cancellation), auto-restore has not been suppressed, and
+    /// `googleRefreshToken` has not changed concurrently.
+    public static func canCommit(
+        session: AccountSession,
+        request: AccountSession.Request,
+        in currentSettings: CloudSettings,
+        initialGoogleRefreshToken: String?
+    ) -> Bool {
+        session.accepts(request, in: currentSettings)
+            && !currentSettings.suppressAutoCloudIdentityRestore
+            && currentSettings.googleRefreshToken == initialGoogleRefreshToken
+    }
+
+    /// Returns a copy with refreshed Google OAuth access token metadata applied to `stagedSettings`
+    /// without mutating live settings.
+    public func applyingGoogleAccessToken(
+        _ refreshedGoogle: RefreshedGoogleToken,
+        now: Date = Date()
+    ) -> StagedCloudIdentityRestore {
+        guard !refreshedGoogle.accessToken.isEmpty,
+              !(stagedSettings.googleRefreshToken ?? "").isEmpty else {
+            return self
+        }
+        var updated = stagedSettings
+        updated.googleAccessToken = refreshedGoogle.accessToken
+        updated.googleTokenExpiresAtISO = DateFormatting.isoString(
+            now.addingTimeInterval(TimeInterval(max(300, refreshedGoogle.expiresIn - 60)))
+        )
+        return StagedCloudIdentityRestore(
+            stagedSettings: updated,
+            initialRequest: initialRequest,
+            initialGoogleRefreshToken: initialGoogleRefreshToken
+        )
+    }
+
+    /// Pure fail-closed staging helper for iCloud Keychain identity restore.
+    /// Does not mutate `current`. Returns `nil` unless:
+    /// - `synced.userId`, `synced.firebaseRefreshToken`, `refreshedIdToken`, and `refreshedRefreshToken` are non-empty,
+    /// - `refreshedUserId == synced.userId` (and any embedded JWT `user_id`/`sub` claim also matches `synced.userId`), and
+    /// - `firebase.sign_in_provider` in `refreshedIdToken` is present, non-empty, and not `"anonymous"`.
+    public static func stage(
+        current: CloudSettings,
+        request: AccountSession.Request,
+        initialGoogleRefreshToken: String?,
+        synced: CloudIdentitySyncRecord,
+        refreshedIdToken: String,
+        refreshedRefreshToken: String,
+        refreshedUserId: String,
+        refreshedGoogle: RefreshedGoogleToken? = nil,
+        now: Date = Date()
+    ) -> StagedCloudIdentityRestore? {
+        guard !synced.userId.isEmpty,
+              !synced.firebaseRefreshToken.isEmpty,
+              !refreshedIdToken.isEmpty,
+              !refreshedRefreshToken.isEmpty,
+              refreshedUserId == synced.userId else {
+            return nil
+        }
+        if let jwtSubject = CloudSettings.decodeJWTSubject(refreshedIdToken),
+           jwtSubject != synced.userId {
+            return nil
+        }
+        guard let rawProvider = CloudSettings.decodeFirebaseSignInProvider(refreshedIdToken) else {
+            return nil
+        }
+        let provider = rawProvider.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !provider.isEmpty, provider.lowercased() != "anonymous" else {
+            return nil
+        }
+
+        let resolvedExpiry = CloudSettings.decodeJWTExpiration(refreshedIdToken)
+            ?? now.addingTimeInterval(55 * 60)
+
+        var staged = current
+        staged.firebaseIdToken = refreshedIdToken
+        staged.firebaseRefreshToken = refreshedRefreshToken
+        staged.firebaseTokenExpiresAtISO = DateFormatting.isoString(resolvedExpiry)
+        staged.userId = refreshedUserId
+        staged.userEmail = synced.userEmail ?? current.userEmail
+        staged.userDisplayName = synced.userDisplayName ?? current.userDisplayName
+        staged.sandboxMode = false
+        staged.suppressAutoCloudIdentityRestore = false
+        staged.serverURL = resolvedServerURL(current: current.serverURL, synced: synced.serverURL)
+
+        if current.userId != refreshedUserId {
+            staged.googleAccessToken = nil
+            staged.googleRefreshToken = nil
+            staged.googleTokenExpiresAtISO = nil
+        }
+        if let gRefresh = synced.googleRefreshToken, !gRefresh.isEmpty {
+            staged.googleRefreshToken = gRefresh
+            if let refreshedGoogle, !refreshedGoogle.accessToken.isEmpty {
+                staged.googleAccessToken = refreshedGoogle.accessToken
+                staged.googleTokenExpiresAtISO = DateFormatting.isoString(
+                    now.addingTimeInterval(TimeInterval(max(300, refreshedGoogle.expiresIn - 60)))
+                )
+            }
+        }
+
+        return StagedCloudIdentityRestore(
+            stagedSettings: staged,
+            initialRequest: request,
+            initialGoogleRefreshToken: initialGoogleRefreshToken
+        )
+    }
+
+    private static func isReplaceableCurrentServerURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return true
+        }
+        guard let components = URLComponents(string: trimmed),
+              let host = components.host,
+              !host.isEmpty else {
+            return false
+        }
+        return isLoopbackHost(host)
+    }
+
+    private static func isLoopbackHost(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        if loopbackHosts.contains(lower) {
+            return true
+        }
+        let octets = lower.split(separator: ".", omittingEmptySubsequences: false)
+        if octets.count == 4,
+           octets[0] == "127",
+           octets.allSatisfy({ part in
+               guard !part.isEmpty,
+                     part.allSatisfy(\.isASCII),
+                     let value = Int(part),
+                     (0...255).contains(value) else {
+                   return false
+               }
+               return true
+           }) {
+            return true
+        }
+        return false
+    }
+}
