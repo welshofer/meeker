@@ -5094,87 +5094,141 @@ private struct StudioFilterChipBar: View {
     @Binding var viewMode: ArtifactViewLayoutMode
     @Binding var sortOrder: ArtifactDateSortOrder
 
+    private var titleLabel: some View {
+        Text("Your work")
+            .font(.title2.bold())
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var sortMenu: some View {
+        Menu {
+            Picker("Sort by Date", selection: $sortOrder) {
+                ForEach(ArtifactDateSortOrder.allCases) { option in
+                    Text(option.label).tag(option)
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.caption.weight(.semibold))
+                Text(sortOrder.shortLabel)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color.primary.opacity(0.06), in: Capsule())
+            .higTouchTarget()
+        }
+        .fixedSize()
+        .accessibilityLabel("Sort artifacts by date: \(sortOrder.label)")
+    }
+
+    private var filterMenu: some View {
+        Menu {
+            Picker("Format", selection: $selectedFilter) {
+                Label("All formats (\(artifacts.count))", systemImage: "square.stack.3d.up")
+                    .tag(PeerArtifactKind?.none)
+                ForEach(presentKinds) { kind in
+                    let count = artifacts.filter { $0.kind == kind }.count
+                    Label("\(kind.projectLabel) (\(count))", systemImage: kind.iconName)
+                        .tag(Optional(kind))
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: selectedFilter?.iconName ?? "line.3.horizontal.decrease")
+                    .font(.caption.weight(.semibold))
+                Text(selectedFilter?.shortLabel ?? "All")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(selectedFilter == nil ? Color.primary : PeerArtifactPalette.accent(for: selectedFilter!))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                (selectedFilter == nil ? Color.primary.opacity(0.06) : PeerArtifactPalette.accent(for: selectedFilter!).opacity(0.14)),
+                in: Capsule()
+            )
+            .higTouchTarget()
+        }
+        .fixedSize()
+        .accessibilityLabel("Filter artifacts by type")
+        .accessibilityValue(selectedFilter?.projectLabel ?? "All formats")
+    }
+
+    private var viewModeToggle: some View {
+        HStack(spacing: 0) {
+            ForEach(ArtifactViewLayoutMode.allCases) { option in
+                let selected = viewMode == option
+                Button {
+                    MeekerHaptics.lightTap()
+                    viewMode = option
+                } label: {
+                    Image(systemName: option.iconName)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(selected ? MeekerTheme.onAccent : .secondary)
+                        .frame(width: 32, height: 28)
+                        .background(
+                            selected ? MeekerTheme.amber : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                        .higTouchTarget()
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(option.label) view")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .background {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(Color.primary.opacity(0.06))
+                .frame(height: 32)
+        }
+        .fixedSize()
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
-            Text("Your work")
-                .font(.title2.bold())
-                .lineLimit(1)
-            Spacer(minLength: 4)
-
-            Menu {
-                Picker("Sort by Date", selection: $sortOrder) {
-                    ForEach(ArtifactDateSortOrder.allCases) { option in
-                        Text(option.label).tag(option)
-                    }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.up.arrow.down")
-                        .font(.caption.weight(.semibold))
-                    Text(sortOrder.shortLabel)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(.primary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(Color.primary.opacity(0.06), in: Capsule())
-                .contentShape(Capsule())
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                titleLabel
+                Spacer(minLength: 4)
+                sortMenu
+                filterMenu
+                viewModeToggle
             }
-            .accessibilityLabel("Sort artifacts by date: \(sortOrder.label)")
 
-            Menu {
-                Picker("Format", selection: $selectedFilter) {
-                    Label("All formats (\(artifacts.count))", systemImage: "square.stack.3d.up")
-                        .tag(PeerArtifactKind?.none)
-                    ForEach(presentKinds) { kind in
-                        let count = artifacts.filter { $0.kind == kind }.count
-                        Label("\(kind.projectLabel) (\(count))", systemImage: kind.iconName)
-                            .tag(Optional(kind))
-                    }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: selectedFilter?.iconName ?? "line.3.horizontal.decrease")
-                        .font(.caption.weight(.semibold))
-                    Text(selectedFilter?.shortLabel ?? "All")
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(selectedFilter == nil ? Color.primary : PeerArtifactPalette.accent(for: selectedFilter!))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(
-                    (selectedFilter == nil ? Color.primary.opacity(0.06) : PeerArtifactPalette.accent(for: selectedFilter!).opacity(0.14)),
-                    in: Capsule()
-                )
-                .contentShape(Capsule())
-            }
-            .accessibilityLabel("Filter artifacts by type")
-
-            HStack(spacing: 2) {
-                ForEach(ArtifactViewLayoutMode.allCases) { option in
-                    let selected = viewMode == option
-                    Button {
-                        MeekerHaptics.lightTap()
-                        viewMode = option
-                    } label: {
-                        Image(systemName: option.iconName)
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(selected ? .white : .secondary)
-                            .frame(width: 32, height: 28)
-                            .background(
-                                selected ? MeekerTheme.amber : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            )
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("\(option.label) view")
+            VStack(alignment: .leading, spacing: 4) {
+                titleLabel
+                HStack(spacing: 8) {
+                    sortMenu
+                    filterMenu
+                    Spacer(minLength: 4)
+                    viewModeToggle
                 }
             }
-            .padding(2)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Your work")
+                    .font(.title2.bold())
+                HStack(spacing: 8) {
+                    sortMenu
+                    filterMenu
+                    Spacer(minLength: 0)
+                }
+                viewModeToggle
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Your work")
+                    .font(.title2.bold())
+                sortMenu
+                filterMenu
+                viewModeToggle
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .contentShape(Rectangle())
     }
@@ -5498,8 +5552,7 @@ private struct StudioArtifactListRow: View {
                 Image(systemName: "ellipsis")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 30, height: 30)
-                    .contentShape(Rectangle())
+                    .higTouchTarget()
             }
             .accessibilityLabel("Options for \(artifact.title)")
         }
@@ -5592,6 +5645,7 @@ private struct StudioArtifactGridCard: View {
                     .frame(width: 32, height: 32)
                     .background(.regularMaterial, in: Circle())
                     .frame(width: 46, height: 46)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("Options for \(artifact.title)")
         }

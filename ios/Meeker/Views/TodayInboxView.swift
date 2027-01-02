@@ -2314,7 +2314,7 @@ struct ProjectsView: View {
 
     @ViewBuilder
     private func projectsViewModeToggle(wide: Bool) -> some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 0) {
             ForEach(ArtifactViewLayoutMode.allCases) { option in
                 let selected = projectsViewMode == option
                 Button {
@@ -2329,14 +2329,18 @@ struct ProjectsView: View {
                             selected ? MeekerTheme.amber : Color.clear,
                             in: RoundedRectangle(cornerRadius: wide ? 9 : 7, style: .continuous)
                         )
-                        .contentShape(Rectangle())
+                        .higTouchTarget()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(option.label) view")
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .padding(3)
-        .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: wide ? 12 : 10, style: .continuous))
+        .background {
+            RoundedRectangle(cornerRadius: wide ? 12 : 10, style: .continuous)
+                .fill(.primary.opacity(0.055))
+                .frame(height: wide ? 40 : 34)
+        }
     }
 
     @ViewBuilder
@@ -3080,8 +3084,7 @@ struct ProjectsView: View {
                     Image(systemName: "ellipsis")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 32, height: 32)
-                        .contentShape(Rectangle())
+                        .higTouchTarget()
                 }
                 .accessibilityLabel("Actions for \(item.title)")
             }
