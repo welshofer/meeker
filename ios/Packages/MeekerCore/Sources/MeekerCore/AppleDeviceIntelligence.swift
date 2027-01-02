@@ -1335,6 +1335,92 @@ public struct MeetingStartGuard: Equatable, Sendable {
     }
 }
 
+/// Pure finalization guard and outcome policy fencing `MeetingCaptureEngine.finishAndSynthesize`
+/// across async suspension points (`uploadWorkerTask`, `retryFailedChunks`, and cloud finalization)
+/// against cancellation, `cancelAndCleanup()` session-generation advances, and account switches.
+public struct MeetingFinalizationPolicy: Equatable, Sendable {
+    public struct Evaluation: Equatable, Sendable {
+        public let canProceed: Bool
+        public let shouldClearFinalizing: Bool
+        public let shouldClearUploadWorkerTask: Bool
+
+        public init(
+            canProceed: Bool,
+            shouldClearFinalizing: Bool,
+            shouldClearUploadWorkerTask: Bool
+        ) {
+            self.canProceed = canProceed
+            self.shouldClearFinalizing = shouldClearFinalizing
+            self.shouldClearUploadWorkerTask = shouldClearUploadWorkerTask
+        }
+
+        public var shouldRetryQueuedSegments: Bool { canProceed }
+        public var shouldFinalize: Bool { canProceed }
+        public var shouldApplyResult: Bool { canProceed }
+
+        public func shouldSurfaceError(isCancellationError: Bool = false) -> Bool {
+            canProceed && !isCancellationError
+        }
+    }
+
+    public let startGuard: MeetingStartGuard
+
+    public init(guard startGuard: MeetingStartGuard) {
+        self.startGuard = startGuard
+    }
+
+    public init(sessionGeneration: UInt64, accountBoundaryToken: UUID) {
+        self.startGuard = MeetingStartGuard(
+            sessionGeneration: sessionGeneration,
+            accountBoundaryToken: accountBoundaryToken
+        )
+    }
+
+    public var sessionGeneration: UInt64 {
+        startGuard.sessionGeneration
+    }
+
+    public var accountBoundaryToken: UUID {
+        startGuard.accountBoundaryToken
+    }
+
+    public func ownsGeneration(_ currentGeneration: UInt64) -> Bool {
+        currentGeneration == startGuard.sessionGeneration
+    }
+
+    public func evaluate(
+        currentGeneration: UInt64,
+        currentAccountBoundaryToken: UUID,
+        isTaskCancelled: Bool
+    ) -> Evaluation {
+        let sameGeneration = ownsGeneration(currentGeneration)
+        let active = startGuard.canProceed(
+            currentGeneration: currentGeneration,
+            currentAccountBoundaryToken: currentAccountBoundaryToken,
+            isTaskCancelled: isTaskCancelled
+        )
+        return Evaluation(
+            canProceed: active,
+            shouldClearFinalizing: sameGeneration,
+            shouldClearUploadWorkerTask: sameGeneration
+        )
+    }
+
+    /// Validates an optional caller-captured `accountBoundaryToken` against the current account
+    /// boundary before and after an async cloud finalization call.
+    public static func acceptsAccountBoundary(
+        expectedToken: UUID?,
+        currentToken: UUID,
+        isTaskCancelled: Bool
+    ) -> Bool {
+        guard !isTaskCancelled else { return false }
+        if let expectedToken {
+            return expectedToken == currentToken
+        }
+        return true
+    }
+}
+
 /// Pure, bounded RMS audio meter supporting both Float32 and Int16 CoreAudio PCM hardware routes.
 public enum AudioPCMLevelMeter {
     public static let noiseFloor: Double = 0.06

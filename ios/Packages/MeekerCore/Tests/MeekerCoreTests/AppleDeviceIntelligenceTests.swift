@@ -867,6 +867,152 @@ struct AppleDeviceIntelligenceTests {
         )
     }
 
+    @Test func meetingFinalizationPolicyFencesGenerationAccountBoundaryCancellationAndStateOwnership() {
+        let tokenA = UUID()
+        let tokenB = UUID()
+        let startGuard = MeetingStartGuard(sessionGeneration: 7, accountBoundaryToken: tokenA)
+        let policy = MeetingFinalizationPolicy(guard: startGuard)
+        #expect(policy == MeetingFinalizationPolicy(sessionGeneration: 7, accountBoundaryToken: tokenA))
+        #expect(policy.sessionGeneration == 7)
+        #expect(policy.accountBoundaryToken == tokenA)
+
+        // (a) Active state: same generation, same account boundary token, not cancelled.
+        let active = policy.evaluate(
+            currentGeneration: 7,
+            currentAccountBoundaryToken: tokenA,
+            isTaskCancelled: false
+        )
+        #expect(active.canProceed)
+        #expect(active.shouldRetryQueuedSegments)
+        #expect(active.shouldFinalize)
+        #expect(active.shouldApplyResult)
+        #expect(active.shouldSurfaceError(isCancellationError: false))
+        #expect(!active.shouldSurfaceError(isCancellationError: true))
+        #expect(active.shouldClearFinalizing)
+        #expect(active.shouldClearUploadWorkerTask)
+
+        // (b) Negative control: cancelAndCleanup() advanced generation from 7 -> 8.
+        let advancedGeneration = policy.evaluate(
+            currentGeneration: 8,
+            currentAccountBoundaryToken: tokenA,
+            isTaskCancelled: false
+        )
+        #expect(!advancedGeneration.canProceed)
+        #expect(!advancedGeneration.shouldRetryQueuedSegments)
+        #expect(!advancedGeneration.shouldFinalize)
+        #expect(!advancedGeneration.shouldApplyResult)
+        #expect(!advancedGeneration.shouldSurfaceError(isCancellationError: false))
+        #expect(!advancedGeneration.shouldSurfaceError(isCancellationError: true))
+        #expect(!advancedGeneration.shouldClearFinalizing)
+        #expect(!advancedGeneration.shouldClearUploadWorkerTask)
+
+        // (c) Negative control: sign-out/switch rotated accountBoundaryToken from tokenA -> tokenB.
+        // Without generation advance (same generation 7), retry/finalize/apply/error are suppressed
+        // while generation-7 state ownership still allows resetting its own isFinalizing/uploadWorkerTask.
+        let switchedSameGen = policy.evaluate(
+            currentGeneration: 7,
+            currentAccountBoundaryToken: tokenB,
+            isTaskCancelled: false
+        )
+        #expect(!switchedSameGen.canProceed)
+        #expect(!switchedSameGen.shouldRetryQueuedSegments)
+        #expect(!switchedSameGen.shouldFinalize)
+        #expect(!switchedSameGen.shouldApplyResult)
+        #expect(!switchedSameGen.shouldSurfaceError(isCancellationError: false))
+        #expect(switchedSameGen.shouldClearFinalizing)
+        #expect(switchedSameGen.shouldClearUploadWorkerTask)
+
+        // With cancelAndCleanup() advancing generation to 8 after account switch, a newer
+        // generation's isFinalizing and uploadWorkerTask must never be cleared.
+        let switchedNewGen = policy.evaluate(
+            currentGeneration: 8,
+            currentAccountBoundaryToken: tokenB,
+            isTaskCancelled: true
+        )
+        #expect(!switchedNewGen.canProceed)
+        #expect(!switchedNewGen.shouldRetryQueuedSegments)
+        #expect(!switchedNewGen.shouldFinalize)
+        #expect(!switchedNewGen.shouldApplyResult)
+        #expect(!switchedNewGen.shouldSurfaceError(isCancellationError: false))
+        #expect(!switchedNewGen.shouldClearFinalizing)
+        #expect(!switchedNewGen.shouldClearUploadWorkerTask)
+
+        // (d) Negative control: Task cancellation while suspended.
+        let cancelledSameGen = policy.evaluate(
+            currentGeneration: 7,
+            currentAccountBoundaryToken: tokenA,
+            isTaskCancelled: true
+        )
+        #expect(!cancelledSameGen.canProceed)
+        #expect(!cancelledSameGen.shouldRetryQueuedSegments)
+        #expect(!cancelledSameGen.shouldFinalize)
+        #expect(!cancelledSameGen.shouldApplyResult)
+        #expect(!cancelledSameGen.shouldSurfaceError(isCancellationError: false))
+        #expect(cancelledSameGen.shouldClearFinalizing)
+        #expect(cancelledSameGen.shouldClearUploadWorkerTask)
+
+        let cancelledNewGen = policy.evaluate(
+            currentGeneration: 8,
+            currentAccountBoundaryToken: tokenA,
+            isTaskCancelled: true
+        )
+        #expect(!cancelledNewGen.canProceed)
+        #expect(!cancelledNewGen.shouldRetryQueuedSegments)
+        #expect(!cancelledNewGen.shouldFinalize)
+        #expect(!cancelledNewGen.shouldApplyResult)
+        #expect(!cancelledNewGen.shouldSurfaceError(isCancellationError: false))
+        #expect(!cancelledNewGen.shouldClearFinalizing)
+        #expect(!cancelledNewGen.shouldClearUploadWorkerTask)
+
+        // Wrapping generation advance also fails closed and refuses to clear newer generation state.
+        let wrapPolicy = MeetingFinalizationPolicy(sessionGeneration: .max, accountBoundaryToken: tokenA)
+        let wrapped = wrapPolicy.evaluate(
+            currentGeneration: UInt64.max &+ 1,
+            currentAccountBoundaryToken: tokenA,
+            isTaskCancelled: false
+        )
+        #expect(!wrapped.canProceed)
+        #expect(!wrapped.shouldClearFinalizing)
+        #expect(!wrapped.shouldClearUploadWorkerTask)
+
+        // Expected account boundary validation for finalizeCloudMeetingSession and MeetingModeSheet.
+        #expect(
+            MeetingFinalizationPolicy.acceptsAccountBoundary(
+                expectedToken: tokenA,
+                currentToken: tokenA,
+                isTaskCancelled: false
+            )
+        )
+        #expect(
+            MeetingFinalizationPolicy.acceptsAccountBoundary(
+                expectedToken: nil,
+                currentToken: tokenA,
+                isTaskCancelled: false
+            )
+        )
+        #expect(
+            !MeetingFinalizationPolicy.acceptsAccountBoundary(
+                expectedToken: tokenA,
+                currentToken: tokenB,
+                isTaskCancelled: false
+            )
+        )
+        #expect(
+            !MeetingFinalizationPolicy.acceptsAccountBoundary(
+                expectedToken: tokenA,
+                currentToken: tokenA,
+                isTaskCancelled: true
+            )
+        )
+        #expect(
+            !MeetingFinalizationPolicy.acceptsAccountBoundary(
+                expectedToken: nil,
+                currentToken: tokenA,
+                isTaskCancelled: true
+            )
+        )
+    }
+
     @Test func audioPCMLevelMeterComputesBoundedRMSForBothFloat32AndInt16() {
         // Positive Float32 & Int16 mid-level signals produce matching bounded levels above noiseFloor.
         let floats: [Float] = [0.05, -0.05, 0.05, -0.05]
