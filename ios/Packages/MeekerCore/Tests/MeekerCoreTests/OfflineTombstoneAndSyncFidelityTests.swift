@@ -1669,4 +1669,328 @@ struct OfflineTombstoneAndSyncFidelityTests {
         #expect(afterApplied.actionItems[0].status == .created)
         #expect(afterApplied.actionItems[0].appleEventId == "ek_budget_1")
     }
+
+    // MARK: - Iter 104 / REL-1: OfflineMutationQueue .create Ordering, .undo Guard, and Flush Reconciliation
+
+    @Test("Iter 104 REL-1: OfflineMutationQueue rejects .create after .undo, orders .create before dependents, and reorders legacy queues for flush")
+    func offlineMutationQueueCreateOrderingUndoGuardAndLegacyFlushOrder() {
+        // 1. Queued .undo tombstone must reject a subsequent .create for the same itemId (matching .dismiss).
+        let undoOnly = [PendingCloudMutation(id: "u1", itemId: "a1", kind: .undo)]
+        let afterCreateOnUndo = OfflineMutationQueue.enqueue(
+            PendingCloudMutation(id: "c_resurrect", itemId: "a1", kind: .create),
+            into: undoOnly
+        )
+        #expect(afterCreateOnUndo.map(\.id) == ["u1"])
+        #expect(afterCreateOnUndo.map(\.kind) == [.undo])
+
+        // Also preserve [.undo, .update] order and still reject .create when .undo is present alongside .update.
+        let undoThenUpdate = OfflineMutationQueue.enqueue(
+            PendingCloudMutation(id: "upd1", itemId: "a1", kind: .update),
+            into: undoOnly
+        )
+        #expect(undoThenUpdate.map(\.kind) == [.undo, .update])
+        let afterCreateOnUndoUpdate = OfflineMutationQueue.enqueue(
+            PendingCloudMutation(id: "c_resurrect_2", itemId: "a1", kind: .create),
+            into: undoThenUpdate
+        )
+        #expect(afterCreateOnUndoUpdate.map(\.id) == ["u1", "upd1"])
+        #expect(afterCreateOnUndoUpdate.map(\.kind) == [.undo, .update])
+
+        // 2. Enqueueing .create when dependent mutations already exist inserts .create immediately before
+        //    the earliest existing same-item mutation instead of appending after dependents.
+        for depKind: CloudMutationKind in [.approve, .complete, .uncomplete, .update] {
+            let existing = [PendingCloudMutation(id: "dep_\(depKind.rawValue)", itemId: "a2", kind: depKind)]
+            let enqueued = OfflineMutationQueue.enqueue(
+                PendingCloudMutation(id: "c_\(depKind.rawValue)", itemId: "a2", kind: .create),
+                into: existing
+            )
+            #expect(enqueued.map(\.kind) == [.create, depKind])
+            #expect(enqueued.map(\.id) == ["c_\(depKind.rawValue)", "dep_\(depKind.rawValue)"])
+        }
+
+        // Interleaved unrelated items keep their relative position while .create is inserted before a2's earliest mutation.
+        let interleaved = [
+            PendingCloudMutation(id: "b1_app", itemId: "b1", kind: .approve),
+            PendingCloudMutation(id: "a2_upd", itemId: "a2", kind: .update),
+            PendingCloudMutation(id: "c1_cmp", itemId: "c1", kind: .complete),
+            PendingCloudMutation(id: "a2_cmp", itemId: "a2", kind: .complete),
+        ]
+        let interleavedWithCreate = OfflineMutationQueue.enqueue(
+            PendingCloudMutation(id: "a2_create", itemId: "a2", kind: .create),
+            into: interleaved
+        )
+        #expect(interleavedWithCreate.map(\.id) == ["b1_app", "a2_create", "a2_upd", "c1_cmp", "a2_cmp"])
+
+        // Re-enqueueing .create deduplicates the prior .create and keeps it ahead of same-item dependents.
+        let deduplicatedCreate = OfflineMutationQueue.enqueue(
+            PendingCloudMutation(id: "a2_create_2", itemId: "a2", kind: .create),
+            into: interleavedWithCreate
+        )
+        #expect(deduplicatedCreate.map(\.id) == ["b1_app", "a2_create_2", "a2_upd", "c1_cmp", "a2_cmp"])
+
+        // 3. orderedForFlush reorders legacy persisted queues where .create appeared after dependent mutations
+        //    while preserving relative order across unrelated items.
+        let legacyQueue = [
+            PendingCloudMutation(id: "a2_upd", itemId: "a2", kind: .update),
+            PendingCloudMutation(id: "b1_app", itemId: "b1", kind: .approve),
+            PendingCloudMutation(id: "a2_create", itemId: "a2", kind: .create),
+        ]
+        let orderedLegacy = OfflineMutationQueue.orderedForFlush(legacyQueue)
+        #expect(orderedLegacy.map(\.id) == ["a2_create", "a2_upd", "b1_app"])
+        #expect(orderedLegacy.map(\.kind) == [.create, .update, .approve])
+
+        let multiItemLegacy = [
+            PendingCloudMutation(id: "b1_app", itemId: "b1", kind: .approve),
+            PendingCloudMutation(id: "a2_upd", itemId: "a2", kind: .update),
+            PendingCloudMutation(id: "c1_cmp", itemId: "c1", kind: .complete),
+            PendingCloudMutation(id: "a2_cmp", itemId: "a2", kind: .complete),
+            PendingCloudMutation(id: "c1_create", itemId: "c1", kind: .create),
+            PendingCloudMutation(id: "a2_create", itemId: "a2", kind: .create),
+        ]
+        let orderedMulti = OfflineMutationQueue.orderedForFlush(multiItemLegacy)
+        #expect(orderedMulti.map(\.id) == ["b1_app", "a2_create", "a2_upd", "c1_create", "c1_cmp", "a2_cmp"])
+
+        // Already-ordered queues are returned unchanged.
+        let alreadyOrdered = [
+            PendingCloudMutation(id: "a2_create", itemId: "a2", kind: .create),
+            PendingCloudMutation(id: "b1_app", itemId: "b1", kind: .approve),
+            PendingCloudMutation(id: "a2_upd", itemId: "a2", kind: .update),
+        ]
+        #expect(OfflineMutationQueue.orderedForFlush(alreadyOrdered) == alreadyOrdered)
+
+        // 4. Full-queue (maxQueueSize == 100) recovery: enqueueing .create when index 0 is a same-item
+        //    dependent mutation (with no prior .create) must retain the newly enqueued .create and evict
+        //    the oldest pre-existing entry rather than silently dropping index 0 (the new .create).
+        var fullQueueIndex0Dep: [PendingCloudMutation] = [
+            PendingCloudMutation(id: "a_full_upd", itemId: "a_full", kind: .update)
+        ]
+        for i in 1..<OfflineMutationQueue.maxQueueSize {
+            fullQueueIndex0Dep.append(
+                PendingCloudMutation(id: "other_\(i)", itemId: "other_\(i)", kind: .approve)
+            )
+        }
+        #expect(fullQueueIndex0Dep.count == OfflineMutationQueue.maxQueueSize)
+        let afterFullCreate = OfflineMutationQueue.enqueue(
+            PendingCloudMutation(id: "a_full_create", itemId: "a_full", kind: .create),
+            into: fullQueueIndex0Dep
+        )
+        #expect(afterFullCreate.count == OfflineMutationQueue.maxQueueSize)
+        #expect(afterFullCreate.first?.id == "a_full_create")
+        #expect(afterFullCreate.first?.kind == .create)
+        #expect(!afterFullCreate.contains(where: { $0.id == "a_full_upd" }))
+        #expect(afterFullCreate[1].id == "other_1")
+        #expect(afterFullCreate.last?.id == "other_\(OfflineMutationQueue.maxQueueSize - 1)")
+
+        // When a 100-item queue has a same-item dependent at index 0 AND another dependent later in the queue,
+        // the new .create stays at index 0 ahead of the remaining dependent while evicting only index 0.
+        var fullQueueMultiDep = fullQueueIndex0Dep
+        fullQueueMultiDep[50] = PendingCloudMutation(id: "a_full_cmp", itemId: "a_full", kind: .complete)
+        let afterFullMultiDepCreate = OfflineMutationQueue.enqueue(
+            PendingCloudMutation(id: "a_full_create_2", itemId: "a_full", kind: .create),
+            into: fullQueueMultiDep
+        )
+        #expect(afterFullMultiDepCreate.count == OfflineMutationQueue.maxQueueSize)
+        #expect(afterFullMultiDepCreate.filter { $0.itemId == "a_full" }.map(\.id) == ["a_full_create_2", "a_full_cmp"])
+        #expect(afterFullMultiDepCreate.filter { $0.itemId == "a_full" }.map(\.kind) == [.create, .complete])
+
+        // When a 100-item queue has an unrelated entry at index 0 and a same-item dependent at index 1,
+        // the unrelated index 0 entry is evicted and [.create, dep] remain adjacent at indices 0 and 1.
+        var fullQueueIndex1Dep: [PendingCloudMutation] = [
+            PendingCloudMutation(id: "oldest_other", itemId: "other_0", kind: .approve),
+            PendingCloudMutation(id: "a_idx1_app", itemId: "a_idx1", kind: .approve),
+        ]
+        for i in 2..<OfflineMutationQueue.maxQueueSize {
+            fullQueueIndex1Dep.append(
+                PendingCloudMutation(id: "pad_\(i)", itemId: "pad_\(i)", kind: .update)
+            )
+        }
+        let afterIndex1Create = OfflineMutationQueue.enqueue(
+            PendingCloudMutation(id: "a_idx1_create", itemId: "a_idx1", kind: .create),
+            into: fullQueueIndex1Dep
+        )
+        #expect(afterIndex1Create.count == OfflineMutationQueue.maxQueueSize)
+        #expect(!afterIndex1Create.contains(where: { $0.id == "oldest_other" }))
+        #expect(afterIndex1Create[0].id == "a_idx1_create")
+        #expect(afterIndex1Create[1].id == "a_idx1_app")
+
+        // Oversized legacy queue (> maxQueueSize) where insertIndex < overflow still retains the new .create
+        // ahead of remaining same-item dependents and evicts the oldest pre-existing entries.
+        var oversizedLegacy: [PendingCloudMutation] = []
+        for i in 0..<(OfflineMutationQueue.maxQueueSize + 5) {
+            if i == 2 {
+                oversizedLegacy.append(PendingCloudMutation(id: "a_over_upd", itemId: "a_over", kind: .update))
+            } else if i == 80 {
+                oversizedLegacy.append(PendingCloudMutation(id: "a_over_cmp", itemId: "a_over", kind: .complete))
+            } else {
+                oversizedLegacy.append(PendingCloudMutation(id: "leg_\(i)", itemId: "leg_\(i)", kind: .approve))
+            }
+        }
+        let afterOversizedCreate = OfflineMutationQueue.enqueue(
+            PendingCloudMutation(id: "a_over_create", itemId: "a_over", kind: .create),
+            into: oversizedLegacy
+        )
+        #expect(afterOversizedCreate.count == OfflineMutationQueue.maxQueueSize)
+        #expect(afterOversizedCreate[0].id == "a_over_create")
+        #expect(afterOversizedCreate[1].id == "leg_6")
+        #expect(afterOversizedCreate.filter { $0.itemId == "a_over" }.map(\.id) == ["a_over_create", "a_over_cmp"])
+    }
+
+    @Test("Iter 104 REL-1: Flush reconciliation fences .create superseded by .dismiss/.undo, preserves queued .complete and local metadata, and blocks cross-account responses")
+    func flushReconciliationFencesSupersededCreatePreservesQueuedCompleteAndAccountBoundaries() {
+        let userId = "user_flush_104"
+        let itemId = "act_flush_create_1"
+        let mutCreate = PendingCloudMutation(id: "mut_create_1", itemId: itemId, kind: .create)
+        let mutComplete = PendingCloudMutation(id: "mut_complete_1", itemId: itemId, kind: .complete)
+        let mutDismiss = PendingCloudMutation(id: "mut_dismiss_1", itemId: itemId, kind: .dismiss)
+        let mutUndo = PendingCloudMutation(id: "mut_undo_1", itemId: itemId, kind: .undo)
+
+        let localCreatedEvent = ActionItem(
+            id: itemId,
+            userId: userId,
+            sessionId: "sess_flush_104",
+            kind: .calendarEvent,
+            title: "Design review",
+            status: .pending,
+            start: "2027-01-03T10:00:00",
+            end: "2027-01-03T11:00:00",
+            appleEventId: "ek_local_design",
+            conflictWarning: "Overlaps standup",
+            updatedAt: "2027-01-02T10:00:00Z"
+        )
+        let serverCreatedRaw = ActionItem(
+            id: itemId,
+            userId: userId,
+            sessionId: "sess_flush_104",
+            kind: .calendarEvent,
+            title: "Design review",
+            status: .pending,
+            start: "2027-01-03T10:00:00",
+            end: "2027-01-03T11:00:00",
+            externalId: "gcal_design_42",
+            appleEventId: nil,
+            conflictWarning: nil,
+            updatedAt: "2027-01-02T10:05:00Z"
+        )
+
+        // 1. In-flight .create superseded by .dismiss must NOT resurrect dismissed item or mutate pendingMutations.
+        var dismissedLocally = localCreatedEvent
+        dismissedLocally.status = .dismissed
+        dismissedLocally.appleEventId = nil
+        dismissedLocally.conflictWarning = nil
+        let queueAfterDismiss = OfflineMutationQueue.enqueue(mutDismiss, into: [mutCreate])
+        #expect(queueAfterDismiss == [mutDismiss])
+
+        let recCreateAfterDismiss = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: serverCreatedRaw,
+            into: [dismissedLocally],
+            pendingMutations: queueAfterDismiss,
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: mutCreate.id
+        )
+        #expect(!recCreateAfterDismiss.didChangeState)
+        #expect(!recCreateAfterDismiss.didRemoveMutation)
+        #expect(!recCreateAfterDismiss.didUpdateItem)
+        #expect(recCreateAfterDismiss.actionItems == [dismissedLocally])
+        #expect(recCreateAfterDismiss.pendingMutations == [mutDismiss])
+
+        // 2. In-flight .create superseded by .undo must NOT resurrect undone item or mutate pendingMutations.
+        var undoneLocally = localCreatedEvent
+        undoneLocally.status = .undone
+        undoneLocally.appleEventId = nil
+        let queueAfterUndo = OfflineMutationQueue.enqueue(mutUndo, into: [mutCreate])
+        #expect(queueAfterUndo == [mutUndo])
+
+        let recCreateAfterUndo = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: serverCreatedRaw,
+            into: [undoneLocally],
+            pendingMutations: queueAfterUndo,
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: mutCreate.id
+        )
+        #expect(!recCreateAfterUndo.didChangeState)
+        #expect(recCreateAfterUndo.actionItems == [undoneLocally])
+        #expect(recCreateAfterUndo.pendingMutations == [mutUndo])
+
+        // 3. In-flight .create arriving while a follow-up .complete is queued retains .completed,
+        //    adopts server externalId, preserves local appleEventId/conflictWarning, and removes ONLY .create.
+        var completedLocally = localCreatedEvent
+        completedLocally.kind = .task
+        completedLocally.status = .completed
+        var serverCreatedTask = serverCreatedRaw
+        serverCreatedTask.kind = .task
+        serverCreatedTask.status = .created
+        serverCreatedTask.externalId = "gtask_design_42"
+        // Backfill local appleEventId & conflictWarning before reconciling (as flushPendingCloudMutations does).
+        var backfilledServerTask = serverCreatedTask
+        if backfilledServerTask.appleEventId == nil { backfilledServerTask.appleEventId = completedLocally.appleEventId }
+        if backfilledServerTask.conflictWarning == nil { backfilledServerTask.conflictWarning = completedLocally.conflictWarning }
+
+        let queueCreateThenComplete = OfflineMutationQueue.enqueue(mutComplete, into: [mutCreate])
+        #expect(queueCreateThenComplete == [mutCreate, mutComplete])
+
+        let recCreateWithQueuedComplete = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: backfilledServerTask,
+            into: [completedLocally],
+            pendingMutations: queueCreateThenComplete,
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: mutCreate.id
+        )
+        #expect(recCreateWithQueuedComplete.didRemoveMutation)
+        #expect(recCreateWithQueuedComplete.didUpdateItem)
+        #expect(recCreateWithQueuedComplete.pendingMutations == [mutComplete])
+        let mergedTask = recCreateWithQueuedComplete.actionItems[0]
+        #expect(mergedTask.status == .completed)
+        #expect(mergedTask.externalId == "gtask_design_42")
+        #expect(mergedTask.appleEventId == "ek_local_design")
+        #expect(mergedTask.conflictWarning == "Overlaps standup")
+
+        // 4. Normal .create flush with backfilled local appleEventId and conflictWarning preserves both when nil on server.
+        var backfilledServerEvent = serverCreatedRaw
+        if backfilledServerEvent.appleEventId == nil { backfilledServerEvent.appleEventId = localCreatedEvent.appleEventId }
+        if backfilledServerEvent.conflictWarning == nil { backfilledServerEvent.conflictWarning = localCreatedEvent.conflictWarning }
+
+        let recCreateNormal = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: backfilledServerEvent,
+            into: [localCreatedEvent],
+            pendingMutations: [mutCreate],
+            expectedItemId: itemId,
+            activeUserId: userId,
+            expectedMutationId: mutCreate.id
+        )
+        #expect(recCreateNormal.didRemoveMutation)
+        #expect(recCreateNormal.didUpdateItem)
+        #expect(recCreateNormal.pendingMutations.isEmpty)
+        #expect(recCreateNormal.actionItems[0].externalId == "gcal_design_42")
+        #expect(recCreateNormal.actionItems[0].appleEventId == "ek_local_design")
+        #expect(recCreateNormal.actionItems[0].conflictWarning == "Overlaps standup")
+
+        // 5. Account switch invalidates AccountSession.Request AND mismatched activeUserId blocks item overwrite.
+        var session = AccountSession()
+        let settingsA = CloudSettings(serverURL: "https://api.example.com", userId: userId)
+        let settingsB = CloudSettings(serverURL: "https://api.example.com", userId: "user_other_104")
+        let flushRequestA = session.request(for: settingsA)
+        #expect(session.accepts(flushRequestA, in: settingsA))
+
+        session.invalidate()
+        #expect(!session.accepts(flushRequestA, in: settingsB))
+        #expect(!session.matches(flushRequestA, in: settingsB))
+        #expect(!session.accepts(flushRequestA, in: settingsA))
+
+        var accountBItem = localCreatedEvent
+        accountBItem.userId = "user_other_104"
+        accountBItem.title = "Account B item"
+        let recCrossAccount = ActionSyncMerger.reconcileIntentServerResponse(
+            serverItem: backfilledServerEvent,
+            into: [accountBItem],
+            pendingMutations: [mutCreate],
+            expectedItemId: itemId,
+            activeUserId: settingsB.userId,
+            expectedMutationId: mutCreate.id
+        )
+        #expect(!recCrossAccount.didUpdateItem)
+        #expect(recCrossAccount.actionItems == [accountBItem])
+    }
 }
