@@ -28,7 +28,7 @@ struct LiveCompanionSheet: View {
     @State private var reconnected = false
     @State private var preparingConnection = true
     @State private var connectTask: Task<Void, Never>?
-    @State private var closedByAccountBoundary = false
+    @State private var startGate = LiveCompanionSheetStartGate()
     @State private var activeDrillMode: TutorialDrillMode = .socratic
     @State private var activeProtocolStandard: String? = nil
     @State private var pendingCheckoffPrompt: String? = nil
@@ -113,6 +113,7 @@ struct LiveCompanionSheet: View {
                 }
             }
             .task {
+                startGate.prepareForTask()
                 #if DEBUG
                 if model.isUITest && (ProcessInfo.processInfo.arguments.contains("--live-camera-fixture")
                     || ProcessInfo.processInfo.arguments.contains("--live-math-fixture")) {
@@ -161,6 +162,7 @@ struct LiveCompanionSheet: View {
                     return
                 }
                 #endif
+                guard startGate.canStartConnect(taskCancelled: Task.isCancelled) else { return }
                 let modelRef = model
                 let engineRef = engine
                 activeDrillMode = drillMode
@@ -209,11 +211,19 @@ struct LiveCompanionSheet: View {
                 }
                 if (tutorialContext?.autoStartCamera == true || initialAutoStartCamera) && !camera.isRunning {
                     let started = await camera.start()
+                    guard startGate.canStartConnect(taskCancelled: Task.isCancelled) else {
+                        if started {
+                            camera.stop()
+                        }
+                        return
+                    }
                     engine.cameraEnabled = started
                 }
+                guard startGate.canStartConnect(taskCancelled: Task.isCancelled) else { return }
                 startConnect(preserveTurns: false)
             }
             .onDisappear {
+                startGate.markDismissed()
                 let actionsSnapshot = engine.liveActions
                 let hadTurns = !engine.turns.isEmpty || !actionsSnapshot.isEmpty
                 connectTask?.cancel()
@@ -222,12 +232,12 @@ struct LiveCompanionSheet: View {
                 camera.tearDownObservers()
                 engine.stop()
                 model.resetLiveCheckoffSession()
-                if !closedByAccountBoundary {
+                if startGate.shouldHandleSessionCloseOnDisappear {
                     model.handleLiveSessionClosed(liveActions: actionsSnapshot, hadConversation: hadTurns)
                 }
             }
             .onChange(of: model.accountBoundaryToken) { _, _ in
-                closedByAccountBoundary = true
+                startGate.markAccountBoundary()
                 connectTask?.cancel()
                 connectTask = nil
                 engine.onActionUpsert = nil
@@ -879,6 +889,7 @@ struct LiveCompanionSheet: View {
     }
 
     private func endSessionAndDismiss() {
+        startGate.markDismissed()
         connectTask?.cancel()
         connectTask = nil
         camera.stop()
@@ -900,6 +911,7 @@ struct LiveCompanionSheet: View {
     }
 
     private func startConnect(preserveTurns: Bool) {
+        guard startGate.canStartConnect(taskCancelled: false) else { return }
         connectTask?.cancel()
         preparingConnection = true
         let syncCalendar = model.preferences.syncAppleCalendar
@@ -928,7 +940,7 @@ struct LiveCompanionSheet: View {
             }
             let calSnapshot = await calTask.value.value
             let remSnapshot = await remTask.value.value
-            guard !Task.isCancelled else { return }
+            guard startGate.canStartConnect(taskCancelled: Task.isCancelled) else { return }
             preparingConnection = false
             await engine.start(
                 requestProvider: { forceRefresh in
