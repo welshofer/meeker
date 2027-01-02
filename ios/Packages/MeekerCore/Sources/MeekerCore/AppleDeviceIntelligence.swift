@@ -955,6 +955,45 @@ public enum LiveAudioInterruptionPolicy {
     }
 }
 
+/// Pure lifecycle gate preventing `LiveCompanionSheet` from launching a background microphone
+/// and WebSocket session after dismissal, task cancellation, or an account boundary change
+/// while camera startup or EventKit snapshot awaits are in flight.
+public struct LiveCompanionSheetStartGate: Equatable, Sendable {
+    public private(set) var isDismissed: Bool
+    public private(set) var closedByAccountBoundary: Bool
+
+    public init(isDismissed: Bool = false, closedByAccountBoundary: Bool = false) {
+        self.isDismissed = isDismissed
+        self.closedByAccountBoundary = closedByAccountBoundary
+    }
+
+    /// Resets transient dismissal state when `.task` starts, while keeping
+    /// `closedByAccountBoundary` sticky so a sheet invalidated by sign-out or
+    /// account switch can never connect against a new account.
+    public mutating func prepareForTask() {
+        if !closedByAccountBoundary {
+            isDismissed = false
+        }
+    }
+
+    public mutating func markDismissed() {
+        isDismissed = true
+    }
+
+    public mutating func markAccountBoundary() {
+        closedByAccountBoundary = true
+        isDismissed = true
+    }
+
+    public func canStartConnect(taskCancelled: Bool) -> Bool {
+        !taskCancelled && !isDismissed && !closedByAccountBoundary
+    }
+
+    public var shouldHandleSessionCloseOnDisappear: Bool {
+        !closedByAccountBoundary
+    }
+}
+
 /// Builds bounded contextual recognition phrases and on-device privacy flags
 /// for Apple's `SFSpeechAudioBufferRecognitionRequest` (Neural Engine dictation).
 public enum AppleSpeechVocabularyBuilder {

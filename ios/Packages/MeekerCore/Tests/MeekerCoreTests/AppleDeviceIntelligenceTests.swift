@@ -421,6 +421,78 @@ struct AppleDeviceIntelligenceTests {
         )
     }
 
+    @Test func liveCompanionSheetStartGateAllowsOpenStartAndCameraDenialContinuation() {
+        var gate = LiveCompanionSheetStartGate()
+        #expect(!gate.isDismissed)
+        #expect(!gate.closedByAccountBoundary)
+        #expect(gate.canStartConnect(taskCancelled: false))
+        #expect(gate.shouldHandleSessionCloseOnDisappear)
+
+        // Fresh .task startup while sheet stays open (including after camera.start() returns false on denial).
+        gate.prepareForTask()
+        #expect(!gate.isDismissed)
+        #expect(!gate.closedByAccountBoundary)
+        #expect(gate.canStartConnect(taskCancelled: false))
+        #expect(gate.shouldHandleSessionCloseOnDisappear)
+
+        // Negative control: task cancellation blocks connection even before markDismissed() runs.
+        #expect(!gate.canStartConnect(taskCancelled: true))
+        #expect(gate.shouldHandleSessionCloseOnDisappear)
+    }
+
+    @Test func liveCompanionSheetStartGateCancelsOnDismissalWhilePreservingDisappearCloseAndTaskReset() {
+        var gate = LiveCompanionSheetStartGate()
+        gate.prepareForTask()
+
+        // Tapping Back/End or dismissing during camera startup blocks connect while keeping normal session close.
+        gate.markDismissed()
+        #expect(gate.isDismissed)
+        #expect(!gate.closedByAccountBoundary)
+        #expect(!gate.canStartConnect(taskCancelled: false))
+        #expect(!gate.canStartConnect(taskCancelled: true))
+        #expect(gate.shouldHandleSessionCloseOnDisappear)
+
+        // A subsequent .task start on a non-account-boundary gate resets transient dismissal cleanly.
+        gate.prepareForTask()
+        #expect(!gate.isDismissed)
+        #expect(!gate.closedByAccountBoundary)
+        #expect(gate.canStartConnect(taskCancelled: false))
+        #expect(!gate.canStartConnect(taskCancelled: true))
+        #expect(gate.shouldHandleSessionCloseOnDisappear)
+    }
+
+    @Test func liveCompanionSheetStartGateKeepsAccountBoundaryStickyAcrossPrepareForTaskAndDisappear() {
+        var gate = LiveCompanionSheetStartGate()
+        gate.prepareForTask()
+
+        // Account switch / sign-out locks out connection and suppresses handleLiveSessionClosed on disappear.
+        gate.markAccountBoundary()
+        #expect(gate.closedByAccountBoundary)
+        #expect(gate.isDismissed)
+        #expect(!gate.canStartConnect(taskCancelled: false))
+        #expect(!gate.canStartConnect(taskCancelled: true))
+        #expect(!gate.shouldHandleSessionCloseOnDisappear)
+
+        // Follow-up .onDisappear marking dismissed keeps closedByAccountBoundary intact.
+        gate.markDismissed()
+        #expect(gate.closedByAccountBoundary)
+        #expect(!gate.canStartConnect(taskCancelled: false))
+        #expect(!gate.shouldHandleSessionCloseOnDisappear)
+
+        // Sticky lock: prepareForTask() must never clear closedByAccountBoundary.
+        gate.prepareForTask()
+        #expect(gate.closedByAccountBoundary)
+        #expect(gate.isDismissed)
+        #expect(!gate.canStartConnect(taskCancelled: false))
+        #expect(!gate.canStartConnect(taskCancelled: true))
+        #expect(!gate.shouldHandleSessionCloseOnDisappear)
+
+        // Explicit account-boundary state still blocks connect even if isDismissed is false.
+        let boundaryOnly = LiveCompanionSheetStartGate(isDismissed: false, closedByAccountBoundary: true)
+        #expect(!boundaryOnly.canStartConnect(taskCancelled: false))
+        #expect(!boundaryOnly.shouldHandleSessionCloseOnDisappear)
+    }
+
     @Test func speechVocabularyBuilderDeduplicatesTrimsBoundsAndGatesOnDeviceRecognition() {
         let longTitle = String(repeating: "a", count: 80)
         let phrases = AppleSpeechVocabularyBuilder.build(
