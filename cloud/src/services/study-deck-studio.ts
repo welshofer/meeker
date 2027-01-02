@@ -3241,6 +3241,31 @@ export async function renderStoredStudyDeckHtml(opts: {
 
 // ---- 7. Course-Wide Due Summary --------------------------------------------
 
+export const STUDY_DECK_BLOB_READ_CONCURRENCY = 8;
+
+async function mapWithBoundedConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const safeConcurrency = Number.isFinite(concurrency) ? Math.max(1, Math.floor(concurrency)) : 1;
+  const workerCount = Math.min(safeConcurrency, items.length);
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+
+  async function runWorker(): Promise<void> {
+    while (true) {
+      const index = nextIndex++;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index]);
+    }
+  }
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results;
+}
+
 export async function collectDueStudyDecksSummary(params: {
   store: DataStore;
   userId: string;
@@ -3275,58 +3300,60 @@ export async function collectDueStudyDecksSummary(params: {
   }
 
   const now = new Date();
-  let totalDueCards = 0;
-  let totalDecks = 0;
-  const summaries: Array<{
-    reportId: string;
-    variantId: string;
-    title: string;
-    collectionName?: string;
-    dueCount: number;
-    cardCount: number;
-    subject: string;
-  }> = [];
-
+  const deckEntries: Array<{ report: WhitePaperReport; variant: StudyDeckVariant }> = [];
   for (const report of reports) {
     const variant = getStudyDeckVariant(report);
-    if (!variant) continue;
+    if (variant) deckEntries.push({ report, variant });
+  }
 
-    let dueCount = Math.max(0, Number(variant.dueCount) || 0);
-    let cardCount = Math.max(0, Number(variant.cardCount) || 0);
+  const summaries = await mapWithBoundedConcurrency(
+    deckEntries,
+    STUDY_DECK_BLOB_READ_CONCURRENCY,
+    async ({ report, variant }) => {
+      let dueCount = Math.max(0, Number(variant.dueCount) || 0);
+      let cardCount = Math.max(0, Number(variant.cardCount) || 0);
 
-    // Recompute live dueCount against current time when cards blob is available
-    if (variant.cardsAssetId) {
-      const blob = await store
-        .getWhitePaperAssetBlob(userId, report.id, variant.cardsAssetId)
-        .catch(() => null);
-      if (blob && blob.data.byteLength > 0) {
+      // Recompute live dueCount against current time when cards blob is available
+      if (variant.cardsAssetId) {
+        let blob = null;
         try {
-          const cards = parseCardsBlobBuffer(blob.data, now);
-          const stats = computeDeckStats(cards, now);
-          dueCount = stats.dueCount;
-          cardCount = stats.cardCount;
+          blob = await store.getWhitePaperAssetBlob(userId, report.id, variant.cardsAssetId);
         } catch {
-          // Keep persisted variant counters if blob cannot be parsed
+          blob = null;
+        }
+        if (blob && blob.data.byteLength > 0) {
+          try {
+            const cards = parseCardsBlobBuffer(blob.data, now);
+            const stats = computeDeckStats(cards, now);
+            dueCount = stats.dueCount;
+            cardCount = stats.cardCount;
+          } catch {
+            // Keep persisted variant counters if blob cannot be parsed
+          }
         }
       }
-    }
 
-    const collectionName =
-      collectionByItemId.get(report.actionItemId) ||
-      collectionByReportId.get(report.id) ||
-      undefined;
+      const collectionName =
+        collectionByItemId.get(report.actionItemId) ||
+        collectionByReportId.get(report.id) ||
+        undefined;
 
-    totalDecks += 1;
-    totalDueCards += dueCount;
-    summaries.push({
-      reportId: report.id,
-      variantId: variant.id,
-      title: variant.title || report.title,
-      ...(collectionName ? { collectionName } : {}),
-      dueCount,
-      cardCount,
-      subject: variant.subject,
-    });
+      return {
+        reportId: report.id,
+        variantId: variant.id,
+        title: variant.title || report.title,
+        ...(collectionName ? { collectionName } : {}),
+        dueCount,
+        cardCount,
+        subject: variant.subject,
+      };
+    },
+  );
+
+  const totalDecks = summaries.length;
+  let totalDueCards = 0;
+  for (const summary of summaries) {
+    totalDueCards += summary.dueCount;
   }
 
   summaries.sort((a, b) => {
@@ -3385,31 +3412,59 @@ export async function collectCourseStudyQueue(params: {
 
   const now = new Date();
   const nowMs = now.getTime();
-  const queue: CourseStudyQueueItem[] = [];
-  let deckCount = 0;
-
+  const matchingDecks: Array<{
+    report: WhitePaperReport;
+    variant: StudyDeckVariant;
+    cardsAssetId: string;
+  }> = [];
   for (const report of reports) {
     if (!matchingItemIds.has(report.actionItemId) && !matchingReportIds.has(report.id)) continue;
     const variant = getStudyDeckVariant(report);
     if (!variant || !variant.cardsAssetId) continue;
-    const blob = await params.store.getWhitePaperAssetBlob(params.userId, report.id, variant.cardsAssetId).catch(() => null);
-    if (!blob || !blob.data.byteLength) continue;
-    try {
-      const cards = parseCardsBlobBuffer(blob.data, now);
-      if (cards.length > 0) deckCount++;
-      for (const card of cards) {
-        const dueMs = Date.parse(card.progress?.dueAt || "");
-        const isDue = !Number.isFinite(dueMs) || dueMs <= nowMs;
-        queue.push({
-          reportId: report.id,
-          variantId: variant.id,
-          deckTitle: variant.title || report.title,
-          collectionName: targetCol,
-          card,
-          isDue,
-        });
+    matchingDecks.push({ report, variant, cardsAssetId: variant.cardsAssetId });
+  }
+
+  const perDeckItems = await mapWithBoundedConcurrency(
+    matchingDecks,
+    STUDY_DECK_BLOB_READ_CONCURRENCY,
+    async ({ report, variant, cardsAssetId }): Promise<CourseStudyQueueItem[]> => {
+      let blob = null;
+      try {
+        blob = await params.store.getWhitePaperAssetBlob(params.userId, report.id, cardsAssetId);
+      } catch {
+        return [];
       }
-    } catch {}
+      if (!blob || !blob.data.byteLength) return [];
+      try {
+        const cards = parseCardsBlobBuffer(blob.data, now);
+        const deckTitle = variant.title || report.title;
+        return cards.map(card => {
+          const dueMs = Date.parse(card.progress?.dueAt || "");
+          const isDue = !Number.isFinite(dueMs) || dueMs <= nowMs;
+          return {
+            reportId: report.id,
+            variantId: variant.id,
+            deckTitle,
+            collectionName: targetCol,
+            card,
+            isDue,
+          };
+        });
+      } catch {
+        return [];
+      }
+    },
+  );
+
+  const queue: CourseStudyQueueItem[] = [];
+  let deckCount = 0;
+  for (const items of perDeckItems) {
+    if (items.length > 0) {
+      deckCount += 1;
+      for (const item of items) {
+        queue.push(item);
+      }
+    }
   }
 
   queue.sort((a, b) => {
@@ -3930,8 +3985,521 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(apkgBuf[0], 0x50);
     assert.equal(apkgBuf[1], 0x4b);
 
+    // 7. Iter 101 PERF-1: Bounded parallel Study Deck blob reads in collectDueStudyDecksSummary
+    //    and collectCourseStudyQueue (concurrency bound, fallback parity, filtering & deterministic sorting)
+    assert.equal(STUDY_DECK_BLOB_READ_CONCURRENCY, 8);
+    const liveNowMs = Date.now();
+    const makeTimedCard = (
+      id: string,
+      dueAtMs: number,
+      lapses = 0,
+    ): StudyCardItem => ({
+      id,
+      kind: "qa",
+      front: `Prompt for ${id}`,
+      back: `Answer for ${id}`,
+      progress: {
+        easeFactor: 2.5,
+        intervalDays: dueAtMs > liveNowMs ? 7 : 0,
+        repetitions: dueAtMs > liveNowMs ? 2 : 0,
+        lapses,
+        dueAt: new Date(dueAtMs).toISOString(),
+      },
+    });
+    const seedDeckFixture = async (opts: {
+      store: InMemoryStore;
+      userId: string;
+      reportId: string;
+      actionItemId: string;
+      title: string;
+      collectionName: string;
+      actionStatus?: ActionItemRecord["status"];
+      persistedDueCount: number;
+      persistedCardCount: number;
+      cardsAssetId?: string;
+      blobData?: Buffer | null;
+      updatedAtIso: string;
+    }): Promise<void> => {
+      const variantId = `deck_${opts.reportId}`;
+      const cardsAssetId = opts.cardsAssetId ?? `sdeck-${variantId}-cards`;
+      await opts.store.upsertActionItem({
+        id: opts.actionItemId,
+        userId: opts.userId,
+        sessionId: "sess_bounded",
+        kind: "searchQuery",
+        title: opts.title,
+        notes: "Bounded blob read check",
+        status: opts.actionStatus ?? "completed",
+        uncertain: false,
+        explicitCommand: true,
+        collectionName: opts.collectionName,
+        whitePaperId: opts.reportId,
+        createdAt: opts.updatedAtIso,
+        updatedAt: opts.updatedAtIso,
+      });
+      await opts.store.upsertWhitePaperReport({
+        id: opts.reportId,
+        userId: opts.userId,
+        actionItemId: opts.actionItemId,
+        query: opts.title,
+        title: opts.title,
+        abstract: "Study deck fixture",
+        markdown: "# Fixture",
+        sources: [],
+        assets: [],
+        style: "editorial",
+        engine: "adk",
+        status: "completed",
+        stageLabel: "Complete",
+        progressPercent: 100,
+        wordCount: 20,
+        estimatedReadMinutes: 1,
+        studyDeckStatus: "completed",
+        studyDeckActiveVariantId: variantId,
+        studyDeckCardCount: opts.persistedCardCount,
+        studyDeckDueCount: opts.persistedDueCount,
+        studyDeckVariants: [
+          {
+            id: variantId,
+            title: opts.title,
+            subtitle: "Bounded concurrency fixture",
+            subject: "stem",
+            visualThemeId: "editorial_magazine",
+            visualThemeName: "Editorial Magazine",
+            cardCount: opts.persistedCardCount,
+            dueCount: opts.persistedDueCount,
+            masteredCount: 0,
+            cardsAssetId,
+            htmlAssetId: `sdeck-${variantId}-html`,
+            thumbnailAssetId: `sdeck-${variantId}-thumb`,
+            createdAt: opts.updatedAtIso,
+            updatedAt: opts.updatedAtIso,
+          },
+        ],
+        createdAt: opts.updatedAtIso,
+        updatedAt: opts.updatedAtIso,
+      });
+      if (cardsAssetId && opts.blobData !== null && opts.blobData !== undefined) {
+        await opts.store.saveWhitePaperAssetBlob(opts.userId, opts.reportId, {
+          assetId: cardsAssetId,
+          fileName: "cards.json",
+          mimeType: "application/json",
+          data: opts.blobData,
+        });
+      }
+    };
+
+    // 7a. Acceptance 1: 12 seeded decks behind 25ms delayed blob spy -> bounded parallelism + exact live counts & sort order
+    {
+      const summaryStore = new InMemoryStore();
+      const summaryUid = "user_bounded_summary";
+      const deckSpecs = [
+        { id: "wp_b01", title: "Delta Metabolism", due: 1, future: 2 },
+        { id: "wp_b02", title: "Beta Enzymes", due: 4, future: 1 },
+        { id: "wp_b03", title: "Kappa Ecology", due: 0, future: 3 },
+        { id: "wp_b04", title: "Gamma Mitosis", due: 3, future: 1 },
+        { id: "wp_b05", title: "Alpha Cell Cycle", due: 4, future: 1 },
+        { id: "wp_b06", title: "Zeta Genetics", due: 3, future: 3 },
+        { id: "wp_b07", title: "Theta Osmosis", due: 2, future: 0 },
+        { id: "wp_b08", title: "Eta Meiosis", due: 2, future: 2 },
+        { id: "wp_b09", title: "Iota Transcription", due: 1, future: 4 },
+        { id: "wp_b10", title: "Lambda Evolution", due: 0, future: 1 },
+        { id: "wp_b11", title: "Epsilon Replication", due: 1, future: 2 },
+        { id: "wp_b12", title: "Mu Homeostasis", due: 0, future: 2 },
+      ];
+      for (let i = 0; i < deckSpecs.length; i++) {
+        const spec = deckSpecs[i];
+        const cards: StudyCardItem[] = [];
+        for (let d = 0; d < spec.due; d++) {
+          cards.push(makeTimedCard(`${spec.id}_due_${d}`, liveNowMs - (d + 1) * 3_600_000));
+        }
+        for (let f = 0; f < spec.future; f++) {
+          cards.push(makeTimedCard(`${spec.id}_fut_${f}`, liveNowMs + (f + 2) * DAY_MS));
+        }
+        await seedDeckFixture({
+          store: summaryStore,
+          userId: summaryUid,
+          reportId: spec.id,
+          actionItemId: `act_${spec.id}`,
+          title: spec.title,
+          collectionName: "BIO 101",
+          persistedDueCount: 99,
+          persistedCardCount: 99,
+          blobData: Buffer.from(JSON.stringify({ cards }), "utf8"),
+          updatedAtIso: new Date(liveNowMs - i * 60_000).toISOString(),
+        });
+      }
+
+      let activeInFlight = 0;
+      let peakInFlight = 0;
+      let totalBlobReads = 0;
+      const origGetBlob = summaryStore.getWhitePaperAssetBlob.bind(summaryStore);
+      summaryStore.getWhitePaperAssetBlob = async (u, r, a) => {
+        totalBlobReads += 1;
+        activeInFlight += 1;
+        if (activeInFlight > peakInFlight) peakInFlight = activeInFlight;
+        try {
+          await new Promise(resolve => setTimeout(resolve, 25));
+          return await origGetBlob(u, r, a);
+        } finally {
+          activeInFlight -= 1;
+        }
+      };
+
+      const expectedTotalDue = deckSpecs.reduce((sum, s) => sum + s.due, 0);
+      const expectedSortedIds = [...deckSpecs]
+        .sort((a, b) => {
+          if (b.due !== a.due) return b.due - a.due;
+          const aCount = a.due + a.future;
+          const bCount = b.due + b.future;
+          if (bCount !== aCount) return bCount - aCount;
+          return a.title.localeCompare(b.title);
+        })
+        .map(s => s.id);
+
+      const boundedSummary = await collectDueStudyDecksSummary({
+        store: summaryStore,
+        userId: summaryUid,
+      });
+      assert.equal(boundedSummary.totalDecks, 12);
+      assert.equal(boundedSummary.totalDueCards, expectedTotalDue);
+      assert.equal(boundedSummary.topDecks.length, 12);
+      assert.equal(totalBlobReads, 12);
+      assert.equal(activeInFlight, 0);
+      assert.ok(
+        peakInFlight > 1,
+        `Expected collectDueStudyDecksSummary to parallelize blob reads (peakInFlight > 1), got ${peakInFlight}`,
+      );
+      assert.ok(
+        peakInFlight <= STUDY_DECK_BLOB_READ_CONCURRENCY,
+        `Expected collectDueStudyDecksSummary peakInFlight <= ${STUDY_DECK_BLOB_READ_CONCURRENCY}, got ${peakInFlight}`,
+      );
+      assert.deepEqual(
+        boundedSummary.topDecks.map(d => d.reportId),
+        expectedSortedIds,
+        "topDecks must preserve deterministic sort order (dueCount desc, cardCount desc, title asc)",
+      );
+
+      // Verify topDecks cap stays at 12 when a 13th deck is present
+      await seedDeckFixture({
+        store: summaryStore,
+        userId: summaryUid,
+        reportId: "wp_b13",
+        actionItemId: "act_wp_b13",
+        title: "Nu Extra Deck",
+        collectionName: "BIO 101",
+        persistedDueCount: 0,
+        persistedCardCount: 1,
+        blobData: Buffer.from(JSON.stringify({ cards: [makeTimedCard("wp_b13_fut_0", liveNowMs + 5 * DAY_MS)] }), "utf8"),
+        updatedAtIso: new Date(liveNowMs - 13 * 60_000).toISOString(),
+      });
+      const cappedSummary = await collectDueStudyDecksSummary({
+        store: summaryStore,
+        userId: summaryUid,
+      });
+      assert.equal(cappedSummary.totalDecks, 13);
+      assert.equal(cappedSummary.topDecks.length, 12, "topDecks must remain capped at 12");
+    }
+
+    // 7b. Acceptance 2: Rejecting, corrupt-JSON, null, and missing-cardsAssetId blobs preserve persisted counters
+    {
+      const fallbackStore = new InMemoryStore();
+      const fallbackUid = "user_bounded_fallback";
+      await seedDeckFixture({
+        store: fallbackStore,
+        userId: fallbackUid,
+        reportId: "wp_fb_valid_a",
+        actionItemId: "act_fb_valid_a",
+        title: "Valid Deck A",
+        collectionName: "CHEM 201",
+        persistedDueCount: 0,
+        persistedCardCount: 0,
+        blobData: Buffer.from(
+          JSON.stringify({
+            cards: [
+              makeTimedCard("fb_a_1", liveNowMs - 2 * 3_600_000),
+              makeTimedCard("fb_a_2", liveNowMs - 3_600_000),
+              makeTimedCard("fb_a_3", liveNowMs + 4 * DAY_MS),
+            ],
+          }),
+          "utf8",
+        ),
+        updatedAtIso: new Date(liveNowMs - 10_000).toISOString(),
+      });
+      await seedDeckFixture({
+        store: fallbackStore,
+        userId: fallbackUid,
+        reportId: "wp_fb_valid_b",
+        actionItemId: "act_fb_valid_b",
+        title: "Valid Deck B",
+        collectionName: "CHEM 201",
+        persistedDueCount: 9,
+        persistedCardCount: 9,
+        blobData: Buffer.from(
+          JSON.stringify({
+            cards: [
+              makeTimedCard("fb_b_1", liveNowMs - 3_600_000),
+              makeTimedCard("fb_b_2", liveNowMs + 3 * DAY_MS),
+            ],
+          }),
+          "utf8",
+        ),
+        updatedAtIso: new Date(liveNowMs - 20_000).toISOString(),
+      });
+      await seedDeckFixture({
+        store: fallbackStore,
+        userId: fallbackUid,
+        reportId: "wp_fb_reject",
+        actionItemId: "act_fb_reject",
+        title: "Rejecting Blob Deck",
+        collectionName: "CHEM 201",
+        persistedDueCount: 5,
+        persistedCardCount: 7,
+        blobData: null,
+        updatedAtIso: new Date(liveNowMs - 30_000).toISOString(),
+      });
+      await seedDeckFixture({
+        store: fallbackStore,
+        userId: fallbackUid,
+        reportId: "wp_fb_corrupt",
+        actionItemId: "act_fb_corrupt",
+        title: "Corrupt JSON Deck",
+        collectionName: "CHEM 201",
+        persistedDueCount: 4,
+        persistedCardCount: 6,
+        blobData: Buffer.from("{not-valid-json", "utf8"),
+        updatedAtIso: new Date(liveNowMs - 40_000).toISOString(),
+      });
+      await seedDeckFixture({
+        store: fallbackStore,
+        userId: fallbackUid,
+        reportId: "wp_fb_no_asset",
+        actionItemId: "act_fb_no_asset",
+        title: "Missing AssetId Deck",
+        collectionName: "CHEM 201",
+        persistedDueCount: 3,
+        persistedCardCount: 5,
+        cardsAssetId: "",
+        blobData: null,
+        updatedAtIso: new Date(liveNowMs - 50_000).toISOString(),
+      });
+      await seedDeckFixture({
+        store: fallbackStore,
+        userId: fallbackUid,
+        reportId: "wp_fb_null",
+        actionItemId: "act_fb_null",
+        title: "Null Blob Deck",
+        collectionName: "CHEM 201",
+        persistedDueCount: 2,
+        persistedCardCount: 8,
+        blobData: null,
+        updatedAtIso: new Date(liveNowMs - 60_000).toISOString(),
+      });
+
+      const origGetBlob = fallbackStore.getWhitePaperAssetBlob.bind(fallbackStore);
+      fallbackStore.getWhitePaperAssetBlob = async (u, r, a) => {
+        if (r === "wp_fb_reject") {
+          throw new Error("Simulated transient blob read error");
+        }
+        return origGetBlob(u, r, a);
+      };
+
+      const fbSummary = await collectDueStudyDecksSummary({
+        store: fallbackStore,
+        userId: fallbackUid,
+      });
+      assert.equal(fbSummary.totalDecks, 6);
+      assert.equal(fbSummary.totalDueCards, 5 + 4 + 3 + 2 + 2 + 1);
+      assert.deepEqual(
+        fbSummary.topDecks.map(d => ({
+          reportId: d.reportId,
+          dueCount: d.dueCount,
+          cardCount: d.cardCount,
+        })),
+        [
+          { reportId: "wp_fb_reject", dueCount: 5, cardCount: 7 },
+          { reportId: "wp_fb_corrupt", dueCount: 4, cardCount: 6 },
+          { reportId: "wp_fb_no_asset", dueCount: 3, cardCount: 5 },
+          { reportId: "wp_fb_null", dueCount: 2, cardCount: 8 },
+          { reportId: "wp_fb_valid_a", dueCount: 2, cardCount: 3 },
+          { reportId: "wp_fb_valid_b", dueCount: 1, cardCount: 2 },
+        ],
+        "Fallback and live decks must resolve without throwing and preserve exact counters and sort order",
+      );
+    }
+
+    // 7c. Acceptance 3: collectCourseStudyQueue bounded concurrency, dismissed/undone exclusion,
+    //     rejecting/corrupt blob skipping, limit cap, and deterministic (isDue desc, lapses desc, dueAt asc) sort
+    {
+      const queueStore = new InMemoryStore();
+      const queueUid = "user_bounded_queue";
+      const expectedQueueCards: Array<{ cardId: string; isDue: boolean; lapses: number; dueAt: string }> = [];
+
+      for (let i = 0; i < 12; i++) {
+        const reportId = `wp_phys_${String(i + 1).padStart(2, "0")}`;
+        const dueLapses = i % 4;
+        const dueAtMs = liveNowMs - (12 - i) * 3_600_000;
+        const futureLapses = (11 - i) % 3;
+        const futureAtMs = liveNowMs + (i + 2) * DAY_MS;
+        const dueCard = makeTimedCard(`${reportId}_due`, dueAtMs, dueLapses);
+        const futureCard = makeTimedCard(`${reportId}_fut`, futureAtMs, futureLapses);
+        expectedQueueCards.push(
+          { cardId: dueCard.id, isDue: true, lapses: dueLapses, dueAt: dueCard.progress.dueAt },
+          { cardId: futureCard.id, isDue: false, lapses: futureLapses, dueAt: futureCard.progress.dueAt },
+        );
+        await seedDeckFixture({
+          store: queueStore,
+          userId: queueUid,
+          reportId,
+          actionItemId: `act_${reportId}`,
+          title: `Physics Deck ${i + 1}`,
+          collectionName: "PHYS 201",
+          persistedDueCount: 1,
+          persistedCardCount: 2,
+          blobData: Buffer.from(JSON.stringify({ cards: [dueCard, futureCard] }), "utf8"),
+          updatedAtIso: new Date(liveNowMs - i * 60_000).toISOString(),
+        });
+      }
+
+      // Dismissed and undone action items must be excluded completely
+      await seedDeckFixture({
+        store: queueStore,
+        userId: queueUid,
+        reportId: "wp_phys_dismissed",
+        actionItemId: "act_wp_phys_dismissed",
+        title: "Dismissed Physics Deck",
+        collectionName: "PHYS 201",
+        actionStatus: "dismissed",
+        persistedDueCount: 2,
+        persistedCardCount: 2,
+        blobData: Buffer.from(
+          JSON.stringify({
+            cards: [
+              makeTimedCard("dismissed_card_1", liveNowMs - 24 * 3_600_000, 99),
+              makeTimedCard("dismissed_card_2", liveNowMs - 23 * 3_600_000, 98),
+            ],
+          }),
+          "utf8",
+        ),
+        updatedAtIso: new Date(liveNowMs - 13 * 60_000).toISOString(),
+      });
+      await seedDeckFixture({
+        store: queueStore,
+        userId: queueUid,
+        reportId: "wp_phys_undone",
+        actionItemId: "act_wp_phys_undone",
+        title: "Undone Physics Deck",
+        collectionName: "PHYS 201",
+        actionStatus: "undone",
+        persistedDueCount: 1,
+        persistedCardCount: 1,
+        blobData: Buffer.from(
+          JSON.stringify({ cards: [makeTimedCard("undone_card_1", liveNowMs - 24 * 3_600_000, 97)] }),
+          "utf8",
+        ),
+        updatedAtIso: new Date(liveNowMs - 14 * 60_000).toISOString(),
+      });
+
+      // Active deck whose blob read rejects must be silently skipped without aborting siblings
+      await seedDeckFixture({
+        store: queueStore,
+        userId: queueUid,
+        reportId: "wp_phys_reject",
+        actionItemId: "act_wp_phys_reject",
+        title: "Rejecting Physics Deck",
+        collectionName: "PHYS 201",
+        persistedDueCount: 3,
+        persistedCardCount: 3,
+        blobData: null,
+        updatedAtIso: new Date(liveNowMs - 15 * 60_000).toISOString(),
+      });
+
+      // Active deck with corrupt JSON blob must be silently skipped
+      await seedDeckFixture({
+        store: queueStore,
+        userId: queueUid,
+        reportId: "wp_phys_corrupt",
+        actionItemId: "act_wp_phys_corrupt",
+        title: "Corrupt Physics Deck",
+        collectionName: "PHYS 201",
+        persistedDueCount: 2,
+        persistedCardCount: 2,
+        blobData: Buffer.from("<<<corrupt-json>>>", "utf8"),
+        updatedAtIso: new Date(liveNowMs - 16 * 60_000).toISOString(),
+      });
+
+      let activeInFlight = 0;
+      let peakInFlight = 0;
+      const requestedReportIds = new Set<string>();
+      const origGetBlob = queueStore.getWhitePaperAssetBlob.bind(queueStore);
+      queueStore.getWhitePaperAssetBlob = async (u, r, a) => {
+        requestedReportIds.add(r);
+        activeInFlight += 1;
+        if (activeInFlight > peakInFlight) peakInFlight = activeInFlight;
+        try {
+          await new Promise(resolve => setTimeout(resolve, 25));
+          if (r === "wp_phys_reject") {
+            throw new Error("Simulated course queue blob rejection");
+          }
+          return await origGetBlob(u, r, a);
+        } finally {
+          activeInFlight -= 1;
+        }
+      };
+
+      const queueLimit = 15;
+      const courseQueue = await collectCourseStudyQueue({
+        store: queueStore,
+        userId: queueUid,
+        collectionName: "  PHYS 201  ",
+        limit: queueLimit,
+      });
+
+      assert.equal(courseQueue.collectionName, "PHYS 201");
+      assert.equal(courseQueue.deckCount, 12, "deckCount must include only readable active decks");
+      assert.equal(courseQueue.totalCards, 24);
+      assert.equal(courseQueue.totalDue, 12);
+      assert.equal(courseQueue.items.length, queueLimit, "items must be capped to requested limit");
+      assert.equal(activeInFlight, 0);
+      assert.ok(
+        peakInFlight > 1,
+        `Expected collectCourseStudyQueue to parallelize blob reads (peakInFlight > 1), got ${peakInFlight}`,
+      );
+      assert.ok(
+        peakInFlight <= STUDY_DECK_BLOB_READ_CONCURRENCY,
+        `Expected collectCourseStudyQueue peakInFlight <= ${STUDY_DECK_BLOB_READ_CONCURRENCY}, got ${peakInFlight}`,
+      );
+      assert.ok(!requestedReportIds.has("wp_phys_dismissed"), "Dismissed deck must be excluded before blob fetch");
+      assert.ok(!requestedReportIds.has("wp_phys_undone"), "Undone deck must be excluded before blob fetch");
+      assert.ok(requestedReportIds.has("wp_phys_reject"), "Rejecting active deck must be attempted and skipped");
+      assert.ok(requestedReportIds.has("wp_phys_corrupt"), "Corrupt active deck must be attempted and skipped");
+
+      const expectedSortedCardIds = [...expectedQueueCards]
+        .sort((a, b) => {
+          if (a.isDue !== b.isDue) return a.isDue ? -1 : 1;
+          if (b.lapses !== a.lapses) return b.lapses - a.lapses;
+          return a.dueAt.localeCompare(b.dueAt);
+        })
+        .slice(0, queueLimit)
+        .map(c => c.cardId);
+
+      assert.deepEqual(
+        courseQueue.items.map(i => i.card.id),
+        expectedSortedCardIds,
+        "Queue items must be sorted by (isDue desc, lapses desc, dueAt asc) and capped to limit",
+      );
+      assert.ok(
+        courseQueue.items.slice(0, 12).every(i => i.isDue),
+        "All 12 due cards must precede non-due cards",
+      );
+      assert.ok(
+        courseQueue.items.slice(12).every(i => !i.isDue),
+        "Trailing items past due cards must be non-due cards",
+      );
+    }
+
     console.log(
-      "study-deck-studio self-check ✓ (SM-2 transitions, exam-date compression, occlusion masks, CSV/.apkg exports, chemistry MathML, XSS-safe interactive HTML, SVG thumbnail, persistence & due summary verified)",
+      "study-deck-studio self-check ✓ (SM-2 transitions, exam-date compression, occlusion masks, CSV/.apkg exports, chemistry MathML, XSS-safe interactive HTML, SVG thumbnail, persistence, due summary & bounded parallel blob reads verified)",
     );
   })().catch(err => {
     console.error("study-deck-studio self-check FAILED:", err);
