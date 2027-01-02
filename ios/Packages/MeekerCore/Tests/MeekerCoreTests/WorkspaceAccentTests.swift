@@ -127,4 +127,199 @@ struct WorkspaceAccentTests {
             #expect(WCAGColorContrast.contrastRatio(entry.rgb, ink) >= 4.5)
         }
     }
+
+    private func iosRootDirectory() -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
+
+    private func extractBlock(in source: String, from startIndex: String.Index, label: String) -> String {
+        var index = startIndex
+        var depth = 0
+        var sawOpenBrace = false
+        var inString = false
+        var escaped = false
+
+        while index < source.endIndex {
+            let ch = source[index]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+            } else {
+                let next = source.index(after: index)
+                if ch == "/", next < source.endIndex, source[next] == "/" {
+                    while index < source.endIndex, source[index] != "\n" {
+                        index = source.index(after: index)
+                    }
+                    continue
+                }
+                if ch == "\"" {
+                    inString = true
+                } else if ch == "{" {
+                    depth += 1
+                    sawOpenBrace = true
+                } else if ch == "}" {
+                    depth -= 1
+                    if sawOpenBrace && depth == 0 {
+                        return String(source[startIndex..<next])
+                    }
+                }
+            }
+            index = source.index(after: index)
+        }
+        Issue.record("Unbalanced braces while extracting '\(label)'")
+        return String(source[startIndex...])
+    }
+
+    private func extractDeclarationBlock(in source: String, startingWith marker: String) throws -> String {
+        let startRange = try #require(
+            source.range(of: marker),
+            "Could not find declaration marker '\(marker)'"
+        )
+        return extractBlock(in: source, from: startRange.lowerBound, label: marker)
+    }
+
+    private func extractMenuLabelBlock(in source: String, startingWith menuMarker: String) throws -> String {
+        let menuRange = try #require(
+            source.range(of: menuMarker),
+            "Could not find menu marker '\(menuMarker)'"
+        )
+        let labelRange = try #require(
+            source.range(of: "label: {", range: menuRange.lowerBound..<source.endIndex),
+            "Could not find 'label: {' after '\(menuMarker)'"
+        )
+        return extractBlock(in: source, from: labelRange.lowerBound, label: "\(menuMarker) -> label")
+    }
+
+    @Test func projectsAndWorkspaceViewTogglesAndRowMenusMeetDarkContrastA11yAndHIGContracts() throws {
+        let black: (red: Double, green: Double, blue: Double) = (0, 0, 0)
+        let white: (red: Double, green: Double, blue: Double) = (1, 1, 1)
+
+        // 1. Contrast contract across all WorkspaceAccent presets for active Grid/List toggle pills:
+        //    MeekerTheme.onAccent (black in Dark Mode, white in Light Mode) achieves >= 9.47:1 in Dark Mode,
+        //    >= 12.24:1 in Dark + Increase Contrast, and >= 5.45:1 in Light Mode, whereas hardcoded .white
+        //    drops below even WCAG 3:1 non-text UI contrast in Dark Mode.
+        for accent in WorkspaceAccent.allCases {
+            let lightFill = accent.components(dark: false, increasedContrast: false)
+            let darkFill = accent.components(dark: true, increasedContrast: false)
+            let darkHighContrastFill = accent.components(dark: true, increasedContrast: true)
+
+            #expect(WCAGColorContrast.contrastRatio(lightFill, white) >= 5.45)
+            #expect(WCAGColorContrast.contrastRatio(darkFill, black) >= 9.47)
+            // Minimum across all presets is 12.2393... (12.24:1 rounded to 2 d.p.), well above WCAG AAA 7.0:1.
+            #expect(WCAGColorContrast.contrastRatio(darkHighContrastFill, black) >= 12.23)
+
+            // Negative control: hardcoded white ink on dark WorkspaceAccent fills fails WCAG 2.1 (<= 2.25:1 / <= 1.75:1).
+            #expect(WCAGColorContrast.contrastRatio(darkFill, white) < 3.0)
+            #expect(WCAGColorContrast.contrastRatio(darkHighContrastFill, white) < 2.0)
+        }
+
+        // 2. View-source contract for ProjectWorkspaceViews.swift and TodayInboxView.swift.
+        let iosRoot = iosRootDirectory()
+        let workspaceSource = try String(
+            contentsOf: iosRoot.appendingPathComponent("Meeker/Views/ProjectWorkspaceViews.swift"),
+            encoding: .utf8
+        )
+        let todaySource = try String(
+            contentsOf: iosRoot.appendingPathComponent("Meeker/Views/TodayInboxView.swift"),
+            encoding: .utf8
+        )
+
+        // Preserve AppStorage persistence keys.
+        #expect(workspaceSource.contains("@AppStorage(\"meeker.artifactsViewMode\")"))
+        #expect(todaySource.contains("@AppStorage(\"meeker.projectsViewMode\")"))
+
+        // StudioFilterChipBar: Dark/High-Contrast ink, VoiceOver .isSelected & filter value,
+        // 44pt HIG targets on Sort/Filter/Toggle, compact inner pill, and ViewThatFits horizontal wrapping.
+        let chipBar = try extractDeclarationBlock(
+            in: workspaceSource,
+            startingWith: "private struct StudioFilterChipBar: View {"
+        )
+        let sortMenuBlock = try extractDeclarationBlock(
+            in: chipBar,
+            startingWith: "private var sortMenu: some View {"
+        )
+        let filterMenuBlock = try extractDeclarationBlock(
+            in: chipBar,
+            startingWith: "private var filterMenu: some View {"
+        )
+        let viewModeToggleBlock = try extractDeclarationBlock(
+            in: chipBar,
+            startingWith: "private var viewModeToggle: some View {"
+        )
+        #expect(sortMenuBlock.contains(".higTouchTarget()"))
+        #expect(filterMenuBlock.contains(".higTouchTarget()"))
+        #expect(filterMenuBlock.contains(".accessibilityValue(selectedFilter?.projectLabel ?? \"All formats\")"))
+        #expect(viewModeToggleBlock.contains(".foregroundStyle(selected ? MeekerTheme.onAccent : .secondary)"))
+        #expect(!chipBar.contains("selected ? .white"))
+        #expect(viewModeToggleBlock.contains("selected ? MeekerTheme.amber : Color.clear"))
+        #expect(viewModeToggleBlock.contains(".accessibilityAddTraits(selected ? .isSelected : [])"))
+        #expect(viewModeToggleBlock.contains(".frame(width: 32, height: 28)"))
+        #expect(viewModeToggleBlock.contains(".higTouchTarget()"))
+        #expect(chipBar.contains("ViewThatFits(in: .horizontal)"))
+
+        // TodayInboxView.projectsViewModeToggle: MeekerTheme.onAccent, VoiceOver .isSelected,
+        // 44pt HIG target wrapping compact inner highlight.
+        let projectsToggle = try extractDeclarationBlock(
+            in: todaySource,
+            startingWith: "private func projectsViewModeToggle(wide: Bool) -> some View {"
+        )
+        #expect(projectsToggle.contains(".foregroundStyle(selected ? MeekerTheme.onAccent : .secondary)"))
+        #expect(!projectsToggle.contains("selected ? .white"))
+        #expect(projectsToggle.contains(".accessibilityAddTraits(selected ? .isSelected : [])"))
+        #expect(projectsToggle.contains(".frame(width: wide ? 34 : 30, height: wide ? 34 : 28)"))
+        #expect(projectsToggle.contains(".higTouchTarget()"))
+
+        // StudioArtifactListRow trailing ellipsis menu upgraded from 30x30pt to .higTouchTarget().
+        let artifactListRow = try extractDeclarationBlock(
+            in: workspaceSource,
+            startingWith: "private struct StudioArtifactListRow: View {"
+        )
+        let artifactListEllipsis = try extractMenuLabelBlock(
+            in: artifactListRow,
+            startingWith: "Menu {"
+        )
+        #expect(artifactListEllipsis.contains("Image(systemName: \"ellipsis\")"))
+        #expect(artifactListEllipsis.contains(".higTouchTarget()"))
+        #expect(!artifactListEllipsis.contains(".frame(width: 30, height: 30)"))
+
+        // StudioArtifactGridCard top-trailing 46x46pt ellipsis menu has .contentShape(Rectangle()).
+        let artifactGridCard = try extractDeclarationBlock(
+            in: workspaceSource,
+            startingWith: "private struct StudioArtifactGridCard: View {"
+        )
+        let artifactGridOverlay = try extractDeclarationBlock(
+            in: artifactGridCard,
+            startingWith: ".overlay(alignment: .topTrailing) {"
+        )
+        let artifactGridEllipsis = try extractMenuLabelBlock(
+            in: artifactGridOverlay,
+            startingWith: "Menu {"
+        )
+        #expect(artifactGridEllipsis.contains("Image(systemName: \"ellipsis\")"))
+        #expect(artifactGridEllipsis.contains(".frame(width: 46, height: 46)"))
+        #expect(artifactGridEllipsis.contains(".contentShape(Rectangle())"))
+
+        // TodayInboxView.projectListRow trailing ellipsis menu upgraded from 32x32pt to .higTouchTarget().
+        let projectListRow = try extractDeclarationBlock(
+            in: todaySource,
+            startingWith: "private func projectListRow("
+        )
+        let projectListEllipsis = try extractMenuLabelBlock(
+            in: projectListRow,
+            startingWith: "Menu { projectMenu(item) }"
+        )
+        #expect(projectListEllipsis.contains("Image(systemName: \"ellipsis\")"))
+        #expect(projectListEllipsis.contains(".higTouchTarget()"))
+        #expect(!projectListEllipsis.contains(".frame(width: 32, height: 32)"))
+    }
 }
