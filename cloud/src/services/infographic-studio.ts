@@ -77,6 +77,7 @@ import { gdriveEnsureFolder, gdriveUploadBinaryFile } from "./workspace-tools";
 export const INFOGRAPHIC_ASSET_ID = "infographic-main";
 export const INFOGRAPHIC_PLAN_ASSET_ID = "infographic-plan";
 export const MAX_INFOGRAPHIC_VARIANTS = 12;
+export const MAX_CAROUSEL_RASTER_CONCURRENCY = 2;
 
 export interface InfographicSection {
   heading: string;
@@ -913,6 +914,83 @@ export async function renderInfographicImage(
   };
 }
 
+export type SvgRasterizer = (svgBuffer: Buffer, widthPx?: number) => Promise<Buffer | null>;
+
+/**
+ * Rasterizes carousel card SVGs with bounded concurrency (default 2) and persists each card blob.
+ * Deliberately does NOT acquire STUDIO_RENDER_SEMAPHORE: callers hold the outer render permit
+ * (preventing re-entrant deadlock when STUDIO_RENDER_CONCURRENCY = 1).
+ */
+export async function rasterizeAndSaveCarouselCards(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId: string;
+  slug: string;
+  cardSvgs: string[];
+  maxConcurrency?: number;
+  rasterize?: SvgRasterizer;
+}): Promise<string[]> {
+  const { store, userId, reportId, variantId, slug, cardSvgs } = opts;
+  const rasterize: SvgRasterizer = opts.rasterize ?? rasterizeSvgToPng;
+  const rawConcurrency = opts.maxConcurrency ?? MAX_CAROUSEL_RASTER_CONCURRENCY;
+  const concurrency = Number.isFinite(rawConcurrency)
+    ? Math.max(1, Math.floor(rawConcurrency))
+    : MAX_CAROUSEL_RASTER_CONCURRENCY;
+  const carouselAssetIds = cardSvgs.map((_, idx) => `infographic-card-${variantId}-${idx + 1}`);
+  if (cardSvgs.length === 0) return carouselAssetIds;
+
+  let nextIndex = 0;
+  let hasError = false;
+  let firstError: unknown;
+  const workerCount = Math.min(concurrency, cardSvgs.length);
+  const runWorker = async (): Promise<void> => {
+    while (true) {
+      if (hasError) return;
+      const idx = nextIndex++;
+      if (idx >= cardSvgs.length) return;
+      try {
+        const cardSvg = cardSvgs[idx];
+        const cardId = carouselAssetIds[idx];
+        const svgBuffer = Buffer.from(cardSvg, "utf8");
+        let cardPng: Buffer | null = null;
+        try {
+          const candidate = await rasterize(svgBuffer, 1080);
+          cardPng = candidate && candidate.byteLength > 0 ? candidate : null;
+        } catch {
+          cardPng = null;
+        }
+        if (hasError) return;
+        await store.saveWhitePaperAssetBlob(userId, reportId, {
+          assetId: cardId,
+          fileName: `${slug}-card-${idx + 1}.${cardPng ? "png" : "svg"}`,
+          mimeType: cardPng ? "image/png" : "image/svg+xml",
+          data: cardPng || svgBuffer,
+        });
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+        return;
+      }
+    }
+  };
+
+  const settled = await Promise.allSettled(Array.from({ length: workerCount }, () => runWorker()));
+  if (!hasError) {
+    for (const outcome of settled) {
+      if (outcome.status === "rejected") {
+        hasError = true;
+        firstError = outcome.reason;
+        break;
+      }
+    }
+  }
+  if (hasError) throw firstError;
+  return carouselAssetIds;
+}
+
 // ---- 5. Action Item Mirroring & Background Pipeline ------------------------
 
 // ---- 5. Multi-Variant History, Action Item Mirroring & Pipeline ------------
@@ -1347,22 +1425,14 @@ async function runInfographicPipeline(opts: {
         let previewSvgForRaster = primarySvg;
         if (format === "carousel") {
           const cardSvgs = composeCarouselCardSvgs({ plan, palette, cutoutPngBase64 });
-          carouselAssetIds = [];
-          await Promise.all(
-            cardSvgs.map(async (cardSvg, idx) => {
-              const cardId = `infographic-card-${variantId}-${idx + 1}`;
-              carouselAssetIds!.push(cardId);
-              const cardPng = await rasterizeSvgToPng(Buffer.from(cardSvg, "utf8"), 1080).catch(() => null);
-              await store.saveWhitePaperAssetBlob(userId, current.id, {
-                assetId: cardId,
-                fileName: `${slug}-card-${idx + 1}.${cardPng ? "png" : "svg"}`,
-                mimeType: cardPng ? "image/png" : "image/svg+xml",
-                data: cardPng || Buffer.from(cardSvg, "utf8"),
-              });
-            }),
-          );
-          // Preserve deterministic ordering of carouselAssetIds (1..N)
-          carouselAssetIds = cardSvgs.map((_, idx) => `infographic-card-${variantId}-${idx + 1}`);
+          carouselAssetIds = await rasterizeAndSaveCarouselCards({
+            store,
+            userId,
+            reportId: current.id,
+            variantId,
+            slug,
+            cardSvgs,
+          });
           previewSvgForRaster = cardSvgs[0] || primarySvg;
         }
 
@@ -2135,6 +2205,7 @@ export async function patchInfographicVariantText(opts: {
   subtitle?: string;
   footerSourceLine?: string;
   sections?: Array<{ heading: string; stat?: string; statLabel?: string; bullets: string[] }>;
+  rasterize?: SvgRasterizer;
 }): Promise<{ report: WhitePaperReport; plan: InfographicPlan }> {
   const { store, userId, reportId, variantId } = opts;
   const report = await store.getWhitePaperReport(userId, reportId);
@@ -2180,7 +2251,41 @@ export async function patchInfographicVariantText(opts: {
     format: format === "carousel" ? "portrait" : format,
   });
 
-  const writes: Promise<unknown>[] = [
+  const cardSvgs = format === "carousel" ? composeCarouselCardSvgs({ plan: nextPlan, palette }) : null;
+  const previewSvg = cardSvgs?.[0] || primarySvg;
+  const rasterize: SvgRasterizer = opts.rasterize ?? rasterizeSvgToPng;
+
+  const { nextCarouselAssetIds, previewPng } = await STUDIO_RENDER_SEMAPHORE.withPermit(async () => {
+    const carouselIds = cardSvgs
+      ? await rasterizeAndSaveCarouselCards({
+          store,
+          userId,
+          reportId,
+          variantId: variant.id,
+          slug,
+          cardSvgs,
+          rasterize,
+        })
+      : variant.carouselAssetIds;
+
+    let renderedPreview: Buffer | null = null;
+    try {
+      const candidate = await rasterize(
+        Buffer.from(previewSvg, "utf8"),
+        format === "landscape" ? 1920 : 1440,
+      );
+      renderedPreview = candidate && candidate.byteLength > 0 ? candidate : null;
+    } catch {
+      renderedPreview = null;
+    }
+
+    return {
+      nextCarouselAssetIds: carouselIds,
+      previewPng: renderedPreview,
+    };
+  });
+
+  await Promise.all([
     store.saveWhitePaperAssetBlob(userId, reportId, {
       assetId: planAssetId,
       fileName: `${planAssetId}.json`,
@@ -2193,40 +2298,13 @@ export async function patchInfographicVariantText(opts: {
       mimeType: "image/svg+xml",
       data: Buffer.from(primarySvg, "utf8"),
     }),
-  ];
-
-  let nextCarouselAssetIds = variant.carouselAssetIds;
-  let previewSvg = primarySvg;
-  if (format === "carousel") {
-    const cards = composeCarouselCardSvgs({ plan: nextPlan, palette });
-    nextCarouselAssetIds = cards.map((_, idx) => `infographic-card-${variant.id}-${idx + 1}`);
-    previewSvg = cards[0] || primarySvg;
-    cards.forEach((cardSvg, idx) => {
-      const cid = nextCarouselAssetIds![idx];
-      writes.push(
-        (async () => {
-          const png = await rasterizeSvgToPng(Buffer.from(cardSvg, "utf8"), 1080).catch(() => null);
-          await store.saveWhitePaperAssetBlob(userId, reportId, {
-            assetId: cid,
-            fileName: `${slug}-card-${idx + 1}.${png ? "png" : "svg"}`,
-            mimeType: png ? "image/png" : "image/svg+xml",
-            data: png || Buffer.from(cardSvg, "utf8"),
-          });
-        })(),
-      );
-    });
-  }
-
-  const previewPng = await rasterizeSvgToPng(Buffer.from(previewSvg, "utf8"), format === "landscape" ? 1920 : 1440).catch(() => null);
-  writes.push(
     store.saveWhitePaperAssetBlob(userId, reportId, {
       assetId: variant.assetId,
       fileName: `${slug}-infographic-${variant.visualThemeId}-${format}.${previewPng ? "png" : "svg"}`,
       mimeType: previewPng ? "image/png" : "image/svg+xml",
       data: previewPng || Buffer.from(previewSvg, "utf8"),
     }),
-  );
-  await Promise.all(writes);
+  ]);
 
   const saved = (await store.updateWhitePaperReport(userId, reportId, latest => {
     const nextVariants = (latest.infographicVariants || []).map(v =>
@@ -2736,8 +2814,466 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(afterDirectLegacyDel.infographicStatus, undefined);
     assert.equal(await store.getWhitePaperAssetBlob(userId, unmigratedId, INFOGRAPHIC_ASSET_ID), null);
 
+    // 8. Bounded carousel SVG rasterization helper (MAX_CAROUSEL_RASTER_CONCURRENCY = 2),
+    // deterministic 1..8 ordering under out-of-order completion, null/reject SVG fallback,
+    // and sequential post-card preview rasterization
+    assert.equal(MAX_CAROUSEL_RASTER_CONCURRENCY, 2);
+    const carouselReportId = "wp_carousel_bounded";
+    const eightCardSvgs = Array.from(
+      { length: 8 },
+      (_, idx) => `<svg xmlns="http://www.w3.org/2000/svg" data-card="${idx + 1}"><text>Card ${idx + 1}</text></svg>`,
+    );
+    let helperInFlight = 0;
+    let helperPeakInFlight = 0;
+    let helperCardsDone = 0;
+    let helperPreviewCardsDoneAtStart = -1;
+    let helperPreviewInFlightAtStart = -1;
+    const helperFinishOrder: number[] = [];
+    const helperWidths: number[] = [];
+    const mockHelperRasterizer: SvgRasterizer = async (svgBuffer, widthPx) => {
+      helperInFlight++;
+      helperPeakInFlight = Math.max(helperPeakInFlight, helperInFlight);
+      helperWidths.push(widthPx ?? -1);
+      try {
+        if (widthPx === 1440) {
+          helperPreviewCardsDoneAtStart = helperCardsDone;
+          helperPreviewInFlightAtStart = helperInFlight;
+          await new Promise(resolve => setTimeout(resolve, 6));
+          return Buffer.from("preview-1440-bytes");
+        }
+        const raw = svgBuffer.toString("utf8");
+        const m = raw.match(/data-card="(\d+)"/);
+        const cardNum = m ? Number(m[1]) : 0;
+        // Card 1 intentionally takes longer than cards 2-8 so cards finish out of order
+        await new Promise(resolve => setTimeout(resolve, cardNum === 1 ? 45 : 5));
+        helperFinishOrder.push(cardNum);
+        if (cardNum === 4) return null;
+        if (cardNum === 6) throw new Error("simulated rsvg-convert failure on card 6");
+        return Buffer.from(`png-card-${cardNum}`);
+      } finally {
+        if (widthPx === 1080) helperCardsDone++;
+        helperInFlight--;
+      }
+    };
+
+    const boundedCardIds = await rasterizeAndSaveCarouselCards({
+      store,
+      userId,
+      reportId: carouselReportId,
+      variantId: "var_car_bound",
+      slug: "carousel-bound",
+      cardSvgs: eightCardSvgs,
+      rasterize: mockHelperRasterizer,
+    });
+    const sequentialPreviewPng = await mockHelperRasterizer(Buffer.from(eightCardSvgs[0], "utf8"), 1440);
+
+    assert.equal(helperInFlight, 0, "all bounded card + preview rasterizations must complete cleanly");
+    assert.equal(
+      helperPeakInFlight,
+      MAX_CAROUSEL_RASTER_CONCURRENCY,
+      "bounded carousel helper must use up to 2 concurrent workers and never exceed 2",
+    );
+    assert.ok(
+      helperFinishOrder.indexOf(1) > 0,
+      "card 1 must finish after faster sibling cards to verify out-of-order completion handling",
+    );
+    assert.equal(helperPreviewCardsDoneAtStart, 8, "preview rasterization must wait until all 8 cards finish");
+    assert.equal(helperPreviewInFlightAtStart, 1, "preview must not overlap with carousel card workers");
+    assert.deepEqual(helperWidths, [1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1440]);
+    assert.equal(sequentialPreviewPng?.toString("utf8"), "preview-1440-bytes");
+    assert.deepEqual(
+      boundedCardIds,
+      Array.from({ length: 8 }, (_, idx) => `infographic-card-var_car_bound-${idx + 1}`),
+      "carouselAssetIds must preserve strict 1..8 ordering",
+    );
+    for (let cardNum = 1; cardNum <= 8; cardNum++) {
+      const savedCard = await store.getWhitePaperAssetBlob(
+        userId,
+        carouselReportId,
+        `infographic-card-var_car_bound-${cardNum}`,
+      );
+      assert.ok(savedCard, `card ${cardNum} blob must be persisted`);
+      if (cardNum === 4 || cardNum === 6) {
+        assert.equal(savedCard.mimeType, "image/svg+xml", `failed card ${cardNum} must fall back to image/svg+xml`);
+        assert.equal(savedCard.fileName, `carousel-bound-card-${cardNum}.svg`);
+        assert.equal(savedCard.data.toString("utf8"), eightCardSvgs[cardNum - 1]);
+      } else {
+        assert.equal(savedCard.mimeType, "image/png", `sibling card ${cardNum} must save as image/png`);
+        assert.equal(savedCard.fileName, `carousel-bound-card-${cardNum}.png`);
+        assert.equal(savedCard.data.toString("utf8"), `png-card-${cardNum}`);
+      }
+    }
+
+    // 9. patchInfographicVariantText gates carousel + preview rasterization on STUDIO_RENDER_SEMAPHORE,
+    // bounds concurrency <= 2, runs preview strictly after cards, and helper is non-reentrant under a 1-permit semaphore
+    const { AsyncSemaphore } = await import("../utils/resilience");
+    const withDeadlockGuard = async <T>(label: string, fn: () => Promise<T>, timeoutMs = 2_000): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          fn(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`${label} timed out after ${timeoutMs}ms (possible semaphore deadlock)`)),
+              timeoutMs,
+            );
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    };
+
+    const patchReportId = "wp_patch_carousel_sem";
+    const patchVariantId = "var_car_patch";
+    const patchVariant: InfographicVariant = {
+      id: patchVariantId,
+      assetId: `infographic-${patchVariantId}`,
+      orientation: "portrait",
+      format: "carousel",
+      renderMode: "hybrid_vector",
+      svgAssetId: `infographic-svg-${patchVariantId}`,
+      planAssetId: `infographic-plan-${patchVariantId}`,
+      carouselAssetIds: Array.from({ length: 8 }, (_, idx) => `infographic-card-${patchVariantId}-${idx + 1}`),
+      style: "editorial",
+      visualThemeId: "swiss_modernism",
+      visualThemeName: "Swiss Modernism",
+      title: "Initial Carousel Title",
+      caption: "Initial carousel subtitle",
+      createdAt: now,
+    };
+    const sixSectionPlan: InfographicPlan = {
+      title: "Initial Carousel Title",
+      subtitle: "Initial carousel subtitle",
+      orientation: "portrait",
+      visualTheme: "Swiss Modernism",
+      visualThemeId: "swiss_modernism",
+      sections: Array.from({ length: 6 }, (_, idx) => ({
+        heading: `Storage Pillar ${idx + 1}`,
+        stat: `${20 + idx * 10}%`,
+        statLabel: `Metric ${idx + 1}`,
+        bullets: [`Key finding ${idx + 1}A`, `Key finding ${idx + 1}B`],
+        visualCue: `Chart cue ${idx + 1}`,
+      })),
+      footerSourceLine: "Sources: IEA 2026",
+      imagePrompt: "Swiss Modernism carousel layout",
+    };
+    await store.upsertWhitePaperReport({
+      ...legacyReport,
+      id: patchReportId,
+      infographicAssetId: patchVariant.assetId,
+      infographicThemeId: patchVariant.visualThemeId,
+      infographicOrientation: patchVariant.orientation,
+      infographicStyle: patchVariant.style,
+      infographicTitle: patchVariant.title,
+      infographicCaption: patchVariant.caption,
+      infographicVariants: [patchVariant],
+    });
+    await store.saveWhitePaperAssetBlob(userId, patchReportId, {
+      assetId: patchVariant.planAssetId!,
+      fileName: `${patchVariant.planAssetId}.json`,
+      mimeType: "application/json",
+      data: Buffer.from(JSON.stringify(sixSectionPlan, null, 2), "utf8"),
+    });
+
+    const semMax = STUDIO_RENDER_SEMAPHORE.stats().maxConcurrent;
+    const heldPermits: Array<() => void> = [];
+    for (let i = 0; i < semMax; i++) {
+      heldPermits.push(await STUDIO_RENDER_SEMAPHORE.acquire());
+    }
+
+    let patchRasterStarts = 0;
+    let patchInFlight = 0;
+    let patchPeakInFlight = 0;
+    let patchCardCalls = 0;
+    let patchCardsCompleted = 0;
+    let patchPreviewCardsDoneAtStart = -1;
+    let patchPreviewInFlightAtStart = -1;
+    let patchPreviewWidth = -1;
+    const mockPatchRasterizer: SvgRasterizer = async (_svgBuffer, widthPx) => {
+      patchRasterStarts++;
+      patchInFlight++;
+      patchPeakInFlight = Math.max(patchPeakInFlight, patchInFlight);
+      try {
+        if (widthPx === 1080) {
+          const cardCallIdx = ++patchCardCalls;
+          await new Promise(resolve => setTimeout(resolve, cardCallIdx === 1 ? 35 : 4));
+          if (cardCallIdx === 3) throw new Error("simulated patch card 3 reject");
+          if (cardCallIdx === 5) return null;
+          return Buffer.from(`patched-card-${cardCallIdx}`);
+        }
+        patchPreviewWidth = widthPx ?? -1;
+        patchPreviewCardsDoneAtStart = patchCardsCompleted;
+        patchPreviewInFlightAtStart = patchInFlight;
+        await new Promise(resolve => setTimeout(resolve, 8));
+        return Buffer.from("patched-preview-1440");
+      } finally {
+        if (widthPx === 1080) patchCardsCompleted++;
+        patchInFlight--;
+      }
+    };
+
+    let patchResult: { report: WhitePaperReport; plan: InfographicPlan };
+    try {
+      const patchPromise = patchInfographicVariantText({
+        store,
+        userId,
+        reportId: patchReportId,
+        variantId: patchVariantId,
+        title: "Updated Grid Carousel 2027",
+        subtitle: "Bounded semaphore subtitle",
+        footerSourceLine: "Sources: IEA · BNEF 2027",
+        rasterize: mockPatchRasterizer,
+      });
+
+      // While all STUDIO_RENDER_SEMAPHORE permits are held, no rasterization may begin
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.equal(
+        patchRasterStarts,
+        0,
+        "patchInfographicVariantText must wait for STUDIO_RENDER_SEMAPHORE before starting rasterization",
+      );
+      assert.ok(
+        STUDIO_RENDER_SEMAPHORE.stats().queued >= 1,
+        "patchInfographicVariantText must be queued on STUDIO_RENDER_SEMAPHORE while permits are exhausted",
+      );
+
+      // Release one held permit so patchInfographicVariantText proceeds
+      heldPermits.pop()!();
+      patchResult = await withDeadlockGuard("patchInfographicVariantText", () => patchPromise);
+    } finally {
+      while (heldPermits.length > 0) {
+        heldPermits.pop()!();
+      }
+    }
+
+    assert.equal(patchRasterStarts, 9, "6-section carousel edit must rasterize 8 cards + 1 preview");
+    assert.equal(patchPeakInFlight, 2, "patchInfographicVariantText peak concurrency must stay <= 2 (reached 2)");
+    assert.equal(patchInFlight, 0);
+    assert.equal(patchPreviewWidth, 1440, "carousel preview must remain 1440px");
+    assert.equal(patchPreviewCardsDoneAtStart, 8, "preview rasterization must run only after all 8 cards complete");
+    assert.equal(patchPreviewInFlightAtStart, 1, "preview must never overlap as a 3rd/9th concurrent worker");
+    assert.equal(patchResult.plan.title, "Updated Grid Carousel 2027");
+    assert.equal(patchResult.plan.subtitle, "Bounded semaphore subtitle");
+    assert.equal(patchResult.report.infographicTitle, "Updated Grid Carousel 2027");
+    assert.equal(patchResult.report.infographicCaption, "Bounded semaphore subtitle");
+    const updatedPatchVariant = patchResult.report.infographicVariants?.find(v => v.id === patchVariantId);
+    assert.ok(updatedPatchVariant);
+    assert.equal(updatedPatchVariant.title, "Updated Grid Carousel 2027");
+    assert.deepEqual(
+      updatedPatchVariant.carouselAssetIds,
+      Array.from({ length: 8 }, (_, idx) => `infographic-card-${patchVariantId}-${idx + 1}`),
+    );
+    const persistedPreview = await store.getWhitePaperAssetBlob(userId, patchReportId, patchVariant.assetId);
+    assert.equal(persistedPreview?.mimeType, "image/png");
+    assert.equal(persistedPreview?.data.toString("utf8"), "patched-preview-1440");
+    const persistedPlanBlob = await store.getWhitePaperAssetBlob(userId, patchReportId, patchVariant.planAssetId!);
+    assert.ok(persistedPlanBlob?.data.toString("utf8").includes("Updated Grid Carousel 2027"));
+    const persistedSvgBlob = await store.getWhitePaperAssetBlob(userId, patchReportId, patchVariant.svgAssetId!);
+    assert.equal(persistedSvgBlob?.mimeType, "image/svg+xml");
+    assert.ok(persistedSvgBlob?.data.toString("utf8").includes("Updated Grid Carousel 2027"));
+    const patchedCard3 = await store.getWhitePaperAssetBlob(userId, patchReportId, `infographic-card-${patchVariantId}-3`);
+    const patchedCard5 = await store.getWhitePaperAssetBlob(userId, patchReportId, `infographic-card-${patchVariantId}-5`);
+    const patchedCard8 = await store.getWhitePaperAssetBlob(userId, patchReportId, `infographic-card-${patchVariantId}-8`);
+    assert.equal(patchedCard3?.mimeType, "image/svg+xml", "rejected card 3 must fall back to image/svg+xml");
+    assert.equal(patchedCard5?.mimeType, "image/svg+xml", "null card 5 must fall back to image/svg+xml");
+    assert.equal(patchedCard8?.mimeType, "image/png", "sibling card 8 must save as image/png");
+
+    // Landscape variant patch preserves 1920px preview width and falls back cleanly to image/svg+xml on failure
+    const landscapeVariantId = "var_land_patch";
+    const landscapeVariant: InfographicVariant = {
+      id: landscapeVariantId,
+      assetId: `infographic-${landscapeVariantId}`,
+      orientation: "landscape",
+      format: "landscape",
+      renderMode: "hybrid_vector",
+      svgAssetId: `infographic-svg-${landscapeVariantId}`,
+      planAssetId: `infographic-plan-${landscapeVariantId}`,
+      style: "technical",
+      visualThemeId: "vintage_blueprint",
+      visualThemeName: "Vintage Blueprint",
+      title: "Landscape Storage Brief",
+      createdAt: now,
+    };
+    await store.updateWhitePaperReport(userId, patchReportId, latest => ({
+      ...latest,
+      infographicVariants: [...(latest.infographicVariants || []), landscapeVariant],
+    }));
+    await store.saveWhitePaperAssetBlob(userId, patchReportId, {
+      assetId: landscapeVariant.planAssetId!,
+      fileName: `${landscapeVariant.planAssetId}.json`,
+      mimeType: "application/json",
+      data: Buffer.from(JSON.stringify({ ...sixSectionPlan, orientation: "landscape" }, null, 2), "utf8"),
+    });
+    const landscapeWidths: number[] = [];
+    await patchInfographicVariantText({
+      store,
+      userId,
+      reportId: patchReportId,
+      variantId: landscapeVariantId,
+      title: "Updated Landscape Brief",
+      rasterize: async (_buf, widthPx) => {
+        landscapeWidths.push(widthPx ?? -1);
+        return null;
+      },
+    });
+    assert.deepEqual(landscapeWidths, [1920], "landscape preview must preserve 1920px width");
+    const landscapeFallback = await store.getWhitePaperAssetBlob(userId, patchReportId, landscapeVariant.assetId);
+    assert.equal(landscapeFallback?.mimeType, "image/svg+xml", "null preview rasterization must fall back to image/svg+xml");
+
+    // Non-reentrancy check: runInfographicPipeline-style outer permit call to rasterizeAndSaveCarouselCards
+    // must complete immediately without deadlocking when all remaining STUDIO_RENDER_SEMAPHORE slots are held
+    // (simulating STUDIO_RENDER_CONCURRENCY = 1) as well as under an explicit 1-permit AsyncSemaphore.
+    const extraHeld: Array<() => void> = [];
+    for (let i = 0; i < semMax - 1; i++) {
+      extraHeld.push(await STUDIO_RENDER_SEMAPHORE.acquire());
+    }
+    try {
+      const nestedIds = await withDeadlockGuard("outer STUDIO_RENDER_SEMAPHORE 1-slot non-reentrancy", () =>
+        STUDIO_RENDER_SEMAPHORE.withPermit(async () => {
+          assert.equal(
+            STUDIO_RENDER_SEMAPHORE.stats().active,
+            semMax,
+            "outer permit must saturate STUDIO_RENDER_SEMAPHORE (0 free permits)",
+          );
+          return await rasterizeAndSaveCarouselCards({
+            store,
+            userId,
+            reportId: "wp_non_reentrant_1",
+            variantId: "var_nr1",
+            slug: "non-reentrant",
+            cardSvgs: eightCardSvgs.slice(0, 4),
+            rasterize: async () => Buffer.from("nr-png"),
+          });
+        }),
+      );
+      assert.deepEqual(
+        nestedIds,
+        ["infographic-card-var_nr1-1", "infographic-card-var_nr1-2", "infographic-card-var_nr1-3", "infographic-card-var_nr1-4"],
+      );
+    } finally {
+      while (extraHeld.length > 0) {
+        extraHeld.pop()!();
+      }
+    }
+
+    const singlePermitSem = new AsyncSemaphore(1, "test-single-render");
+    const singlePermitIds = await withDeadlockGuard("explicit 1-permit AsyncSemaphore non-reentrancy", () =>
+      singlePermitSem.withPermit(async () =>
+        rasterizeAndSaveCarouselCards({
+          store,
+          userId,
+          reportId: "wp_non_reentrant_2",
+          variantId: "var_nr2",
+          slug: "single-permit",
+          cardSvgs: eightCardSvgs.slice(0, 4),
+          rasterize: async () => Buffer.from("sp-png"),
+        }),
+      ),
+    );
+    assert.deepEqual(
+      singlePermitIds,
+      ["infographic-card-var_nr2-1", "infographic-card-var_nr2-2", "infographic-card-var_nr2-3", "infographic-card-var_nr2-4"],
+    );
+
+    // 10. Save-error cancellation & worker drain inside a 1-permit semaphore:
+    // If one worker fails in saveWhitePaperAssetBlob while a sibling worker is still rasterizing,
+    // the helper must stop claiming new cards, wait for all in-flight workers to settle before
+    // rejecting (so the outer semaphore permit is never released while work is still running),
+    // and never overlap with a queued next job.
+    const drainSem = new AsyncSemaphore(1, "test-save-error-drain");
+    const saveErrorSentinel = new Error("simulated blob storage write failure on card 2");
+    let drainInFlight = 0;
+    let drainRasterizeStarts = 0;
+    let drainSaveAttempts = 0;
+    let slowCardActivePermitsAtFinish = -1;
+    let nextJobStartedWhileInFlight = false;
+    let nextJobCompleted = false;
+
+    const failingSaveStore: DataStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      saveWhitePaperAssetBlob: async (
+        uid: string,
+        rid: string,
+        blob: { assetId: string; fileName: string; mimeType: string; data: Buffer },
+      ) => {
+        drainSaveAttempts++;
+        if (blob.assetId.endsWith("-2")) {
+          throw saveErrorSentinel;
+        }
+        return store.saveWhitePaperAssetBlob(uid, rid, blob);
+      },
+    });
+
+    const failingJobPromise = drainSem.withPermit(async () =>
+      rasterizeAndSaveCarouselCards({
+        store: failingSaveStore,
+        userId,
+        reportId: "wp_carousel_save_err",
+        variantId: "var_save_err",
+        slug: "save-err",
+        cardSvgs: eightCardSvgs,
+        rasterize: async svgBuffer => {
+          drainRasterizeStarts++;
+          drainInFlight++;
+          try {
+            const raw = svgBuffer.toString("utf8");
+            const isCard1 = raw.includes('data-card="1"');
+            await new Promise(resolve => setTimeout(resolve, isCard1 ? 50 : 5));
+            if (isCard1) {
+              slowCardActivePermitsAtFinish = drainSem.stats().active;
+            }
+            return Buffer.from(isCard1 ? "slow-card-1-png" : "fast-card-png");
+          } finally {
+            drainInFlight--;
+          }
+        },
+      }),
+    );
+
+    // Queue a second job behind the failing job; it must not acquire the permit until all failing workers drain
+    const queuedNextJobPromise = drainSem.withPermit(async () => {
+      if (drainInFlight > 0) nextJobStartedWhileInFlight = true;
+      nextJobCompleted = true;
+    });
+
+    let caughtSaveErr: unknown;
+    try {
+      await withDeadlockGuard("save-error worker drain", () => failingJobPromise);
+    } catch (err) {
+      caughtSaveErr = err;
+    }
+    const inFlightAtReject = drainInFlight;
+    await withDeadlockGuard("queued job after save-error drain", () => queuedNextJobPromise);
+    // Allow extra time to ensure no stray background worker continues rasterizing or writing blobs
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    assert.equal(caughtSaveErr, saveErrorSentinel, "helper must rethrow the first saveWhitePaperAssetBlob error");
+    assert.equal(
+      slowCardActivePermitsAtFinish,
+      1,
+      "semaphore permit must remain held until sibling in-flight rasterization finishes",
+    );
+    assert.equal(inFlightAtReject, 0, "all workers must be drained before rasterizeAndSaveCarouselCards rejects");
+    assert.equal(nextJobStartedWhileInFlight, false, "queued next job must never overlap with draining workers");
+    assert.equal(nextJobCompleted, true, "queued next job must proceed cleanly once failing job drains");
+    assert.equal(
+      drainRasterizeStarts,
+      MAX_CAROUSEL_RASTER_CONCURRENCY,
+      "sibling worker must stop after save failure instead of rasterizing remaining cards 3..8",
+    );
+    assert.equal(
+      drainSaveAttempts,
+      1,
+      "slow sibling worker must skip blob save once hasError is already set",
+    );
+    assert.equal(drainSem.stats().active, 0, "drain semaphore must have 0 leaked active permits");
+    assert.equal(drainSem.stats().queued, 0, "drain semaphore must have 0 stuck queued waiters");
+
+    assert.equal(STUDIO_RENDER_SEMAPHORE.stats().active, 0, "STUDIO_RENDER_SEMAPHORE must have 0 leaked active permits");
+    assert.equal(STUDIO_RENDER_SEMAPHORE.stats().queued, 0, "STUDIO_RENDER_SEMAPHORE must have 0 stuck queued waiters");
+
     console.log(
-      `infographic-studio self-check ✓ (portrait 3:4 & landscape 16:9 prompts, BrandKit, 20 Visual Themes light/dark canvas, multi-variant history, legacy migration & deleteInfographicVariant verified)`,
+      `infographic-studio self-check ✓ (portrait 3:4 & landscape 16:9 prompts, BrandKit, 20 Visual Themes light/dark canvas, multi-variant history, legacy migration, deleteInfographicVariant, bounded carousel rasterization, save-error worker drain & STUDIO_RENDER_SEMAPHORE gating verified)`,
     );
   })().catch(err => {
     console.error("[infographic-studio] self-check FAILED:", err);
