@@ -880,6 +880,8 @@ final class MeekerAppModel {
                 guard !Task.isCancelled, let self else { return }
                 await self.refreshAppleReminders(promptIfNeeded: false, force: true)
                 await self.refreshWidgetCalendarSnapshot()
+                guard !Task.isCancelled else { return }
+                self.refreshLocalConflicts()
             }
         }
         memoryWarningObserver = NotificationCenter.default.addObserver(
@@ -14346,15 +14348,7 @@ final class MeekerAppModel {
                 let item = itemsSnapshot[idx]
                 guard item.kind == .calendarEvent, item.status != .dismissed, item.status != .undone else { continue }
                 let localBlocks = ScheduleConflictEngine.busyBlocks(from: itemsSnapshot.filter { $0.status == .scheduled }, excludingId: item.id)
-                let filteredApple = appleBlocks.filter { block in
-                    guard let appleId = item.appleEventId, !appleId.isEmpty else { return true }
-                    if let start = item.start.flatMap(DateFormatting.parseISO),
-                       abs(block.start.timeIntervalSince(start)) < 60,
-                       block.title == item.title {
-                        return false
-                    }
-                    return true
-                }
+                let filteredApple = ScheduleConflictEngine.excludingSource(appleBlocks, identifier: item.appleEventId)
                 let assessment = ScheduleConflictEngine.detectConflict(for: item, against: localBlocks + filteredApple)
                 if let currentIdx = self.actionItems.firstIndex(where: { $0.id == item.id }),
                    self.actionItems[currentIdx].conflictWarning != assessment?.warning {

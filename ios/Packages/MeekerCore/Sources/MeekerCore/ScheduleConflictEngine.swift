@@ -5,11 +5,13 @@ public struct BusyBlock: Equatable, Hashable, Sendable {
     public let title: String
     public let start: Date
     public let end: Date
+    public let sourceIdentifier: String?
 
-    public init(title: String, start: Date, end: Date) {
+    public init(title: String, start: Date, end: Date, sourceIdentifier: String? = nil) {
         self.title = title
         self.start = start
         self.end = max(end, start.addingTimeInterval(60))
+        self.sourceIdentifier = sourceIdentifier
     }
 }
 
@@ -105,6 +107,13 @@ public enum ScheduleConflictEngine {
             let end = item.end.flatMap(DateFormatting.parseISO) ?? start.addingTimeInterval(1800)
             return BusyBlock(title: item.title, start: start, end: max(end, start.addingTimeInterval(900)))
         }
+    }
+
+    /// Excludes busy blocks whose `sourceIdentifier` matches a non-empty external event identifier.
+    /// When `identifier` is `nil` or empty, returns `blocks` unchanged.
+    public static func excludingSource(_ blocks: [BusyBlock], identifier: String?) -> [BusyBlock] {
+        guard let identifier, !identifier.isEmpty else { return blocks }
+        return blocks.filter { $0.sourceIdentifier != identifier }
     }
 
     /// Detects whether a proposed calendar ActionItem overlaps any busy block, and computes the next free slot.
