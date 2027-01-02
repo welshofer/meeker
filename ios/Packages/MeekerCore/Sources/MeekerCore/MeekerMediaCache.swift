@@ -666,12 +666,29 @@ public enum ThumbnailDecodePolicy {
     #endif
 }
 
-/// Pure LRU + byte-budget eviction helper shared across Meeker's in-memory media caches.
+/// Pure LRU + byte-budget eviction helper shared across Meeker's in-memory and disk media caches.
 ///
-/// Tracks access recency (`order`, oldest at index 0) alongside exact byte counts and evicts
-/// oldest entries until both `maxEntries` and `maxBytes` are satisfied while never evicting
+/// For in-memory caches, tracks access recency (`order`, oldest at index 0) alongside exact byte counts
+/// and evicts oldest entries until both `maxEntries` and `maxBytes` are satisfied while never evicting
 /// any key in `protectedKeys` (so a freshly fetched asset or active poll stays resident).
+///
+/// For bundle-structured disk caches (such as `meeker-whitepapers`), evicts whole immediate report
+/// subdirectories (plus any stray top-level regular files) as atomic units by bundle recency.
 public enum ByteBoundedLRUPolicy {
+    public static let defaultDiskHeadroomRatio: Double = 0.80
+
+    public struct DiskBundlePruneResult: Equatable, Sendable {
+        public let initialTotalBytes: Int64
+        public let remainingBytes: Int64
+        public let evictedURLs: [URL]
+
+        public init(initialTotalBytes: Int64, remainingBytes: Int64, evictedURLs: [URL]) {
+            self.initialTotalBytes = initialTotalBytes
+            self.remainingBytes = remainingBytes
+            self.evictedURLs = evictedURLs
+        }
+    }
+
     /// Marks `key` as most-recently-used in `order` (oldest at index 0, newest at end).
     public static func touch<Key: Hashable>(_ key: Key, in order: inout [Key]) {
         if let idx = order.firstIndex(of: key) {
@@ -720,6 +737,218 @@ public enum ByteBoundedLRUPolicy {
             }
         }
         return evicted
+    }
+
+    /// Evicts oldest immediate report bundle subdirectories (and any stray top-level regular files)
+    /// under `directory` as atomic units whenever total regular-file bytes exceed `maxBytes`,
+    /// pruning down to `Int64(Double(maxBytes) * targetHeadroomRatio)`.
+    ///
+    /// - Skips hidden entries and symbolic links at both the top level and inside bundle subtrees
+    ///   without following symlink targets or counting their bytes.
+    /// - Measures each immediate subdirectory by total non-hidden regular descendant file bytes and
+    ///   the maximum `contentAccessDate` / `contentModificationDate` across the directory and its
+    ///   non-hidden, non-symlink descendants.
+    /// - Never evicts `protectedDirectory` (matched by symlink-resolved standardized path), even if
+    ///   it exceeds `maxBytes` on its own.
+    @discardableResult
+    public static func pruneBundleDirectories(
+        in directory: URL,
+        maxBytes: Int64,
+        targetHeadroomRatio: Double = defaultDiskHeadroomRatio,
+        protectedDirectory: URL? = nil
+    ) -> DiskBundlePruneResult {
+        guard maxBytes > 0 else {
+            return DiskBundlePruneResult(initialTotalBytes: 0, remainingBytes: 0, evictedURLs: [])
+        }
+
+        let fm = FileManager.default
+        guard (try? directory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else {
+            return DiskBundlePruneResult(initialTotalBytes: 0, remainingBytes: 0, evictedURLs: [])
+        }
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: directory.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            return DiskBundlePruneResult(initialTotalBytes: 0, remainingBytes: 0, evictedURLs: [])
+        }
+
+        let resourceKeys: Set<URLResourceKey> = [
+            .isSymbolicLinkKey,
+            .isDirectoryKey,
+            .isRegularFileKey,
+            .fileSizeKey,
+            .totalFileAllocatedSizeKey,
+            .contentAccessDateKey,
+            .contentModificationDateKey,
+        ]
+
+        guard let topLevelEntries = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: Array(resourceKeys),
+            options: [.skipsHiddenFiles]
+        ) else {
+            return DiskBundlePruneResult(initialTotalBytes: 0, remainingBytes: 0, evictedURLs: [])
+        }
+
+        struct EvictionUnit {
+            let url: URL
+            let resolvedPath: String
+            let isDirectory: Bool
+            let totalBytes: Int64
+            let lastUsedDate: Date
+        }
+
+        var units: [EvictionUnit] = []
+        units.reserveCapacity(topLevelEntries.count)
+        var totalBytes: Int64 = 0
+
+        for entryURL in topLevelEntries {
+            guard let values = try? entryURL.resourceValues(forKeys: resourceKeys) else {
+                continue
+            }
+            guard values.isSymbolicLink != true else { continue }
+
+            let resolvedPath = entryURL.resolvingSymlinksInPath().standardizedFileURL.path
+            if values.isDirectory == true {
+                let stats = measureBundleSubtree(
+                    entryURL,
+                    directoryValues: values,
+                    resourceKeys: resourceKeys,
+                    fileManager: fm
+                )
+                units.append(EvictionUnit(
+                    url: entryURL,
+                    resolvedPath: resolvedPath,
+                    isDirectory: true,
+                    totalBytes: stats.totalBytes,
+                    lastUsedDate: stats.lastUsedDate
+                ))
+                totalBytes = saturatingAdd(totalBytes, stats.totalBytes)
+            } else if values.isRegularFile == true {
+                let size = max(0, Int64(values.fileSize ?? values.totalFileAllocatedSize ?? 0))
+                let lastUsedDate = latestDate(values.contentAccessDate, values.contentModificationDate) ?? .distantPast
+                units.append(EvictionUnit(
+                    url: entryURL,
+                    resolvedPath: resolvedPath,
+                    isDirectory: false,
+                    totalBytes: size,
+                    lastUsedDate: lastUsedDate
+                ))
+                totalBytes = saturatingAdd(totalBytes, size)
+            }
+        }
+
+        let initialTotalBytes = totalBytes
+        guard totalBytes > maxBytes else {
+            return DiskBundlePruneResult(
+                initialTotalBytes: initialTotalBytes,
+                remainingBytes: totalBytes,
+                evictedURLs: []
+            )
+        }
+
+        let clampedRatio: Double
+        if targetHeadroomRatio.isFinite {
+            clampedRatio = min(1.0, max(0.0, targetHeadroomRatio))
+        } else {
+            clampedRatio = defaultDiskHeadroomRatio
+        }
+        let targetBytes: Int64
+        if clampedRatio >= 1.0 {
+            targetBytes = maxBytes
+        } else if clampedRatio <= 0.0 {
+            targetBytes = 0
+        } else {
+            targetBytes = min(maxBytes, max(0, Int64(Double(maxBytes) * clampedRatio)))
+        }
+
+        let protectedPath = protectedDirectory?.resolvingSymlinksInPath().standardizedFileURL.path
+
+        units.sort { lhs, rhs in
+            if lhs.lastUsedDate != rhs.lastUsedDate {
+                return lhs.lastUsedDate < rhs.lastUsedDate
+            }
+            return lhs.resolvedPath < rhs.resolvedPath
+        }
+
+        var evictedURLs: [URL] = []
+        for unit in units {
+            guard totalBytes > targetBytes else { break }
+            if unit.isDirectory, let protectedPath, unit.resolvedPath == protectedPath {
+                continue
+            }
+            do {
+                try fm.removeItem(at: unit.url)
+                totalBytes = max(0, totalBytes - unit.totalBytes)
+                evictedURLs.append(unit.url)
+            } catch {
+                // Entry may have been deleted concurrently or temporarily locked; continue pruning.
+            }
+        }
+
+        return DiskBundlePruneResult(
+            initialTotalBytes: initialTotalBytes,
+            remainingBytes: totalBytes,
+            evictedURLs: evictedURLs
+        )
+    }
+
+    private static func measureBundleSubtree(
+        _ directory: URL,
+        directoryValues: URLResourceValues,
+        resourceKeys: Set<URLResourceKey>,
+        fileManager: FileManager
+    ) -> (totalBytes: Int64, lastUsedDate: Date) {
+        var bundleBytes: Int64 = 0
+        var lastUsedDate = latestDate(
+            directoryValues.contentAccessDate,
+            directoryValues.contentModificationDate
+        ) ?? .distantPast
+
+        if let enumerator = fileManager.enumerator(
+            at: directory,
+            includingPropertiesForKeys: Array(resourceKeys),
+            options: [.skipsHiddenFiles]
+        ) {
+            while let item = enumerator.nextObject() as? URL {
+                guard let itemValues = try? item.resourceValues(forKeys: resourceKeys) else {
+                    continue
+                }
+                if itemValues.isSymbolicLink == true {
+                    enumerator.skipDescendants()
+                    continue
+                }
+                if itemValues.isDirectory == true {
+                    if let dirDate = latestDate(itemValues.contentAccessDate, itemValues.contentModificationDate),
+                       dirDate > lastUsedDate {
+                        lastUsedDate = dirDate
+                    }
+                    continue
+                }
+                guard itemValues.isRegularFile == true else { continue }
+                let size = max(0, Int64(itemValues.fileSize ?? itemValues.totalFileAllocatedSize ?? 0))
+                bundleBytes = saturatingAdd(bundleBytes, size)
+                if let fileDate = latestDate(itemValues.contentAccessDate, itemValues.contentModificationDate),
+                   fileDate > lastUsedDate {
+                    lastUsedDate = fileDate
+                }
+            }
+        }
+
+        return (bundleBytes, lastUsedDate)
+    }
+
+    private static func latestDate(_ lhs: Date?, _ rhs: Date?) -> Date? {
+        switch (lhs, rhs) {
+        case let (a?, b?): return max(a, b)
+        case let (a?, nil): return a
+        case let (nil, b?): return b
+        case (nil, nil): return nil
+        }
+    }
+
+    private static func saturatingAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? Int64.max : sum
     }
 }
 
