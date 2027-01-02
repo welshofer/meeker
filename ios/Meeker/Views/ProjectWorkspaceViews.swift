@@ -1330,12 +1330,13 @@ private enum WorkspaceReportResolver {
     static func buildSnapshot(for item: ActionItem, in model: MeekerAppModel?) -> WorkspaceProjectSnapshot {
         var jobs: [WorkspaceRunningJob] = []
         var seenKinds = Set<String>()
+        let resolvedParallaxId = model.flatMap { parallaxReportId(for: item, in: $0) }
 
         if let model {
             let candidateIds: [String?] = [
                 whitePaperReportId(for: item, in: model),
                 videoReportId(for: item, in: model),
-                parallaxReportId(for: item, in: model),
+                resolvedParallaxId,
                 infographicReportId(for: item, in: model),
                 slidesReportId(for: item, in: model),
                 sheetReportId(for: item, in: model),
@@ -1350,34 +1351,107 @@ private enum WorkspaceReportResolver {
             }
         }
 
+        let normalizedWhitePaperId: String? = {
+            guard let raw = item.whitePaperId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else {
+                return nil
+            }
+            return raw
+        }()
+
         // Fallback job indicators directly from ActionItem metadata before report hydration finishes
         if item.isGeneratingVideo, seenKinds.insert("video").inserted {
-            jobs.append(WorkspaceRunningJob(id: "\(item.id)-vid", kind: .video, title: "Rendering Video", stage: "Generating narrated video...", progress: max(4, min(99, item.videoProgress ?? 10))))
+            let reportId = !item.hasCompletedWhitePaper
+                ? MeekerAppModel.briefVideoReportId(for: item.id)
+                : (normalizedWhitePaperId ?? MeekerAppModel.briefVideoReportId(for: item.id))
+            jobs.append(WorkspaceRunningJob(
+                id: "\(item.id)-vid",
+                kind: .video,
+                title: "Rendering Video",
+                stage: "Generating narrated video...",
+                progress: max(4, min(99, item.videoProgress ?? 10)),
+                reportId: reportId
+            ))
         }
         if item.isGeneratingParallaxStory, seenKinds.insert("parallax").inserted {
-            jobs.append(WorkspaceRunningJob(id: "\(item.id)-ps", kind: .parallaxStory, title: "Building 2.5D Story", stage: "Rendering 3-plane depth chapters...", progress: 18))
+            let reportId = resolvedParallaxId
+                ?? normalizedWhitePaperId
+                ?? MeekerAppModel.briefVideoReportId(for: item.id)
+            jobs.append(WorkspaceRunningJob(
+                id: "\(item.id)-ps",
+                kind: .parallaxStory,
+                title: "Building 2.5D Story",
+                stage: "Rendering 3-plane depth chapters...",
+                progress: 18,
+                reportId: reportId
+            ))
         }
         if item.isGeneratingTutorial, seenKinds.insert("tutorial").inserted {
-            jobs.append(WorkspaceRunningJob(id: "\(item.id)-tut", kind: .tutorial, title: "Building Tutorial", stage: "Verifying steps & compiling PDF...", progress: max(4, min(99, item.tutorialProgress ?? 12))))
+            let reportId = normalizedWhitePaperId ?? MeekerAppModel.briefTutorialReportId(for: item.id)
+            jobs.append(WorkspaceRunningJob(
+                id: "\(item.id)-tut",
+                kind: .tutorial,
+                title: "Building Tutorial",
+                stage: "Verifying steps & compiling PDF...",
+                progress: max(4, min(99, item.tutorialProgress ?? 12)),
+                reportId: reportId
+            ))
         }
         if item.isGeneratingStudyDeck, seenKinds.insert("study_deck").inserted {
-            jobs.append(WorkspaceRunningJob(id: "\(item.id)-deck", kind: .studyDeck, title: "Building Study Deck", stage: "Crafting spaced-repetition flashcards & quizzes...", progress: max(4, min(99, item.studyDeckProgress ?? 12))))
+            let reportId = normalizedWhitePaperId ?? MeekerAppModel.briefStudyDeckReportId(for: item.id)
+            jobs.append(WorkspaceRunningJob(
+                id: "\(item.id)-deck",
+                kind: .studyDeck,
+                title: "Building Study Deck",
+                stage: "Crafting spaced-repetition flashcards & quizzes...",
+                progress: max(4, min(99, item.studyDeckProgress ?? 12)),
+                reportId: reportId
+            ))
         }
         if item.isGeneratingInfographic, seenKinds.insert("infographic").inserted {
-            jobs.append(WorkspaceRunningJob(id: "\(item.id)-inf", kind: .infographic, title: "Designing 4K Poster", stage: "Rendering 4K Nano Banana infographic...", progress: max(4, min(99, item.infographicProgress ?? 10))))
+            let reportId = !item.hasCompletedWhitePaper
+                ? MeekerAppModel.briefInfographicReportId(for: item.id)
+                : (normalizedWhitePaperId ?? MeekerAppModel.briefInfographicReportId(for: item.id))
+            jobs.append(WorkspaceRunningJob(
+                id: "\(item.id)-inf",
+                kind: .infographic,
+                title: "Designing 4K Poster",
+                stage: "Rendering 4K Nano Banana infographic...",
+                progress: max(4, min(99, item.infographicProgress ?? 10)),
+                reportId: reportId
+            ))
         }
         if item.isGeneratingGoogleSlides, seenKinds.insert("slides").inserted {
-            jobs.append(WorkspaceRunningJob(id: "\(item.id)-sl", kind: .slides, title: "Building Slides Deck", stage: "Designing slides & speaker notes...", progress: max(4, min(99, item.googleSlidesProgress ?? 10))))
+            let reportId = normalizedWhitePaperId ?? MeekerAppModel.briefSlidesReportId(for: item.id)
+            jobs.append(WorkspaceRunningJob(
+                id: "\(item.id)-sl",
+                kind: .slides,
+                title: "Building Slides Deck",
+                stage: "Designing slides & speaker notes...",
+                progress: max(4, min(99, item.googleSlidesProgress ?? 10)),
+                reportId: reportId
+            ))
         }
         if item.isGeneratingFullAudio, seenKinds.insert("audio").inserted {
             jobs.append(WorkspaceRunningJob(
-                id: "\(item.id)-aud", kind: .audio,
+                id: "\(item.id)-aud",
+                kind: .audio,
                 title: "Rendering \(item.fullAudioFormat?.displayName ?? "Audio")",
-                stage: "Recording voices…", progress: max(4, min(99, item.fullAudioProgress ?? 10))
+                stage: "Recording voices…",
+                progress: max(4, min(99, item.fullAudioProgress ?? 10)),
+                reportId: normalizedWhitePaperId
             ))
         }
         if item.isGeneratingGoogleSheet, seenKinds.insert("sheet").inserted {
-            jobs.append(WorkspaceRunningJob(id: "\(item.id)-sh", kind: .googleSheet, title: "Building Google Sheet", stage: "Structuring workbook & formulas...", progress: max(4, min(99, item.googleSheetProgress ?? 10))))
+            let reportId = normalizedWhitePaperId ?? MeekerAppModel.briefSheetReportId(for: item.id)
+            jobs.append(WorkspaceRunningJob(
+                id: "\(item.id)-sh",
+                kind: .googleSheet,
+                title: "Building Google Sheet",
+                stage: "Structuring workbook & formulas...",
+                progress: max(4, min(99, item.googleSheetProgress ?? 10)),
+                reportId: reportId
+            ))
         }
 
         if let model, let cachedId = cachedWorkspaceReportId(for: item, in: model) {
@@ -4553,19 +4627,22 @@ private struct WorkspaceArtifactsTabView: View {
             VStack(alignment: .leading, spacing: 14) {
                 if !snapshot.runningJobs.isEmpty {
                     StudioLiveProgressStrip(jobs: snapshot.runningJobs) { job in
-                        guard let appModel = model,
-                              let serverKind = job.cancelServerKind,
-                              let rid = job.reportId ?? snapshot.reportId ?? item.whitePaperId else {
+                        guard let appModel = model else { return }
+                        let resolvedReportId = [job.reportId, snapshot.reportId, item.whitePaperId]
+                            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .first(where: { !$0.isEmpty })
+                        guard let serverKind = job.cancelServerKind,
+                              let rid = resolvedReportId else {
+                            MeekerHaptics.warning()
+                            appModel.showToast("Could not cancel \(job.title) yet — try again in a moment.")
                             return
                         }
-                        Task {
-                            await appModel.cancelStudioJob(
-                                reportId: rid,
-                                kind: serverKind,
-                                actionItemId: item.id,
-                                label: job.title
-                            )
-                        }
+                        await appModel.cancelStudioJob(
+                            reportId: rid,
+                            kind: serverKind,
+                            actionItemId: item.id,
+                            label: job.title
+                        )
                     }
                 }
 
@@ -4826,8 +4903,8 @@ private struct WorkspaceStudioTabView: View {
 private struct StudioLiveProgressStrip: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let jobs: [WorkspaceRunningJob]
-    var onCancel: ((WorkspaceRunningJob) -> Void)? = nil
-    @State private var cancellingJobIds: Set<String> = []
+    var onCancel: ((WorkspaceRunningJob) async -> Void)? = nil
+    @State private var cancellationState = StudioJobCancellationState()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -4849,7 +4926,7 @@ private struct StudioLiveProgressStrip: View {
             }
 
             ForEach(jobs) { job in
-                let isCancelling = cancellingJobIds.contains(job.id)
+                let isCancelling = cancellationState.isCancelling(job.id)
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         Image(systemName: job.iconName)
@@ -4865,8 +4942,11 @@ private struct StudioLiveProgressStrip: View {
                             .foregroundStyle(job.accent)
                         if let onCancel, job.cancelServerKind != nil {
                             Button {
-                                cancellingJobIds.insert(job.id)
-                                onCancel(job)
+                                guard cancellationState.begin(job.id) else { return }
+                                Task {
+                                    defer { cancellationState.finish(job.id) }
+                                    await onCancel(job)
+                                }
                             } label: {
                                 if isCancelling {
                                     ProgressView()
@@ -4912,6 +4992,9 @@ private struct StudioLiveProgressStrip: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .stroke(MeekerTheme.amber.opacity(0.28), lineWidth: 1)
         )
+        .onChange(of: jobs.map(\.id)) { _, activeJobIds in
+            cancellationState.prune(activeJobIds: activeJobIds)
+        }
     }
 }
 
