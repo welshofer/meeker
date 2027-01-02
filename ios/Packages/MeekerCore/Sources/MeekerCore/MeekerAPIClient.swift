@@ -332,16 +332,178 @@ public struct MeekerAPIClient: Sendable {
     }
 
     private struct APIErrorBody: Decodable {
+        private struct NestedError: Decodable {
+            let message: String?
+        }
+
         let error: String?
         let retryAfterSeconds: Int?
+
+        private enum CodingKeys: String, CodingKey {
+            case error
+            case retryAfterSeconds
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            if let flat = (try? c.decodeIfPresent(String.self, forKey: .error)) ?? nil {
+                self.error = flat
+            } else if let nested = (try? c.decodeIfPresent(NestedError.self, forKey: .error)) ?? nil {
+                self.error = nested.message
+            } else {
+                self.error = nil
+            }
+            if let intVal = (try? c.decodeIfPresent(Int.self, forKey: .retryAfterSeconds)) ?? nil {
+                self.retryAfterSeconds = intVal
+            } else if let doubleVal = (try? c.decodeIfPresent(Double.self, forKey: .retryAfterSeconds)) ?? nil,
+                      doubleVal.isFinite {
+                self.retryAfterSeconds = MeekerAPIClient.clampRetrySeconds(doubleVal)
+            } else {
+                self.retryAfterSeconds = nil
+            }
+        }
     }
 
-    private func rateLimitError(_ http: HTTPURLResponse, data: Data) -> MeekerAPIError {
-        let body = try? JSONDecoder().decode(APIErrorBody.self, from: data)
-        let headerRetry = Self.headerValue("Retry-After", in: http).flatMap(Int.init)
+    static let maxStreamErrorBodyBytes = 64 * 1024
+
+    private static let retryAfterHTTPDateFormats: [String] = [
+        "EEE, dd MMM yyyy HH:mm:ss 'GMT'", // IMF-fixdate (RFC 9110)
+        "EEEE, dd-MMM-yy HH:mm:ss 'GMT'",  // obsolete RFC 850
+        "EEE MMM  d HH:mm:ss yyyy",        // ANSI C asctime() padded single-digit day
+        "EEE MMM d HH:mm:ss yyyy",         // ANSI C asctime() two-digit / unpadded day
+    ]
+
+    private static func clampRetrySeconds(_ seconds: Double) -> Int {
+        guard seconds.isFinite else { return 1 }
+        if seconds <= 0 { return 1 }
+        let ceiled = ceil(seconds)
+        let maxRepresentable = Double(Int.max).nextDown
+        if ceiled >= maxRepresentable {
+            return Int.max
+        }
+        return max(1, Int(ceiled))
+    }
+
+    private static func parseDecimalDeltaSeconds(_ trimmed: String) -> Double? {
+        var idx = trimmed.startIndex
+        if idx < trimmed.endIndex, trimmed[idx] == "+" || trimmed[idx] == "-" {
+            idx = trimmed.index(after: idx)
+        }
+        var sawDigit = false
+        var sawDot = false
+        while idx < trimmed.endIndex {
+            let ch = trimmed[idx]
+            if ch >= "0" && ch <= "9" {
+                sawDigit = true
+            } else if ch == "." && !sawDot {
+                sawDot = true
+            } else {
+                return nil
+            }
+            idx = trimmed.index(after: idx)
+        }
+        guard sawDigit, let value = Double(trimmed), value.isFinite else {
+            return nil
+        }
+        return value
+    }
+
+    static func parseRetryAfterSeconds(_ rawValue: String?, now: Date = Date()) -> Int? {
+        guard let trimmed = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        if let intSeconds = Int(trimmed) {
+            return max(1, intSeconds)
+        }
+        if let fractionalSeconds = parseDecimalDeltaSeconds(trimmed) {
+            return clampRetrySeconds(fractionalSeconds)
+        }
+
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = .gmt
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .gmt
+        formatter.calendar = gregorian
+        formatter.isLenient = false
+        if let twoDigitStart = gregorian.date(byAdding: .year, value: -50, to: now) {
+            formatter.twoDigitStartDate = twoDigitStart
+        }
+
+        for format in retryAfterHTTPDateFormats {
+            formatter.dateFormat = format
+            if let parsedDate = formatter.date(from: trimmed) {
+                return clampRetrySeconds(parsedDate.timeIntervalSince(now))
+            }
+        }
+        return nil
+    }
+
+    private static func decodeNonEmptyErrorMessage(from data: Data) -> String? {
+        guard !data.isEmpty,
+              let raw = try? JSONDecoder().decode(APIErrorBody.self, from: data).error else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func rateLimitError(
+        _ http: HTTPURLResponse,
+        data: Data,
+        fallbackMessage: String? = nil,
+        now: Date = Date()
+    ) -> MeekerAPIError {
+        let body = data.isEmpty ? nil : (try? JSONDecoder().decode(APIErrorBody.self, from: data))
+        let headerRetry = parseRetryAfterSeconds(headerValue("Retry-After", in: http), now: now)
         let retrySecs = max(1, headerRetry ?? body?.retryAfterSeconds ?? 30)
-        let msg = body?.error ?? "Rate limit exceeded. Retry in \(retrySecs)s."
+        let bodyMessage = body?.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyBodyMessage = (bodyMessage?.isEmpty == false) ? bodyMessage : nil
+        let cleanedFallback = fallbackMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyFallback = (cleanedFallback?.isEmpty == false) ? cleanedFallback : nil
+        let msg = nonEmptyBodyMessage ?? nonEmptyFallback ?? "Rate limit exceeded. Retry in \(retrySecs)s."
         return .rateLimited(retryAfterSeconds: retrySecs, message: msg)
+    }
+
+    static func readBoundedErrorBody<S: AsyncSequence>(
+        _ bytes: S,
+        maxBytes: Int = maxStreamErrorBodyBytes
+    ) async throws -> Data where S.Element == UInt8 {
+        let limit = max(0, maxBytes)
+        guard limit > 0 else { return Data() }
+        var data = Data()
+        data.reserveCapacity(min(limit, 4096))
+        do {
+            for try await byte in bytes {
+                if data.count >= limit {
+                    break
+                }
+                data.append(byte)
+                if data.count >= limit {
+                    break
+                }
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlErr as URLError where urlErr.code == .cancelled && Task.isCancelled {
+            throw CancellationError()
+        } catch {
+            // Return whatever error payload bytes were collected before stream failure.
+        }
+        return data
+    }
+
+    static func readBoundedErrorBody(
+        from bytes: URLSession.AsyncBytes,
+        maxBytes: Int = maxStreamErrorBodyBytes
+    ) async throws -> Data {
+        let limit = max(0, maxBytes)
+        let data = try await readBoundedErrorBody(bytes, maxBytes: limit)
+        if data.count >= limit {
+            bytes.task.cancel()
+        }
+        return data
     }
 
     private static let retryableStatusCodes: Set<Int> = [502, 503, 504]
@@ -380,7 +542,7 @@ public struct MeekerAPIClient: Sendable {
                     throw MeekerAPIError.offline
                 }
                 if http.statusCode == 429 {
-                    throw rateLimitError(http, data: data)
+                    throw Self.rateLimitError(http, data: data)
                 }
                 if !(200..<300).contains(http.statusCode) {
                     let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
@@ -458,9 +620,17 @@ public struct MeekerAPIClient: Sendable {
                     ))
                     let req = try makeRequest(path: "/api/live", method: "POST", body: body, timeout: 90)
                     let (bytes, response) = try await session.bytes(for: req)
-                    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-                        throw MeekerAPIError.httpError(code, "Live stream rejected")
+                    guard let http = response as? HTTPURLResponse else {
+                        bytes.task.cancel()
+                        throw MeekerAPIError.httpError(0, "Live stream rejected")
+                    }
+                    if !(200..<300).contains(http.statusCode) {
+                        let errorData = try await Self.readBoundedErrorBody(from: bytes)
+                        if http.statusCode == 429 {
+                            throw Self.rateLimitError(http, data: errorData)
+                        }
+                        let msg = Self.decodeNonEmptyErrorMessage(from: errorData) ?? "Live stream rejected"
+                        throw MeekerAPIError.httpError(http.statusCode, msg)
                     }
                     let decoder = JSONDecoder()
                     for try await line in bytes.lines {
@@ -579,7 +749,7 @@ public struct MeekerAPIClient: Sendable {
                     return (nil, respETag ?? cleanIfNoneMatch, true)
                 }
                 if http.statusCode == 429 {
-                    throw rateLimitError(http, data: data)
+                    throw Self.rateLimitError(http, data: data)
                 }
                 if !(200..<300).contains(http.statusCode) {
                     let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
@@ -1913,7 +2083,7 @@ public struct MeekerAPIClient: Sendable {
                     throw MeekerAPIError.offline
                 }
                 if http.statusCode == 429 {
-                    throw rateLimitError(http, data: data)
+                    throw Self.rateLimitError(http, data: data)
                 }
                 if !(200..<300).contains(http.statusCode) {
                     let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
@@ -3365,9 +3535,17 @@ public struct MeekerAPIClient: Sendable {
                     req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                     req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
                     let (bytes, response) = try await session.bytes(for: req)
-                    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-                        throw MeekerAPIError.httpError(code, "Sync event stream rejected")
+                    guard let http = response as? HTTPURLResponse else {
+                        bytes.task.cancel()
+                        throw MeekerAPIError.httpError(0, "Sync event stream rejected")
+                    }
+                    if !(200..<300).contains(http.statusCode) {
+                        let errorData = try await Self.readBoundedErrorBody(from: bytes)
+                        if http.statusCode == 429 {
+                            throw Self.rateLimitError(http, data: errorData)
+                        }
+                        let msg = Self.decodeNonEmptyErrorMessage(from: errorData) ?? "Sync event stream rejected"
+                        throw MeekerAPIError.httpError(http.statusCode, msg)
                     }
                     struct Envelope: Decodable {
                         let type: String
@@ -3489,7 +3667,7 @@ public struct MeekerAPIClient: Sendable {
         req.setValue("audio/mp4, audio/wav", forHTTPHeaderField: "Accept")
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse else { throw MeekerAPIError.offline }
-        if http.statusCode == 429 { throw rateLimitError(http, data: data) }
+        if http.statusCode == 429 { throw Self.rateLimitError(http, data: data) }
         guard (200..<300).contains(http.statusCode) else {
             let message = try? JSONDecoder().decode(APIErrorBody.self, from: data).error
             throw MeekerAPIError.httpError(http.statusCode, message ?? "Could not generate the podcast preview.")
@@ -3767,7 +3945,7 @@ public struct MeekerAPIClient: Sendable {
                     )
                 }
                 if http.statusCode == 429 {
-                    throw rateLimitError(http, data: data)
+                    throw Self.rateLimitError(http, data: data)
                 }
                 if !(200..<300).contains(http.statusCode) {
                     let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
@@ -3900,8 +4078,7 @@ public struct MeekerAPIClient: Sendable {
             throw MeekerAPIError.offline
         }
         if http.statusCode == 429 {
-            let retrySecs = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init) ?? 30
-            throw MeekerAPIError.rateLimited(retryAfterSeconds: retrySecs, message: "TTS rate limited — retry in \(retrySecs)s.")
+            throw Self.rateLimitError(http, data: data)
         }
         guard (200..<300).contains(http.statusCode), !data.isEmpty else {
             let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
@@ -3976,9 +4153,11 @@ public struct MeekerAPIClient: Sendable {
             throw MeekerAPIError.offline
         }
         if http.statusCode == 429 {
-            let headerRetry = headerValue("Retry-After", in: http).flatMap(Int.init)
-            let retrySecs = max(1, headerRetry ?? 30)
-            throw MeekerAPIError.rateLimited(retryAfterSeconds: retrySecs, message: "Firebase token refresh rate limited.")
+            throw Self.rateLimitError(
+                http,
+                data: data,
+                fallbackMessage: "Firebase token refresh rate limited."
+            )
         }
         guard (200..<300).contains(http.statusCode) else {
             struct FirebaseErrorEnvelope: Decodable {
